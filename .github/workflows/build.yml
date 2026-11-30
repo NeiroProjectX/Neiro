@@ -1,0 +1,242 @@
+name: Build IPA
+
+on:
+  push:
+    tags: ['v*', '!v*-S*']
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run native tests
+        type: boolean
+        default: true
+      build_artifact:
+        description: Compile and package an IPA
+        type: boolean
+        default: true
+      test_scope:
+        description: Native test scope
+        type: choice
+        default: full
+        options: [full, integration]
+      publish_release:
+        description: Publish a GitHub Release with next successful build number
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+jobs:
+  test:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen cmake
+      - name: Check bundled licence copies are identical
+        run: bash tools/check_license_sync.sh
+      - name: Verify Audio DSP C Core with Clang Sanitizers
+        run: |
+          NEIRO_DSP_SANITIZER=address bash tools/test_audio_dsp.sh
+          NEIRO_DSP_SANITIZER=undefined bash tools/test_audio_dsp.sh
+      - name: Compile and run XCTest
+        env:
+          TEST_SCOPE: ${{ inputs.test_scope || 'full' }}
+        run: |
+          case "$TEST_SCOPE" in
+            full) bash tools/test_ios.sh ;;
+            integration)
+              bash tools/test_integration.sh
+              ;;
+            *) echo "Unknown test scope: $TEST_SCOPE" >&2; exit 2 ;;
+          esac
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Neiro-TestResults
+          path: build/*.xcresult
+          if-no-files-found: warn
+
+  build:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_artifact }}
+    runs-on: macos-15
+    outputs:
+      marketing_version: ${{ steps.meta.outputs.marketing_version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      ipa_name: ${{ steps.meta.outputs.ipa_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # test 任务在 workflow_dispatch 关闭测试时会被跳过，而本任务仍会产出 IPA，
+      # 因此许可文本一致性必须在这里也校验一次。
+      - name: Check bundled licence copies are identical
+        run: bash tools/check_license_sync.sh
+
+      - name: Resolve version and successful-only build number
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+
+          with open("project.yml", "r", encoding="utf-8") as f:
+              yml = f.read()
+          m = re.search(r'^\s*MARKETING_VERSION:\s*"?([^"\s]+)"?', yml, re.M)
+          assert m, "MARKETING_VERSION not found in project.yml"
+          version = m.group(1)
+
+          ref_type = os.environ.get("REF_TYPE", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ.get("GH_TOKEN", "")
+
+          # 仅统计本仓库已成功发布的同版本 Release 编号，失败或取消的构建绝不占号。
+          max_published = 0
+          headers = {"Accept": "application/vnd.github+json", "User-Agent": "neiro-ci"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+          url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
+          try:
+              with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as resp:
+                  releases = json.loads(resp.read().decode("utf-8"))
+              pat = re.compile(rf"^v{re.escape(version)}(?:-(\d+))?$")
+              for rel in releases:
+                  if rel.get("draft"):
+                      continue
+                  tm = pat.match(rel.get("tag_name") or "")
+                  if tm:
+                      n = int(tm.group(1)) if tm.group(1) else 1
+                      max_published = max(max_published, n)
+          except Exception as exc:
+              print(f"Warning: failed to query existing releases ({exc}); defaulting max_published=0")
+
+          tag_num_match = re.match(rf"^v{re.escape(version)}-(\d+)$", ref_name) if ref_type == "tag" else None
+          if tag_num_match:
+              build_number = int(tag_num_match.group(1))
+              release_tag = ref_name
+          else:
+              build_number = max_published + 1
+              release_tag = f"v{version}-{build_number}"
+
+          ipa_name = f"Neiro-v{version}-{build_number}.ipa"
+          print(f"Resolved: version={version}, build_number={build_number}, release_tag={release_tag}, ipa_name={ipa_name}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"marketing_version={version}\n")
+              out.write(f"build_number={build_number}\n")
+              out.write(f"release_tag={release_tag}\n")
+              out.write(f"ipa_name={ipa_name}\n")
+          PY
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen cmake
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Archive (unsigned)
+        env:
+          MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          echo "Building Neiro ${MARKETING_VERSION} (build ${BUILD_NUMBER})"
+          xcodebuild archive \
+            -project Neiro.xcodeproj \
+            -scheme Neiro \
+            -configuration Release \
+            -destination generic/platform=iOS \
+            -archivePath build/Neiro.xcarchive \
+            CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            EXPANDED_CODE_SIGN_IDENTITY=""
+
+      - name: Package IPA
+        env:
+          IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
+        run: |
+          mkdir -p build/Payload
+          cp -R build/Neiro.xcarchive/Products/Applications/Neiro.app build/Payload/
+          cd build
+          zip -qr "$IPA_NAME" Payload
+          shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Neiro-IPA
+          path: |
+            build/*.ipa
+            build/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    needs: [test, build]
+    if: ${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-S')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download IPA and checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: Neiro-IPA
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MARKETING_VERSION: ${{ needs.build.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          IPA_NAME: ${{ needs.build.outputs.ipa_name }}
+          TARGET_COMMIT: ${{ github.sha }}
+        run: |
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          if [ -f ".github/release-notes/${RELEASE_TAG}.md" ]; then
+            cat ".github/release-notes/${RELEASE_TAG}.md" > "$NOTES_FILE"
+          elif [ -f ".github/release-notes/v${MARKETING_VERSION}.md" ]; then
+            cat ".github/release-notes/v${MARKETING_VERSION}.md" > "$NOTES_FILE"
+          else
+            printf 'Neiro v%s（构建号 %s），支持 iOS 17.0+。\n' "$MARKETING_VERSION" "$BUILD_NUMBER" > "$NOTES_FILE"
+          fi
+
+          {
+            printf '\n### 构建与校验信息\n\n'
+            printf -- '- **版本**：`v%s`（构建号 `%s`）\n' "$MARKETING_VERSION" "$BUILD_NUMBER"
+            printf -- '- **产物**：`%s`\n' "$IPA_NAME"
+            printf -- '- **系统要求**：iOS 17.0 及以上\n\n'
+            printf '```text\n'
+            cat dist/SHA256SUMS.txt
+            printf '```\n'
+          } >> "$NOTES_FILE"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "Neiro ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE"
+            gh release upload "$RELEASE_TAG" "dist/${IPA_NAME}" dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" "dist/${IPA_NAME}" dist/SHA256SUMS.txt \
+              --target "$TARGET_COMMIT" \
+              --title "Neiro ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi

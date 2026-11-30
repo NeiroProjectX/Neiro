@@ -1,0 +1,212 @@
+import Foundation
+import Observation
+import SwiftUI
+
+/// 加载首页作品分页和封面缓存；请求代次隔离频道或筛选切换后的旧响应。
+@Observable
+@MainActor
+final class HomeViewModel {
+    var works: [Work] = []
+    var isLoading: Bool = false
+    var error: String?
+
+    /// 区分尚未请求与请求结束后的空列表，失败也算已加载。
+    private(set) var hasLoadedOnce = false
+
+    var currentPage: Int = 1
+    var totalCount: Int = 0
+    var pageSize: Int = 20
+
+    var totalPages: Int {
+        Pagination.pageCount(totalCount: totalCount, pageSize: pageSize)
+    }
+
+    var order: WorkOrder = .createdAt
+    var sort: WorkSort = .desc
+    var subtitle: Bool = false
+
+    var feed: HomeFeed = .latest
+
+    var density: CardDensity = .detail
+
+    /// workId → 封面 URL，供 WorkGrid 直接取用，避免每帧重复构造。
+    private(set) var coverURLs: [Int: URL] = [:]
+
+    let api: AsmrAPI
+
+    private var requestGeneration = 0
+    private var randomSeed = 21
+    private var lastRequestedRandomSeed = 21
+
+    init(api: AsmrAPI) {
+        self.api = api
+    }
+
+    func bootstrap() async {
+        await loadFirst()
+    }
+
+    var computedTotalPages: Int { totalPages }
+
+    // MARK: - 分页
+
+    /// 显式刷新随机排序时换批；翻页与调整每页数量沿用已成功加载的批次。
+    func loadFirst() async {
+        var seed = randomSeed
+        if feed == .latest && order == .random {
+            seed = WorkRandomSeed.next(after: lastRequestedRandomSeed)
+            lastRequestedRandomSeed = seed
+        }
+        await loadPage(1, seed: seed)
+    }
+
+    /// 替换为指定页。分页控件先更新绑定，因此页码相同仍须请求。
+    func goToPage(_ page: Int) async {
+        let target = min(max(1, page), totalPages)
+        await loadPage(target, seed: randomSeed)
+    }
+
+    private func loadPage(_ page: Int, seed: Int) async {
+        requestGeneration += 1
+        let gen = requestGeneration
+        isLoading = true
+        error = nil
+        currentPage = page
+        defer {
+            if gen == requestGeneration { isLoading = false }
+        }
+        do {
+            let resp = try await fetchFeed(page: page, seed: seed)
+            guard gen == requestGeneration else { return }
+            try Task.checkCancellation()
+            randomSeed = seed
+            applyResponse(resp)
+            hasLoadedOnce = true
+        } catch {
+            guard gen == requestGeneration, !Task.isCancelled, !(error is CancellationError) else { return }
+            self.error = NetworkErrorText.message(for: error)
+            hasLoadedOnce = true
+        }
+    }
+
+    func nextPage() async { await goToPage(currentPage + 1) }
+
+    func previousPage() async { await goToPage(currentPage - 1) }
+
+    func changePageSize(_ size: Int) async {
+        guard size > 0 else { return }
+        pageSize = size
+        await loadPage(1, seed: randomSeed)
+    }
+
+    func changeFeed(_ newFeed: HomeFeed) async {
+        feed = newFeed
+        await loadFirst()
+    }
+
+    private func fetchFeed(page: Int, seed: Int) async throws -> WorksResponse {
+        let sub = subtitle ? 1 : 0
+        switch feed {
+        case .latest:
+            return try await api.getWorks(page: page, pageSize: pageSize,
+                                          order: order, sort: sort, subtitle: sub, seed: seed)
+        case .popular:
+            return try await api.getPopularWorks(page: page, pageSize: pageSize, subtitle: sub)
+        case .personalized:
+            // 个性化频道由 HomeView 使用 RecommendationService 加载，此处不发起替代查询。
+            return WorksResponse(works: [],
+                                 pagination: Pagination(currentPage: 1,
+                                                        pageSize: pageSize,
+                                                        totalCount: 0))
+        }
+    }
+
+    func applyFilters() async {
+        await loadFirst()
+    }
+
+    /// 同一随机项再次点击也是换批；普通排序重复点击不发请求。
+    func selectOrder(_ order: WorkOrder) async {
+        guard self.order != order || order == .random else { return }
+        await changeSort(order: order, sort: order.sortOnSelection(from: sort))
+    }
+
+    /// 会话身份变化时使在途请求失效，并清除旧结果。
+    func resetForAccountChange(isAuthenticated: Bool) {
+        requestGeneration += 1
+        works = []
+        coverURLs = [:]
+        currentPage = 1
+        totalCount = 0
+        error = nil
+        isLoading = false
+        hasLoadedOnce = false
+        if order.requiresAccount && !isAuthenticated {
+            order = .createdAt
+            sort = .desc
+        }
+    }
+
+    /// 应用排序并刷新第一页，同时切回支持排序的最新频道。
+    func changeSort(order: WorkOrder, sort: WorkSort) async {
+        self.order = order
+        self.sort = order.normalizedSort(sort)
+        if feed != .latest { feed = .latest }
+        await loadFirst()
+    }
+
+    // MARK: - 内部
+
+    private func applyResponse(_ resp: WorksResponse) {
+        works = resp.works
+        totalCount = resp.pagination.totalCount
+        cacheCovers(for: resp.works)
+    }
+
+    // MARK: - 封面缓存
+
+    private func cacheCovers(for works: [Work]) {
+        for work in works {
+            if coverURLs[work.id] == nil {
+                coverURLs[work.id] = api.coverURL(workId: work.id, type: "main")
+            }
+        }
+    }
+}
+
+/// 首页频道。
+enum HomeFeed: String, CaseIterable, Identifiable {
+    case latest, popular, personalized
+
+    var id: String { rawValue }
+
+    /// 界面文案：`Text` 只有拿到 `LocalizedStringKey` 才会查 `Localizable.strings`。
+    var label: LocalizedStringKey {
+        switch self {
+        case .latest:       return "最新"
+        case .popular:      return "热门"
+        case .personalized: return "推荐"
+        }
+    }
+}
+
+/// 卡片信息密度。
+enum CardDensity: String, CaseIterable, Identifiable {
+    case compact, detail
+    var id: String { rawValue }
+
+    /// 界面文案；当前仓库内暂无消费点，保留为可翻译类型以免日后 `Text` 漏翻。
+    var label: LocalizedStringKey {
+        switch self {
+        case .compact: return "紧凑"
+        case .detail:  return "详细"
+        }
+    }
+
+    var maxTags: Int {
+        switch self {
+        case .compact: return 4
+        case .detail:  return Int.max
+        }
+    }
+}

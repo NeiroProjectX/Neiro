@@ -1,0 +1,1309 @@
+import SwiftUI
+
+/// 首页作品浏览与搜索入口，协调推荐、榜单、设置和作品操作。
+/// 作品详情沿用根导航栈，设置弹窗使用独立导航栈保留内部返回层级。
+struct HomeView: View {
+    let api: AsmrAPI
+    @Binding var path: [RootRoute]
+
+    @State private var vm: HomeViewModel
+    @State private var searchVM: SearchViewModel
+    @Environment(AuthSession.self) private var auth
+    @Environment(BlocklistStore.self) private var blocklist
+    @Environment(\.horizontalSizeClass) private var hSize
+    @Environment(UserLibraryService.self) private var library
+    @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+    @Environment(RecommendationService.self) private var recommendation
+    @Environment(AvatarStore.self) private var avatarStore
+    /// 分页控件的本地绑定值随服务响应同步，服务仍是页码的权威来源。
+    @State private var personalizedPage: Int = 1
+    @State private var personalizedPageSize: Int = 20
+    @State private var publicPage: Int = 1
+    @State private var publicPageSize: Int = 20
+    @State private var searchPage: Int = 1
+    @State private var searchPageSize: Int = 20
+    @FocusState private var searchFocused: Bool
+    /// 候选面板与键盘焦点独立，收起键盘或滚动候选不应关闭面板。
+    @State private var candidatePanelPresented: Bool = false
+    /// 未登录或缺少推荐身份时使用公开推荐。
+    @State private var publicRecommendation: PublicRecommendationService
+    /// 个性化失败时显式切换公开推荐的会话级覆盖；账户身份变化时重置为自动模式。
+    @State private var publicRecommendationAccountKey: String?
+    @State private var contextWork: Work?
+    @AppStorage("showRankingEntryOnHome") private var showRankingEntryOnHome = true
+    @AppStorage("showBlindBoxEntryOnHome") private var showBlindBoxEntryOnHome = true
+    @State private var showRanking = false
+    @State private var rankingService: RankingService
+    @State private var settingsPresentation = SettingsPresentation()
+    @Environment(ClipboardWorkCoordinator.self) private var clipboardCoordinator
+
+    /// 包含会话代次，覆盖同一账户重新登录及离线恢复重试。
+    private var accountSyncKey: String {
+        "\(auth.sessionRevision)|\(auth.state)|\(auth.isOffline)|\(auth.user?.recommenderUuid ?? "")"
+    }
+
+    private var contextRouter: WorkContextActionRouter {
+        WorkContextActionRouter(
+            auth: auth,
+            library: library,
+            floatingPanel: floatingPanel,
+            onLogin: { settingsPresentation.present() }
+        )
+    }
+
+    /// 从收藏服务读取菜单状态；未登录时仍可点击，以进入登录流程。
+    private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
+        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingAccount
+        return (contextRouter.favouriteTitle(for: work.id),
+                contextRouter.favouriteImage(for: work.id),
+                disabled)
+    }
+
+    private func handleContextAction(_ work: Work, _ action: WorkContextAction) {
+        contextWork = work
+        contextRouter.handle(work, action)
+    }
+
+    init(api: AsmrAPI, path: Binding<[RootRoute]>) {
+        self.api = api
+        _path = path
+        _vm = State(initialValue: HomeViewModel(api: api))
+        _searchVM = State(initialValue: SearchViewModel(api: api))
+        _publicRecommendation = State(initialValue: PublicRecommendationService(api: api))
+        _rankingService = State(initialValue: RankingService(api: api))
+    }
+
+    private var hasActiveSearch: Bool { searchVM.hasActiveQuery }
+
+    @ViewBuilder
+    private func candidateOverlay(anchor: Anchor<CGRect>?) -> some View {
+        if candidatePanelPresented, let anchor {
+            GeometryReader { proxy in
+                let searchRect = proxy[anchor]
+                let geometry = candidatePanelGeometry(for: searchRect)
+                if geometry.width > 32 {
+                    candidatePanel
+                        .frame(width: geometry.width, alignment: .topLeading)
+                        .padding(.top, searchRect.maxY + 8)
+                        .padding(.leading, geometry.x)
+                }
+            }
+            .transition(.opacity)
+        }
+    }
+
+    private func candidatePanelGeometry(for searchRect: CGRect) -> (width: CGFloat, x: CGFloat) {
+        if hSize == .regular {
+            let width = min(max(0, searchRect.width - 32), 520)
+            return (width, searchRect.minX + (searchRect.width - width) / 2)
+        }
+        return (max(0, searchRect.width - 32), searchRect.minX + 16)
+    }
+
+
+    private var recommendForcePublic: Bool {
+        publicRecommendationAccountKey == accountSyncKey
+    }
+    private var usePersonalizedRecommend: Bool {
+        !recommendForcePublic && recommendation.isAvailable
+    }
+    private var isPersonalizedFeed: Bool {
+        vm.feed == .personalized && usePersonalizedRecommend
+    }
+    private var isPublicRecommendFeed: Bool {
+        vm.feed == .personalized && !usePersonalizedRecommend && !isWaitingForRecommendationAccount
+    }
+    private var isWaitingForRecommendationAccount: Bool {
+        !recommendForcePublic && recommendation.isAwaitingAuthentication
+    }
+    private var recommendationLoadKey: String {
+        "\(accountSyncKey)|\(recommendForcePublic)|\(recommendSubtitle)"
+    }
+    private var recommendSubtitle: Int { vm.subtitle ? 1 : 0 }
+    private func reloadRecommendation(ifNeeded: Bool = false) async {
+        guard !isWaitingForRecommendationAccount, !Task.isCancelled else { return }
+        if usePersonalizedRecommend {
+            if ifNeeded {
+                await recommendation.loadFirstIfNeeded(subtitle: recommendSubtitle)
+            } else {
+                await recommendation.loadFirst(subtitle: recommendSubtitle)
+            }
+        } else {
+            if ifNeeded {
+                await publicRecommendation.loadFirstIfNeeded(subtitle: recommendSubtitle)
+            } else {
+                await publicRecommendation.loadFirst(subtitle: recommendSubtitle)
+            }
+        }
+    }
+
+    var body: some View {
+        PagedScrollView(page: [vm.currentPage, vm.pageSize, personalizedPage, personalizedPageSize, publicPage, publicPageSize, searchPage, searchPageSize]) {
+            VStack(spacing: 0) {
+                headerSection
+                searchSection
+                    .anchorPreference(key: SearchFieldBoundsKey.self, value: .bounds) { $0 }
+                if clipboardCoordinator.isBannerVisible, let match = clipboardCoordinator.detectedMatch {
+                    RJClipboardBanner(rjCode: match.rjCode) {
+                        clipboardCoordinator.dismiss()
+                        if let work = clipboardCoordinator.detectedWork,
+                           work.id == match.id {
+                            if path.last != .work(work) { path.append(.work(work)) }
+                        } else if let stub = try? Work(id: match.id, title: match.rjCode, sourceId: match.rjCode) {
+                            if path.last != .work(stub) { path.append(.work(stub)) }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                    .transition(.opacity)
+                }
+                if !searchVM.tokens.isEmpty {
+                    chipsSection
+                }
+                if hasActiveSearch {
+                    searchResultsSection
+                } else {
+                    feedSelector
+                    filterRow
+                    if vm.feed == .personalized {
+                        recommendationListSection
+                    } else {
+                        feedListSection
+                    }
+                }
+            }
+            .miniPlayerContentPadding()
+        }
+        // 用搜索框锚点定位覆盖层，避免候选面板挤压作品列表或随滚动坐标漂移。
+        // 宽度按可用空间收缩，过窄时不渲染，防止过渡帧出现非法尺寸。
+        .overlayPreferenceValue(SearchFieldBoundsKey.self) { anchor in
+            candidateOverlay(anchor: anchor)
+        }
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .toolbar(.hidden, for: .navigationBar)
+        .neiroRefreshable {
+            if hasActiveSearch {
+                await searchVM.reloadActive()
+            } else if vm.feed == .personalized {
+                await reloadRecommendation()
+            } else {
+                await vm.loadFirst()
+            }
+        }
+        .settingsSheet(settingsPresentation)
+        .onChange(of: searchVM.draftText) { _, newValue in
+            if searchFocused {
+                candidatePanelPresented = true
+            } else {
+                candidatePanelPresented = !newValue.isEmpty
+            }
+        }
+        .onChange(of: searchFocused) { _, isFocused in
+            if isFocused {
+                candidatePanelPresented = true
+            }
+        }
+        .onChange(of: auth.sessionRevision) { _, _ in
+            vm.resetForAccountChange(isAuthenticated: auth.state == .authenticated)
+            // 推荐由自己的会话任务刷新；首页普通频道复用现有加载入口。
+            if vm.feed != .personalized {
+                Task { await vm.loadFirst() }
+            }
+        }
+        .onChange(of: searchVM.candidateIndex.tags, initial: true) { _, tags in
+            blocklist.registerTagAliases(tags)
+        }
+        .task {
+            searchVM.configurePlaylistStatus {
+                recommendation.markedPlaylistId.map { [$0] } ?? []
+            }
+            if vm.works.isEmpty { await vm.bootstrap() }
+            await recommendation.ensureSynced()
+            #if DEBUG
+            SearchExpressionSelfCheck.assertAll()
+            APIClient.assertSearchURLEncoding()
+            AdvancedNamespaceSelfCheck.assertAll()
+            #endif
+        }
+        // 追加条件时保留已提交表达式，避免丢失原有普通文本或结构化筛选。
+        .onReceive(NotificationCenter.default.publisher(for: .searchAddTokens)) { note in
+            guard let tokens = note.object as? [SearchToken] else { return }
+            searchFocused = false
+            Task { await searchVM.addTokensToActiveSearch(tokens) }
+        }
+        // 标记列表身份补全后，重新应用依赖该身份的推荐过滤。
+        .onChange(of: recommendation.markedPlaylistId) { _, newMarked in
+            if let newMarked, isPersonalizedFeed, recommendation.state == .loaded {
+                Task { await recommendation.loadFirst(subtitle: recommendSubtitle) }
+            }
+        }
+        .onChange(of: recommendation.currentPage) { _, newPage in
+            if personalizedPage != newPage { personalizedPage = newPage }
+        }
+        .onChange(of: recommendation.pageSize) { _, newPageSize in
+            if personalizedPageSize != newPageSize { personalizedPageSize = newPageSize }
+        }
+        .onChange(of: publicRecommendation.currentPage) { _, newPage in
+            if publicPage != newPage { publicPage = newPage }
+        }
+        .onChange(of: publicRecommendation.pageSize) { _, newPageSize in
+            if publicPageSize != newPageSize { publicPageSize = newPageSize }
+        }
+        // 等榜单完成关闭后再导航登录，避免同时修改呈现状态与根路径。
+        .navigationDestination(isPresented: $showRanking) {
+            RankingView(rankingService: rankingService,
+                        api: api,
+                        density: vm.density,
+                        onLogin: { settingsPresentation.present() })
+        }
+    }
+
+    // MARK: - 顶栏与设置入口
+
+    private var headerSection: some View {
+        HStack {
+            Text("Neiro")
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+            Spacer()
+            if showBlindBoxEntryOnHome {
+                Button {
+                    searchFocused = false
+                    floatingPanel.present(
+                        BlindBoxFloatingCard(
+                            api: api,
+                            onRevealAndPlay: { work in
+                                path.append(.work(work))
+                            },
+                            onDismiss: {
+                                floatingPanel.dismiss()
+                            }
+                        )
+                    )
+                } label: {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(NeiroLocalization.string("随心漫游"))
+                .accessibilityHint(NeiroLocalization.string("从声海中随心漫游作品试听与偶遇"))
+            }
+
+            if showRankingEntryOnHome {
+            Button { showRanking = true } label: {
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("榜单")
+            .accessibilityHint("查看 ASMR.ONE 官方日周月榜")
+            }
+            Button {
+                searchFocused = false
+                settingsPresentation.present()
+            } label: {
+                AvatarView(
+                    image: avatarStore.currentAvatar,
+                    size: 40,
+                    strokeWidth: 0.5,
+                    strokeColor: NeiroTheme.hairline,
+                    shadowColor: .black.opacity(0.04),
+                    shadowRadius: 2,
+                    shadowY: 1
+                )
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("我的")
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+    }
+
+    // MARK: - 常驻搜索框
+
+    private var searchSection: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(NeiroTheme.textSecondary)
+            TextField("搜索作品、声优、社团、RJ号…", text: $searchVM.draftText)
+                .font(.subheadline)
+                .submitLabel(.search)
+                .focused($searchFocused)
+                .onSubmit {
+                    candidatePanelPresented = false
+                    Task { await searchVM.submit() }
+                }
+                // 清空输入只影响编辑草稿；退出搜索由独立操作重置已提交条件。
+            if !searchVM.draftText.isEmpty {
+                Button {
+                    searchVM.draftText = ""
+                    candidatePanelPresented = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空输入")
+            }
+            if hasActiveSearch {
+                Button {
+                    searchVM.reset()
+                } label: {
+                    Text("退出搜索")
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NeiroTheme.accentText)
+                .frame(minHeight: 28)
+                .accessibilityLabel("退出搜索")
+                .accessibilityHint("清空所有搜索条件并返回首页推荐")
+            }
+            Button {
+                searchFocused = false
+                floatingPanel.present(AdvancedSearchView(searchVM: searchVM))
+            } label: {
+                HStack(spacing: 4) {
+                    Text("高级")
+                    Image(systemName: "sliders.horizontal.3")
+                        .font(.system(size: 13))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NeiroTheme.accentText)
+                .frame(minHeight: 28)
+            .accessibilityLabel("高级搜索")
+            .accessibilityHint("不输入 $ 也能添加标签/声优/社团等条件")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(minHeight: 40)
+        .neiroCardSurface(cornerRadius: 12)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
+    }
+
+    // MARK: - 结构化条件
+
+    private var chipsSection: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(searchVM.tokens, id: \.self) { token in
+                    chipView(token)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private func chipView(_ token: SearchToken) -> some View {
+        HStack(spacing: 4) {
+            Text(tokenDisplayText(token))
+            Button {
+                searchVM.removeToken(token)
+                Task { await searchVM.submit() }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除筛选")
+        }
+        .neiroSelection(isSelected: true, compact: true)
+        .accessibilityLabel(tokenDisplayText(token))
+        .accessibilityHint("双击切换包含/排除")
+        .onTapGesture(count: 2) {
+            if let toggled = searchVM.toggleToken(token) {
+                _ = toggled
+                Task { await searchVM.submit() }
+            }
+        }
+    }
+
+    private func tokenDisplayText(_ token: SearchToken) -> String {
+        switch token {
+        case .plainText(let t):
+            return t
+        case .excludeText(let t):
+            return "-\(t)"
+        case .structured(let ns, let v, let negated):
+            return "\(negated ? "-" : "")\(ns.displayName)：\(v)"
+        }
+    }
+
+    // MARK: - 候选面板
+
+    private var candidatePanel: some View {
+        // 显式读取候选缓存状态，确保索引加载完成后刷新面板。
+        let _ = (searchVM.candidateIndex.tags.count,
+                 searchVM.candidateIndex.vas.count,
+                 searchVM.candidateIndex.circles.count)
+        let items = searchVM.suggestions(limit: 40)
+        let kindState: SearchCandidateIndex.LoadState? = neededCandidateKind.map {
+            searchVM.candidateIndex.state(for: $0)
+        }
+        let isTransient: Bool = kindState.map { state in
+            if case .loading = state { return true }
+            if case .error = state { return true }
+            return false
+        } ?? false
+        let isDraftEmpty = searchVM.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let history = searchVM.history
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(isDraftEmpty ? "搜索历史" : "候选")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(FloatingPanelTheme.secondaryText)
+                Spacer()
+                if isDraftEmpty && !history.isEmpty {
+                    Button(action: { searchVM.clearHistory() }) {
+                        Text("清除")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                            .frame(minHeight: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空")
+                }
+                NeiroPanelCloseButton(font: .caption.weight(.semibold)) {
+                    candidatePanelPresented = false
+                    searchFocused = false
+                }
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            if let kind = neededCandidateKind {
+                let state = searchVM.candidateIndex.state(for: kind)
+                if case .loading = state {
+                    HStack(spacing: 6) {
+                        ProgressView().scaleEffect(0.7)
+                        Text("加载\(kind.displayName.neiroLocalized)索引…")
+                            .font(.caption)
+                            .foregroundStyle(FloatingPanelTheme.secondaryText)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                } else if case .error = state {
+                    HStack(spacing: 6) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.caption)
+                        Text("\(kind.displayName.neiroLocalized)索引加载失败")
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button("重试") { Task { await searchVM.candidateIndex.retry(kind) } }
+                            .buttonStyle(NeiroTextActionStyle())
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(NeiroTheme.controlFill))
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+                    .accessibilityLabel(String(format: NeiroLocalization.string("%@索引加载失败，可重试"),
+                                              kind.displayName.neiroLocalized))
+                }
+            }
+            if isDraftEmpty {
+                if history.isEmpty {
+                    if !isTransient {
+                        Text("输入关键词，或点「高级」按标签/声优/社团等条件搜索")
+                            .font(.caption)
+                            .foregroundStyle(FloatingPanelTheme.tertiaryText)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                    }
+                } else {
+                    FlowLayout(spacing: 8) {
+                        ForEach(history, id: \.self) { item in
+                            HStack(spacing: 4) {
+                                Text(item)
+                                    .font(.caption)
+                                    .foregroundStyle(NeiroTheme.textPrimary)
+                                    .lineLimit(1)
+                                Button {
+                                    searchVM.removeHistory(item)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(NeiroTheme.textTertiary)
+                                        .frame(width: 14, height: 14)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("删除")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(NeiroTheme.controlFill)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(NeiroTheme.hairline, lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .onTapGesture {
+                                Task {
+                                    await searchVM.searchHistoryItem(item)
+                                    candidatePanelPresented = false
+                                    searchFocused = false
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+            } else if items.isEmpty {
+                if !isTransient {
+                    Text("输入关键词，或点「高级」按标签/声优/社团等条件搜索")
+                        .font(.caption)
+                        .foregroundStyle(FloatingPanelTheme.tertiaryText)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                }
+            } else if items.count <= 6 {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(items) { suggestion in
+                        candidateRow(suggestion)
+                    }
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(items) { suggestion in
+                            candidateRow(suggestion)
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+        .neiroPanelSurface(cornerRadius: 12)
+        // 水平边距由锚点定位层统一计算，避免 frame 与 padding 叠加造成超宽。
+        .padding(.bottom, 14)
+        // 只加载当前命名空间的索引，避免无关实体请求。
+        .task(id: neededCandidateKind) {
+            if let kind = neededCandidateKind {
+                await searchVM.candidateIndex.ensureLoaded(kind)
+            }
+        }
+    }
+
+    /// 只有结构化命名空间触发实体索引加载，普通文本不发起索引请求。
+    private var neededCandidateKind: SearchCandidateIndex.Kind? {
+        let raw = searchVM.draftText.lowercased()
+        if raw.contains("$tag:") || raw.contains("$-tag:") || raw.contains("$tagw:") || raw.contains("$-tagw:") { return .tag }
+        if raw.contains("$va:") || raw.contains("$-va:") { return .va }
+        if raw.contains("$circle:") || raw.contains("$-circle:") { return .circle }
+        return nil
+    }
+
+    private func candidateRow(_ suggestion: SearchSuggestion) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: candidateIcon(suggestion))
+                .font(.system(size: 13))
+                .foregroundStyle(FloatingPanelTheme.secondaryText)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(suggestion.displayText)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(FloatingPanelTheme.primaryText)
+                    .lineLimit(1)
+                if !suggestion.description.isEmpty {
+                    Text(suggestion.description)
+                        .font(.caption2)
+                        .foregroundStyle(FloatingPanelTheme.tertiaryText)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
+        .accessibilityLabel(suggestion.displayText)
+        .blockContextMenu(target: suggestion.blockTarget, onOpen: { applySuggestion(suggestion) })
+    }
+
+    private func candidateIcon(_ suggestion: SearchSuggestion) -> String {
+        if suggestion.isNamespacePrompt { return "tag.fill" }
+        guard let token = suggestion.token else { return "magnifyingglass" }
+        switch token {
+        case .plainText: return "text.magnifyingglass"
+        case .excludeText: return "minus.circle"
+        case .structured(let ns, _, let negated):
+            if negated { return "minus.circle" }
+            switch ns {
+            case .tag:     return "tag"
+            case .tagw:    return "tag.slash"
+            case .va:     return "person.crop.circle"
+            case .circle: return "person.3"
+            case .rate:   return "star"
+            case .price:  return "yensign"
+            case .sell:   return "cart"
+            case .age:    return "18.circle"
+            case .duration: return "clock"
+            case .lang:     return "globe"
+            }
+        }
+    }
+
+    private func applySuggestion(_ suggestion: SearchSuggestion) {
+        if suggestion.isNamespacePrompt, let ns = suggestion.namespace {
+            let prefix = suggestion.namespaceNegated ? "$-" : "$"
+            searchVM.draftText = "\(prefix)\(ns.rawValue):"
+            return
+        }
+        if let token = suggestion.token {
+            searchFocused = false
+            // 搜索进行中保留已提交条件；否则基于当前草稿追加。
+            Task { await searchVM.addTokensToActiveSearch([token]) }
+        }
+    }
+
+
+    // MARK: - 频道选择
+
+    private var availableFeeds: [HomeFeed] {
+        HomeFeed.allCases
+    }
+
+    private var feedSelector: some View {
+        HStack(spacing: 8) {
+            ForEach(availableFeeds) { feed in
+                feedTab(feed)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 5)
+    }
+
+    private func feedTab(_ feed: HomeFeed) -> some View {
+        let isCurrent = vm.feed == feed
+        return Button {
+            if hasActiveSearch { searchVM.reset() }
+            guard vm.feed != feed else { return }
+            if feed == .personalized {
+                vm.feed = .personalized
+            } else {
+                Task { await vm.changeFeed(feed) }
+            }
+        } label: {
+            Text(feed.label)
+                .frame(maxWidth: .infinity)
+                .neiroSelection(isSelected: isCurrent)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(feed.label))
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
+    }
+
+    // MARK: - 筛选
+
+    private var filterRow: some View {
+        let count: Int
+        if isPersonalizedFeed {
+            count = recommendation.totalCount
+        } else if isPublicRecommendFeed {
+            count = publicRecommendation.totalCount
+        } else {
+            count = vm.totalCount
+        }
+        return HStack(spacing: 8) {
+            Text("\(count) 部")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .fixedSize()
+
+            // 热门与推荐使用固定排序，仅最新频道提供排序控件。
+            if vm.feed == .latest {
+                sortFieldButton
+            }
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 0) {
+                if vm.feed == .latest {
+                    sortDirectionButton
+                }
+                subtitleButton
+                densityButton
+            }
+        }
+        .frame(minHeight: 44)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 0)
+    }
+
+    private var sortFieldButton: some View {
+        NeiroCompactMenu {
+            ForEach(WorkOrder.displayCases) { o in
+                let title = o.menuLabel
+                NeiroMenuButton(LocalizedStringKey(title),
+                                isSelected: vm.order == o) {
+                    Task { await vm.selectOrder(o) }
+                }
+                .disabled(o.requiresAccount && auth.state != .authenticated)
+                .accessibilityHint(o == .nsfw ? "选择后优先显示全年龄作品" : "")
+                if o != WorkOrder.displayCases.last {
+                    Divider().padding(.horizontal, 14)
+                }
+            }
+        } label: {
+            sortLabel(text: LocalizedStringKey(vm.order.displayLabel(sort: vm.sort)))
+        }
+        .accessibilityLabel(String(format: NeiroLocalization.string("排序字段：%@"),
+                                   NeiroLocalization.string(vm.order.displayLabel(sort: vm.sort))))
+    }
+
+    private var sortDirectionButton: some View {
+        Button {
+            if vm.order.supportsDirection {
+                vm.sort = (vm.sort == .desc ? .asc : .desc)
+            }
+            Task { await vm.applyFilters() }
+        } label: {
+            Group {
+                if vm.order.supportsDirection {
+                    Image(systemName: "arrow.up.arrow.down")
+                } else {
+                    Image(systemName: "shuffle")
+                }
+            }
+                .foregroundStyle(vm.order.supportsDirection && vm.sort == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .font(.subheadline)
+                .frame(minWidth: NeiroLayout.filterControlWidth, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(NeiroLocalization.string(vm.order.supportsDirection ? vm.sort.label : "换一批"))
+        .accessibilityHint(NeiroLocalization.string(vm.order.supportsDirection ? "点击切换排序方向" : "重新随机排列作品并回到第一页"))
+    }
+
+    /// 将字幕筛选提交给当前内容源，避免修改非活跃推荐服务。
+    private var subtitleButton: some View {
+        return Button {
+            vm.subtitle.toggle()
+            if vm.feed != .personalized {
+                Task { await vm.applyFilters() }
+            }
+        } label: {
+            Image(systemName: vm.subtitle ? "captions.bubble.fill" : "captions.bubble")
+                .font(.subheadline)
+                .foregroundStyle(vm.subtitle ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .frame(width: NeiroLayout.filterControlWidth, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("字幕筛选")
+        .accessibilityHint(vm.subtitle ? "当前仅显示有字幕作品，点击关闭" : "点击仅显示有字幕作品")
+    }
+
+    private var densityButton: some View {
+        Button {
+            vm.density = vm.density == .detail ? .compact : .detail
+        } label: {
+            Image(systemName: vm.density == .detail ? "rectangle.grid.1x2" : "rectangle.grid.2x2")
+                .font(.subheadline)
+                .frame(width: NeiroLayout.filterControlWidth, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sensoryFeedback(.selection, trigger: vm.density)
+        .accessibilityLabel(vm.density == .detail ? "切换为紧凑布局" : "切换为详细布局")
+    }
+
+    /// `key` 用 `LocalizedStringKey`：`Text(String)` 是原样显示的重载，不会查语言表。
+    private func sortLabel(text key: LocalizedStringKey) -> some View {
+        HStack(spacing: 4) {
+            Text(key)
+            Image(systemName: "chevron.down").font(.system(size: 8))
+        }
+        .font(.caption)
+        .foregroundStyle(NeiroTheme.textSecondary)
+        .frame(minHeight: 44)
+    }
+
+    // MARK: - 作品列表
+
+    private var feedListSection: some View {
+        VStack(spacing: 0) {
+            if !vm.hasLoadedOnce || (vm.isLoading && vm.works.isEmpty) {
+                LoadingView(text: "加载作品中…")
+                    .frame(minHeight: 260)
+            } else if let error = vm.error, vm.works.isEmpty {
+                EmptyStateView(
+                    title: "加载失败",
+                    systemImage: "wifi.exclamationmark",
+                    message: LocalizedStringKey(error),
+                    actionTitle: "重试",
+                    action: { Task { await vm.loadFirst() } }
+                )
+                .frame(minHeight: 260)
+            } else {
+                MasonryWorkGrid(
+                    works: vm.works,
+                    coverURLs: vm.coverURLs,
+                    density: vm.density,
+                    onTapWork: { work in path.append(.work(work)) },
+                    onContextAction: handleContextAction,
+                    favouriteLabel: favouriteLabel
+                )
+                .padding(.horizontal, 16)
+
+                NumericPaginationBar(
+                    page: $vm.currentPage,
+                    totalPages: vm.computedTotalPages,
+                    pageSize: $vm.pageSize,
+                    totalCount: vm.totalCount,
+                    onApply: { Task { await vm.goToPage(vm.currentPage) } }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+            }
+        }
+    }
+
+    // MARK: - 个性化推荐列表
+
+    private var recommendationListSection: some View {
+        VStack(spacing: 0) {
+            if isWaitingForRecommendationAccount {
+                if auth.isOffline {
+                    EmptyStateView(
+                        title: "暂时无法验证账户",
+                        systemImage: "wifi.exclamationmark",
+                        message: auth.errorMessage.map { LocalizedStringKey($0) } ?? "请检查网络后重试",
+                        actionTitle: "重试",
+                        action: { Task { await auth.restoreSession() } }
+                    )
+                    .frame(minHeight: 260)
+                } else {
+                    LoadingView(text: "加载推荐中…")
+                        .frame(minHeight: 260)
+                }
+            } else if usePersonalizedRecommend {
+                personalizedListSection
+            } else {
+                publicRecommendationListSection
+            }
+        }
+        // 频道进入、认证就绪和筛选变更共用入口，不监听请求结果，避免失败重试循环。
+        .task(id: recommendationLoadKey) {
+            await reloadRecommendation(ifNeeded: true)
+        }
+    }
+
+    /// 个性化推荐内容，分页由推荐服务驱动。
+    /// 刷新时保留旧作品；失败后允许重试或显式切换至公开推荐。
+    private var personalizedListSection: some View {
+        let sub = recommendSubtitle
+        return VStack(spacing: 0) {
+            switch recommendation.state {
+            case .idle:
+                LoadingView(text: "为你推荐中…")
+                    .frame(minHeight: 260)
+            case .unavailable:
+                EmptyStateView(
+                    title: "推荐不可用",
+                    systemImage: "sparkles",
+                    message: "登录后可查看为你推荐",
+                    actionTitle: "去登录",
+                    action: { settingsPresentation.present() }
+                )
+                .frame(minHeight: 260)
+            case .loading:
+                if recommendation.works.isEmpty {
+                    LoadingView(text: "为你推荐中…")
+                        .frame(minHeight: 260)
+                } else {
+                    personalizedWorksContent(sub: sub, topLoading: true, errorBanner: nil)
+                }
+            case .error(let msg):
+                if recommendation.works.isEmpty {
+                    personalizedErrorView(msg, sub: sub)
+                } else {
+                    personalizedWorksContent(sub: sub, topLoading: false, errorBanner: msg)
+                }
+            case .loaded:
+                if recommendation.works.isEmpty {
+                    EmptyStateView(
+                        title: "暂无推荐",
+                        systemImage: "sparkles",
+                        message: "稍后再来看看"
+                    )
+                    .frame(minHeight: 260)
+                } else {
+                    personalizedWorksContent(sub: sub, topLoading: false, errorBanner: nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func personalizedWorksContent(sub: Int, topLoading: Bool, errorBanner: String?) -> some View {
+        VStack(spacing: 0) {
+            if topLoading {
+                ProgressView()
+                    .padding(.vertical, 8)
+            }
+            if let banner = errorBanner {
+                personalizedErrorBanner(banner, sub: sub)
+            }
+            MasonryWorkGrid(
+                works: recommendation.works,
+                coverURLs: recommendation.coverURLs,
+                density: vm.density,
+                onTapWork: { work in path.append(.work(work)) },
+                onContextAction: handleContextAction,
+                favouriteLabel: favouriteLabel
+            )
+            .padding(.horizontal, 16)
+
+            NumericPaginationBar(
+                page: $personalizedPage,
+                totalPages: recommendation.totalPages,
+                pageSize: $personalizedPageSize,
+                totalCount: recommendation.totalCount,
+                onApply: {
+                    let s = recommendSubtitle
+                    if personalizedPageSize != recommendation.pageSize {
+                        Task { await recommendation.changePageSize(personalizedPageSize, subtitle: s) }
+                    } else {
+                        Task { await recommendation.goToPage(personalizedPage, subtitle: s) }
+                    }
+                }
+            )
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .disabled(topLoading)
+        }
+    }
+
+    private func personalizedErrorView(_ msg: String, sub: Int) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(NeiroTheme.textSecondary.opacity(0.6))
+            Text("加载失败")
+                .font(.headline)
+                .foregroundStyle(NeiroTheme.textPrimary)
+            Text(msg)
+                .font(.subheadline)
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            HStack(spacing: 12) {
+                Button("重试") { Task { await recommendation.loadFirst(subtitle: sub) } }
+                    .buttonStyle(NeiroTextActionStyle())
+                Button("切换公开推荐") {
+                    publicRecommendationAccountKey = accountSyncKey
+                }
+                .buttonStyle(NeiroTextActionStyle())
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 260)
+        .padding()
+    }
+
+    private func personalizedErrorBanner(_ msg: String, sub: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.subheadline)
+            Text(msg)
+                .font(.caption)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button("重试") { Task { await recommendation.loadFirst(subtitle: sub) } }
+                .buttonStyle(NeiroTextActionStyle())
+            Button("公开") {
+                publicRecommendationAccountKey = accountSyncKey
+            }
+            .buttonStyle(NeiroTextActionStyle())
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(NeiroTheme.controlFill)
+        )
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - 公开随机推荐列表
+
+    /// 未登录或缺少推荐身份时的公开推荐内容，失败时提供重试。
+    private var publicRecommendationListSection: some View {
+        let sub = recommendSubtitle
+        return VStack(spacing: 0) {
+            switch publicRecommendation.state {
+            case .idle:
+                LoadingView(text: "推荐加载中…")
+                    .frame(minHeight: 260)
+            case .loading:
+                if publicRecommendation.works.isEmpty {
+                    LoadingView(text: "推荐加载中…")
+                        .frame(minHeight: 260)
+                } else {
+                    publicRecommendationWorksContent(sub: sub, topLoading: true, errorBanner: nil)
+                }
+            case .error(let msg):
+                if publicRecommendation.works.isEmpty {
+                    publicRecommendationErrorView(msg, sub: sub)
+                } else {
+                    publicRecommendationWorksContent(sub: sub, topLoading: false, errorBanner: msg)
+                }
+            case .loaded:
+                if publicRecommendation.works.isEmpty {
+                    EmptyStateView(
+                        title: "暂无推荐",
+                        systemImage: "sparkles",
+                        message: "稍后再来看看"
+                    )
+                    .frame(minHeight: 260)
+                } else {
+                    publicRecommendationWorksContent(sub: sub, topLoading: false, errorBanner: nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func publicRecommendationWorksContent(sub: Int, topLoading: Bool, errorBanner: String?) -> some View {
+        VStack(spacing: 0) {
+            if topLoading {
+                ProgressView()
+                    .padding(.vertical, 8)
+            }
+            if let banner = errorBanner {
+                publicRecommendationErrorBanner(banner, sub: sub)
+            }
+            MasonryWorkGrid(
+                works: publicRecommendation.works,
+                coverURLs: publicRecommendation.coverURLs,
+                density: vm.density,
+                onTapWork: { work in path.append(.work(work)) },
+                onContextAction: handleContextAction,
+                favouriteLabel: favouriteLabel
+            )
+            .padding(.horizontal, 16)
+
+            NumericPaginationBar(
+                page: $publicPage,
+                totalPages: publicRecommendation.totalPages,
+                pageSize: $publicPageSize,
+                totalCount: publicRecommendation.totalCount,
+                onApply: {
+                    let s = recommendSubtitle
+                    if publicPageSize != publicRecommendation.pageSize {
+                        Task { await publicRecommendation.changePageSize(publicPageSize, subtitle: s) }
+                    } else {
+                        Task { await publicRecommendation.goToPage(publicPage, subtitle: s) }
+                    }
+                }
+            )
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .disabled(topLoading)
+        }
+    }
+
+    private func publicRecommendationErrorView(_ msg: String, sub: Int) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(NeiroTheme.textSecondary.opacity(0.6))
+            Text("加载失败")
+                .font(.headline)
+                .foregroundStyle(NeiroTheme.textPrimary)
+            Text(msg)
+                .font(.subheadline)
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            Button("重试") { Task { await publicRecommendation.retry(subtitle: sub) } }
+                .buttonStyle(NeiroTextActionStyle())
+        }
+        .frame(maxWidth: .infinity, minHeight: 260)
+        .padding()
+    }
+
+    private func publicRecommendationErrorBanner(_ msg: String, sub: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.subheadline)
+            Text(msg)
+                .font(.caption)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button("重试") { Task { await publicRecommendation.retry(subtitle: sub) } }
+                .buttonStyle(NeiroTextActionStyle())
+                .disabled(publicRecommendation.state == .loading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(NeiroTheme.controlFill)
+        )
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - 搜索结果
+
+    private var searchResultsSection: some View {
+        VStack(spacing: 0) {
+            if searchVM.isLoading && searchVM.results.isEmpty {
+                LoadingView(text: "搜索中…")
+                    .frame(minHeight: 260)
+            } else if searchVM.results.isEmpty && searchVM.error == nil {
+                EmptyStateView(
+                    title: "没有找到作品",
+                    systemImage: "magnifyingglass",
+                    message: "换个关键词试试"
+                )
+                .frame(minHeight: 260)
+            } else if searchVM.results.isEmpty, let error = searchVM.error {
+                EmptyStateView(
+                    title: "搜索失败",
+                    systemImage: "wifi.exclamationmark",
+                    message: LocalizedStringKey(error),
+                    actionTitle: "重试",
+                    action: { Task { await searchVM.retry() } }
+                )
+                .frame(minHeight: 260)
+            } else {
+                if let error = searchVM.error {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.caption)
+                        Text(error)
+                            .font(.caption)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button("重试") { Task { await searchVM.retry() } }
+                            .buttonStyle(NeiroTextActionStyle())
+                            .disabled(searchVM.isLoading)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(NeiroTheme.controlFill)
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
+                MasonryWorkGrid(
+                    works: searchVM.results,
+                    coverURLs: searchVM.coverURLs,
+                    density: vm.density,
+                    onTapWork: { work in path.append(.work(work)) },
+                    onContextAction: handleContextAction,
+                    favouriteLabel: favouriteLabel
+                )
+                .padding(.horizontal, 16)
+
+                NumericPaginationBar(
+                    page: $searchPage,
+                    totalPages: searchVM.totalPages,
+                    pageSize: $searchPageSize,
+                    totalCount: searchVM.totalCount,
+                    onApply: {
+                        if searchPageSize != searchVM.pageSize {
+                            Task { await searchVM.changePageSize(searchPageSize) }
+                        } else {
+                            Task { await searchVM.goToPage(searchPage) }
+                        }
+                    }
+                )
+                // 请求期间禁止重复分页，避免本地页码领先于服务结果。
+                .disabled(searchVM.isLoading)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .onAppear {
+                    // 重新进入结果区时清除上次查询遗留的分页值。
+                    searchPage = searchVM.currentPage
+                    searchPageSize = searchVM.pageSize
+                }
+                .onChange(of: searchVM.currentPage) { _, new in searchPage = new }
+                .onChange(of: searchVM.pageSize) { _, new in searchPageSize = new }
+            }
+        }
+    }
+}
+
+/// 为首页预览装配依赖，偏好和屏蔽规则使用独立存储域。
+private struct HomePreviewHost: View {
+    private let api: AsmrAPI
+    private let auth: AuthSession
+    private let library: UserLibraryService
+    private let recommendation: RecommendationService
+    private let avatarStore: AvatarStore
+    private let blocklist: BlocklistStore
+    private let previewDefaults: UserDefaults
+    private let floatingPanel = FloatingPanelCoordinator()
+    private let playerPresentation = PlayerPresentationCoordinator()
+    @State private var path: [RootRoute] = []
+
+    init() {
+        guard let defaults = UserDefaults(suiteName: "com.neiro.preview.home") else {
+            preconditionFailure("Cannot create isolated preview defaults")
+        }
+        self.previewDefaults = defaults
+        self.blocklist = BlocklistStore(defaults: defaults)
+        let api = AsmrAPI()
+        self.api = api
+        let auth = AuthSession(api: api)
+        self.auth = auth
+        let membership = WorkPlaylistMembershipService(api: api, auth: auth)
+        self.library = UserLibraryService(api: api, auth: auth, membership: membership)
+        self.recommendation = RecommendationService(api: api, auth: auth)
+        self.avatarStore = AvatarStore(auth: auth)
+    }
+
+    var body: some View {
+        HomeView(api: api, path: $path)
+            .environment(auth)
+            .environment(library)
+            .environment(recommendation)
+            .environment(avatarStore)
+            .environment(floatingPanel)
+            .environment(playerPresentation)
+            .environment(LyricsStore())
+            .environment(LyricsPiPManager())
+            .environment(blocklist)
+            .defaultAppStorage(previewDefaults)
+    }
+}
+
+/// 搜索框的几何锚点，供外层稳定定位候选面板，避免滚动坐标漂移。
+private struct SearchFieldBoundsKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+#Preview { HomePreviewHost() }

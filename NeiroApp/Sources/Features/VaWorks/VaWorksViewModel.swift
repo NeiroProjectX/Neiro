@@ -1,0 +1,79 @@
+import Foundation
+import Observation
+
+/// 按声优分页筛选作品，并将排序、方向和字幕条件应用于查询。
+@Observable
+@MainActor
+final class VaWorksViewModel {
+    let va: Va
+    var works: [Work] = []
+    var isLoading: Bool = false
+    var error: String?
+
+    var currentPage: Int = 1
+    var totalCount: Int = 0
+    var pageSize: Int = 20
+
+    var totalPages: Int {
+        Pagination.pageCount(totalCount: totalCount, pageSize: pageSize)
+    }
+
+    var order: WorkOrder = .release
+    var sort: WorkSort = .desc
+    var subtitle: Bool = false
+
+    private(set) var coverURLs: [Int: URL] = [:]
+
+    private var loadGeneration: UInt64 = 0
+
+    let api: AsmrAPI
+
+    init(va: Va, api: AsmrAPI) {
+        self.va = va
+        self.api = api
+    }
+
+    func loadFirst() async { await loadPage(1) }
+
+    /// 加载指定页；即使页码未变也会重新请求，以响应显式应用操作。
+    func goToPage(_ page: Int) async {
+        await loadPage(min(max(1, page), totalPages))
+    }
+
+    private func loadPage(_ page: Int) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        isLoading = true
+        error = nil
+        currentPage = page
+        defer {
+            if generation == loadGeneration { isLoading = false }
+        }
+        do {
+            let response = try await api.getWorksByVa(
+                vaId: va.id, page: page, pageSize: pageSize,
+                order: order, sort: sort, subtitle: subtitle ? 1 : 0)
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            works = response.works
+            totalCount = response.pagination.totalCount
+            cacheCovers(for: response.works)
+        } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            self.error = NetworkErrorText.message(for: error)
+        }
+    }
+
+    func nextPage() async { await goToPage(currentPage + 1) }
+
+    func previousPage() async { await goToPage(currentPage - 1) }
+
+    func applyFilters() async { await loadFirst() }
+
+    private func cacheCovers(for works: [Work]) {
+        for work in works {
+            if coverURLs[work.id] == nil {
+                coverURLs[work.id] = api.coverURL(workId: work.id, type: "main")
+            }
+        }
+    }
+}

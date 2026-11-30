@@ -1,0 +1,166 @@
+import SwiftUI
+
+/// 按年龄分级浏览作品，提供分页、筛选与统一的作品操作菜单。
+struct AgeWorksView: View {
+    @State private var vm: AgeWorksViewModel
+    @State private var selectedWork: Work?
+    @State private var showLogin = false
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AuthSession.self) private var auth
+    @Environment(UserLibraryService.self) private var library
+    @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+
+    private let isSheetPresentation: Bool
+
+    init(group: AgeWorksViewModel.Group, api: AsmrAPI, isSheetPresentation: Bool = false) {
+        _vm = State(initialValue: AgeWorksViewModel(group: group, api: api))
+        self.isSheetPresentation = isSheetPresentation
+    }
+
+    /// 复用统一作品操作路由，登录流程在当前页面内呈现。
+    private var contextRouter: WorkContextActionRouter {
+        WorkContextActionRouter(
+            auth: auth,
+            library: library,
+            floatingPanel: floatingPanel,
+            onLogin: { showLogin = true }
+        )
+    }
+
+    /// 从收藏服务读取状态；未登录时仍可点击，以进入登录流程。
+    private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
+        let disabled = contextRouter.favouriteInProgress(for: work.id)
+            || auth.isVerifyingAccount
+        return (contextRouter.favouriteTitle(for: work.id),
+                contextRouter.favouriteImage(for: work.id),
+                disabled)
+    }
+
+    private func handleContextAction(_ work: Work, _ action: WorkContextAction) {
+        contextRouter.handle(work, action)
+    }
+
+    var body: some View {
+        applyHeader(to: scrollBody)
+            .navigationDestination(item: $selectedWork) { work in
+                WorkDetailView(work: work, api: vm.api)
+            }
+            .sheet(isPresented: $showLogin) {
+                LoginView()
+            }
+            .task { if vm.works.isEmpty { await vm.loadFirst() } }
+    }
+
+    @ViewBuilder
+    private var scrollBody: some View {
+        if isSheetPresentation {
+            pagedScroll
+        } else {
+            pagedScroll
+                .neiroRefreshable { await vm.loadFirst() }
+        }
+    }
+
+    private var pagedScroll: some View {
+        PagedScrollView(page: [vm.currentPage, vm.pageSize]) {
+            VStack(spacing: 0) {
+                if !isSheetPresentation {
+                    Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
+                }
+                WorksFilterBar(
+                    order: $vm.order,
+                    sort: $vm.sort,
+                    subtitle: $vm.subtitle,
+                    totalCount: vm.totalCount,
+                    onApply: { Task { await vm.applyFilters() } }
+                )
+                content
+            }
+            .miniPlayerContentPadding()
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    @ViewBuilder
+    private func applyHeader(to content: some View) -> some View {
+        if isSheetPresentation {
+            content
+                .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+                .neiroSheetHeader(title: vm.group.displayLabel, onClose: nil)
+        } else {
+            content
+                .transparentHeader(.secondary, vm.group.displayLabel, onBack: { dismiss() })
+                .background(NeiroTheme.background)
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if vm.isLoading && vm.works.isEmpty {
+            LoadingView(text: "加载中…").frame(minHeight: 300)
+        } else if vm.works.isEmpty, let error = vm.error {
+            EmptyStateView(
+                title: "加载失败",
+                systemImage: "wifi.exclamationmark",
+                message: LocalizedStringKey(error),
+                actionTitle: "重试",
+                action: { Task { await vm.loadFirst() } }
+            )
+        } else if vm.works.isEmpty {
+            EmptyStateView(title: "暂无作品",
+                           systemImage: "person.crop.circle.badge.questionmark",
+                           message: "该年龄分级下没有作品")
+        } else {
+            // 刷新时保留旧网格，避免内容闪空。
+            if vm.isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+            }
+            // 请求失败后保留旧作品，并提供错误提示和重试。
+            if let error = vm.error {
+                errorBannerView(error)
+            }
+            MasonryWorkGrid(
+                works: vm.works,
+                coverURLs: vm.coverURLs,
+                onTapWork: { work in selectedWork = work },
+                onContextAction: handleContextAction,
+                favouriteLabel: favouriteLabel
+            )
+            .padding(.horizontal, 14)
+
+            NumericPaginationBar(
+                page: $vm.currentPage,
+                totalPages: vm.totalPages,
+                pageSize: $vm.pageSize,
+                totalCount: vm.totalCount,
+                onApply: { Task { await vm.goToPage(vm.currentPage) } }
+            )
+            .padding(.horizontal, 14)
+            .disabled(vm.isLoading)
+        }
+    }
+
+    /// 在保留的作品列表上方显示错误和重试入口。
+    private func errorBannerView(_ msg: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.subheadline)
+            Text(msg)
+                .font(.caption)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button("重试") { Task { await vm.loadFirst() } }
+                .buttonStyle(NeiroTextActionStyle())
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(NeiroTheme.controlFill)
+        )
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
+    }
+}

@@ -1,0 +1,917 @@
+import Foundation
+import Observation
+
+enum ExternalDirectoryLoadState: Equatable {
+    case idle
+    case loading
+    case loaded
+    case failed(String)
+}
+
+/// 多版本作品切换状态
+struct WorkEditionsState: Equatable {
+    let japaneseWorkID: Int
+    let chineseWorkID: Int
+    let activeEdition: Edition
+
+    enum Edition: Equatable {
+        case japanese
+        case chinese
+    }
+}
+
+/// 缓存的作品多语言版本元数据，避免目标版本接口缺失反向关联时丢失切换入口。
+struct KnownWorkEdition: Equatable, Sendable {
+    let id: Int
+    let lang: String
+    let isOriginal: Bool
+    let sourceId: String?
+    let title: String
+}
+
+/// 加载作品详情与音轨，并将文件树转换为可播放音频轨道。
+@Observable
+@MainActor
+final class WorkDetailViewModel {
+    var work: Work?
+    /// 列表传入的原始作品，详情加载前用于占位显示。
+    let initialWork: Work
+    var tracks: [TrackNode] = []
+    var audioTracks: [AudioTrack] { locatedAudioTracks.map(\.track) }
+    var isLoading: Bool = false
+    var error: String? { currentFailure.map(NetworkErrorText.message(for:)) }
+    var browserVerificationURL: URL? {
+        guard let failure = currentFailure as? ExternalSourceError,
+              case .browserVerificationRequired(let url) = failure else { return nil }
+        return url
+    }
+
+    private var currentFailure: Error? { playbackFailure?.cause ?? loadFailure }
+
+    private enum ErrorSource {
+        case load
+        case playback([Int])
+    }
+    private var loadFailure: Error?
+    private var playbackFailure: (path: [Int], cause: Error)?
+
+    private var loadGeneration: UInt64 = 0
+    /// 是否已发起过加载；失败后不再随视图更新重复请求，避免对外部音源反复打点。
+    private(set) var didAttemptLoad = false
+    private(set) var activeWorkID: Int
+    /// 在途切换目标 ID；请求成功前不改写 `activeWorkID`，避免失败后锁死重试。
+    private var loadingTargetWorkID: Int?
+    private(set) var knownEditions: [KnownWorkEdition] = []
+    /// 缓存的系列时间轴分组，避免在视图 `body` 内重复解析社团作品列表。
+    private(set) var seriesTimelineGroup: SeriesTimelineGroup?
+    var seriesTimelineNodes: [SeriesTimelineItem] { seriesTimelineGroup?.items ?? [] }
+    /// 当前作品标题是否自带系列结构信号，供系列全量目录加载判定复用。
+    private(set) var hasSeriesTitleSignal: Bool
+    private struct SeriesTimelineCacheKey: Equatable {
+        let workID: Int
+        let workTitle: String
+        let circleID: Int
+        let candidateWorkIDs: [Int]
+    }
+    private var lastSeriesTimelineKey: SeriesTimelineCacheKey?
+    private var seriesTimelineGeneration: UInt64 = 0
+    private let api: AsmrAPI
+    private let externalSources: ExternalSourceRegistry?
+    /// 文件树路径与该路径对应的播放轨道。
+    /// 对测试可见：外源队列构造依赖真实 provider，需要直接驱动这段逻辑。
+    struct LocatedAudioTrack {
+        let path: [Int]
+        var track: AudioTrack
+    }
+    private var locatedAudioTracks: [LocatedAudioTrack] = []
+    /// 空目录和失败都由请求结果决定，视图不得再从 children.isEmpty 推断加载状态。
+    private(set) var directoryLoadStates: [[Int]: ExternalDirectoryLoadState] = [:]
+    /// 标记来源是否为按需展开子目录的目录型来源。
+    private(set) var loadsDirectoriesOnDemand = false
+
+    init(work: Work, api: AsmrAPI, externalSources: ExternalSourceRegistry? = nil) {
+        self.initialWork = work
+        self.work = work
+        self.activeWorkID = work.id
+        self.hasSeriesTitleSignal = work.sourceMount == nil
+            && SeriesTimelineExtractor.shouldLoadCircleCatalog(for: work.title)
+        self.api = api
+        self.externalSources = externalSources
+        mergeKnownEditions(for: work, reset: true)
+    }
+
+    private enum EditionLanguage {
+        case japanese
+        case chinese
+        case other
+        case unknown
+    }
+
+    private static let chineseLangTokens: Set<String> = [
+        "zh", "chi", "cn", "tw", "hk", "hans", "hant", "chinese", "zho", "cmn"
+    ]
+    private static let japaneseLangTokens: Set<String> = [
+        "ja", "jp", "jpn", "japanese"
+    ]
+
+    /// 计算日文与中文版本信息；仅匹配真实日文与中文版本，不把英文或韩文译本误标为中文。
+    var editionsState: WorkEditionsState? {
+        guard !knownEditions.isEmpty else { return nil }
+        let currentID = activeWorkID
+        let japaneseEditions = knownEditions.filter { Self.editionLanguage(for: $0) == .japanese }
+        let chineseEditions = knownEditions.filter { Self.editionLanguage(for: $0) == .chinese }
+
+        let jaID = japaneseEditions.first(where: { $0.id == currentID })?.id
+            ?? japaneseEditions.first(where: \.isOriginal)?.id
+            ?? japaneseEditions.first?.id
+        let zhID = chineseEditions.first(where: { $0.id == currentID })?.id
+            ?? chineseEditions.first(where: { Self.isSimplifiedChinese($0) })?.id
+            ?? chineseEditions.first?.id
+
+        guard let finalJaID = jaID, let finalZhID = zhID,
+              finalJaID != finalZhID,
+              currentID == finalJaID || currentID == finalZhID else {
+            return nil
+        }
+
+        let active: WorkEditionsState.Edition = (currentID == finalZhID) ? .chinese : .japanese
+        return WorkEditionsState(japaneseWorkID: finalJaID, chineseWorkID: finalZhID, activeEdition: active)
+    }
+
+    private func mergeKnownEditions(for targetWork: Work, reset: Bool) {
+        var orderedIDs: [Int] = []
+        var byID: [Int: KnownWorkEdition] = [:]
+        if !reset {
+            for edition in knownEditions {
+                orderedIDs.append(edition.id)
+                byID[edition.id] = edition
+            }
+        }
+        let remoteEditions = targetWork.otherLanguageEditions ?? []
+        for info in remoteEditions where info.id > 0 {
+            let incoming = KnownWorkEdition(
+                id: info.id,
+                lang: info.lang,
+                isOriginal: info.isOriginal,
+                sourceId: info.sourceId.isEmpty ? nil : info.sourceId,
+                title: info.title
+            )
+            if let existing = byID[info.id] {
+                let mergedLang = incoming.lang.isEmpty ? existing.lang : incoming.lang
+                let mergedOriginal = incoming.isOriginal || existing.isOriginal
+                let mergedSourceId = incoming.sourceId ?? existing.sourceId
+                let mergedTitle = incoming.title.isEmpty ? existing.title : incoming.title
+                byID[info.id] = KnownWorkEdition(
+                    id: info.id,
+                    lang: mergedLang,
+                    isOriginal: mergedOriginal,
+                    sourceId: mergedSourceId,
+                    title: mergedTitle
+                )
+            } else {
+                orderedIDs.append(info.id)
+                byID[info.id] = incoming
+            }
+        }
+
+        // 仅在当前作品确实属于多版本组时才把自身登记进缓存，避免单版本作品误现切换条。
+        if !byID.isEmpty, targetWork.id > 0 {
+            let otherHasOriginal = remoteEditions.contains(where: \.isOriginal)
+            if let existing = byID[targetWork.id] {
+                let mergedSourceId = targetWork.sourceId ?? existing.sourceId
+                let mergedTitle = targetWork.title.isEmpty ? existing.title : targetWork.title
+                byID[targetWork.id] = KnownWorkEdition(
+                    id: targetWork.id,
+                    lang: existing.lang,
+                    isOriginal: existing.isOriginal,
+                    sourceId: mergedSourceId,
+                    title: mergedTitle
+                )
+            } else {
+                let hasExplicitChinese = Self.looksChinese(
+                    sourceId: targetWork.sourceId,
+                    title: targetWork.title,
+                    isOriginal: true
+                )
+                let inferredOriginal = !otherHasOriginal
+                    && !hasExplicitChinese
+                    && !Self.looksNonChineseForeign(sourceId: targetWork.sourceId, title: targetWork.title)
+                orderedIDs.append(targetWork.id)
+                byID[targetWork.id] = KnownWorkEdition(
+                    id: targetWork.id,
+                    lang: "",
+                    isOriginal: inferredOriginal,
+                    sourceId: targetWork.sourceId,
+                    title: targetWork.title
+                )
+            }
+        }
+        knownEditions = orderedIDs.compactMap { byID[$0] }
+    }
+
+    private static func editionLanguage(for edition: KnownWorkEdition) -> EditionLanguage {
+        let trimmedLang = edition.lang.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLang.isEmpty {
+            let lower = trimmedLang.lowercased()
+            let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            if tokens.contains(where: { chineseLangTokens.contains($0) })
+                || lower.contains("中文") || lower.contains("简体") || lower.contains("簡体")
+                || lower.contains("繁体") || lower.contains("繁體") {
+                return .chinese
+            }
+            if tokens.contains(where: { japaneseLangTokens.contains($0) })
+                || lower.contains("日文") || lower.contains("日语") || lower.contains("日本語") {
+                return .japanese
+            }
+            return .other
+        }
+        if looksChinese(sourceId: edition.sourceId, title: edition.title, isOriginal: edition.isOriginal) {
+            return .chinese
+        }
+        if looksNonChineseForeign(sourceId: edition.sourceId, title: edition.title) {
+            return .other
+        }
+        if edition.isOriginal {
+            return .japanese
+        }
+        return .unknown
+    }
+
+    private static func isSimplifiedChinese(_ edition: KnownWorkEdition) -> Bool {
+        let lower = edition.lang.lowercased()
+        let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        return tokens.contains("hans") || tokens.contains("cn")
+            || lower == "zh" || lower.contains("简体") || lower.contains("簡体")
+    }
+
+    private static func looksChinese(sourceId: String?, title: String, isOriginal: Bool) -> Bool {
+        if let lowerId = sourceId?.lowercased(),
+           lowerId.hasSuffix("_zh") || lowerId.hasSuffix("_cn")
+            || lowerId.hasSuffix("_tw") || lowerId.hasSuffix("_hk") {
+            return true
+        }
+        let lowerTitle = title.lowercased()
+        let markers = ["中文", "简中", "簡中", "繁中", "汉化", "漢化", "中译", "中譯", "简体", "簡体", "繁体", "繁體"]
+        if markers.contains(where: { lowerTitle.contains($0) }) {
+            return true
+        }
+        guard !isOriginal else { return false }
+        var hasCJK = false
+        for scalar in title.unicodeScalars {
+            let v = scalar.value
+            if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v)
+                || (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v)
+                || (0x3130...0x318F).contains(v) {
+                return false
+            }
+            if (0x4E00...0x9FFF).contains(v) {
+                hasCJK = true
+            }
+        }
+        return hasCJK
+    }
+
+    private static func looksNonChineseForeign(sourceId: String?, title: String) -> Bool {
+        if let lowerId = sourceId?.lowercased(),
+           lowerId.hasSuffix("_en") || lowerId.hasSuffix("_eng")
+            || lowerId.hasSuffix("_kr") || lowerId.hasSuffix("_ko") {
+            return true
+        }
+        let lowerTitle = title.lowercased()
+        let markers = ["english", "[en]", "【en】", "(en)", "英文版", "【英文", "한국어", "korean", "韩文版", "韓文版"]
+        if markers.contains(where: { lowerTitle.contains($0) }) {
+            return true
+        }
+        return title.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) || (0x3130...0x318F).contains(v)
+        }
+    }
+
+    /// 后台提取并缓存当前作品的系列时间轴，仅在作品或社团候选集合变化时重算。
+    func refreshSeriesTimeline(currentWork: Work, circleWorks: [Work], enabled: Bool) async {
+        guard enabled, currentWork.sourceMount == nil,
+              let circleID = currentWork.circleId, circleID > 0 else {
+            seriesTimelineGeneration &+= 1
+            lastSeriesTimelineKey = nil
+            seriesTimelineGroup = nil
+            return
+        }
+        let key = SeriesTimelineCacheKey(
+            workID: currentWork.id,
+            workTitle: currentWork.title,
+            circleID: circleID,
+            candidateWorkIDs: circleWorks.map(\.id)
+        )
+        if key == lastSeriesTimelineKey { return }
+        if lastSeriesTimelineKey?.circleID != circleID {
+            seriesTimelineGroup = nil
+        }
+        if circleWorks.isEmpty {
+            seriesTimelineGeneration &+= 1
+            lastSeriesTimelineKey = key
+            seriesTimelineGroup = nil
+            return
+        }
+        seriesTimelineGeneration &+= 1
+        let generation = seriesTimelineGeneration
+        let extractTask = Task.detached(priority: .userInitiated) {
+            SeriesTimelineExtractor.extract(currentWork: currentWork, circleWorks: circleWorks)
+        }
+        let extracted = await withTaskCancellationHandler {
+            await extractTask.value
+        } onCancel: {
+            extractTask.cancel()
+        }
+        guard generation == seriesTimelineGeneration, !Task.isCancelled else { return }
+        lastSeriesTimelineKey = key
+        seriesTimelineGroup = extracted
+    }
+
+    /// 并行加载详情与文件树；请求可独立选择镜像。
+    /// 捕获本次加载的 base URL，防止测速刷新改变封面、音频和字幕的回退地址。
+    /// 外源作品改由 provider 提供详情与文件树，不发起任何 asmr.one 请求。
+    func load(refreshSource: Bool = false) async {
+        loadingTargetWorkID = nil
+        loadGeneration &+= 1
+        directoryLoadStates.removeAll()
+        // 主站文件树一次给全；只有外源分支会在拿到树之后重新判定。
+        loadsDirectoriesOnDemand = false
+        didAttemptLoad = true
+        let generation = loadGeneration
+        defer {
+            if generation == loadGeneration { isLoading = false }
+        }
+        isLoading = true
+        loadFailure = nil
+        playbackFailure = nil
+        if let mount = initialWork.sourceMount {
+            await loadExternalWork(mount, generation: generation, refreshSource: refreshSource)
+            return
+        }
+        let targetID = activeWorkID
+        let operationBaseURL = api.client.effectiveBaseURL
+        async let workResp = api.getWork(id: targetID)
+        async let tracksResp = api.getTracks(id: targetID)
+        do {
+            let (detailedWork, trackNodes) = try await (workResp, tracksResp)
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            mergeKnownEditions(for: detailedWork, reset: false)
+            self.work = detailedWork
+            self.hasSeriesTitleSignal = SeriesTimelineExtractor.shouldLoadCircleCatalog(for: detailedWork.title)
+            self.tracks = trackNodes
+            self.directoryLoadStates = Self.initialDirectoryStates(in: trackNodes, lazy: false)
+            let fallbackWork = (targetID == initialWork.id) ? initialWork : nil
+            let resolvedSourceId = normalizeSourceId(detailedWork.sourceId)
+                ?? normalizeSourceId(fallbackWork?.sourceId)
+            let resolvedWorkTitle = (detailedWork.title.isEmpty ? nil : detailedWork.title)
+                ?? (fallbackWork?.title.isEmpty == false ? fallbackWork?.title : nil)
+            let resolvedCircleName = (detailedWork.circleTitle.isEmpty ? nil : detailedWork.circleTitle)
+                ?? (fallbackWork?.circleTitle.isEmpty == false ? fallbackWork?.circleTitle : nil)
+            let resolvedVoiceActors = AudioTrack.normalizedVoiceActors(from: detailedWork.vas)
+                ?? AudioTrack.normalizedVoiceActors(from: fallbackWork?.vas)
+            self.locatedAudioTracks = buildAudioTracks(from: trackNodes, targetWorkID: targetID,
+                                                sourceId: resolvedSourceId,
+                                                workTitle: resolvedWorkTitle, circleName: resolvedCircleName,
+                                                voiceActors: resolvedVoiceActors,
+                                                operationBaseURL: operationBaseURL)
+        } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            reportError(error, from: .load)
+        }
+    }
+
+    /// 切换并加载同一作品的其他语言版本，保留原有版本列表以防反向关联缺失。
+    @discardableResult
+    func loadEdition(id: Int) async -> Bool {
+        await switchWork(to: id, isSeriesSwitch: false)
+    }
+
+    /// 切换到系列中的另一部作品，清空上一部作品的多语言版本缓存。
+    @discardableResult
+    func loadSeriesWork(id: Int) async -> Bool {
+        await switchWork(to: id, isSeriesSwitch: true)
+    }
+
+    private func switchWork(to id: Int, isSeriesSwitch: Bool) async -> Bool {
+        guard activeWorkID != id, loadingTargetWorkID != id else { return false }
+        loadingTargetWorkID = id
+        loadGeneration &+= 1
+        didAttemptLoad = true
+        let generation = loadGeneration
+        defer {
+            if generation == loadGeneration {
+                isLoading = false
+                loadingTargetWorkID = nil
+            }
+        }
+        isLoading = true
+        loadFailure = nil
+        playbackFailure = nil
+        let operationBaseURL = api.client.effectiveBaseURL
+        async let workResp = api.getWork(id: id)
+        async let tracksResp = api.getTracks(id: id)
+        do {
+            let (detailedWork, trackNodes) = try await (workResp, tracksResp)
+            guard generation == loadGeneration, !Task.isCancelled else { return false }
+            if !isSeriesSwitch, let previousWork = self.work {
+                mergeKnownEditions(for: previousWork, reset: false)
+            }
+            activeWorkID = id
+            mergeKnownEditions(for: detailedWork, reset: isSeriesSwitch)
+            self.work = detailedWork
+            self.hasSeriesTitleSignal = SeriesTimelineExtractor.shouldLoadCircleCatalog(for: detailedWork.title)
+            self.tracks = trackNodes
+            self.loadsDirectoriesOnDemand = false
+            self.directoryLoadStates = Self.initialDirectoryStates(in: trackNodes, lazy: false)
+            let fallbackWork = (id == initialWork.id) ? initialWork : nil
+            let resolvedSourceId = normalizeSourceId(detailedWork.sourceId)
+                ?? normalizeSourceId(fallbackWork?.sourceId)
+            let resolvedWorkTitle = (detailedWork.title.isEmpty ? nil : detailedWork.title)
+                ?? (fallbackWork?.title.isEmpty == false ? fallbackWork?.title : nil)
+            let resolvedCircleName = (detailedWork.circleTitle.isEmpty ? nil : detailedWork.circleTitle)
+                ?? (fallbackWork?.circleTitle.isEmpty == false ? fallbackWork?.circleTitle : nil)
+            let resolvedVoiceActors = AudioTrack.normalizedVoiceActors(from: detailedWork.vas)
+                ?? AudioTrack.normalizedVoiceActors(from: fallbackWork?.vas)
+            self.locatedAudioTracks = buildAudioTracks(from: trackNodes, targetWorkID: id,
+                                                sourceId: resolvedSourceId,
+                                                workTitle: resolvedWorkTitle, circleName: resolvedCircleName,
+                                                voiceActors: resolvedVoiceActors,
+                                                operationBaseURL: operationBaseURL)
+            return true
+        } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return false }
+            reportError(error, from: .load)
+            return false
+        }
+    }
+
+    private func normalizeSourceId(_ raw: String?) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    // MARK: - 外部音源
+
+    /// 外源作品的详情与文件树都来自 provider；失败只报错，不回退 asmr.one。
+    private func loadExternalWork(_ mount: SourceMountIdentity, generation: UInt64,
+                                  refreshSource: Bool) async {
+        guard let registry = externalSources,
+              let provider = registry.provider(for: mount) else {
+            reportError(ExternalSourceError.providerUnavailable, from: .load)
+            return
+        }
+        if refreshSource { await provider.invalidateDirectoryCache() }
+        guard isCurrentLoad(generation) else { return }
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
+        async let workResp = provider.fetchWork(ref: ref)
+        async let tracksResp = provider.fetchTracks(ref: ref)
+        do {
+            let nodes = try await tracksResp
+            guard isCurrentLoad(generation) else { return }
+            guard let stampedWork = registry.stampLocalID(initialWork, mount: mount) else {
+                throw ExternalSourceError.identityAllocationFailed
+            }
+            let batch = buildExternalAudioTracks(from: nodes, work: stampedWork, mount: mount,
+                                                  descriptor: provider.descriptor)
+            // 文件树只等待目录 API；详情增强、媒体解析与未知时长都不占用首屏。
+            self.work = stampedWork
+            self.tracks = nodes
+            // 只有"返回的树完全不带嵌套"才说明来源是按需展开的目录型来源：
+            // 它把每个子目录建成 `children: []` 占位，等 `fillDirectory` 补齐。
+            self.loadsDirectoriesOnDemand = !Self.containsNestedDirectory(nodes)
+            self.directoryLoadStates = Self.initialDirectoryStates(in: nodes, lazy: true)
+            self.locatedAudioTracks = batch.tracks
+            if let failure = batch.firstFailure { reportError(failure, from: .load) }
+        } catch {
+            guard isCurrentLoad(generation) else { return }
+            reportError(error, from: .load)
+        }
+        guard isCurrentLoad(generation) else { return }
+        isLoading = false
+        do {
+            let fetchedWork = try await workResp
+            guard isCurrentLoad(generation) else { return }
+            guard let stampedWork = registry.stampLocalID(fetchedWork, mount: mount) else {
+                throw ExternalSourceError.identityAllocationFailed
+            }
+            self.work = stampedWork
+        } catch {
+            guard isCurrentLoad(generation), loadFailure == nil else { return }
+            reportError(error, from: .load)
+        }
+    }
+
+    private struct ExternalTrackBatch {
+        let tracks: [LocatedAudioTrack]
+        let firstFailure: Error?
+    }
+
+    /// 只建立目录返回的真实音轨引用；未解析的 URL 留空，轮到播放时再请求。
+    private func buildExternalAudioTracks(from nodes: [TrackNode],
+                                          work: Work,
+                                          mount: SourceMountIdentity,
+                                          descriptor: ExternalSourceDescriptor,
+                                          directoryPath: [Int] = []) -> ExternalTrackBatch {
+        var result: [LocatedAudioTrack] = []
+        var firstFailure: Error?
+        for located in Self.audioNodesWithPaths(in: nodes, directoryPath: directoryPath) {
+            do {
+                let track = try makeExternalTrack(for: located.node, work: work, mount: mount,
+                                                   descriptor: descriptor)
+                result.append(LocatedAudioTrack(path: located.path, track: track))
+            } catch {
+                if firstFailure == nil { firstFailure = error }
+            }
+        }
+        return ExternalTrackBatch(tracks: result, firstFailure: firstFailure)
+    }
+
+    private func makeExternalTrack(for node: TrackNode, work: Work, mount: SourceMountIdentity,
+                                    descriptor: ExternalSourceDescriptor) throws -> AudioTrack {
+        guard let trackKey = node.sourceTrackMount?.rawTrackKey, !trackKey.isEmpty else {
+            throw ExternalSourceError.mediaNotFound
+        }
+        let reference = SourceTrackRef(
+            work: SourceWorkRef(descriptor: descriptor, rawWorkKey: mount.rawWorkKey), rawTrackKey: trackKey)
+        guard let track = AudioTrack.external(from: node,
+                                             work: work,
+                                             mount: mount,
+                                             capabilities: descriptor.capabilities,
+                                             workTitle: work.title.isEmpty ? nil : work.title,
+                                             sourceTrackRef: reference) else {
+            throw ExternalSourceError.unsupportedMedia
+        }
+        return track
+    }
+
+    /// 按文件树下标收集音频节点，路径与 asmr.one 侧的下标语义保持一致。
+    private static func audioNodesWithPaths(in nodes: [TrackNode],
+                                            directoryPath: [Int] = []) -> [(path: [Int], node: TrackNode)] {
+        var result: [(path: [Int], node: TrackNode)] = []
+        for (index, node) in nodes.enumerated() {
+            let nodePath = directoryPath + [index]
+            if node.isFolder, let children = node.children {
+                result.append(contentsOf: audioNodesWithPaths(in: children, directoryPath: nodePath))
+            } else if node.isAudio {
+                result.append((path: nodePath, node: node))
+            }
+        }
+        return result
+    }
+
+    /// 从头播放应用当前偏好，路径映射保留原目录的媒体 URL 与字幕。
+    func automaticPlaybackTracks(formatOrder: [String], preferNoSoundEffects: Bool) -> [AudioTrack] {
+        let paths = TrackSelectionPolicy.selectedAudioPaths(
+            in: tracks, formatOrder: formatOrder, preferNoSoundEffects: preferNoSoundEffects
+        )
+        return audioTracks(at: paths).map(\.track)
+    }
+
+    /// 断点是用户此前播放的明确版本，不能被新的自动偏好替换。
+    func resumePlaybackQueue(trackHash: String, formatOrder: [String]) -> (tracks: [AudioTrack], startIndex: Int)? {
+        let matches = locatedAudioTracks.filter { $0.track.hash == trackHash }
+        // 旧断点只有 hash，没有目录身份；重复资源不能猜测恢复到第一个目录。
+        guard matches.count == 1, let located = matches.first,
+              let requested = TrackNode.node(at: located.path, in: tracks) else { return nil }
+        return playbackQueue(at: located.path, requested: requested, formatOrder: formatOrder)
+    }
+
+    /// 有目录身份时优先精确定位；旧快照仅允许唯一 hash，绝不根据标题猜测版本。
+    func resumePlaybackQueue(track: AudioTrack, formatOrder: [String]) -> (tracks: [AudioTrack], startIndex: Int)? {
+        guard let context = track.subtitleContext else {
+            guard let hash = track.hash, !hash.isEmpty else { return nil }
+            return resumePlaybackQueue(trackHash: hash, formatOrder: formatOrder)
+        }
+        let matches = locatedAudioTracks.filter {
+            $0.track.subtitleContext?.stableKey == context.stableKey
+                && (track.hash == nil || $0.track.hash == track.hash)
+        }
+        guard matches.count == 1, let located = matches.first,
+              let requested = TrackNode.node(at: located.path, in: tracks) else { return nil }
+        return playbackQueue(at: located.path, requested: requested, formatOrder: formatOrder)
+    }
+
+    /// 保留构建时的目录身份与字幕；同 hash 出现在其他目录时不扩张或串换当前队列。
+    func playbackQueue(at nodePath: [Int], requested: TrackNode,
+                       formatOrder: [String]) -> (tracks: [AudioTrack], startIndex: Int)? {
+        guard TrackNode.node(at: nodePath, in: tracks) == requested else { return nil }
+        let selectedPaths = TrackSelectionPolicy.siblingAudioPaths(
+            in: tracks, for: nodePath, formatOrder: formatOrder
+        )
+        let selected = audioTracks(at: selectedPaths)
+        guard let startIndex = selected.firstIndex(where: { $0.path == nodePath }) else { return nil }
+        return (selected.map(\.track), startIndex)
+    }
+
+    /// 只校验当前节点与队列；包括点击轨在内的所有待解析引用统一交给播放器。
+    func prepareForPlayback(at nodePath: [Int], node: TrackNode,
+                            formatOrder: [String] = TrackSelectionPolicy.defaultAudioFormats) async -> Bool {
+        guard node.isAudio, matchesCurrentNode(node, at: nodePath) else { return false }
+        guard work?.sourceMount != nil else {
+            return locatedAudioTracks.contains { $0.path == nodePath }
+        }
+        // 刷新期间仍可能显示旧树；不能把旧节点登记进新加载代次。
+        guard !isLoading else { return false }
+        let selected = TrackSelectionPolicy.siblingAudioPaths(
+            in: tracks, for: nodePath, formatOrder: formatOrder
+        )
+        guard selected.contains(nodePath) else { return false }
+        guard locatedAudioTracks.contains(where: { $0.path == nodePath }) else {
+            reportError(ExternalSourceError.unsupportedMedia, from: .playback(nodePath))
+            return false
+        }
+        clearPlaybackFailure(at: nodePath)
+        return true
+    }
+
+    private func reportError(_ failure: Error, from source: ErrorSource) {
+        switch source {
+        case .load: loadFailure = failure
+        case .playback(let path): playbackFailure = (path, failure)
+        }
+    }
+
+    /// 队列校验通过不能清除独立的详情加载失败。
+    private func clearPlaybackFailure(at path: [Int]) {
+        if playbackFailure?.path == path { playbackFailure = nil }
+    }
+
+    private func isCurrentLoad(_ generation: UInt64) -> Bool {
+        generation == loadGeneration && !Task.isCancelled
+    }
+
+    /// 子项加载不改变节点身份；返回时只接受同一路径上的同一节点。
+    private func matchesCurrentNode(_ node: TrackNode, at path: [Int]) -> Bool {
+        guard let current = TrackNode.node(at: path, in: tracks) else { return false }
+        return current.id == node.id && current.type == node.type
+            && current.sourceTrackMount == node.sourceTrackMount
+    }
+
+    private func audioTracks(at paths: [[Int]]) -> [LocatedAudioTrack] {
+        let byPath = Dictionary(uniqueKeysWithValues: locatedAudioTracks.map { ($0.path, $0) })
+        return paths.compactMap { byPath[$0] }
+    }
+
+    // MARK: - 目录按需展开
+
+    func directoryLoadState(at path: [Int]) -> ExternalDirectoryLoadState {
+        guard !path.isEmpty else { return .loaded }
+        return directoryLoadStates[path] ?? .idle
+    }
+
+    /// 计算目录型来源的偏好目录路径。仅基于当前已知树结构推断唯一确定分支，不发起额外网络请求。
+    func conservativePreferredDirectoryPath() -> [Int] {
+        var path: [Int] = []
+        for _ in 0..<32 {
+            guard let siblings = TrackNode.nodes(at: path, in: tracks) else { return [] }
+            if siblings.contains(where: \.isAudio) { return path }
+            let folders = siblings.indices.filter { siblings[$0].isFolder }
+            guard folders.count == 1, let only = folders.first else { return path }
+            let childPath = path + [only]
+            // 未加载：内容未知，但"打开的落点"是确定的；返回它，由文件浏览器按需加载。
+            guard directoryLoadState(at: childPath) == .loaded else { return childPath }
+            if isSubtreeFullyLoaded(at: childPath), isAudioFree(at: childPath) { return [] }
+            path = childPath
+        }
+        return path
+    }
+
+    /// 该路径下的子树是否已完整展开：所有层级的目录都是 `.loaded`。
+    /// 只有完整展开的子树，"里面没有音频"才是可以确定的事实，而不是"还没看到"。
+    private func isSubtreeFullyLoaded(at path: [Int]) -> Bool {
+        guard let nodes = TrackNode.nodes(at: path, in: tracks) else { return false }
+        return Self.allFoldersLoaded(in: nodes, states: directoryLoadStates, path: path)
+    }
+
+    /// 未展开包含"尚未请求"（`.idle`）、"请求中"（`.loading`）与"请求失败"（`.failed`）：
+    /// 三者都意味着该目录的内容未知，不能当作空目录参与目录等价证明。
+    private static func allFoldersLoaded(in nodes: [TrackNode],
+                                         states: [[Int]: ExternalDirectoryLoadState],
+                                         path: [Int]) -> Bool {
+        for (index, node) in nodes.enumerated() where node.isFolder {
+            let nodePath = path + [index]
+            guard states[nodePath] == .loaded else { return false }
+            if !allFoldersLoaded(in: node.children ?? [], states: states, path: nodePath) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 该路径下**已展开部分**是否一点音频都没有。必须与 `isSubtreeFullyLoaded` 同时成立
+    /// 才能当作"确定没有音频"；只填了一层时下一层的占位目录在这里同样是空的。
+    private func isAudioFree(at path: [Int]) -> Bool {
+        guard let node = TrackNode.node(at: path, in: tracks) else { return false }
+        return node.flattenAudio().isEmpty
+    }
+
+    /// 检查节点集合中是否包含带有非空子节点的目录，用于区分完整树与按需展开占位树。
+    private static func containsNestedDirectory(_ nodes: [TrackNode]) -> Bool {
+        nodes.contains { $0.isFolder && $0.children?.isEmpty == false }
+    }
+
+    private static func initialDirectoryStates(in nodes: [TrackNode], lazy: Bool,
+                                                directoryPath: [Int] = []) -> [[Int]: ExternalDirectoryLoadState] {
+        var states: [[Int]: ExternalDirectoryLoadState] = [:]
+        for (index, node) in nodes.enumerated() where node.isFolder {
+            let path = directoryPath + [index]
+            let hasChildren = node.children?.isEmpty == false
+            states[path] = !lazy || hasChildren ? .loaded : .idle
+            if let children = node.children {
+                states.merge(initialDirectoryStates(in: children, lazy: lazy, directoryPath: path),
+                             uniquingKeysWith: { _, new in new })
+            }
+        }
+        return states
+    }
+
+    /// 展开一个尚未加载的目录：只取该目录一层，并把结果写回文件树。
+    /// 目录型来源的层级数量不可预知，因此不做整树预取；失败保留原因并允许再次进入重试。
+    func fillDirectory(at path: [Int]) async {
+        guard !isLoading else { return }
+        guard let node = TrackNode.node(at: path, in: tracks), node.isFolder else { return }
+        switch directoryLoadState(at: path) {
+        case .loading, .loaded: return
+        case .idle, .failed: break
+        }
+        let generation = loadGeneration
+        directoryLoadStates[path] = .loading
+        defer {
+            if generation == loadGeneration, directoryLoadStates[path] == .loading {
+                directoryLoadStates[path] = .idle
+            }
+        }
+
+        do {
+            guard let registry = externalSources,
+                  let work, let mount = work.sourceMount,
+                  let provider = registry.provider(for: mount) else {
+                throw ExternalSourceError.providerUnavailable
+            }
+            guard let mountKey = node.sourceTrackMount?.rawTrackKey, !mountKey.isEmpty else {
+                throw ExternalSourceError.invalidResponse
+            }
+            let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
+            let children = try await provider.fetchTracks(inDirectory: mountKey, ref: ref)
+            guard isCurrentLoad(generation), matchesCurrentNode(node, at: path) else { return }
+            let batch = buildExternalAudioTracks(from: children, work: work, mount: mount,
+                                                  descriptor: provider.descriptor, directoryPath: path)
+            tracks = try Self.replacingNode(at: path, in: tracks, with: children)
+            locatedAudioTracks.removeAll { $0.path.starts(with: path) }
+            locatedAudioTracks.append(contentsOf: batch.tracks)
+            locatedAudioTracks.sort { $0.path.lexicographicallyPrecedes($1.path) }
+            directoryLoadStates.merge(Self.initialDirectoryStates(in: children, lazy: true,
+                                                                  directoryPath: path),
+                                      uniquingKeysWith: { _, new in new })
+            directoryLoadStates[path] = .loaded
+            if let failure = batch.firstFailure { reportError(failure, from: .load) }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard isCurrentLoad(generation), matchesCurrentNode(node, at: path) else { return }
+            directoryLoadStates[path] = .failed(NetworkErrorText.message(for: error))
+        }
+    }
+
+    /// 原地替换某目录的子节点，保留其余层级与顺序。
+    private static func replacingNode(at path: [Int], in nodes: [TrackNode],
+                                      with children: [TrackNode]) throws -> [TrackNode] {
+        guard let index = path.first, nodes.indices.contains(index) else {
+            throw ExternalSourceError.invalidResponse
+        }
+        var result = nodes
+        let node = nodes[index]
+        let remaining = Array(path.dropFirst())
+        let resolved: [TrackNode]
+        if remaining.isEmpty {
+            resolved = children
+        } else {
+            resolved = try replacingNode(at: remaining, in: node.children ?? [], with: children)
+        }
+        let rebuilt = try TrackNode(
+            type: node.type,
+            title: node.title,
+            hash: node.hash,
+            work: node.work,
+            workTitle: node.workTitle,
+            mediaStreamUrl: node.mediaStreamUrl,
+            mediaDownloadUrl: node.mediaDownloadUrl,
+            size: node.size,
+            duration: node.duration,
+            children: resolved,
+            sourceTrackMount: node.sourceTrackMount,
+            sourceModifiedAt: node.sourceModifiedAt
+        )
+        result[index] = rebuilt
+        return result
+    }
+
+    /// 在线字幕与本地字幕使用相同路径规则，队列仍保留原树下标。
+    private func buildAudioTracks(from nodes: [TrackNode], targetWorkID: Int, sourceId: String?,
+                                  workTitle: String?, circleName: String?,
+                                  voiceActors: [String]? = nil,
+                                  operationBaseURL: URL) -> [LocatedAudioTrack] {
+        let coverURL = api.client.coverURL(workId: targetWorkID, type: "main",
+                                            baseURL: operationBaseURL).absoluteString
+        let leaves = locatedLeaves(in: nodes)
+        let subtitles = leaves.filter { isSubtitleCandidate($0.node) }
+        let subtitleByID = Dictionary(uniqueKeysWithValues: subtitles.map { ($0.id, $0.node) })
+        let candidates = subtitles.map {
+            SubtitlePathCandidate(id: $0.id, path: $0.names, scopeID: $0.parentScopeID)
+        }
+        return leaves.filter { $0.node.isAudio }.compactMap { leaf in
+            let matchedID = SubtitleMatching.automaticMatch(audioPath: leaf.names, candidates: candidates,
+                                                            audioScopeID: leaf.parentScopeID)
+            let lyric = matchedID.flatMap { subtitleByID[$0] }.flatMap {
+                subtitleStreamURL(for: $0, operationBaseURL: operationBaseURL)
+            }
+            let context = leaf.hasStableContext
+                ? SubtitleTrackContext(workID: targetWorkID, sourceID: sourceId,
+                                       relativePath: leaf.names, trackHash: leaf.node.hash,
+                                       duration: leaf.node.duration, scopeDisambiguator: leaf.scopeDisambiguator)
+                : nil
+            guard let track = AudioTrack(from: leaf.node, workId: targetWorkID,
+                                         baseURL: operationBaseURL, artworkUrl: coverURL,
+                                         lyricUrl: lyric, sourceId: sourceId,
+                                         workTitle: workTitle, circleName: circleName,
+                                         subtitleContext: context,
+                                         voiceActors: voiceActors) else { return nil }
+            return LocatedAudioTrack(path: leaf.path, track: track)
+        }
+    }
+
+    private struct LocatedLeaf {
+        let node: TrackNode
+        let path: [Int]
+        let names: [String]
+        let scopeDisambiguator: String?
+        let hasStableContext: Bool
+        var id: String { path.map(String.init).joined(separator: ".") }
+        var parentScopeID: String { path.dropLast().map(String.init).joined(separator: ".") }
+    }
+
+    private func locatedLeaves(in nodes: [TrackNode], path: [Int] = [], names: [String] = [],
+                               scopes: [String] = [], hasStableContext: Bool = true) -> [LocatedLeaf] {
+        let folders = Dictionary(grouping: nodes.filter(\.isFolder)) {
+            SubtitleMatching.directoryComparisonKey($0.title)
+        }
+        let audioPeers = Dictionary(grouping: nodes.filter(\.isAudio)) {
+            SubtitleMatching.directoryComparisonKey($0.title)
+        }
+        return nodes.enumerated().flatMap { index, node -> [LocatedLeaf] in
+            let nextPath = path + [index]
+            let nextNames = names + [node.title]
+            if node.isFolder {
+                let peers = folders[SubtitleMatching.directoryComparisonKey(node.title)] ?? []
+                let isRepeated = peers.count > 1
+                let evidence = isRepeated ? directoryEvidence(node) : ""
+                let canDistinguish = !isRepeated || peers.filter { directoryEvidence($0) == evidence }.count == 1
+                let nextScopes = isRepeated ? scopes + [evidence] : scopes
+                return locatedLeaves(in: node.children ?? [], path: nextPath, names: nextNames,
+                                     scopes: nextScopes, hasStableContext: hasStableContext && canDistinguish)
+            }
+            let peers = node.isAudio ? audioPeers[SubtitleMatching.directoryComparisonKey(node.title)] ?? [] : []
+            let isRepeated = peers.count > 1
+            let canDistinguish = !isRepeated || (node.hash != nil && peers.filter { $0.hash == node.hash }.count == 1)
+            let leafScopes = isRepeated ? scopes + [SubtitleContentHash.identity(["audio", node.hash ?? ""])] : scopes
+            return [LocatedLeaf(node: node, path: nextPath, names: nextNames,
+                                scopeDisambiguator: leafScopes.isEmpty ? nil : SubtitleContentHash.identity(leafScopes),
+                                hasStableContext: hasStableContext && canDistinguish)]
+        }
+    }
+
+    /// 重名目录没有服务端身份时，用与排序无关的音频结构消歧；完全相同则拒绝永久绑定。
+    private func directoryEvidence(_ node: TrackNode) -> String {
+        if let hash = node.hash, !hash.isEmpty {
+            return SubtitleContentHash.identity(["folder", hash])
+        }
+        let children = (node.children ?? []).compactMap { child -> String? in
+            if child.isFolder { return directoryEvidence(child) }
+            guard child.isAudio else { return nil }
+            return SubtitleContentHash.identity([child.title.precomposedStringWithCanonicalMapping, child.hash ?? ""])
+        }.sorted()
+        return SubtitleContentHash.identity([node.title.precomposedStringWithCanonicalMapping] + children)
+    }
+
+    private func isSubtitleCandidate(_ node: TrackNode) -> Bool {
+        if node.isSubtitleFile { return true }
+        if node.fileExtension == "txt" {
+            let lower = node.title.lowercased()
+            return lower.contains("lyric") || node.title.contains("歌词") || node.title.contains("字幕")
+        }
+        return false
+    }
+
+    private func subtitleStreamURL(for node: TrackNode, operationBaseURL: URL) -> String? {
+        if let s = node.mediaStreamUrl, !s.isEmpty { return s }
+        guard let hash = node.hash else { return nil }
+        let parts = hash.split(separator: "/")
+        guard parts.count == 2 else { return nil }
+        return operationBaseURL
+            .appendingPathComponent("api/media/stream")
+            .appendingPathComponent(String(parts[0]))
+            .appendingPathComponent(String(parts[1]))
+            .absoluteString
+    }
+}

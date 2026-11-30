@@ -1,0 +1,98 @@
+import SwiftUI
+
+/// 用于受控暗色媒体底板的播放进度条，可由调用方指定强调色。
+struct PlayerProgressBar: View {
+    let progress: Double
+    /// 已缓冲可播放到的比例（0…1）。小于已播放比例或为 0 时不画缓冲层。
+    var bufferedProgress: Double = 0
+    let tint: Color
+    /// 当前封面取出的已播放段花色；空数组表示回退到 `tint` 单色。
+    var playedPalette: ArtworkPlayedPalette = .empty
+    let onSeek: (Double) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var dragProgress: Double?
+
+    init(progress: Double, bufferedProgress: Double = 0,
+         tint: Color = NeiroTheme.mediaPrimary,
+         playedPalette: ArtworkPlayedPalette = .empty,
+         onSeek: @escaping (Double) -> Void) {
+        self.progress = progress
+        self.bufferedProgress = bufferedProgress
+        self.tint = tint
+        self.playedPalette = playedPalette
+        self.onSeek = onSeek
+    }
+
+    private var currentProgress: Double {
+        min(max(0, dragProgress ?? progress), 1)
+    }
+
+    /// 缓冲层颜色，固定采用独立中性灰。
+    private var bufferColor: Color { NeiroTheme.bufferNeutral }
+    /// 已播放段渐变：花色为空时返回 nil，回退 `tint` 单色。
+    private var playedGradient: LinearGradient? {
+        let stops = ArtworkColorExtractor.shared.playedGradientStops(playedPalette)
+        guard !stops.isEmpty else { return nil }
+        return LinearGradient(stops: stops, startPoint: .leading, endPoint: .trailing)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let fillWidth = max(0, w * currentProgress)
+            // 缓冲不会落后于已播放位置。
+            let buffered = min(max(bufferedProgress, currentProgress), 1)
+            let bufferedWidth = max(0, w * buffered)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(NeiroTheme.mediaPrimary.opacity(colorScheme == .dark ? 0.24 : 0.45))
+                    .frame(height: 4)
+                // 缓冲层：介于底轨与已播放之间。
+                if bufferedWidth > fillWidth {
+                    Capsule()
+                        .fill(bufferColor)
+                        .frame(width: bufferedWidth, height: 4)
+                }
+                // 已播放层：整条宽度铺设渐变并按已播放进度裁切遮罩。
+                if fillWidth > 0 {
+                    playedFill
+                        .frame(width: w, height: 4)
+                        .mask(alignment: .leading) {
+                            Capsule().frame(width: fillWidth, height: 4)
+                        }
+                }
+                Circle()
+                    .fill(tint)
+                    .overlay(Circle().strokeBorder(NeiroTheme.background, lineWidth: 1))
+                    .frame(width: 12, height: 12)
+                    .offset(x: max(0, fillWidth - 6))
+            }
+            .contentShape(Rectangle())
+            // 捕获进度条水平拖拽与定位。
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        dragProgress = min(max(0, value.location.x / w), 1)
+                    }
+                    .onEnded { value in
+                        let p = min(max(0, value.location.x / w), 1)
+                        onSeek(p)
+                        dragProgress = nil
+                    }
+            )
+        }
+        // 限制 GeometryReader 的高度，避免其占用父 VStack 的全部剩余空间。
+        .frame(height: 22)
+    }
+
+    /// 已播放填充：有花色时用横向多色渐变，否则退回强调色单色。
+    @ViewBuilder
+    private var playedFill: some View {
+        if let playedGradient {
+            Rectangle().fill(playedGradient)
+        } else {
+            Rectangle().fill(tint)
+        }
+    }
+}

@@ -1,0 +1,206 @@
+import Foundation
+import Observation
+
+// MARK: - 搜索实体索引模型
+
+/// 搜索实体候选，携带作品数量与本地化名称，支持匹配和排序。
+/// 与作品详情模型分离，避免索引专用字段扩散到展示模型。
+struct SearchEntity: Decodable, Identifiable, Equatable, Hashable {
+    /// 统一用 String（tag/circle 的 Int 也转 String，便于跨类型统一缓存）。
+    let id: String
+    let name: String
+    let count: Int
+    /// 本地化名称，键为语言代码（如 "zh"、"en"、"ja"）。
+    let i18n: [String: String]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, count, i18n
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let intId = try? c.decode(Int.self, forKey: .id) {
+            id = "\(intId)"
+        } else if let strId = try? c.decode(String.self, forKey: .id) {
+            id = strId
+        } else {
+            id = ""
+        }
+        name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        count = (try? c.decode(Int.self, forKey: .count)) ?? 0
+        i18n = try? c.decode([String: String].self, forKey: .i18n)
+    }
+
+    var expressionValue: String { name }
+
+    func matchesNormalized(_ query: String) -> Bool {
+        let q = query.lowercased()
+        if name.lowercased().contains(q) { return true }
+        if let i18n {
+            for (_, v) in i18n where v.lowercased().contains(q) { return true }
+        }
+        return false
+    }
+
+    func hasPrefix(_ query: String) -> Bool {
+        let q = query.lowercased()
+        if name.lowercased().hasPrefix(q) { return true }
+        if let i18n {
+            for (_, v) in i18n where v.lowercased().hasPrefix(q) { return true }
+        }
+        return false
+    }
+}
+
+// MARK: - 候选索引服务
+
+/// 按需加载并缓存标签、声优与社团候选索引。
+@Observable
+@MainActor
+final class SearchCandidateIndex {
+    enum Kind: String, CaseIterable {
+        case tag, va, circle
+
+        var displayName: String {
+            switch self {
+            case .tag:    return "标签"
+            case .va:     return "声优"
+            case .circle: return "社团"
+            }
+        }
+
+        var namespace: SearchNamespace {
+            switch self {
+            case .tag:    return .tag
+            case .va:     return .va
+            case .circle: return .circle
+            }
+        }
+    }
+
+    enum LoadState: Equatable {
+        case idle
+        case loading
+        case loaded
+        case error(String)
+    }
+
+    private(set) var tags: [SearchEntity] = []
+    private(set) var vas: [SearchEntity] = []
+    private(set) var circles: [SearchEntity] = []
+
+    private(set) var tagsState: LoadState = .idle
+    private(set) var vasState: LoadState = .idle
+    private(set) var circlesState: LoadState = .idle
+
+    private var loadedKinds: Set<Kind> = []
+    private var generations: [Kind: Int] = [:]
+
+    let api: AsmrAPI
+
+    init(api: AsmrAPI) {
+        self.api = api
+    }
+
+    // MARK: - 加载
+
+    /// 已完成或正在加载的索引不重复请求；重新加载后拒绝旧请求写回。
+    func ensureLoaded(_ kind: Kind) async {
+        guard !loadedKinds.contains(kind) else { return }
+        guard stateFor(kind) != .loading else { return }
+        setState(.loading, for: kind)
+        generations[kind, default: 0] += 1
+        let gen = generations[kind, default: 0]
+        do {
+            let entities = try await fetchEntities(kind)
+            guard generations[kind, default: 0] == gen else { return }
+            applyEntities(entities, for: kind)
+            setState(.loaded, for: kind)
+            loadedKinds.insert(kind)
+        } catch {
+            guard generations[kind, default: 0] == gen else { return }
+            setState(.error(NetworkErrorText.message(for: error)), for: kind)
+        }
+    }
+
+    /// 重试失败的加载。
+    func retry(_ kind: Kind) async {
+        guard !loadedKinds.contains(kind) else { return }
+        await ensureLoaded(kind)
+    }
+
+    /// 清空所有缓存（账户切换/退出时调用）。
+    /// 递增所有 generation 使进行中的迟到响应丢弃。
+    func clearCache() {
+        tags = []; vas = []; circles = []
+        tagsState = .idle; vasState = .idle; circlesState = .idle
+        loadedKinds.removeAll()
+        for kind in Kind.allCases { generations[kind, default: 0] += 1 }
+    }
+
+    // MARK: - 过滤
+
+    /// 名称和本地化别名均参与匹配，前缀优先，同组按作品数排序。
+    /// 空查询直接取热门项，非空查询按名称去重；调用方须传入正数 limit。
+    func filter(_ kind: Kind, query: String, limit: Int = 30) -> [SearchEntity] {
+        let pool: [SearchEntity]
+        switch kind {
+        case .tag:    pool = tags
+        case .va:     pool = vas
+        case .circle: pool = circles
+        }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return pool.sorted { $0.count > $1.count }.prefix(limit).map { $0 }
+        }
+        let prefixed = pool.filter { $0.hasPrefix(trimmed) }.sorted { $0.count > $1.count }
+        let contained = pool.filter {
+            $0.matchesNormalized(trimmed) && !$0.hasPrefix(trimmed)
+        }.sorted { $0.count > $1.count }
+        let combined = prefixed + contained
+        var seen: Set<String> = []
+        var result: [SearchEntity] = []
+        for e in combined where seen.insert(e.name.lowercased()).inserted {
+            result.append(e)
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
+    // MARK: - 内部
+
+    private func fetchEntities(_ kind: Kind) async throws -> [SearchEntity] {
+        switch kind {
+        case .tag:    return try await api.getTagEntities()
+        case .va:     return try await api.getVaEntities()
+        case .circle: return try await api.getCircleEntities()
+        }
+    }
+
+    private func applyEntities(_ entities: [SearchEntity], for kind: Kind) {
+        let sorted = entities.sorted { $0.count > $1.count }
+        switch kind {
+        case .tag:    tags = sorted
+        case .va:     vas = sorted
+        case .circle: circles = sorted
+        }
+    }
+
+    private func setState(_ state: LoadState, for kind: Kind) {
+        switch kind {
+        case .tag:    tagsState = state
+        case .va:     vasState = state
+        case .circle: circlesState = state
+        }
+    }
+
+    private func stateFor(_ kind: Kind) -> LoadState {
+        switch kind {
+        case .tag:    return tagsState
+        case .va:     return vasState
+        case .circle: return circlesState
+        }
+    }
+
+    func state(for kind: Kind) -> LoadState { stateFor(kind) }
+}

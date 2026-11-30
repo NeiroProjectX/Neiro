@@ -1,0 +1,278 @@
+import SwiftUI
+
+/// 展示并筛选播放列表，提供创建与详情入口。
+/// 系统收藏由“我的收藏”呈现，服务端标记列表保留在播放列表中。
+struct PlaylistsView: View {
+    @Environment(PlaylistService.self) private var playlists
+    @Environment(AuthSession.self) private var auth
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+
+    @State private var filter: PlaylistFilter = .all
+    @State private var page: Int = 1
+    @State private var pageSize: Int = 20
+    @State private var paginationContext = PaginationContext()
+    @State private var selectedPlaylist: PlaylistSummary?
+    @State private var showLogin = false
+    @ScaledMetric(relativeTo: .subheadline) private var playlistTitleSize: CGFloat = 20
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
+                if auth.state != .authenticated {
+                    notAuthenticatedView
+                } else {
+                    VStack(spacing: 12) {
+                        filterBar
+                        contentSection
+                    }
+                }
+            }
+            .miniPlayerContentPadding()
+        }
+        .scrollIndicators(.hidden)
+        .neiroRefreshable {
+            if auth.state == .authenticated {
+                page = 1
+                await playlists.refreshList(filter: filter)
+            }
+        }
+        .transparentHeader(.secondary, NeiroLocalization.string("播放列表"), onBack: { dismiss() }) {
+            if auth.state == .authenticated {
+                Button { presentCreatePlaylist() } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(colorScheme == .dark ? .white : NeiroTheme.textPrimary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("新建播放列表")
+            }
+        }
+        .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+        .navigationDestination(item: $selectedPlaylist) { playlist in
+            PlaylistDetailView(playlist: playlist)
+        }
+        .sheet(isPresented: $showLogin) {
+            LoginView()
+        }
+        .task(id: taskKey) {
+            guard !Task.isCancelled else { return }
+            let key = taskKey
+            page = paginationContext.page(for: key, retaining: page)
+            await playlists.ensureSynced()
+            guard !Task.isCancelled, taskKey == key, auth.state == .authenticated else { return }
+            let cached = partition
+            guard cached.state != .loaded || cached.page != page || cached.pageSize != pageSize else { return }
+            await playlists.loadList(filter: filter, page: page, pageSize: pageSize)
+        }
+        .onChange(of: partition.totalPages) { _, newTotal in
+            let clamped = max(1, newTotal)
+            if page > newTotal, page != clamped {
+                page = clamped
+                Task { await playlists.loadList(filter: filter, page: clamped, pageSize: pageSize) }
+            }
+        }
+    }
+
+    private func presentCreatePlaylist() {
+        guard auth.state == .authenticated else { return }
+        floatingPanel.present(
+            CreatePlaylistView(onCreateSuccess: { floatingPanel.dismiss() })
+        )
+    }
+
+    @ViewBuilder
+    private var contentSection: some View {
+        let p = partition
+        if case .loading = p.state, p.playlists.isEmpty {
+            LoadingView(text: "加载播放列表…", fillsSpace: true)
+                .frame(minHeight: 300)
+        } else if case .error(let msg) = p.state, p.playlists.isEmpty {
+            errorRetryView(message: msg)
+        } else if p.playlists.isEmpty {
+            emptyView
+        } else {
+            VStack(spacing: 16) {
+                if visiblePlaylists.isEmpty {
+                    emptyView
+                } else {
+                    playlistGrid
+                }
+                if p.totalCount > 0 {
+                    NumericPaginationBar(
+                        page: $page,
+                        totalPages: p.totalPages,
+                        pageSize: $pageSize,
+                        totalCount: p.totalCount,
+                        onApply: { Task { await playlists.loadList(filter: filter, page: page, pageSize: pageSize) } }
+                    )
+                    .padding(.horizontal, 14)
+                }
+            }
+        }
+    }
+
+    private var taskKey: String {
+        "\(filter.rawValue)|\(auth.state)|\(auth.sessionRevision)"
+    }
+
+    private var partition: PlaylistService.ListPartition {
+        playlists.partition(for: filter)
+    }
+
+
+    private var filterBar: some View {
+        HStack(spacing: 8) {
+            ForEach(PlaylistFilter.allCases) { f in
+                filterTab(f)
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private func filterTab(_ f: PlaylistFilter) -> some View {
+        let selected = filter == f
+        return Button {
+            filter = f
+        } label: {
+            Text(f.displayName)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .neiroSelection(isSelected: selected)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 服务端使用 UUID 作为 id，系统标记由 name 识别；过滤只影响此页展示。
+    private var visiblePlaylists: [PlaylistSummary] {
+        partition.playlists.filter {
+            $0.name != UserLibraryService.likedPlaylistName
+        }
+    }
+
+
+    private var playlistGrid: some View {
+        LazyVStack(spacing: 12) {
+            ForEach(visiblePlaylists) { playlist in
+                playlistCard(playlist)
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private func playlistCard(_ playlist: PlaylistSummary) -> some View {
+        Button {
+            selectedPlaylist = playlist
+        } label: {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .center, spacing: 16) {
+                    PlaylistCover(playlist: playlist)
+                        .frame(width: 70, height: 70)
+
+                    PlaylistRowTextLayout {
+                        Text(playlist.displayName.neiroLocalized)
+                            .font(.system(size: playlistTitleSize, weight: .semibold))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } metadata: {
+                        FlowLayout(spacing: 6) {
+                            if let count = playlist.worksCount {
+                                NeiroMetadataChip(text: "\(count)", systemImage: "rectangle.stack")
+                            }
+                            if playlist.isSystemPlaylist {
+                                NeiroMetadataChip(text: "系统", systemImage: "tray.full")
+                            } else if playlist.isOwned(by: currentUserName) {
+                                NeiroMetadataChip(text: "我的", systemImage: "person.crop.square")
+                            }
+                            if let privacy = playlist.privacy {
+                                PlaylistPrivacyChip(privacy: privacy)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12))
+                    .foregroundStyle(NeiroTheme.textTertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(14)
+            .neiroCardSurface(cornerRadius: 15)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var currentUserName: String {
+        auth.user?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+
+    private var emptyView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "rectangle.stack.badge.plus")
+                .font(.system(size: 44))
+                .foregroundStyle(NeiroTheme.textSecondary)
+            Text(partition.totalPages > 1 ? "本页暂无可显示的播放列表" : (filter == .owned ? "还没有自己的播放列表" : "暂无播放列表"))
+                .font(.headline)
+                .foregroundStyle(NeiroTheme.textPrimary)
+            if filter == .owned {
+                Text("点击右上角 + 创建")
+                    .font(.subheadline)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 240)
+        .padding(.top, 40)
+    }
+
+    private func errorRetryView(message: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 44))
+                .foregroundStyle(NeiroTheme.textSecondary)
+            Text(LocalizedStringKey(message))
+                .font(.subheadline)
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .multilineTextAlignment(.center)
+            Button("重试") {
+                Task { await playlists.loadList(filter: filter, page: page, pageSize: pageSize) }
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(NeiroTheme.accentCrimson))
+        }
+        .frame(maxWidth: .infinity, minHeight: 240)
+    }
+
+    private var notAuthenticatedView: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "person.crop.circle.badge.questionmark")
+                .font(.system(size: 48))
+                .foregroundStyle(NeiroTheme.textSecondary)
+            Text("请先登录 asmr.one 账户")
+                .font(.headline)
+                .foregroundStyle(NeiroTheme.textPrimary)
+            Text("登录后可管理你的播放列表")
+                .font(.subheadline)
+                .foregroundStyle(NeiroTheme.textSecondary)
+            Button("登录") { showLogin = true }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(NeiroTheme.accentCrimson))
+        }
+        .frame(maxWidth: .infinity, minHeight: 260)
+    }
+}

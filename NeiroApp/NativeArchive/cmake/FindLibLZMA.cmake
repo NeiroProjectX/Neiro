@@ -1,0 +1,8 @@
+if(NOT TARGET liblzma)
+    message(FATAL_ERROR "Neiro's pinned liblzma target is missing")
+endif()
+set(LIBLZMA_FOUND TRUE)
+set(LIBLZMA_VERSION_STRING 5.8.2)
+set(LIBLZMA_INCLUDE_DIR "${NEIRO_ARCHIVE_SOURCES_DIR}/xz-5.8.2/src/liblzma/api")
+set(LIBLZMA_INCLUDE_DIRS "${LIBLZMA_INCLUDE_DIR}")
+set(LIBLZMA_LIBRARIES "")

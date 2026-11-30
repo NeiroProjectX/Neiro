@@ -1,0 +1,440 @@
+import Foundation
+import XCTest
+@testable import Neiro
+
+@MainActor
+final class AsmrHentaiSourceProviderTests: XCTestCase {
+    func testCodecMatchesKnownWireVectorAndPreservesJapanese() throws {
+        let vector = Data([130, 221, 158, 149, 221, 197, 221, 158, 221, 132])
+        XCTAssertEqual(try AsmrHentaiCodec.encode(["a": "ja"]), vector)
+        XCTAssertEqual(try AsmrHentaiCodec.decode([String: String].self, from: vector), ["a": "ja"])
+        let text = ["a": "日本語のタイトル"]
+        XCTAssertEqual(try AsmrHentaiCodec.decode([String: String].self,
+            from: AsmrHentaiCodec.encode(text)), text)
+        XCTAssertThrowsError(try AsmrHentaiCodec.decode([String: String].self, from: Data([0])))
+    }
+
+    func testBrowseReturnsRequestedPageWithOfficialMetadataAlreadyAttached() async throws {
+        var responses: [String: AsmrHentaiFixture.Response] = [
+            "/Core/Discover:0": .encoded(Self.discoverJSON(start: 245000, count: 24, pages: 2)),
+            "/Core/Discover:1": .encoded(Self.discoverJSON(start: 245024, count: 1, pages: 2))
+        ]
+        let requestedKeys = (245020...245024).map { "RJ\($0)" }
+        for key in requestedKeys {
+            responses["/Core/Info:\(key)"] = .encoded(Self.infoJSON.replacingOccurrences(of: "RJ245055", with: key))
+        }
+        let products = Dictionary(uniqueKeysWithValues: requestedKeys.map { key in
+            (key, ["work_name": "公式 \(key)", "price": 440, "regist_date": "2018-10-13 00:00:00",
+                   "rate_average_2dp": 4.72, "custom_genres": ["coupon30"]] as [String: Any])
+        })
+        responses["/maniax/product/info/ajax"] = .json(String(decoding: try JSONSerialization.data(withJSONObject: products), as: UTF8.self))
+        let (provider, fixture, session) = makeProvider(responses: responses)
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let page = try await provider.browse(page: 2, pageSize: 20)
+        XCTAssertEqual(page.page, 2)
+        XCTAssertEqual(page.pageSize, 20)
+        XCTAssertEqual(page.totalPages, 2)
+        XCTAssertEqual(page.totalCount, 25, "总数使用末页真实条数")
+        XCTAssertEqual(page.items.compactMap { $0.sourceMount?.rawWorkKey }, requestedKeys)
+        XCTAssertEqual(page.items.map(\.title), requestedKeys.map { "公式 \($0)" })
+        XCTAssertTrue(page.items.allSatisfy { $0.externalMetadata?.genres == ["メイド", "新しいタグ"] })
+        XCTAssertTrue(page.items.allSatisfy { $0.externalMetadata?.price == 440 })
+        XCTAssertFalse(provider.requiresListMetadataEnrichment, "完整卡片统一返回，不再首屏后逐张插入标签")
+        XCTAssertEqual(page.items.first?.sourceMount?.sourcePageURL?.host, "asmrhentai.net")
+        XCTAssertEqual(page.items.first?.sourceMount?.providerID, ExternalSourceID.asmrHentaiProvider)
+        XCTAssertEqual(page.items.first?.sourceMount?.coverURL?.absoluteString,
+                       "https://img.dlsite.jp/modpub/images2/work/doujin/RJ246000/RJ245020_img_main.jpg")
+        XCTAssertEqual(fixture.sourceRequests.filter { $0.url?.path == "/Core/Info" }.count, 5,
+                       "仅准备实际展示的作品，不为底层整页或计数额外读取的作品补资料")
+        let productRequest = try XCTUnwrap(fixture.catalogRequests.first)
+        let query = try XCTUnwrap(URLComponents(url: XCTUnwrap(productRequest.url), resolvingAgainstBaseURL: false))
+        XCTAssertEqual(query.queryItems?.first(where: { $0.name == "product_id" })?.value, requestedKeys.joined(separator: ","))
+        XCTAssertEqual(fixture.catalogRequests.count, 1, "同一页官方资料只发一个批量请求")
+        let request = try XCTUnwrap(fixture.sourceRequests.first)
+        let body = try requestBody(request)
+        XCTAssertEqual(body["a"] as? String, "ja")
+        XCTAssertEqual(body["b"] as? Int, 0)
+        XCTAssertEqual(body["c"] as? Int, 0)
+        XCTAssertEqual(body["d"] as? [String], [])
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.host, "newapi.asmrhentai.net")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "f/s")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+        _ = try await provider.browse(page: 2, pageSize: 20)
+        XCTAssertEqual(fixture.catalogRequests.count, 1)
+        XCTAssertEqual(fixture.sourceRequests.count, 7, "重复浏览复用源页、详情与商品资料缓存")
+    }
+
+    func testKeywordSearchKeepsNonTitleMatchesAndRequestedPageSize() async throws {
+        let (provider, fixture, session) = makeProvider(responses: [
+            "/Core/Search": .encoded(#"{"a":[{"a":"RJ245055","b":"日文タイトル","c":"サークルだけ"}],"b":1}"#, contentType: "z/r"),
+            "/Core/Info": .encoded(Self.infoJSON)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let page = try await provider.search(keyword: "  サークルだけ  ", page: 1, pageSize: 50)
+        XCTAssertEqual(page.items.first?.sourceMount?.catalogRJ, "RJ245055", "关键词可以命中社团，不能只在标题本地过滤")
+        XCTAssertEqual(page.pageSize, 50)
+        XCTAssertEqual(page.totalPages, 1)
+        XCTAssertEqual(page.totalCount, 1)
+        XCTAssertEqual(page.items.first?.externalMetadata?.genres, ["メイド", "新しいタグ"])
+        let body = try requestBody(XCTUnwrap(fixture.sourceRequests.first))
+        XCTAssertEqual(body["a"] as? String, "ja")
+        XCTAssertEqual(body["b"] as? String, "サークルだけ")
+        XCTAssertEqual(body["c"] as? String, "")
+        XCTAssertEqual(body["d"] as? [String], [])
+        XCTAssertEqual(body["e"] as? Int, 0)
+    }
+
+    func testExactRJUsesValidatedInfoInsteadOfSearchRecommendations() async throws {
+        let (provider, fixture, session) = makeProvider(responses: [
+            "/Core/Info": .encoded(Self.infoJSON),
+            "/Core/Search": .encoded(Self.unrelatedSearchJSON)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let page = try await provider.search(keyword: "  rj245055  ", page: 1, pageSize: 20)
+        XCTAssertEqual(page.items.map { $0.sourceMount?.catalogRJ }, ["RJ245055"])
+        XCTAssertEqual(page.totalPages, 1)
+        XCTAssertEqual(page.pageSize, 20)
+        XCTAssertNotNil(page.items.first?.externalMetadata, "精确查询复用已有详情与缓存，不再逐卡请求")
+        XCTAssertEqual(fixture.sourceRequests.map { $0.url?.path }, ["/Core/Info"])
+        let body = try requestBody(XCTUnwrap(fixture.sourceRequests.first))
+        XCTAssertEqual(body["a"] as? String, "ja")
+        XCTAssertEqual(body["b"] as? String, "RJ245055")
+        do {
+            _ = try await provider.search(keyword: "RJ245055", page: 2, pageSize: 20)
+            XCTFail("唯一番号查询不能继续请求宽泛搜索的第二页")
+        } catch { XCTAssertEqual(error as? ExternalSourceError, .invalidResponse) }
+        XCTAssertEqual(fixture.sourceRequests.count, 1)
+    }
+
+    func testMissingExactRJIsEmptyButUnknownConflictAndMismatchedInfoRemainErrors() async throws {
+        let (provider, fixture, session) = makeProvider(responses: [
+            "/Core/Info": .init(status: 409, headers: ["Content-Type": "text/plain; charset=utf-8"],
+                                body: Data("Asmr doesn't exist".utf8)),
+            "/Core/Search": .encoded(Self.unrelatedSearchJSON)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let missing = try await provider.search(keyword: "RJ01660810", page: 1, pageSize: 20)
+        XCTAssertTrue(missing.items.isEmpty, "源站明确不存在的番号不能显示截图中的五部无关作品")
+        XCTAssertEqual(missing.pagination, .itemCount(0))
+        fixture.set(.init(status: 409, headers: ["Content-Type": "text/plain"], body: Data("Conflict".utf8)), path: "/Core/Info")
+        do {
+            _ = try await provider.search(keyword: "RJ01660810", page: 1, pageSize: 20)
+            XCTFail("不能把所有 409 都隐藏为空搜索结果")
+        } catch { XCTAssertEqual(error as? ExternalSourceError, .remoteApplicationError(code: 409, message: "")) }
+        fixture.set(.encoded(Self.infoJSON), path: "/Core/Info")
+        do {
+            _ = try await provider.search(keyword: "RJ01660810", page: 1, pageSize: 20)
+            XCTFail("Info 返回其他番号仍须拒绝，不能作为精确命中")
+        } catch { XCTAssertEqual(error as? ExternalSourceError, .malformedResponse(endpoint: "Info", field: "a/b")) }
+        XCTAssertEqual(fixture.sourceRequests.map { $0.url?.path }, Array(repeating: "/Core/Info", count: 3))
+    }
+
+    func testDetailTracksAndResolverShareInfoAndKeepBothVersions() async throws {
+        let (provider, fixture, session) = makeProvider(responses: ["/Core/Info": .encoded(Self.infoJSON)])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "RJ245055")
+        async let workRequest = provider.fetchWork(ref: ref)
+        async let treeRequest = provider.fetchTracks(ref: ref)
+        let (work, tree) = try await (workRequest, treeRequest)
+
+        XCTAssertEqual(work.title, "日文タイトル")
+        XCTAssertEqual(work.circleName, "サークル")
+        XCTAssertEqual(work.externalMetadata?.publishedDate, "2026-09-08")
+        XCTAssertNil(work.externalMetadata?.releaseDate)
+        XCTAssertNil(work.externalMetadata?.updatedDate)
+        XCTAssertEqual(work.externalMetadata?.genres, ["メイド", "新しいタグ"])
+        XCTAssertEqual(tree.map(\.title), ["通常版", "別版"])
+        XCTAssertEqual(Set(tree.map(\.id)).count, 2)
+        let audio = tree.flatMap { $0.flattenAudio() }
+        XCTAssertEqual(audio.map(\.title), ["01 テスト", "01 テスト"])
+        XCTAssertEqual(audio.compactMap { $0.sourceTrackMount?.rawTrackKey }, ["a_one", "a_two"])
+        XCTAssertEqual(audio.compactMap(\.duration), [178.25, 178.25])
+        XCTAssertTrue(audio.allSatisfy { $0.mediaStreamUrl == nil }, "不能绕过源站请求头解析")
+
+        let media = try await provider.resolveMedia(track: SourceTrackRef(work: ref, rawTrackKey: "a_two"))
+        XCTAssertEqual(media.url.absoluteString, "https://newapi.asmrhentai.net/storage/RJ245055/a_two.opus")
+        XCTAssertEqual(media.kind, .progressiveAudio)
+        XCTAssertEqual(media.headers["Referer"], "https://asmrhentai.net/")
+        XCTAssertEqual(media.headers["Origin"], "https://asmrhentai.net")
+        XCTAssertFalse(media.supportsByteRangeCache)
+        XCTAssertTrue(media.supportsAudioEffects)
+        XCTAssertEqual(fixture.sourceRequests.count, 1)
+
+        await provider.invalidateDirectoryCache()
+        _ = try await provider.fetchWork(ref: ref)
+        XCTAssertEqual(fixture.sourceRequests.count, 2, "显式刷新必须重新请求 Info")
+    }
+
+    func testUnknownTrackAndPathInjectionCannotBecomeMediaURLs() async throws {
+        let (provider, fixture, session) = makeProvider(responses: ["/Core/Info": .encoded(Self.infoJSON)])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "RJ245055")
+        do {
+            _ = try await provider.resolveMedia(track: SourceTrackRef(work: ref, rawTrackKey: "../a_one"))
+            XCTFail("路径注入必须在请求前拒绝")
+        } catch { XCTAssertEqual(error as? ExternalSourceError, .invalidResponse) }
+        XCTAssertTrue(fixture.sourceRequests.isEmpty)
+        do {
+            _ = try await provider.resolveMedia(track: SourceTrackRef(work: ref, rawTrackKey: "a_unknown"))
+            XCTFail("符合字符格式不代表属于此作品")
+        } catch { XCTAssertEqual(error as? ExternalSourceError, .mediaNotFound) }
+        XCTAssertEqual(fixture.sourceRequests.count, 1)
+    }
+
+    func testInvalidRequestAndForeignSourceAreRejectedBeforeNetwork() async {
+        let (provider, fixture, session) = makeProvider(responses: [:])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        for (page, size) in [(0, 20), (1, 0), (1, 101)] {
+            do {
+                _ = try await provider.browse(page: page, pageSize: size)
+                XCTFail("非法分页不能访问 API")
+            } catch { XCTAssertEqual(error as? ExternalSourceError, .invalidResponse) }
+        }
+        let foreign = ExternalSourceDescriptor(providerID: "other", instanceID: "other",
+            displayName: "Other", badgeName: "Other", baseURL: URL(string: "https://example.test")!,
+            capabilities: .readOnlyExternal)
+        do {
+            _ = try await provider.fetchWork(ref: SourceWorkRef(descriptor: foreign, rawWorkKey: "RJ245055"))
+            XCTFail("不能接管其他来源身份")
+        } catch { XCTAssertEqual(error as? ExternalSourceError, .invalidResponse) }
+        XCTAssertTrue(fixture.sourceRequests.isEmpty)
+    }
+
+    func testAPIConflictRemainsAnErrorAndCanBeRetried() async throws {
+        let (provider, fixture, session) = makeProvider(responses: [
+            "/Core/Info": .init(status: 409, headers: ["Content-Type": "text/plain"], body: Data())
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "RJ245055")
+        do {
+            _ = try await provider.fetchWork(ref: ref)
+            XCTFail("409 不能写入成功缓存或当成空列表")
+        } catch {
+            XCTAssertEqual(error as? ExternalSourceError, .remoteApplicationError(code: 409, message: ""))
+        }
+        fixture.set(.encoded(Self.infoJSON), path: "/Core/Info")
+        _ = try await provider.fetchWork(ref: ref)
+        XCTAssertEqual(fixture.sourceRequests.count, 2)
+    }
+
+    func testOversizeAndMismatchedInfoFailExplicitly() async throws {
+        let (provider, fixture, session) = makeProvider(responses: [
+            "/Core/Info": .init(status: 200, headers: ["Content-Type": "f/s", "Content-Length": "2097153"], body: Data())
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "RJ245055")
+        do {
+            _ = try await provider.fetchWork(ref: ref)
+            XCTFail("超大响应须在读取前拒绝")
+        } catch { XCTAssertEqual(error as? ExternalSourceError, .invalidResponse) }
+        fixture.set(.encoded(Self.infoJSON.replacingOccurrences(of: "RJ245055", with: "RJ245056")), path: "/Core/Info")
+        do {
+            _ = try await provider.fetchWork(ref: ref)
+            XCTFail("另一作品不能占用请求的缓存身份")
+        } catch {
+            XCTAssertEqual(error as? ExternalSourceError, .malformedResponse(endpoint: "Info", field: "a/b"))
+        }
+    }
+
+    func testDLsiteBatchRejectsForeignRJAndCachesOnlyValidatedResponses() async throws {
+        let (_, fixture, session) = makeProvider(responses: [
+            "/maniax/product/info/ajax": .json(#"{"RJ245056":{"work_name":"別の作品","price":900}}"#)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let catalog = ExternalDLsiteMetadataClient(session: session)
+        do {
+            _ = try await catalog.products(for: ["RJ236312", "RJ236246"])
+            XCTFail("不相关的 RJ 不能装入请求作品的缓存")
+        } catch {
+            XCTAssertEqual(error as? ExternalSourceError,
+                           .malformedResponse(endpoint: "DLsite product/info", field: "product_id"))
+        }
+        fixture.set(.json(#"{"RJ236312":{"work_name":"公式資料","price":440}}"#), path: "/maniax/product/info/ajax")
+        let products = try await catalog.products(for: ["RJ236312", "RJ236246"])
+        XCTAssertEqual(products["RJ236312"]?.price, 440)
+        XCTAssertNil(products["RJ236246"], "官方未命中的作品不能借用同批其他作品资料")
+        _ = try await catalog.products(for: ["RJ236246", "RJ236312"])
+        XCTAssertEqual(fixture.catalogRequests.count, 2, "失败不写缓存；成功与明确未命中均可复用")
+        XCTAssertTrue(fixture.catalogRequests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+        XCTAssertTrue(fixture.catalogRequests.allSatisfy { $0.value(forHTTPHeaderField: "Cookie") == nil })
+    }
+
+    func testOptionalDLsiteFailureKeepsSourceDetailAndCanBeRetried() async throws {
+        let (provider, fixture, session) = makeProvider(responses: [
+            "/Core/Info": .encoded(Self.infoJSON),
+            "/maniax/product/info/ajax": .init(status: 503, headers: ["Content-Type": "text/plain"], body: Data())
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "RJ245055")
+        let partial = try await provider.fetchWork(ref: ref)
+        XCTAssertEqual(partial.title, "日文タイトル")
+        XCTAssertEqual(partial.externalMetadata?.genres, ["メイド", "新しいタグ"])
+        XCTAssertNil(partial.externalMetadata?.price)
+        fixture.set(.json(#"{"RJ245055":{"work_name":"公式タイトル","price":550}}"#), path: "/maniax/product/info/ajax")
+        let complete = try await provider.fetchWork(ref: ref)
+        XCTAssertEqual(complete.title, "公式タイトル")
+        XCTAssertEqual(complete.externalMetadata?.price, 550)
+        XCTAssertEqual(complete.sourceMount?.identityKey, partial.sourceMount?.identityKey)
+        XCTAssertEqual(complete.sourceMount?.rawWorkKey, "RJ245055")
+        XCTAssertEqual(complete.sourceMount?.sourcePageURL?.host, "asmrhentai.net")
+        XCTAssertEqual(fixture.sourceRequests.count, 1)
+        XCTAssertEqual(fixture.catalogRequests.count, 2)
+    }
+
+    func testFailedOptionalListInfoDoesNotDiscardTheSourceSummary() async throws {
+        let (provider, fixture, session) = makeProvider(responses: [
+            "/Core/Discover": .encoded(#"{"a":[],"b":[{"a":"RJ236312","b":"源站标题","c":"源站社团"}],"c":1}"#),
+            "/Core/Info": .init(status: 503, headers: ["Content-Type": "text/plain"], body: Data()),
+            "/maniax/product/info/ajax": .json(#"{"RJ236312":{"work_name":"公式标题","price":440}}"#)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let page = try await provider.browse(page: 1, pageSize: 30)
+        let work = try XCTUnwrap(page.items.first)
+        XCTAssertEqual(work.title, "公式标题")
+        XCTAssertEqual(work.circleName, "源站社团")
+        XCTAssertEqual(work.externalMetadata?.price, 440)
+        XCTAssertEqual(work.externalMetadata?.genres, [])
+        XCTAssertEqual(work.sourceMount?.catalogRJ, "RJ236312")
+        XCTAssertEqual(work.sourceMount?.coverURL?.absoluteString,
+                       "https://img.dlsite.jp/modpub/images2/work/doujin/RJ237000/RJ236312_img_main.jpg")
+        XCTAssertEqual(ExternalDLsiteArtwork.coverURL(catalogRJ: "RJ236246")?.absoluteString,
+                       "https://img.dlsite.jp/modpub/images2/work/doujin/RJ237000/RJ236246_img_main.jpg")
+    }
+
+    func testCancelledCatalogLookupDoesNotReturnCachedSuccess() async throws {
+        let (_, fixture, session) = makeProvider(responses: [:])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let catalog = ExternalDLsiteMetadataClient(session: session)
+        _ = try await catalog.products(for: ["RJ236312"])
+        let request = Task { try await catalog.products(for: ["RJ236312"]) }
+        request.cancel()
+        do {
+            _ = try await request.value
+            XCTFail("取消必须向调用者传播，不能当作空资料成功返回")
+        } catch is CancellationError { }
+        XCTAssertEqual(fixture.catalogRequests.count, 1)
+    }
+
+    private func makeProvider(responses: [String: AsmrHentaiFixture.Response])
+        -> (AsmrHentaiSourceProvider, AsmrHentaiFixture, URLSession) {
+        let defaults: [String: AsmrHentaiFixture.Response] = ["/maniax/product/info/ajax": .json("[]")]
+        let fixture = AsmrHentaiFixture(responses: defaults.merging(responses) { _, provided in provided })
+        AsmrHentaiFixtureProtocol.register(fixture)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AsmrHentaiFixtureProtocol.self]
+        config.httpAdditionalHeaders = ["X-AsmrHentai-Test": fixture.identifier]
+        let session = URLSession(configuration: config)
+        return (AsmrHentaiSourceProvider(session: session), fixture, session)
+    }
+
+    private func requestBody(_ request: URLRequest) throws -> [String: Any] {
+        let data = try XCTUnwrap(request.httpBody)
+        let json = Data(data.reversed().map { ~$0 })
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])
+    }
+
+    private static let infoJSON = """
+    {"a":"RJ245055","b":"日文タイトル","c":"サークル","e":1788868800,"f":["Maid","新しいタグ"],
+     "h":[{"a":"","b":[],"c":[
+       {"a":"通常版","b":[{"a":"a_one","b":"01 テスト","c":178.25}],"c":[]},
+       {"a":"別版","b":[{"a":"a_two","b":"01 テスト","c":178.25}],"c":[]}
+     ]}]}
+    """
+
+    private static func discoverJSON(start: Int, count: Int, pages: Int) -> String {
+        let works = (start..<(start + count)).map { number in
+            "{\"a\":\"RJ\(number)\",\"b\":\"日文タイトル\",\"c\":\"サークル\"}"
+        }.joined(separator: ",")
+        return "{\"a\":[],\"b\":[\(works)],\"c\":\(pages)}"
+    }
+
+    // 2026-10-10 用 RJ01660810 实测 Search 返回的五个无关番号；标题不影响此回归。
+    private static let unrelatedSearchJSON = #"{"a":[{"a":"RJ01028503","b":"甲"},{"a":"RJ01127249","b":"乙"},{"a":"RJ01409750","b":"丙"},{"a":"RJ106874","b":"丁"},{"a":"RJ01291669","b":"戊"}],"b":1}"#
+}
+
+private final class AsmrHentaiFixture: @unchecked Sendable {
+    struct Response {
+        let status: Int
+        let headers: [String: String]
+        let body: Data
+        static func encoded(_ json: String, contentType: String = "f/s") -> Response {
+            Response(status: 200, headers: ["Content-Type": contentType],
+                     body: Data(json.utf8.reversed().map { ~$0 }))
+        }
+        static func json(_ json: String) -> Response {
+            Response(status: 200, headers: ["Content-Type": "application/json"], body: Data(json.utf8))
+        }
+    }
+    let identifier = UUID().uuidString
+    private let lock = NSLock()
+    private var responses: [String: Response]
+    private var recorded: [URLRequest] = []
+    init(responses: [String: Response]) { self.responses = responses }
+    var requests: [URLRequest] {
+        lock.lock(); defer { lock.unlock() }
+        return recorded
+    }
+    var sourceRequests: [URLRequest] { requests.filter { $0.url?.host == "newapi.asmrhentai.net" } }
+    var catalogRequests: [URLRequest] { requests.filter { $0.url?.host == "www.dlsite.com" } }
+    func set(_ response: Response, path: String) {
+        lock.lock(); defer { lock.unlock() }
+        responses[path] = response
+    }
+    func response(for request: URLRequest) -> Response? {
+        var copy = request
+        if copy.httpBody == nil, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var body = Data()
+            var buffer = [UInt8](repeating: 0, count: 1_024)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                guard count > 0 else { break }
+                body.append(contentsOf: buffer.prefix(count))
+            }
+            copy.httpBody = body
+        }
+        lock.lock(); defer { lock.unlock() }
+        recorded.append(copy)
+        let path = request.url?.path ?? ""
+        if let body = copy.httpBody,
+           let json = try? JSONSerialization.jsonObject(with: Data(body.reversed().map { ~$0 })) as? [String: Any],
+           let sourceKey = json[path == "/Core/Search" ? "e" : "b"],
+           let response = responses[path + ":" + String(describing: sourceKey)] {
+            return response
+        }
+        return responses[path]
+    }
+}
+
+private final class AsmrHentaiFixtureProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var fixtures: [String: AsmrHentaiFixture] = [:]
+    static func register(_ fixture: AsmrHentaiFixture) {
+        lock.lock(); defer { lock.unlock() }
+        fixtures[fixture.identifier] = fixture
+    }
+    static func remove(_ fixture: AsmrHentaiFixture) {
+        lock.lock(); defer { lock.unlock() }
+        fixtures[fixture.identifier] = nil
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.lock.lock()
+        let fixture = request.value(forHTTPHeaderField: "X-AsmrHentai-Test").flatMap { Self.fixtures[$0] }
+        Self.lock.unlock()
+        guard let configured = fixture?.response(for: request), let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: configured.status, httpVersion: nil,
+                                             headerFields: configured.headers) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: configured.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}

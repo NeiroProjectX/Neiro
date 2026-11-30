@@ -1,0 +1,79 @@
+{
+  "generator": "CPython zipfile; py7zr 1.0.0; RAR 6.24; Bandizip 7.36 for encrypted.zip",
+  "equivalentEntries": {
+    "RJ01619315/mp3/01 星.lrc": {
+      "sha256": "cf7b28696381f4906725f1f37c165e8feeac20e73e95e69e94d365c68b6a4192",
+      "bytes": 43
+    },
+    "RJ123456/CD1/02 Rain.srt": {
+      "sha256": "593f0c50bbf9074c25d447082720431f3b68695e84a2dc3866d81555f33f7d66",
+      "bytes": 37
+    }
+  },
+  "fixtureSHA256": {
+    "absolute.zip": "936555d2845db7b06acc1878eec6d74ff5dc89ffd3befebf4c5d5fea0927615b",
+    "bad-crc.zip": "e66312e5e07dfc87c20eba29e6e13391265d14abe367ddd4ed17b5b7eca0344d",
+    "bulk-name-collisions.zip": "894ce55e4a6ade58b0b1700bf0949612fca9115c02983468e3a11b5bf358ba02",
+    "cancellation-rar4-solid.rar": "2f64961fbdba757e73030e9d748ab6093e2442b3d7808b85ed50cffa6cbbb862",
+    "cancellation-rar5-solid.rar": "376a0727b1beade1846016c2959d77fecf4b9c2921054656eae76bf29643b6d5",
+    "cancellation-solid.7z": "a02cdf332ba6f9ceda328ac6724d5b4521533c752bc6ab478657e2908bf3594d",
+    "cancellation.zip": "3e1b433f8d8078566946784e13b7e4ec39155047070ccf53d3bfd2b62f5a5f0c",
+    "case-collision.zip": "7681a28076be10e617f9f7593179deb33c68859bc8e3a818f63069279cd73360",
+    "drive-path.zip": "02033167b0081d13940fc37e1f7ee659eb23bea61b8f940a515f11baa6af4d7b",
+    "duplicate-path.zip": "8cacc844ed67df55c57e9e15556638b108930cd38a77cc1462968a8e9971e052",
+    "empty.zip": "8739c76e681f900923b900c9df0ef75cf421d39cabb54650c4b9ad19b6a76d85",
+    "encrypted-headers.7z": "2200b4eba5bcf9d4915f522a9b8a2e09077eb60dacfd7ecb1ef611aafc8bfc9b",
+    "encrypted-headers.rar": "1f368ab53a84d1af26301ef9f0396224fd94d0e714c092f5f557986803fb7287",
+    "encrypted.7z": "a9cb490111efe705f6e346ac8c60036d717f23e4e482872c87bf0de1fb598c07",
+    "encrypted.rar": "7f92d7295946ad94be82d401cbb9dfe1ccdab347657f6377b3f3a9eacfcf6dd9",
+    "encrypted.zip": "62fb248c6ab4b61e97454ae5fd05002a35a7c9dd363ac6578caa512199cdb4e5",
+    "equivalent-lzma2-solid.7z": "724f3c65131197af266c55d7430c7a45683242ddfbb33eb029ebe97fd1a00160",
+    "equivalent-rar4-solid.rar": "f231a1e0f1b574205df01bcd0ab91a9b9e64017f55c6e190b09fbf4d01931ce5",
+    "equivalent-rar5-solid.rar": "728f7714d389181a3f3d82167e6c23936485c0dd5928a3b7591e6a166eb56d60",
+    "equivalent.zip": "75ec167f4ef1c3092c78eeaece9694aa62a6e05a873c1f41a10ec9e22892f31d",
+    "filename-repair.zip": "6ac2c956e0cf0fec0d3dff5941428391f6c5fa72446986c957fdb6b4ce6da952",
+    "large-dictionary.7z": "0511140eb82182760a481adb24a9a739f283413d057757a59e5f5e069d87c27b",
+    "large-dictionary.rar": "31cc97eb5c7d914058667b528970f2d7daf54248abb4c41da70d66a31f49b2e2",
+    "nested.zip": "fb06e1b4eb913cb022bcf8787591a6e4781dfaac512589b816021bc196e6f254",
+    "skipped-case-collision.zip": "8ce1332d7dc732bdc310a5b812c7c845228571ebfd372f87d175ddc1e5001a9f",
+    "split.zip": "558468fb4007e1baa96e60d0c08b642a06b2d8968fd07398207ac8925e3be4ea",
+    "streaming-utf8-descriptors.zip": "efaf4bc7febe358c008e17c030396ee713f16d7b181d8a1964f866e7a7516fb1",
+    "symlink.zip": "32b89c9a69ad2ce1cdf08a1f5bea2aef7182f05c76529a47ab3a79aa512725a4",
+    "third-layer.zip": "a51b44a1c3ede9712cc291a6b981bf4870b21210134f007bc00d6f674f664fbd",
+    "traversal.zip": "328a638da7cd8339c2d71fa7a0b98467373a334a7fec242b45db5917848eb28a",
+    "truncated.7z": "485504219fe1fae1e6039b5bc1fbcbfb4771973d96debf95198391bbf4ca6317",
+    "unicode-collision.7z": "002456a9a4030dc84818b81846bca85c28f0143e17c16bf0b91310b156da1f97",
+    "unicode-collision.zip": "c2a04bd792c5a8cd02b69d90355aa895ac5b96f58a105a8fb627617117502dc4",
+    "unknown.bin": "95915169b40127e8989efeb71249a6a7acf3a3b90d3ebcbc5c1ea40a73e62e1d"
+  },
+  "streamingEntries": {
+    "RJ01619315/mp3/01 合成中文.lrc": {
+      "sha256": "a0c99977e40ff7adc7cf4ea2b9be3d0c9ffa39dbf63d1c19eac70fd1076bd1a4",
+      "bytes": 27
+    },
+    "RJ01619315/mp3/02 合成テスト.srt": {
+      "sha256": "5f92efd28b92b4410fd96e2ac6164b3416d78396ee8df62549d251474024526a",
+      "bytes": 49
+    },
+    "RJ123456/CD1/03 中文テスト.vtt": {
+      "sha256": "0666790a061f77999472570d786a855aeb544de77cbfd6c75c45281f262f1e92",
+      "bytes": 55
+    }
+  },
+  "bulkCollisionFixture": {
+    "baseWorkCount": 5001,
+    "baseTracksPerWork": 4,
+    "outerEntries": 25020,
+    "entriesIncludingNested": 25024,
+    "retainedSubtitles": 20018,
+    "cases": [
+      "NFC/NFD",
+      "case aliases",
+      "exact duplicate",
+      "file/directory aliases",
+      "separate nested containers",
+      "duplicate nested containers",
+      "literal/nested path aliases"
+    ]
+  }
+}

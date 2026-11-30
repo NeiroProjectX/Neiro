@@ -1,0 +1,3874 @@
+import AVFoundation
+import Combine
+import MediaPlayer
+import Observation
+import SwiftUI
+import UIKit
+
+enum AudioEffectTrackLoadResult {
+    case track(AVAssetTrack)
+    case unsupported(String)
+}
+
+/// Injectable asset preparation, so lifecycle tests can deliver results out of order.
+typealias AudioEffectTrackLoader = @MainActor (AVPlayerItem) async throws -> AudioEffectTrackLoadResult
+
+typealias ExternalAudioEffectsPreparer = @MainActor (
+    URL, SourceRequestContext, String, @escaping @Sendable (HLSAudioPreparation.Progress) -> Void
+) async throws -> HLSAudioPreparation.PreparedAudio
+
+enum ExternalAudioEffectsPreparationState: Equatable {
+    case idle
+    case preparing(HLSAudioPreparation.Progress)
+    case installing
+    case failed(String)
+}
+
+// MARK: - 循环模式
+
+/// 决定曲目自然结束后的循环方式。
+enum LoopMode: String, CaseIterable, Identifiable {
+    case off      // 不循环：播完最后一首停止
+    case single   // 单曲循环
+    case list     // 列表循环：播完最后一首回到第一首
+    case random   // 随机播放：避免连续重复同一首
+
+    var id: String { rawValue }
+
+    var iconName: String {
+        switch self {
+        case .off:     return "repeat"
+        case .single:  return "repeat.1"
+        case .list:    return "repeat"
+        case .random:  return "shuffle"
+        }
+    }
+
+    /// 界面文案：`Text` 只有拿到 `LocalizedStringKey` 才会查 `Localizable.strings`。
+    var label: LocalizedStringKey {
+        switch self {
+        case .off:     return "顺序"
+        case .single:  return "单曲"
+        case .list:    return "列表"
+        case .random:  return "随机"
+        }
+    }
+}
+
+/// 变速时的音调策略，通过 AVPlayer 算法生效，不提供独立移调。
+enum PlaybackPitchMode: String, CaseIterable, Identifiable {
+    case preserve
+    case followSpeed
+
+    var id: String { rawValue }
+
+    /// 界面文案：`Text` 只有拿到 `LocalizedStringKey` 才会查 `Localizable.strings`。
+    var title: LocalizedStringKey {
+        switch self {
+        case .preserve: return "保留音调"
+        case .followSpeed: return "随速度变调"
+        }
+    }
+
+    var algorithm: AVAudioTimePitchAlgorithm {
+        switch self {
+        case .preserve: return .spectral
+        case .followSpeed: return .varispeed
+        }
+    }
+}
+
+/// 同步系统 SDK 回调读取的只读投影；不接受播放命令，不参与任何播放决策。
+struct SystemPlaybackSnapshot: Sendable, Equatable {
+    let duration: Double
+    let isPlaying: Bool
+}
+
+enum SystemRemotePlaybackCommand: Sendable {
+    case play, pause, nextTrack, previousTrack, skipForward, skipBackward
+    case changePosition(Double)
+}
+
+/// 仅持有两个 Sendable 标量，全部读写使用同一把锁。
+private final class SystemPlaybackSnapshotStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = SystemPlaybackSnapshot(duration: 0, isPlaying: false)
+
+    func read() -> SystemPlaybackSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func update(duration: Double, isPlaying: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = SystemPlaybackSnapshot(duration: duration, isPlaying: isPlaying)
+    }
+}
+
+// MARK: - 播放器服务
+
+/// 管理音频播放队列、进度、后台播放与系统媒体控制。
+/// 播放命令和可观察状态由主 actor 管理；异步回调按播放代次隔离，释放时移除观察器与远程命令。
+@Observable
+@MainActor
+final class AudioPlayerService {
+    static let shared = AudioPlayerService()
+
+    /// asmr.one 原生播放所需的 Referer；外部音源不得复用该值。
+    static let asmrOneReferer = "https://www.asmr.one/"
+
+    typealias ExternalMediaResolver = @MainActor (SourceTrackRef) async throws -> ResolvedExternalMedia
+
+    /// 配置和 DSP 生命周期只有一个控制对象，弹窗不保存第二份音效状态。
+    let audioEffects: AudioEffectGraph
+    private(set) var externalEffectsPreparation: ExternalAudioEffectsPreparationState = .idle
+    private static let preparedAudioSourceIDs: Set<String> = [ExternalSourceID.asmr18Fans, ExternalSourceID.japaneseAsmr]
+
+    var canPrepareExternalAudioEffects: Bool {
+        currentTrack.map(canPrepareExternalAudioEffects(for:)) ?? false
+    }
+
+    private func canPrepareExternalAudioEffects(for track: AudioTrack) -> Bool {
+        guard case .external(let route) = track.mediaRoute,
+              let sourceID = track.validatedSourceTrackRef?.work.descriptor.identityKey else { return false }
+        return Self.preparedAudioSourceIDs.contains(sourceID)
+            && (route.kind == .hls || (route.kind == .progressiveAudio && track.pendingSourceTrackRef != nil))
+    }
+
+    var isPreparingExternalAudioEffects: Bool {
+        switch externalEffectsPreparation {
+        case .preparing, .installing: return true
+        case .idle, .failed: return false
+        }
+    }
+
+    // MARK: - 可观察状态
+
+    private(set) var currentTrack: AudioTrack?
+    /// 从 AVPlayer 时间控制状态同步实际播放状态；缓冲时为 false，锁屏速率据此更新。
+    private(set) var isPlaying: Bool = false {
+        didSet { updateSystemPlaybackSnapshot() }
+    }
+    private nonisolated let systemPlaybackState = SystemPlaybackSnapshotStore()
+    /// PiP 的同步 delegate 可从任意队列读取，无需阻塞等待主线程。
+    nonisolated var systemPlaybackSnapshot: SystemPlaybackSnapshot { systemPlaybackState.read() }
+
+    private func updateSystemPlaybackSnapshot() {
+        systemPlaybackState.update(duration: duration, isPlaying: isPlaying)
+    }
+    /// 播放意图独立于实际播放状态；缓冲时仍为 true，使用户可以暂停尚未出声的播放。
+    /// 这里有意不再标注 `@ObservationIgnored`：`isPlaybackSessionActive` 同时依赖
+    /// `isPlaying` 与 `wantsToPlay`，只有两者都可观察，SwiftUI 才能在"缓冲结束、意图
+    /// 被清除"（`isPlaying` 早已是 false，只有 `wantsToPlay` 变化）时重新求值。
+    private(set) var wantsToPlay: Bool = false
+
+    /// 是否处于播放会话中：包含缓冲等尚未出声但已保留播放意图的阶段。
+    /// 详情页据此决定是否展示续播询问；只看 `isPlaying` 会把缓冲中的会话误判成空闲。
+    /// 计算属性读取的两个存储属性都可观察，因此本属性可被 `onChange` 观察。
+    var isPlaybackSessionActive: Bool { isPlaying || wantsToPlay }
+    /// 当前播放位置（秒）。
+    private(set) var position: Double = 0
+    /// 已缓冲可播放到的比例（0…1），供进度条画缓冲层；未知时为 0。
+    private(set) var bufferedProgress: Double = 0
+    /// 当前曲目封面的已播放段花色；空数组表示没有可用封面色，由视图回退到单色。
+    /// 放在服务里是为了让全屏播放器和展开歌词页读同一个值，避免两处各自取色、各自缓存。
+    private(set) var playedPalette = ArtworkPlayedPalette.empty
+    /// 上次位置更新时间的 host clock，用于后台 PiP 推算；AVPlayer 后台 timebase 可能不更新。
+    @ObservationIgnored private var lastPositionHostTime: Double = 0
+    /// PiP 歌词位置监听器；显式位置变更时通知，不通过周期观察器推进。
+    @ObservationIgnored private var pipLyricPositionListeners: [UUID: (Double) -> Void] = [:]
+
+    // MARK: - 作品元数据内存缓存
+
+    private static let workMetadataCacheLimit = 24
+    @ObservationIgnored private var workMetadataCache: [Int: Work] = [:]
+    @ObservationIgnored private var workMetadataCacheOrder: [Int] = []
+
+    /// 读取已缓存的作品详情，供全屏播放器展开首帧同步展示完整元数据。
+    func cachedWork(for workID: Int) -> Work? {
+        workMetadataCache[workID]
+    }
+
+    /// 缓存作品详情（上限 24 条），同 ID 覆盖并刷新最近访问顺序。
+    func cacheWork(_ work: Work) {
+        workMetadataCache[work.id] = work
+        if let idx = workMetadataCacheOrder.firstIndex(of: work.id) {
+            workMetadataCacheOrder.remove(at: idx)
+        }
+        workMetadataCacheOrder.append(work.id)
+        while workMetadataCacheOrder.count > Self.workMetadataCacheLimit {
+            let evictedID = workMetadataCacheOrder.removeFirst()
+            workMetadataCache.removeValue(forKey: evictedID)
+        }
+    }
+
+    /// 直接读取播放器时间，避免依赖后台可能停更的周期位置快照；无效值返回零。
+    var authoritativePlaybackTime: Double {
+        let seconds = player.currentTime().seconds
+        guard seconds.isFinite, seconds >= 0 else { return 0 }
+        return seconds
+    }
+
+    // MARK: - PiP 推算播放位置
+
+    /// 同步位置及其 host clock 基准；后台 timebase 停更时用于推算 PiP 位置。
+    /// 不在周期回调中通知歌词，避免后台观察器停更导致歌词推进中断；显式位置变更另行通知。
+    func updatePositionTracking(_ newPosition: Double) {
+        position = newPosition
+        lastPositionHostTime = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+    }
+
+    /// 由 `loadedTimeRanges` 取最后一段的终点，换算成进度比例供进度条画缓冲层。
+    /// 时长未知或没有可播放区间时归 0（界面据此不画缓冲层）。
+    private func updateBufferedProgress() {
+        guard duration.isFinite, duration > 0,
+              let item = player.currentItem,
+              let last = item.loadedTimeRanges.last else {
+            if bufferedProgress != 0 { bufferedProgress = 0 }
+            return
+        }
+        let buffered = last.timeRangeValue
+        let end = (buffered.start + buffered.duration).seconds
+        guard end.isFinite, end > 0 else {
+            if bufferedProgress != 0 { bufferedProgress = 0 }
+            return
+        }
+        let ratio = min(max(end / duration, 0), 1)
+        if abs(ratio - bufferedProgress) > 0.001 { bufferedProgress = ratio }
+    }
+
+    /// 以 host clock 推算 PiP 位置；暂停或基准超过一分钟未更新时使用最近快照。
+    var pipPlaybackPosition: Double {
+        let hostNow = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        let elapsed = hostNow - lastPositionHostTime
+        if isPlaying, elapsed > 0, elapsed < 60 {
+            return position + elapsed * Double(speed)
+        }
+        return position
+    }
+
+    // MARK: - PiP 歌词位置事件
+
+    /// 注册歌词位置监听器，并立即以当前位置通知新监听器。
+    @discardableResult
+    func addPiPLyricPositionListener(_ handler: @escaping (Double) -> Void) -> UUID {
+        let id = UUID()
+        pipLyricPositionListeners[id] = handler
+        handler(position)
+        return id
+    }
+
+    /// 按注册标识移除歌词位置监听器；`nil` 不执行操作。
+    func removePiPLyricPositionListener(_ id: UUID?) {
+        guard let id else { return }
+        pipLyricPositionListeners.removeValue(forKey: id)
+    }
+
+    /// 发布显式位置变更；先快照监听器，允许回调安全地注销自身。
+    private func notifyPiPLyricPositionListeners(_ seconds: Double) {
+        for listener in Array(pipLyricPositionListeners.values) {
+            listener(seconds)
+        }
+    }
+
+    // MARK: - PiP 歌词边界观察
+
+    @ObservationIgnored private var pipBoundaryObserverToken: Any?
+    /// 专用串行队列，避免后台 main queue 周期回调停更时歌词边界也停止推进。
+    @ObservationIgnored private let pipBoundaryQueue = DispatchQueue(label: "pip.lyric.boundary")
+
+    /// 在字幕起点触发主线程回调，避免依赖后台周期观察器；索引带 50ms 容差，回传时间保持原值。
+    @discardableResult
+    func addPiPLyricBoundaryObserver(times: [Double], handler: @escaping @MainActor @Sendable (Int, Double) -> Void) -> Any? {
+        if let old = pipBoundaryObserverToken {
+            player.removeTimeObserver(old)
+            pipBoundaryObserverToken = nil
+        }
+        var sorted = times.filter { $0.isFinite && $0 >= 0 }
+        sorted.sort()
+        var unique: [Double] = []
+        for v in sorted where unique.last != v { unique.append(v) }
+        guard !unique.isEmpty else {
+            return nil
+        }
+        let cmTimes: [NSValue] = unique.map { NSValue(time: CMTime(seconds: $0, preferredTimescale: 600)) }
+        // 专用队列只读 AVPlayer 时间线，不跨 actor 读取服务的可变状态。
+        let boundaryPlayer = player
+        let boundaries = unique
+        let token = player.addBoundaryTimeObserver(forTimes: cmTimes, queue: pipBoundaryQueue) { [weak boundaryPlayer] in
+            guard let boundaryPlayer else { return }
+            let t = boundaryPlayer.currentTime().seconds
+            guard t.isFinite, t >= 0 else { return }
+            // 回调可能略早于目标边界；解析索引时增加 50ms 容差，但保留原始时间传给 handler。
+            let effectiveTime = t + 0.05
+            var lo = 0, hi = boundaries.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if boundaries[mid] <= effectiveTime { lo = mid + 1 } else { hi = mid }
+            }
+            let idx = lo - 1
+            DispatchQueue.main.async {
+                handler(idx, t)
+            }
+        }
+        pipBoundaryObserverToken = token
+        return token
+    }
+
+    /// 移除当前 PiP boundary observer；过期 token 不会误删新观察器。
+    func removePiPLyricBoundaryObserver(_ token: Any?) {
+        guard let token else { return }
+        if let current = pipBoundaryObserverToken, (current as AnyObject) === (token as AnyObject) {
+            player.removeTimeObserver(current)
+            pipBoundaryObserverToken = nil
+        }
+    }
+    // MARK: - A-B 循环观察
+
+    /// A-B 与 PiP 使用独立边界观察器，避免相互移除。
+    @ObservationIgnored private var abLoopBoundaryObserverToken: Any?
+    @ObservationIgnored private let abLoopQueue = DispatchQueue(label: "abloop.boundary")
+    /// 拒绝观察器移除或重建后到达的迟到回调。
+    @ObservationIgnored private var abLoopObserverGate = SliceLoopObserverGate()
+    private(set) var abLoopActive: Bool = false
+    /// A-B 状态清除版本，即使循环已停用也可通知观察者。
+    private(set) var abLoopStateRevision: Int = 0
+    /// 当前循环区间（毫秒）；未启用时为 nil。
+    private(set) var abLoopSlice: Slice?
+    /// 拖动期间忽略边界 seek，提交后再校准。
+    @ObservationIgnored private(set) var abLoopUserScrubbing = false
+    @ObservationIgnored private var abLoopEngine = SliceLoopEngine()
+    @ObservationIgnored private var abLoopMediaId: String = ""
+    /// 待就绪后激活的 A-B 循环区间（供 F10 声音拾遗胶囊冷启动点播）。
+    @ObservationIgnored private(set) var pendingABLoopSlice: Slice?
+
+    /// 当前 item 就绪且具有有效时长和可 seek 范围时，才允许设置 A-B 区间。
+    /// 直播、时长未知或不可 seek 的媒体返回 `false`。
+    var canSetABLoop: Bool {
+        guard !sleepTimerState.isWaitingForTrackEnd,
+              currentTrack != nil,
+              let item = player.currentItem,
+              let observedItem = observedPlayerItem,
+              observedItem === item,
+              item.status == .readyToPlay,
+              let durationMs = SliceLoopTime.milliseconds(from: duration) else {
+            return false
+        }
+        let seekableRanges = ABLoopSeekabilityAdapter.ranges(from: item)
+        let seekable = ABLoopSeekabilityPolicy.canSeek(ranges: seekableRanges,
+                                                       durationMs: durationMs)
+        return ABLoopSetPolicy.canSet(
+            currentItemMatches: observedItem === item,
+            statusReady: item.status == .readyToPlay,
+            durationMs: durationMs,
+            seekable: seekable)
+    }
+
+    /// 设置或清除 A-B 区间并更新边界观察器；无效或不可 seek 的区间不会启用。
+    @discardableResult
+    func setABLoop(slice: Slice?, restartAtStart: Bool = false) -> Bool {
+        guard let slice else {
+            clearABLoopState()
+            return true
+        }
+        guard canSetABLoop,
+              let durationMs = SliceLoopTime.milliseconds(from: duration),
+              Slice.validated(a: slice.startMs, b: slice.endMs,
+                              durationMs: durationMs) == slice else {
+            return false
+        }
+        let seekableRanges = ABLoopSeekabilityAdapter.ranges(from: player.currentItem)
+        guard ABLoopSeekabilityPolicy.pointIsSeekable(slice.startMs, in: seekableRanges),
+              ABLoopSeekabilityPolicy.pointIsSeekable(slice.endMs, in: seekableRanges) else {
+            return false
+        }
+        syncABLoopMediaId(currentTrack?.id ?? "")
+        abLoopSlice = slice
+        abLoopActive = true
+        installABLoopBoundaryObserver(at: slice.endMs)
+        if restartAtStart {
+            // 创建选区后无论原播放头位置如何，都从最早端点开始；seek 不改变播放/暂停意图。
+            seek(to: slice.startSeconds, shouldCalibrateABLoop: false)
+        }
+        return true
+    }
+
+    /// 设置拖动状态；松手后由 seek 提交事件校准，不依赖周期轮询。
+    func setABLoopUserScrubbing(_ scrubbing: Bool) {
+        abLoopUserScrubbing = scrubbing
+    }
+
+    /// 拖动端点时同步内存区间状态。
+    func updateABLoopLive(slice: Slice) {
+        guard canSetABLoop,
+              let durationMs = SliceLoopTime.milliseconds(from: duration),
+              Slice.validated(a: slice.startMs, b: slice.endMs,
+                              durationMs: durationMs) == slice else { return }
+        abLoopSlice = slice
+        abLoopActive = true
+    }
+
+    /// 端点松手时校准播放位置并安装边界观察器。
+    func commitABLoopEndpointDrag() {
+        if let slice = abLoopSlice {
+            installABLoopBoundaryObserver(at: slice.endMs)
+        }
+        let authoritativeMs = SliceLoopTime.millisecondsAllowingZero(from: authoritativePlaybackTime)
+        calibrateABLoopAfterSeek(positionMs: authoritativeMs)
+    }
+
+    /// 使旧回调失效并移除当前 A-B 边界观察器；无 token 时也推进注册代次。
+    func removeABLoopBoundaryObserver() {
+        abLoopObserverGate.invalidate()
+        if let token = abLoopBoundaryObserverToken {
+            player.removeTimeObserver(token)
+            abLoopBoundaryObserverToken = nil
+        }
+    }
+
+    /// 为当前循环注册 B 点观察器；回调绑定曲目、播放代次与区间端点，防止旧回调触发新循环。
+    private func installABLoopBoundaryObserver(at endMs: Int64) {
+        removeABLoopBoundaryObserver()
+        guard endMs > 0,
+              let mediaId = currentTrack?.id else { return }
+        let identity = abLoopObserverGate.register(
+            mediaId: mediaId,
+            playbackGeneration: playbackGeneration,
+            endMs: endMs)
+        let cmTime = NSValue(time: CMTime(seconds: Double(endMs) / 1000,
+                                           preferredTimescale: 600))
+        let token = player.addBoundaryTimeObserver(forTimes: [cmTime], queue: abLoopQueue) { [weak self] in
+            guard let self else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.abLoopObserverGate.accepts(
+                        identity,
+                        mediaId: self.currentTrack?.id ?? "",
+                        playbackGeneration: self.playbackGeneration,
+                        endMs: self.abLoopSlice?.endMs ?? -1,
+                        active: self.abLoopActive) else { return }
+                self.handleABLoopBoundaryReached(identity: identity)
+            }
+        }
+        abLoopBoundaryObserverToken = token
+    }
+
+    /// 处理 B 点边界；注册门禁拒绝迟到回调，拖动期间忽略 seek。
+    private func handleABLoopBoundaryReached(identity: SliceLoopObserverIdentity) {
+        guard !checkSleepDeadline() else { return }
+        guard abLoopObserverGate.accepts(
+                identity,
+                mediaId: currentTrack?.id ?? "",
+                playbackGeneration: playbackGeneration,
+                endMs: abLoopSlice?.endMs ?? -1,
+                active: abLoopActive),
+              let slice = abLoopSlice else { return }
+        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        let input = SliceLoopInput(
+            sliceModeEnabled: true,
+            userScrubbing: abLoopUserScrubbing,
+            mediaId: abLoopMediaId,
+            positionMs: SliceLoopTime.millisecondsAllowingZero(from: position) ?? 0,
+            durationMs: SliceLoopTime.milliseconds(from: duration) ?? 0,
+            activeSlice: slice)
+        let action = abLoopEngine.onBoundaryReached(nowElapsedMs: nowMs, input: input)
+        if case .seekTo(let targetMs) = action {
+            seek(to: Double(targetMs) / 1000, source: .loop, shouldCalibrateABLoop: false)
+        }
+    }
+
+    /// 在 seek 或拖动提交后校准循环，不依赖周期观察器；端点拖动使用播放器实时时间。
+    private func calibrateABLoopAfterSeek(positionMs: Int64? = nil) {
+        guard abLoopActive, !abLoopUserScrubbing, let slice = abLoopSlice else { return }
+        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        let input = SliceLoopInput(
+            sliceModeEnabled: true,
+            userScrubbing: false,
+            mediaId: abLoopMediaId,
+            positionMs: positionMs ?? SliceLoopTime.millisecondsAllowingZero(from: position) ?? 0,
+            durationMs: SliceLoopTime.milliseconds(from: duration) ?? 0,
+            activeSlice: slice)
+        let action = SliceLoopSeekCommitPolicy.decide(
+            nowElapsedMs: nowMs,
+            input: input,
+            engine: &abLoopEngine)
+        if case .seekTo(let targetMs) = action {
+            seek(to: Double(targetMs) / 1000, source: .loop, shouldCalibrateABLoop: false)
+        }
+    }
+
+    private func syncABLoopMediaId(_ mediaId: String) {
+        if mediaId != abLoopMediaId {
+            abLoopMediaId = mediaId
+            abLoopEngine.reset()
+        }
+    }
+
+    /// 清除区间和引擎状态，并使已排队的边界回调失效。
+    private func clearABLoopState() {
+        seekRevision &+= 1
+        removeABLoopBoundaryObserver()
+        abLoopStateRevision &+= 1
+        abLoopSlice = nil
+        abLoopActive = false
+        abLoopEngine.reset()
+        abLoopUserScrubbing = false
+        pendingABLoopSlice = nil
+    }
+
+    private(set) var duration: Double = 0 {
+        didSet { updateSystemPlaybackSnapshot() }
+    }
+    private(set) var speed: Float = 1.0
+    private(set) var playbackPitchMode: PlaybackPitchMode = .preserve
+    private(set) var volume: Float = 1.0
+    private(set) var queue: [AudioTrack] = []
+    private(set) var currentIndex: Int = 0
+    private(set) var loopMode: LoopMode = .off
+    private(set) var error: String?
+
+    // MARK: - 睡眠定时器
+    private(set) var sleepTimerState: SleepTimerState = .inactive
+    var sleepDeadline: Date? { sleepTimerState.deadline }
+    var stopAfterCurrentTrack: Bool { sleepTimerState.finishCurrentTrack }
+    @ObservationIgnored private let sleepNow: () -> Date
+    @ObservationIgnored private var sleepDeadlineTimer: Timer?
+
+    static let availableSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+
+    // MARK: - 私有存储
+
+    private let player: AVQueuePlayer
+    @ObservationIgnored private let systemIntegrationEnabled: Bool
+    @ObservationIgnored private let standbyStore: StandbyQueueStore?
+    @ObservationIgnored private var standbyQueueNeedsHydration = false
+    @ObservationIgnored private var standbyPrivacyClearRequests = 0
+    @ObservationIgnored private var standbySuppressedWorks = Set<Int>()
+    @ObservationIgnored private var standbySuppressed = false
+    @ObservationIgnored private let itemFactory: ((AudioTrack) -> AVPlayerItem?)?
+    @ObservationIgnored private var externalMediaResolver: ExternalMediaResolver?
+    @ObservationIgnored private let externalMediaNow: () -> Date
+    @ObservationIgnored private(set) var externalMediaResolutionTask: Task<Void, Never>?
+    @ObservationIgnored private let effectTrackLoader: AudioEffectTrackLoader
+    @ObservationIgnored private(set) var itemPreparationTask: Task<Void, Never>?
+    @ObservationIgnored private let externalAudioEffectsPreparer: ExternalAudioEffectsPreparer
+    @ObservationIgnored private(set) var externalAudioEffectsPreparationTask: Task<Void, Never>?
+    @ObservationIgnored private var preparedExternalAudio: HLSAudioPreparation.PreparedAudio?
+    @ObservationIgnored private var effectDiagnosticsTask: Task<Void, Never>?
+    @ObservationIgnored private var itemPreparationRevision: UInt64 = 0
+    @ObservationIgnored private var itemEffectsState: ItemEffectsState = .idle
+    /// 正在等待 completion 的定位修订号，也是"定位完成前不出声"的门禁。
+    @ObservationIgnored private var pendingPlaybackSeekRevision: UInt64?
+    /// seek completion 的看门狗；防止系统漏回调时播放门禁永久无法解除。
+    @ObservationIgnored private var seekWatchdogTask: Task<Void, Never>?
+    /// 看门狗刚刚因超时解除门禁的定位修订号。
+    /// 迟到的真实 completion 仍要收敛（它证明定位确实完成，此时启动播放不会跳回
+    /// seek 之前的位置），但被更新 seek 取代的旧 completion 不得借此释放新门禁。
+    @ObservationIgnored private var watchdogReleasedSeekRevision: UInt64?
+    /// 判定定位门禁是否已被看门狗释放但真实定位结果仍在途。
+    private var awaitsReleasedSeekConfirmation: Bool {
+        watchdogReleasedSeekRevision != nil
+    }
+    /// 看门狗释放门禁的 host clock 时刻，用于给"拒绝实时读数"加一个上限。
+    @ObservationIgnored private var watchdogReleasedSeekAt: Double?
+    /// 实时时间落在这个容差内即认定定位已落地（涵盖 HLS 按分片对齐的落点偏差）。
+    private static let releasedSeekLandingTolerance: Double = 5
+    /// 释放后的宽限期；超过它仍未落地就停止冻结，接受实时读数反映播放器真实状态。
+    private static let releasedSeekGraceSeconds: Double = 5
+    /// 清除"看门狗已释放但真实结果未到达"的标记（含释放时刻）。
+    private func clearReleasedSeekMarker() {
+        watchdogReleasedSeekRevision = nil
+        watchdogReleasedSeekAt = nil
+    }
+    /// 解析周期观察器的有效位置：定位在途或看门狗释放窗口期避免读取未到位的旧时间。
+    private func resolvedPeriodicTime(_ live: Double) -> Double? {
+        // 定位在途：不读播放器时间。定位再慢也不会超过看门狗预算，因此这个窗口有界。
+        guard pendingPlaybackSeekRevision == nil else { return nil }
+        let hostNow = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        let elapsed = watchdogReleasedSeekAt.map { hostNow - $0 } ?? Double.infinity
+        guard awaitsReleasedSeekConfirmation else {
+            return live.isFinite && live >= 0 ? live : nil
+        }
+        // 读不出有限时间时也要让窗口到期：标记若在"永远读不到有限值"的状态下留着，
+        // 上面那句"窗口有界、会自愈"就不成立（位置会被永久冻结）。
+        guard live.isFinite, live >= 0 else {
+            if elapsed >= Self.releasedSeekGraceSeconds { clearReleasedSeekMarker() }
+            return nil
+        }
+        let landed = abs(live - position) <= Self.releasedSeekLandingTolerance
+        guard landed || elapsed >= Self.releasedSeekGraceSeconds else { return nil }
+        clearReleasedSeekMarker()
+        return live
+    }
+    /// 媒体重置可能保留 wantsToPlay，但系统明确不允许自动续播。
+    @ObservationIgnored private var itemAllowsAutomaticPlayback = true
+    @ObservationIgnored private weak var reportedSourceFailureItem: AVPlayerItem?
+    /// Tap 可能先于 AVPlayerItem 的具体网络错误失败；保留当时意图供原恢复策略分类。
+    @ObservationIgnored private var tapSourceFailureWantsToPlay = false
+    @ObservationIgnored private let recoverySleep: @Sendable (UInt64) async throws -> Void
+    @ObservationIgnored private var isInterrupted = false
+    /// 使已被新 seek/stop/换轨取代的完成回调失效。
+    @ObservationIgnored private var seekRevision: UInt64 = 0
+    /// 隔离音频资源请求与播放切轨；旧网络请求不得回写新曲目。
+    @ObservationIgnored private let audioResourceGenerationGate = AudioResourceGenerationGate()
+    @ObservationIgnored private var audioResourceLoader: AudioCacheResourceLoader?
+    @ObservationIgnored var audioRangeCacheStore: any AudioRangeCacheStore = NoopAudioRangeCacheStore()
+    @ObservationIgnored var audioStreamResolver: AudioStreamEndpointResolver = .default
+    @ObservationIgnored var audioCacheMaintenance: AudioCacheMaintenance?
+    /// 串行执行缓存保护迁移；丢弃旧迁移会使旧 key 永久保持受保护状态。
+    @ObservationIgnored private var protectionCoordinator: AudioCacheProtectionCoordinator?
+    /// 未启用时流媒体直接走原生 AVURLAsset，避免缓存探测延迟。
+    @ObservationIgnored private(set) var isAudioCachingEnabled = false
+    @ObservationIgnored private var timeObserverToken: Any?
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    /// KVO 绑定的 item identity，用于拒绝已被替换的观察结果。
+    @ObservationIgnored private var observedPlayerItem: AVPlayerItem?
+    @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
+    @ObservationIgnored private var endObserver: NSObjectProtocol?
+    /// 配对保存命令与 target，以便释放时精确移除。
+    @ObservationIgnored private var remoteCommandTargets: [(MPRemoteCommand, Any)] = []
+    private var didSetupRemoteCommands = false
+    @ObservationIgnored let systemNowPlayingSession: AudioNowPlayingSession?
+    private var isHandlingCompletion = false
+    private var didSetupAudioSession = false
+
+    // MARK: - 无缝预缓冲（True Gapless Preload）
+    private struct StandbyItem {
+        let targetIndex: Int
+        let track: AudioTrack
+        let playerItem: AVPlayerItem
+        let resourceLoader: AudioCacheResourceLoader?
+        let preparedAudio: HLSAudioPreparation.PreparedAudio?
+        let generation: Int
+        let isReady: Bool
+    }
+    @ObservationIgnored private var standbyItem: StandbyItem?
+    @ObservationIgnored private var standbyPreloadTask: Task<Void, Never>?
+    @ObservationIgnored private var didTriggerGaplessPreload = false
+
+    // MARK: - 本地断点与播放持久化
+    /// 断点存储；未注入时禁用断点保存。
+    var checkpointStore: PlaybackCheckpointStore?
+    /// 持久化协调器；未注入时不发送历史、session 或断点事件。播放器仅发送不可变快照。
+    var persistenceCoordinator: PlaybackPersistenceCoordinator?
+    /// 切轨时递增，丢弃旧 item 的异步回调。
+    private(set) var playbackGeneration = 0
+    /// 隐私清理只隔离持久化事件，不作废正在准备/定位的音频 item。
+    @ObservationIgnored private var persistenceGeneration = 0
+    /// 切轨时递增，防止迟到的封面覆盖新曲。
+    private var artworkGeneration = 0
+    @ObservationIgnored private var artworkTask: Task<Void, Never>?
+    /// 拒绝迟到的旧断点写入，避免覆盖新位置或复活已清除断点。
+    private var checkpointRevision = 0
+    private var lastCheckpointPosition: Double = 0
+    private var lastCheckpointTime: Date = .distantPast
+    /// 恢复位置绑定到本次播放代次；普通切轨须清除，避免新曲消费旧位置。
+    private var pendingSeek: Double?
+    /// Media reset 专用恢复位置仅由同一播放代次消费，不发送普通 seek/tick 事件。
+    private var mediaResetPendingSeek: (position: Double, generation: Int)?
+    /// 曲末清除断点后避免重复清理；跳回有效区间时重置。
+    private var didClearNearEnd = false
+    /// 持久化事件链尾；新事件等待前一事件完成，保证提交顺序。
+    @ObservationIgnored private var pendingPersistenceTask: Task<Void, Never>?
+    /// 最近一次持久化失败仅保存在内存，不记录可能含路径或用户信息的底层错误。
+    private(set) var lastPersistenceFailure: CoordinatorApplyOutcome?
+    private(set) var persistenceFailureCount: UInt64 = 0
+#if DEBUG
+    /// 集成验证观察实际提交事件，不替代持久化协调器。
+    @ObservationIgnored var persistenceEventObserver: ((PlaybackCoordinatorEvent) -> Void)?
+#endif
+    /// 基于单调时钟的周期 tick 节流基准，避免系统时间调整影响间隔。
+    @ObservationIgnored private var lastPersistenceTickTimeMs: Int64 = 0
+    /// stop 后重播创建新 session；暂停恢复则复用当前 session 并重置基准。
+    @ObservationIgnored private var persistenceNeedsRestartAfterStop = false
+    /// 协调系统音频中断、路由变化和媒体服务重置；适配器弱引用本服务。
+    @ObservationIgnored private var systemMediaCoordinator: SystemMediaCoordinator?
+
+    // MARK: - 网络恢复
+
+    /// 按曲目隔离恢复失败窗口，默认每个窗口最多重建一次，总等待预算为 15 秒。
+    @ObservationIgnored var recoveryPolicy = PlaybackRecoveryPolicy()
+    /// 恢复预算使用可注入的单调时钟，避免系统时间调整影响判断。
+    @ObservationIgnored var recoveryClock: PlaybackRecoveryClock = PlaybackRecoveryMonotonicClock()
+    @ObservationIgnored private(set) var recoveryTask: Task<Void, Never>?
+    /// 每次调度或取消时递增；迟到任务必须匹配当前 token，避免重建已变更状态或清除新任务。
+    @ObservationIgnored private var recoveryToken: UInt64 = 0
+    /// 自动重建保留当前失败窗口，且不取消触发重建的任务。
+    @ObservationIgnored private var isRecoveryRebuild = false
+
+    // MARK: - 持久化纯决策
+
+    /// 根据恢复前的状态选择持久化事件。
+    /// stop 后或启动时已有暂停曲目需要创建新 session；普通暂停恢复只需重置基准。
+    enum PersistenceResumeAction: Equatable {
+        case none
+        case baselineReset
+        case started
+        static func resolve(isPlaying: Bool, wasStopped: Bool) -> PersistenceResumeAction {
+            if isPlaying { return .none }
+            return wasStopped ? .started : .baselineReset
+        }
+    }
+
+    /// 决定曲目结束后是执行定时停止，还是继续应用循环模式。
+    enum PersistenceTrackEndAction: Equatable {
+        case stopAfterTerminal
+        case continueLoop
+        static func resolve(stopAfterCurrentTrack: Bool) -> PersistenceTrackEndAction {
+            stopAfterCurrentTrack ? .stopAfterTerminal : .continueLoop
+        }
+    }
+
+    // MARK: - 播放状态决策
+
+    /// 将 AVPlayer 状态映射为实际播放、暂停或等待，避免把播放意图等同于正在出声。
+    /// 等待时保留用户意图但不发送暂停事件；未知状态按暂停处理。
+    enum PlaybackStateDecision: Equatable {
+        case playing
+        case paused
+        case waiting
+
+        static func resolve(timeControlStatus: AVPlayer.TimeControlStatus) -> PlaybackStateDecision {
+            switch timeControlStatus {
+            case .playing: return .playing
+            case .paused: return .paused
+            case .waitingToPlayAtSpecifiedRate: return .waiting
+            @unknown default: return .paused
+            }
+        }
+
+        var isActuallyPlaying: Bool { self == .playing }
+    }
+
+    /// 根据播放意图切换播放或暂停，使缓冲中的播放也能被用户取消。
+    enum TogglePlayPauseDecision: Equatable {
+        case shouldPlay
+        case shouldPause
+
+        static func resolve(wantsToPlay: Bool) -> TogglePlayPauseDecision {
+            wantsToPlay ? .shouldPause : .shouldPlay
+        }
+    }
+
+    /// 区分失败 item 的重建、重复播放请求与暂停后的实际恢复。
+    enum ResumePlayDecision: Equatable {
+        case rebuildAndResume
+        case noOp
+        case resume
+
+        /// 失败 item 有当前曲目时先重建；已有播放意图则不重复启动。
+        static func resolve(itemStatus: AVPlayerItem.Status?,
+                            hasCurrentTrack: Bool,
+                            wantsToPlay: Bool) -> ResumePlayDecision {
+            if itemStatus == .failed, hasCurrentTrack { return .rebuildAndResume }
+            return wantsToPlay ? .noOp : .resume
+        }
+    }
+
+    init(player: AVQueuePlayer = AVQueuePlayer(),
+         systemIntegrationEnabled: Bool = true,
+         standbyStore: StandbyQueueStore? = nil,
+         audioEffects: AudioEffectGraph? = nil,
+         itemFactory: ((AudioTrack) -> AVPlayerItem?)? = nil,
+         externalMediaResolver: ExternalMediaResolver? = nil,
+         externalMediaNow: @escaping () -> Date = Date.init,
+         effectTrackLoader: AudioEffectTrackLoader? = nil,
+         externalAudioEffectsPreparer: ExternalAudioEffectsPreparer? = nil,
+         recoverySleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+         sleepNow: @escaping () -> Date = Date.init) {
+        self.player = player
+        self.systemIntegrationEnabled = systemIntegrationEnabled
+        self.standbyStore = standbyStore ?? (systemIntegrationEnabled ? StandbyQueueStore.production() : nil)
+        self.audioEffects = audioEffects ?? AudioEffectGraph(
+            settingsStore: systemIntegrationEnabled ? AudioEffectsSettingsStore(userDefaults: .standard) : nil)
+        self.itemFactory = itemFactory
+        self.externalMediaResolver = externalMediaResolver
+        self.externalMediaNow = externalMediaNow
+        self.effectTrackLoader = effectTrackLoader ?? Self.loadEffectTrack
+        self.externalAudioEffectsPreparer = externalAudioEffectsPreparer ?? { url, context, identity, progress in
+            try await HLSAudioPreparation.prepare(url: url, context: context, sourceIdentity: identity, onProgress: progress)
+        }
+        self.recoverySleep = recoverySleep
+        self.sleepNow = sleepNow
+        self.systemNowPlayingSession = systemIntegrationEnabled ? AudioNowPlayingSession(player: player) : nil
+        systemNowPlayingSession?.wantsActivation = { [weak self] in
+            guard let self else { return false }
+            return self.currentTrack != nil && self.wantsToPlay && !self.isInterrupted
+        }
+        systemNowPlayingSession?.didBecomeActive = { [weak self] in
+            self?.refreshRemoteCommandAvailability()
+            self?.updateNowPlayingInfo()
+        }
+        player.allowsExternalPlayback = true
+        // 由服务统一处理曲目结束，避免播放器自动推进绕过队列策略。
+        player.actionAtItemEnd = .none
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        timeObserverToken = player.addPeriodicTimeObserver(
+            forInterval: interval,
+            queue: .main
+        ) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard self.player.currentItem != nil, !self.isPreparingExternalAudioEffects,
+                      self.preparedExternalAudio == nil
+                        || (self.pendingSeek == nil && self.pendingPlaybackSeekRevision == nil) else { return }
+                let seconds = time.seconds
+                // 看门狗刚释放门禁时播放器时间仍是定位前的旧值，不能用它覆盖 position。
+                guard let resolved = self.resolvedPeriodicTime(seconds) else { return }
+                self.updatePositionTracking(resolved)
+                self.updateBufferedProgress()
+                self.updateNowPlayingInfoProgress()
+                self.checkSleepDeadline()
+                self.updateSleepFadeout()
+                self.maybePeriodicCheckpoint()
+                self.maybeClearNearEndCheckpoint()
+                self.maybeTriggerGaplessPreload()
+                self.maybePeriodicPersistenceTick()
+            }
+        }
+
+        // 全局结束通知必须核对 item identity，避免 FilePreview 等独立播放器误触发队列切歌。
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard let item = note.object as? AVPlayerItem,
+                      item === self.player.currentItem else { return }
+                self.handleTrackEnd()
+            }
+        }
+
+        restoreStandbyTrackIfNeeded()
+    }
+
+    deinit {
+        sleepDeadlineTimer?.invalidate()
+        standbyPreloadTask?.cancel()
+        externalMediaResolutionTask?.cancel()
+        externalAudioEffectsPreparationTask?.cancel()
+        if preparedExternalAudio != nil {
+            player.pause()
+            player.removeAllItems()
+        }
+        itemPreparationTask?.cancel()
+        effectDiagnosticsTask?.cancel()
+        // 看门狗弱引用 self，但任务本身仍会持有 item 直到超时；释放时一并取消。
+        seekWatchdogTask?.cancel()
+        audioResourceLoader?.cancel()
+        recoveryTask?.cancel()
+        artworkTask?.cancel()
+        // 释放当前缓存保护；已提交的迁移会持有维护器直至完成。
+        protectionCoordinator?.migrate(to: nil)
+        if let token = timeObserverToken {
+            player.removeTimeObserver(token)
+        }
+        if let token = abLoopBoundaryObserverToken { player.removeTimeObserver(token) }
+        if let token = pipBoundaryObserverToken {
+            player.removeTimeObserver(token)
+        }
+        if let observer = endObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        statusObservation?.invalidate()
+        timeControlObservation?.invalidate()
+        for (command, target) in remoteCommandTargets {
+            command.removeTarget(target)
+        }
+    }
+
+    // MARK: - 音频会话
+
+    /// 配置播放音频会话并注册系统媒体事件；配置失败会保留错误，后续调用可重试。
+    func setupAudioSession() {
+        guard systemIntegrationEnabled, !didSetupAudioSession else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [])
+        } catch {
+            self.error = "配置音频会话失败：\(NetworkErrorText.message(for: error, fallback: "音频会话配置失败，请重试"))"
+            return
+        }
+        didSetupAudioSession = true
+        // 同步注册通知，避免会话配置完成到下一次 actor 调度之间漏接系统事件。
+        startSystemMediaCoordinatorOnMain()
+    }
+
+    @MainActor
+    private func startSystemMediaCoordinatorOnMain() {
+        guard systemMediaCoordinator == nil else { return }
+        let coordinator = SystemMediaCoordinator(playerAdapter: self)
+        coordinator.start()
+        systemMediaCoordinator = coordinator
+    }
+
+    // MARK: - 队列与播放控制
+
+    /// 替换队列并从指定索引开始播放；可指定初始 seek 位置（断点恢复用）与 A-B 循环区间（声音拾遗胶囊冷启动用）。
+    func playQueue(_ tracks: [AudioTrack], from index: Int = 0, seekTo position: Double? = nil, abLoopSlice: Slice? = nil) {
+        guard !tracks.isEmpty else { return }
+        standbyQueueNeedsHydration = false
+        queue = tracks
+        loadAndPlay(at: clampIndex(index, in: tracks), seekTo: position, abLoopSlice: abLoopSlice)
+    }
+
+    /// 设置队列但不立即播放。
+    func setQueue(_ tracks: [AudioTrack]) {
+        standbyQueueNeedsHydration = false
+        queue = tracks
+        discardStandbyPreload()
+    }
+
+    /// 追加到队尾；当前没有曲目时从队首开始播放。
+    func addToQueue(_ track: AudioTrack) {
+        queue.append(track)
+        if currentTrack == nil {
+            loadAndPlay(at: 0)
+        }
+    }
+
+    /// 替换为单曲队列并播放。
+    func play(track: AudioTrack) {
+        standbyQueueNeedsHydration = false
+        queue = [track]
+        loadAndPlay(at: 0)
+    }
+    /// 恢复当前曲目；暂停恢复重置持久化基准，stop 后重播则创建新 session。
+    func play() {
+        guard !checkSleepDeadline(), currentTrack != nil else { return }
+        itemAllowsAutomaticPlayback = true
+        if isInterrupted {
+            wantsToPlay = true
+            return
+        }
+        _ = resumePlayback(fromInterruption: false)
+    }
+
+    /// 集中处理用户恢复和系统中断恢复，共用失败 item 重建及持久化语义。
+    private func resumePlayback(fromInterruption: Bool) -> Bool {
+        guard !checkSleepDeadline(), let track = currentTrack else { return false }
+        // 普通暂停沿用当前 item；地址过期或 stop 后的新一轮播放才重新解析。
+        let needsMediaRenewal = externalMediaResolutionTask == nil
+            && (!wantsToPlay || fromInterruption || persistenceNeedsRestartAfterStop)
+            && track.needsExternalMediaResolution(at: externalMediaNow(),
+                                                  startingPlayback: persistenceNeedsRestartAfterStop)
+        if itemEffectsState == .idle || itemEffectsState == .failed || needsMediaRenewal {
+            let resumePosition = pendingSeek ?? mediaResetPendingSeek?.position ?? position
+            loadAndPlay(at: currentIndex, seekTo: resumePosition, preservingSleepTimer: true)
+            return error == nil
+        }
+        let decision = ResumePlayDecision.resolve(
+            itemStatus: player.currentItem?.status,
+            hasCurrentTrack: currentTrack != nil,
+            wantsToPlay: fromInterruption ? false : wantsToPlay)
+        if decision == .noOp {
+            reconcilePlaybackIfReady()
+            return true
+        }
+        setupAudioSession()
+        guard !systemIntegrationEnabled || didSetupAudioSession else {
+            wantsToPlay = false
+            return false
+        }
+        do {
+            if systemIntegrationEnabled { try AVAudioSession.sharedInstance().setActive(true) }
+        } catch {
+            self.error = "恢复音频会话失败：\(NetworkErrorText.message(for: error, fallback: "音频会话配置失败，请重试"))"
+            wantsToPlay = false
+            updateNowPlayingInfoProgress()
+            return false
+        }
+        switch decision {
+        case .rebuildAndResume:
+            // failed item 无法由 player.play() 恢复；重建时保留位置，不按自然结束处理。
+            let resumePosition = position
+            loadAndPlay(at: currentIndex, seekTo: resumePosition, preservingSleepTimer: true)
+            return error == nil
+        case .noOp:
+            return true
+        case .resume:
+            break
+        }
+        // 先设播放意图，再 play。timeControl KVO 只据此收敛 isPlaying，不改意图。
+        wantsToPlay = true
+        let action = PersistenceResumeAction.resolve(isPlaying: isPlaying, wasStopped: persistenceNeedsRestartAfterStop)
+        if action == .none { return true }
+        // 仅自定义 loader 消费缓存，因此恢复流式播放时重新保护当前 key。
+        if audioResourceLoader != nil {
+            migrateAudioCacheProtection(to: currentTrack.flatMap { AudioCacheKey(track: $0) })
+        }
+        reconcilePlaybackIfReady()
+        // 实际播放状态由 timeControlStatus KVO 更新，避免把播放命令当作已经出声。
+        updateNowPlayingInfoProgress()
+        switch action {
+        case .started:
+            if let snap = makePersistenceSnapshot(isActuallyPlaying: true) {
+                sendPersistenceEvent(.started(snap))
+            }
+            persistenceNeedsRestartAfterStop = false
+            lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        case .baselineReset:
+            // 真实 .playing 到达时重置基准，不能把异步音轨准备/缓冲时间计入收听。
+            break
+        case .none:
+            break
+        }
+        return true
+    }
+
+    /// 暂停当前曲目，保存断点并清除播放意图。
+    func pause() {
+        // 暂停会取消待执行的重建并重置失败窗口，使恢复后仍可再次尝试。
+        cancelPendingRecovery(.reset)
+        saveCurrentCheckpointIfAny()
+        saveStandbySnapshot()
+        let wasPlaying = isPlaying
+        player.pause()
+        isPlaying = false
+        wantsToPlay = false
+        updateNowPlayingInfoProgress()
+        // 使用事件前的播放状态结算暂停前的末段时长。
+        if let snap = makePersistenceSnapshot(isActuallyPlaying: wasPlaying) {
+            sendPersistenceEvent(.paused(snap))
+        }
+    }
+
+    /// 根据播放意图切换播放或暂停，缓冲时也可取消尚未出声的播放。
+    func togglePlayPause() {
+        switch TogglePlayPauseDecision.resolve(wantsToPlay: wantsToPlay) {
+        case .shouldPause: pause()
+        case .shouldPlay: play()
+        }
+    }
+
+    /// 以零容差跳转到指定秒数；距结尾至少 10 秒时恢复断点保存。
+    func seek(to target: Double) {
+        seek(to: target, source: .user, shouldCalibrateABLoop: true)
+    }
+
+    private enum SeekSource {
+        case user, restoration, loop
+    }
+
+    /// 用户 seek 重开恢复窗口；恢复和循环定位保留已消耗的重试预算。
+    private func seek(to target: Double, source: SeekSource = .user, shouldCalibrateABLoop: Bool) {
+        guard target.isFinite, currentTrack != nil,
+              SliceLoopTime.millisecondsAllowingZero(from: max(0, target)) != nil else { return }
+        if source == .user {
+            cancelPendingRecovery(.reset)
+            pendingSeek = nil
+            mediaResetPendingSeek = nil
+        }
+        seekRevision &+= 1
+        let revision = seekRevision
+        let generation = playbackGeneration
+        let item = player.currentItem
+        let sliceAtSeekStart = abLoopSlice
+        // Seek 前结算当前播放时长，避免跳转丢失末段时间。
+        if isPlaying, let preSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+            sendPersistenceEvent(.tick(preSnap))
+        }
+        var clamped = max(0, min(target, duration.isFinite && duration > 0 ? duration : target))
+        if let slice = abLoopSlice, abLoopActive {
+            clamped = max(slice.startSeconds, min(slice.endSeconds, clamped))
+        }
+        // item 已 ready 也可能仍在等 Tap，两个准备条件都满足后再定位。
+        let defersSeek = item?.status != .readyToPlay || itemEffectsState != .ready
+        if defersSeek {
+            pendingSeek = clamped
+        }
+        updatePositionTracking(clamped)
+        // Seek 后边界观察器不会补发当前位置，因此显式通知监听器刷新歌词。
+        notifyPiPLyricPositionListeners(clamped)
+        let time = CMTime(seconds: clamped, preferredTimescale: 600)
+        if abLoopActive { removeABLoopBoundaryObserver() }
+        if !defersSeek {
+            performTimelineSeek(to: time) { [weak self] finished in
+                guard let self, self.seekRevision == revision,
+                      self.playbackGeneration == generation,
+                      self.player.currentItem === item else { return }
+                self.abLoopEngine.seekCompleted()
+                if self.abLoopActive, let slice = self.abLoopSlice {
+                    // 旧注册已失效，避免迟到的 B 点回调抢占新一轮观察器。
+                    self.installABLoopBoundaryObserver(at: slice.endMs)
+                }
+                if finished, shouldCalibrateABLoop || self.abLoopSlice != sliceAtSeekStart {
+                    // seek 完成后按最新区间校准；同一区间的循环 seek 不递归触发。
+                    self.calibrateABLoopAfterSeek(
+                        positionMs: SliceLoopTime.millisecondsAllowingZero(from: self.authoritativePlaybackTime))
+                }
+            }
+        }
+        updateNowPlayingInfoProgress()
+        if duration <= 0 || (duration - clamped >= 10 && duration - clamped >= 0) {
+            didClearNearEnd = false
+            lastCheckpointPosition = clamped
+            lastCheckpointTime = Date()
+        }
+        if duration <= 0 || (duration - clamped >= 20) {
+            discardStandbyPreload()
+        }
+        saveCurrentCheckpointIfAny()
+        // 提交新位置并重置基准，不累计 seek 期间时长。
+        if let snap = makePersistenceSnapshot(isActuallyPlaying: isPlaying) {
+            sendPersistenceEvent(.seekCommitted(snap))
+        }
+    }
+
+    /// 定位看门狗的预算。
+    ///
+    /// 零容差 seek 在 HLS 上要重新取目标分片（必要时先刷新播放列表）再等解码器就位；
+    /// 长音轨叠加弱网时，健康定位超过 8 秒并不罕见，而看门狗超时会解除播放门禁，
+    /// 因此 8 秒容易在"系统只是慢"时误判。15 秒在常见的最慢健康定位之上留出余量，
+    /// 又仍然足以在一次用户交互内释放真正卡死的门禁。
+    private static let seekWatchdogBudgetNanoseconds: UInt64 = 15_000_000_000
+
+    /// 取消待执行的定位看门狗。
+    ///
+    /// 与门禁成对：调用方必须在同一路径上处理 `pendingPlaybackSeekRevision`
+    /// （清除它，或紧接着重新发起定位并重新布防）。只取消看门狗而留下门禁，
+    /// 会让 `reconcilePlaybackIfReady` 永久拒绝启动播放。
+    private func cancelSeekWatchdog() {
+        seekWatchdogTask?.cancel()
+        seekWatchdogTask = nil
+    }
+
+    /// 一次性解除定位门禁：清除修订号、丢弃看门狗释放记录并取消看门狗。
+    private func releasePlaybackSeekGate() {
+        pendingPlaybackSeekRevision = nil
+        clearReleasedSeekMarker()
+        cancelSeekWatchdog()
+    }
+
+    /// 消费到位的定位回调，释放对应修订号的定位门禁并取消看门狗。
+    private func consumeSeekCompletion(revision: UInt64, finished: Bool) -> Bool {
+        if pendingPlaybackSeekRevision == revision {
+            pendingPlaybackSeekRevision = nil
+            cancelSeekWatchdog()
+            return true
+        }
+        guard finished, watchdogReleasedSeekRevision == revision else { return false }
+        clearReleasedSeekMarker()
+        cancelSeekWatchdog()
+        return true
+    }
+
+    /// 启动定位完成看门狗任务，防范底层漏回调导致门禁死锁。
+    private func scheduleSeekWatchdog(revision: UInt64, generation: Int,
+                                      preparation: UInt64, item: AVPlayerItem) {
+        seekWatchdogTask?.cancel()
+        seekWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: AudioPlayerService.seekWatchdogBudgetNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            guard self.pendingPlaybackSeekRevision == revision,
+                  self.playbackGeneration == generation,
+                  self.itemPreparationRevision == preparation,
+                  self.player.currentItem === item else { return }
+            self.pendingPlaybackSeekRevision = nil
+            self.seekWatchdogTask = nil
+            self.watchdogReleasedSeekRevision = revision
+            self.watchdogReleasedSeekAt = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+            if self.abLoopActive, let slice = self.abLoopSlice {
+                self.abLoopEngine.seekCompleted()
+                self.installABLoopBoundaryObserver(at: slice.endMs)
+            }
+        }
+    }
+
+    /// 当前定位完成前不出声；过期 completion 不得解除较新 seek 的播放门禁。
+    private func performTimelineSeek(to time: CMTime,
+                                     completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
+        guard let item = player.currentItem else { return }
+        let revision = seekRevision
+        let generation = playbackGeneration
+        let preparation = itemPreparationRevision
+        pendingPlaybackSeekRevision = revision
+        // 新定位取代旧定位：上一次的看门狗释放记录不再适用于任何迟到 completion。
+        clearReleasedSeekMarker()
+        player.pause()
+        isPlaying = false
+        scheduleSeekWatchdog(revision: revision, generation: generation,
+                             preparation: preparation, item: item)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            DispatchQueue.main.async {
+                guard let self,
+                      self.playbackGeneration == generation,
+                      self.itemPreparationRevision == preparation,
+                      self.player.currentItem === item else { return }
+                guard self.consumeSeekCompletion(revision: revision, finished: finished) else {
+                    if !finished, self.seekRevision == revision,
+                       self.abLoopActive, let slice = self.abLoopSlice {
+                        self.abLoopEngine.seekCompleted()
+                        self.installABLoopBoundaryObserver(at: slice.endMs)
+                    }
+                    return
+                }
+                completion?(finished)
+                // 只有"本次定位仍持有门禁"时才会走到失败分支：看门狗释放后的迟到回调
+                // 已被 `consumeSeekCompletion` 用 `finished` 过滤，不会停掉已恢复的会话。
+                if !finished {
+                    if completion == nil, self.seekRevision == revision,
+                       self.abLoopActive, let slice = self.abLoopSlice {
+                        self.abLoopEngine.seekCompleted()
+                        self.installABLoopBoundaryObserver(at: slice.endMs)
+                    }
+                    self.wantsToPlay = false
+                    self.error = "播放定位未完成，请重试"
+                }
+                self.reconcilePlaybackIfReady()
+                self.updateNowPlayingInfoProgress()
+            }
+        }
+    }
+
+    func skip(by seconds: Double) {
+        seek(to: position + seconds)
+    }
+
+    /// 设置倍速；缓冲时仍按播放意图更新速率，中断期间不触发播放。
+    func setSpeed(_ speed: Float) {
+        guard Self.availableSpeeds.contains(speed) else { return }
+        self.speed = speed
+        reconcilePlaybackIfReady()
+        updateNowPlayingInfoProgress()
+    }
+
+    /// 与倍速共用播放会话状态；只更新算法，不改变暂停、准备或恢复中的播放意图。
+    func setPlaybackPitchMode(_ mode: PlaybackPitchMode) {
+        playbackPitchMode = mode
+        player.currentItem?.audioTimePitchAlgorithm = mode.algorithm
+    }
+
+    /// 配置仍由 Graph 保存；只有需要整轨准备的当前来源才替换播放资产。
+    func setAudioEffectsEnabled(_ enabled: Bool) {
+        guard audioEffects.settings.isEnabled != enabled else { return }
+        audioEffects.setEnabled(enabled)
+        guard canPrepareExternalAudioEffects, externalMediaResolutionTask == nil else { return }
+        reloadCurrentItemForEffects()
+    }
+
+    func retryExternalAudioEffectsPreparation() {
+        guard canPrepareExternalAudioEffects, audioEffects.settings.isEnabled,
+              case .failed = externalEffectsPreparation else { return }
+        reloadCurrentItemForEffects()
+    }
+
+    private func reloadCurrentItemForEffects() {
+        guard let track = currentTrack else { return }
+        preservePositionForEffectsReplacement()
+        settlePlayingTail()
+        removeABLoopBoundaryObserver()
+        cancelPendingRecovery(.keep)
+        error = nil
+        _ = loadPlayerItem(for: track, generation: playbackGeneration,
+                           allowsAutomaticPlayback: itemAllowsAutomaticPlayback)
+        updateNowPlayingInfoProgress()
+    }
+
+    private func preservePositionForEffectsReplacement() {
+        let live = player.currentTime().seconds
+        // 门禁持有中，以及看门狗已释放但真实结果未到达时，`position` 是定位目标而
+        // `live` 仍是定位前的旧值：必须用 `position`，否则会带着旧位置重建资产。
+        let positionIsAhead = pendingPlaybackSeekRevision != nil || awaitsReleasedSeekConfirmation
+        let target = pendingSeek ?? mediaResetPendingSeek?.position
+            ?? (positionIsAhead ? position : (live.isFinite && live >= 0 ? live : position))
+        if mediaResetPendingSeek != nil {
+            mediaResetPendingSeek = (position: target, generation: playbackGeneration)
+        } else {
+            pendingSeek = target
+        }
+        updatePositionTracking(target)
+    }
+
+    /// 设置音量（0.0–1.0）。
+    func setVolume(_ value: Float) {
+        volume = min(max(value, 0), 1)
+        updateSleepFadeout()
+    }
+
+    func setLoopMode(_ mode: LoopMode) {
+        loopMode = mode
+        discardStandbyPreload()
+    }
+
+    /// 手动播放下一首；随机模式随机选曲，其余模式循环前进。
+    func playNext() {
+        guard !queue.isEmpty else { return }
+        let next: Int
+        if loopMode == .random {
+            next = randomIndex(excluding: currentIndex)
+        } else {
+            next = (currentIndex + 1) % queue.count
+        }
+        loadAndPlay(at: next)
+    }
+
+    /// 播放超过起点三秒时回到起点，否则播放上一首；随机模式改为随机选曲。
+    func playPrevious() {
+        guard !queue.isEmpty else { return }
+        let startThreshold = (abLoopActive ? abLoopSlice?.startSeconds : nil) ?? 0
+        if position > startThreshold + 3 {
+            seek(to: startThreshold)
+            return
+        }
+        let prev: Int
+        if loopMode == .random {
+            prev = randomIndex(excluding: currentIndex)
+        } else {
+            prev = (currentIndex - 1 + queue.count) % queue.count
+        }
+        loadAndPlay(at: prev)
+    }
+
+    /// 跳转到队列中指定索引播放（队列页点击用）。
+    func play(at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        loadAndPlay(at: index)
+    }
+
+    /// 移除队列项；移除当前曲目时选择相邻有效项，空队列则停止播放。
+    func removeFromQueue(at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        discardStandbyPreload()
+        queue.remove(at: index)
+        if index == currentIndex {
+            if queue.isEmpty {
+                stop()
+            } else {
+                let next = min(index, queue.count - 1)
+                loadAndPlay(at: next)
+            }
+        } else {
+            if index < currentIndex {
+                currentIndex -= 1
+            }
+            saveStandbySnapshot()
+        }
+    }
+    /// 重排队列并保持当前曲目选中。
+    func moveQueue(from source: IndexSet, to destination: Int) {
+        discardStandbyPreload()
+        let currentTrackId = currentTrack?.id
+        queue.move(fromOffsets: source, toOffset: destination)
+        if let id = currentTrackId, let newIndex = queue.firstIndex(where: { $0.id == id }) {
+            currentIndex = newIndex
+        }
+        saveStandbySnapshot()
+    }
+
+    /// 停止播放但保留队列与当前曲目，之后可从头恢复并创建新 session。
+    /// 保存断点必须早于位置归零，否则异步快照会丢失原进度。
+    func stop() {
+        discardStandbyPreload()
+        cancelExternalMediaResolution()
+        // 拆解停播前那一次定位：`cancelItemPreparation` 会同时清门禁并取消看门狗
+        // （只清门禁会永久静默，只取消防守会留下持有旧 item 的迟到任务）。
+        // 下面的归零定位随后会布防一套属于它自己的门禁与看门狗：那次定位是真实在途的，
+        // 系统漏回调时仍由看门狗在超时后解除，因此这里不能提前撤销它。
+        cancelItemPreparation()
+        if itemEffectsState == .idle { audioEffects.markIdle() }
+        pendingSeek = nil
+        mediaResetPendingSeek = nil
+        clearABLoopState()
+        // stop 保留当前曲目，因此重置失败窗口，允许恢复后再次自动重建。
+        cancelPendingRecovery(.reset)
+        saveCurrentCheckpointIfAny()
+        let wasPlaying = isPlaying
+        // 在归零前捕获旧位置，结算停止前的末段时长。
+        if let snap = makePersistenceSnapshot(isActuallyPlaying: wasPlaying) {
+            sendPersistenceEvent(.stopped(snap))
+        }
+        player.pause()
+        cancelSleepTimer()
+        isPlaying = false
+        wantsToPlay = false
+        updatePositionTracking(0)
+        // stop 保留 item 和 loader，可能继续预缓冲，因此继续保护缓存；资源释放时才解除保护。
+        notifyPiPLyricPositionListeners(0)
+        if itemEffectsState == .ready, player.currentItem?.status == .readyToPlay {
+            // 归零定位必须有自己的修订号：`performTimelineSeek` 沿用 `seekRevision`，
+            // 不递增的话上一次定位的同号 completion 会被当成这一次的，从而提前解除门禁。
+            seekRevision &+= 1
+            performTimelineSeek(to: .zero)
+        } else {
+            pendingSeek = 0
+        }
+        updateNowPlayingInfoProgress()
+        persistenceNeedsRestartAfterStop = true
+    }
+
+    /// 完全停止播放并清空队列与当前曲目。
+    /// 调用方已发送 `trackEnded` 时跳过冗余的 `stopped` 事件。
+    func stopPlayback(sentTerminalPersistenceEvent: Bool = false) {
+        discardStandbyPreload()
+        cancelExternalMediaResolution()
+        cancelItemPreparation()
+        effectDiagnosticsTask?.cancel()
+        effectDiagnosticsTask = nil
+        audioEffects.retireAllAttachments()
+        audioEffects.markIdle()
+        itemEffectsState = .idle
+        pendingSeek = nil
+        artworkTask?.cancel()
+        artworkTask = nil
+        artworkGeneration &+= 1
+        // 停止后没有当前曲目，花色必须一起清空；播放器与展开歌词页的进度条都还在读它。
+        playedPalette = .empty
+        mediaResetPendingSeek = nil
+        clearABLoopState()
+        // 完全停止后无曲目可恢复，因此取消自动重建；新曲加载会重置该策略。
+        cancelPendingRecovery(.cancel)
+        saveCurrentCheckpointIfAny()
+        let wasPlaying = isPlaying
+        // 清空当前曲目之前先捕获旧轨道状态。
+        if !sentTerminalPersistenceEvent, let snap = makePersistenceSnapshot(isActuallyPlaying: wasPlaying) {
+            sendPersistenceEvent(.stopped(snap))
+        }
+        player.pause()
+        cancelSleepTimer()
+        isPlaying = false
+        wantsToPlay = false
+        queue = []
+        migrateAudioCacheProtection(to: nil)
+        currentTrack = nil
+        NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
+        currentIndex = 0
+        duration = 0
+        audioResourceLoader?.cancel()
+        audioResourceLoader = nil
+        observedPlayerItem = nil
+        player.removeAllItems()
+        preparedExternalAudio = nil
+        updateNowPlayingInfo()
+        refreshRemoteCommandAvailability()
+        persistenceNeedsRestartAfterStop = true
+    }
+
+    // MARK: - 睡眠定时器
+
+    /// 到期停止，或在到期后等待当时的曲目自然结束。
+    func setSleepTimer(minutes: Int, finishCurrentTrack: Bool = false) {
+        guard (1...1440).contains(minutes) else { return }
+        sleepTimerState = .countdown(
+            deadline: sleepNow().addingTimeInterval(TimeInterval(minutes) * 60),
+            finishCurrentTrack: finishCurrentTrack)
+        scheduleSleepDeadline()
+        updateSleepFadeout()
+    }
+
+    /// 新指定时刻距今不足 30 秒时顺延一天，允许夏令时切换的 25 小时日。
+    func setSleepTimer(date: Date, finishCurrentTrack: Bool = false) {
+        guard date.timeIntervalSinceReferenceDate.isFinite else { return }
+        let now = sleepNow()
+        var target = date
+        if target <= now.addingTimeInterval(30) {
+            guard let nextDay = Calendar.current.date(byAdding: .day, value: 1, to: target) else { return }
+            target = nextDay
+        }
+        guard target > now, target <= now.addingTimeInterval(25 * 3600 + 60) else { return }
+        sleepTimerState = .countdown(deadline: target, finishCurrentTrack: finishCurrentTrack)
+        scheduleSleepDeadline()
+        updateSleepFadeout()
+    }
+
+    /// 在当前曲目结束后停止播放。
+    func setStopAfterCurrentTrack() {
+        guard let track = currentTrack else { return }
+        sleepTimerState = .waitingForTrackEnd(trackID: track.id, deadlineElapsed: false)
+        scheduleSleepDeadline()
+        updateSleepFadeout()
+        clearABLoopState()
+    }
+
+    /// 编辑停止方式时保留原截止时间，不重新开始倒计时。
+    func setSleepTimerFinishCurrentTrack(_ finish: Bool) {
+        switch sleepTimerState {
+        case .inactive:
+            return
+        case .countdown(let deadline, _):
+            sleepTimerState = .countdown(deadline: deadline, finishCurrentTrack: finish)
+            checkSleepDeadline()
+            scheduleSleepDeadline()
+        case .waitingForTrackEnd(_, let elapsed):
+            guard !finish else { return }
+            if elapsed { pauseForSleepTimerExpiry() } else { cancelSleepTimer() }
+        }
+    }
+
+    /// 取消所有睡眠定时器模式。
+    func cancelSleepTimer() {
+        sleepTimerState = .inactive
+        sleepDeadlineTimer?.invalidate()
+        sleepDeadlineTimer = nil
+        player.volume = volume
+    }
+
+    private static let sleepTimerFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    /// 界面文案：按应用内语言解析，`String` 通道不会查语言表。
+    var sleepTimerDescription: String {
+        switch sleepTimerState {
+        case .inactive:
+            return NeiroLocalization.string("未设置")
+        case .countdown(let deadline, let finish):
+            let suffix = NeiroLocalization.string(finish ? "到时后播完当前曲目" : "停止")
+            return "\(Self.sleepTimerFormatter.string(from: deadline)) \(suffix)"
+        case .waitingForTrackEnd(_, let elapsed):
+            return NeiroLocalization.string(
+                elapsed ? "已到时，播完当前曲目后停止" : "当前曲目结束后停止")
+        }
+    }
+
+    private func scheduleSleepDeadline() {
+        sleepDeadlineTimer?.invalidate()
+        sleepDeadlineTimer = nil
+        guard let deadline = sleepDeadline else { return }
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.checkSleepDeadline()
+                self.scheduleSleepDeadline()
+            }
+        }
+        timer.tolerance = 0.2
+        sleepDeadlineTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    enum SleepDeadlineContext: Equatable {
+        case playback
+        case naturalTrackEnd
+        case trackEndAlreadyRecorded
+    }
+
+    /// 进度、曲末和恢复入口补查，覆盖后台挂起后延迟送达的计时回调。
+    @discardableResult
+    func checkSleepDeadline(context: SleepDeadlineContext = .playback) -> Bool {
+        var updated = sleepTimerState
+        let action = updated.expire(at: sleepNow(), currentTrackID: currentTrack?.id)
+        if updated != sleepTimerState { sleepTimerState = updated }
+        switch action {
+        case .none:
+            updateSleepFadeout()
+            return false
+        case .waitForTrackEnd:
+            updateSleepFadeout()
+            scheduleSleepDeadline()
+            clearABLoopState()
+            return false
+        case .stop:
+            if context == .naturalTrackEnd, let snapshot = makePersistenceSnapshot(isActuallyPlaying: true) {
+                sendPersistenceEvent(.trackEnded(snapshot))
+            }
+            guard context == .playback else {
+                stopPlayback(sentTerminalPersistenceEvent: context != .playback)
+                return true
+            }
+            pauseForSleepTimerExpiry()
+            return true
+        }
+    }
+
+    /// 睡眠定时到点：结算当前这一段收听并暂停，但**不清空**队列、当前曲目、时长与位置。
+    ///
+    /// 定时睡眠的语义是"停在这里"，不是"关闭播放"，因此不共用 `stopPlayback()`：
+    /// 清空队列、当前曲目与位置会让迷你播放器一起消失，位置归零后用户想接着听只能从头再找。
+    ///
+    /// 记账必须与整场停止一致：这一段收听要在到点这一刻结算，会话关闭
+    /// （`SleepTimerIntegrationTests.testOrdinaryTimerExpiryRemainsIncompleteAndPreservesCheckpoint`
+    /// 断言的正是 `terminalEvents == ["stopped"]` 与 `isClosed == true`），断点也要留下。
+    ///
+    /// `persistenceNeedsRestartAfterStop` 必须置位：会话已被 `.stopped` 关闭，
+    /// 下一次播放要重新发 `.started` 开一段新会话（见 `play()` 里的
+    /// `PersistenceResumeAction.resolve`），否则新的收听不会被记账。
+    private func pauseForSleepTimerExpiry() {
+        saveCurrentCheckpointIfAny()
+        let wasPlaying = isPlaying
+        player.pause()
+        isPlaying = false
+        wantsToPlay = false
+        cancelSleepTimer()
+        updateNowPlayingInfoProgress()
+        if let snapshot = makePersistenceSnapshot(isActuallyPlaying: wasPlaying) {
+            sendPersistenceEvent(.stopped(snapshot))
+        }
+        persistenceNeedsRestartAfterStop = true
+    }
+
+    /// 睡眠定时器最后 60 秒人耳对数柔和淡出计算。
+    func updateSleepFadeout() {
+        let gain = sleepTimerState.fadeGain(at: sleepNow())
+        let target = volume * Float(gain)
+        if abs(player.volume - target) > 0.001 {
+            player.volume = target
+        }
+    }
+
+    // MARK: - 本地断点辅助
+
+    /// 构造当前轨道的断点快照；缺少作品 ID、轨道 hash 或来源不支持续播时返回 nil。
+    /// 外部音源只参与当前会话播放，不读写本地断点。
+    private func makeCheckpointSnapshot() -> PlaybackCheckpointSnapshot? {
+        guard let track = currentTrack,
+              !track.mediaRoute.isExternal,
+              let workID = track.workId,
+              let hash = track.hash, !hash.isEmpty else { return nil }
+        return PlaybackCheckpointSnapshot(
+            workID: workID,
+            trackHash: hash,
+            trackTitle: track.title,
+            position: position,
+            duration: duration,
+            queueIndex: currentIndex,
+            revision: checkpointRevision,
+            capturedAt: Date()
+        )
+    }
+
+    /// 在切轨、暂停、seek、停止或场景失活时保存断点；曲末已清除的断点不会重新写入。
+    /// 注入协调器后仅由其写入，避免独立 revision 序列竞争同一存储。
+    func saveCurrentCheckpointIfAny() {
+        guard persistenceCoordinator == nil else { return }
+        guard !didClearNearEnd else { return }
+        checkpointRevision += 1
+        guard let snapshot = makeCheckpointSnapshot() else { return }
+        let store = checkpointStore
+        Task { [weak self] in
+            guard self != nil else { return }
+            await store?.forceSave(snapshot: snapshot)
+        }
+    }
+
+    /// 场景 inactive/background 时由 RootView 调用，强制保存。
+    func forceCheckpoint() {
+        saveCurrentCheckpointIfAny()
+        saveStandbySnapshot()
+    }
+
+    /// 每 5 秒检查一次断点，仅在位置变化至少 3 秒时写入；有协调器时由其统一保存。
+    private func maybePeriodicCheckpoint() {
+        guard persistenceCoordinator == nil else { return }
+        guard isPlaying else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastCheckpointTime) >= 5 else { return }
+        guard abs(position - lastCheckpointPosition) >= 3 else { return }
+        lastCheckpointTime = now
+        lastCheckpointPosition = position
+        checkpointRevision += 1
+        guard let snapshot = makeCheckpointSnapshot() else { return }
+        let store = checkpointStore
+        Task { [weak self] in
+            guard self != nil else { return }
+            await store?.periodicSave(snapshot: snapshot)
+        }
+    }
+
+    /// 距结尾不足 10 秒时清除断点；revision tombstone 会阻止迟到写入使其复活。
+    /// 注入协调器后由曲末事件统一清除。
+    private func maybeClearNearEndCheckpoint() {
+        guard persistenceCoordinator == nil else { return }
+        guard !didClearNearEnd else { return }
+        guard duration > 0, duration - position < 10, duration - position >= 0 else { return }
+        guard let track = currentTrack,
+              !track.mediaRoute.isExternal,
+              let workID = track.workId,
+              let hash = track.hash, !hash.isEmpty else { return }
+        didClearNearEnd = true
+        checkpointRevision += 1
+        let revision = checkpointRevision
+        let store = checkpointStore
+        Task { [weak self] in
+            guard self != nil else { return }
+            await store?.clearIfCompleted(workID: workID, trackHash: hash, revision: revision)
+        }
+    }
+
+    // MARK: - 播放持久化事件
+
+    /// 在事件发生时构造不可变快照；单调时间用于计算播放时长，日历时间仅用于统计日期。
+    /// Flush 事件传入事件前的播放状态，以便结算末段时长。
+    private func makePersistenceSnapshot(isActuallyPlaying: Bool) -> PlaybackPlayerSnapshot? {
+        // 外部音源不参与历史与统计，虚拟 ID 不进入本地持久化。
+        guard let track = currentTrack,
+              !track.mediaRoute.isExternal,
+              let workID = track.workId else { return nil }
+        return PlaybackPlayerSnapshot(
+            generation: persistenceGeneration,
+            workID: workID,
+            trackID: track.id,
+            trackHash: track.hash,
+            trackTitle: track.title,
+            workTitle: track.album ?? "",
+            circleName: track.artist ?? "",
+            sourceID: track.sourceId ?? "",
+            artworkURL: track.artworkUrl ?? "",
+            isActuallyPlaying: isActuallyPlaying,
+            position: position,
+            duration: duration,
+            monotonicUptimeMs: Int64(ProcessInfo.processInfo.systemUptime * 1000),
+            wallDate: Date(),
+            queueIndex: currentIndex,
+            queueCount: queue.count,
+            speed: speed)
+    }
+
+    /// 按提交顺序串行发送事件，并固定使用入队时的协调器实例。
+    /// 固定实例可防止协调器替换后，旧事件误投给新实例；持久化失败不会阻塞播放。
+    private func sendPersistenceEvent(_ event: PlaybackCoordinatorEvent) {
+        guard let coordinator = persistenceCoordinator else { return }
+#if DEBUG
+        persistenceEventObserver?(event)
+#endif
+        let prev = pendingPersistenceTask
+        let task = Task { [weak self] in
+            if let prev { _ = await prev.value }
+            let outcome = await coordinator.apply(event)
+            guard !outcome.dropped, !outcome.isAllStoresSuccessful else { return }
+            self?.lastPersistenceFailure = outcome
+            self?.persistenceFailureCount &+= 1
+        }
+        pendingPersistenceTask = task
+    }
+
+    /// 等待已提交的持久化事件，供应用生命周期收尾与集成验证使用。
+    func waitForPendingPersistence() async {
+        await pendingPersistenceTask?.value
+    }
+
+    /// 复用周期位置观察器，每 15 秒发送一次播放 tick；单调时钟避免系统时间调整影响节流与时长计算。
+    private func maybePeriodicPersistenceTick() {
+        guard isPlaying else { return }
+        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        guard nowMs - lastPersistenceTickTimeMs >= 15_000 else { return }
+        lastPersistenceTickTimeMs = nowMs
+        guard let snap = makePersistenceSnapshot(isActuallyPlaying: true) else { return }
+        sendPersistenceEvent(.tick(snap))
+    }
+
+    /// 场景进入非活动或后台时提交快照，以结算末段时长并重置基准。
+    func sendBackgroundPersistenceEvent() {
+        saveStandbySnapshot()
+        guard let snap = makePersistenceSnapshot(isActuallyPlaying: isPlaying) else { return }
+        sendPersistenceEvent(.background(snap))
+    }
+
+    // MARK: - Session 删除
+
+    /// 构造 session 删除操作与串行链尾，不在此处等待。
+    /// 调用方须在首个 `await` 前保存链尾，使旧事件、删除和新事件严格按序执行；
+    /// 活跃 session 是否可删除由协调器校验。
+    @MainActor
+    static func makeDeleteSessionBarrier(
+        coordinator: PlaybackPersistenceCoordinator,
+        pendingTask: Task<Void, Never>?,
+        sessionID: String
+    ) -> (operation: Task<SessionDeletionOutcome, Never>, tail: Task<Void, Never>) {
+        makeDeleteSessionsBarrier(
+            coordinator: coordinator,
+            pendingTask: pendingTask,
+            sessionIDs: [sessionID])
+    }
+
+    @MainActor
+    static func makeDeleteSessionsBarrier(
+        coordinator: PlaybackPersistenceCoordinator,
+        pendingTask: Task<Void, Never>?,
+        sessionIDs: [String]
+    ) -> (operation: Task<SessionDeletionOutcome, Never>, tail: Task<Void, Never>) {
+        let capturedPrev = pendingTask
+        let operation = Task<SessionDeletionOutcome, Never> {
+            if let capturedPrev { _ = await capturedPrev.value }
+            return await coordinator.deleteListeningSessions(sessionIDs: sessionIDs)
+        }
+        let tail = Task<Void, Never> { _ = await operation.value }
+        return (operation, tail)
+    }
+
+    /// 串行删除单个 session；不删除断点或同作品的其他 session，tombstone 会拒绝迟到写入。
+    @MainActor
+    func deleteListeningSession(sessionID: String) async -> SessionDeletionOutcome? {
+        await deleteListeningSessions(sessionIDs: [sessionID])
+    }
+
+    /// 整批进入同一串行屏障；含当前活跃会话或任一失败时不删除其中任何记录。
+    @MainActor
+    func deleteListeningSessions(sessionIDs: [String]) async -> SessionDeletionOutcome? {
+        guard let coordinator = persistenceCoordinator else { return nil }
+        let pair = Self.makeDeleteSessionsBarrier(
+            coordinator: coordinator,
+            pendingTask: pendingPersistenceTask,
+            sessionIDs: sessionIDs)
+        pendingPersistenceTask = pair.tail
+        return await pair.operation.value
+    }
+
+    // MARK: - 隐私清理
+
+    /// 构造隐私清理操作与串行链尾，不在此处等待。
+    /// 调用方须在首个 `await` 前保存链尾，使旧事件、清理和新事件按序执行，并保留清理结果。
+    @MainActor
+    static func makePrivacyClearBarrier(
+        coordinator: PlaybackPersistenceCoordinator,
+        pendingTask: Task<Void, Never>?,
+        generation: inout Int,
+        activeWorkID: Int?,
+        clear: @escaping @Sendable (PlaybackPersistenceCoordinator, PrivacyClearBarrierContext) async -> ClearOutcome
+    ) -> (operation: Task<ClearOutcome, Never>, tail: Task<Void, Never>) {
+        let capturedPrev = pendingTask
+        generation += 1
+        let context = PrivacyClearBarrierContext(
+            generation: generation,
+            monotonicUptimeMs: Int64(ProcessInfo.processInfo.systemUptime * 1000),
+            activeWorkID: activeWorkID)
+        let operation = Task<ClearOutcome, Never> {
+            if let capturedPrev { _ = await capturedPrev.value }
+            return await clear(coordinator, context)
+        }
+        let tail = Task<Void, Never> { _ = await operation.value }
+        return (operation, tail)
+    }
+
+    /// 清理单作品的本机播放数据；可在无轨、暂停或播放状态下调用。
+    @MainActor
+    func privacyClearWork(workID: Int) async -> ClearOutcome {
+        guard let coordinator = persistenceCoordinator else {
+            return ClearOutcome(historyStatus: .failed,
+                                 sessionStatus: .failed,
+                                 checkpointStatus: .failed,
+                                 diagnostics: "清理失败：持久化协调器未注入")
+        }
+        // 先清除恢复入口，再提交数据库屏障，避免进程中断后旧快照复活。
+        do { try clearStandbyForPrivacy(workID: workID) }
+        catch {
+            return ClearOutcome(historyStatus: .failed, sessionStatus: .failed, checkpointStatus: .failed,
+                                diagnostics: "待命快照清理失败：\(error.localizedDescription)")
+        }
+        standbyPrivacyClearRequests += 1
+        defer { standbyPrivacyClearRequests -= 1 }
+        let pair = Self.makePrivacyClearBarrier(
+            coordinator: coordinator,
+            pendingTask: pendingPersistenceTask,
+            generation: &persistenceGeneration,
+            activeWorkID: currentTrack?.workId,
+            clear: { coord, ctx in
+                await coord.clearWorkAllData(workID: workID, barrierContext: ctx)
+            })
+        pendingPersistenceTask = pair.tail
+        return await pair.operation.value
+    }
+
+    /// 清理所有本机播放历史、session 和断点数据。
+    @MainActor
+    func privacyClearAll() async -> ClearOutcome {
+        guard let coordinator = persistenceCoordinator else {
+            return ClearOutcome(historyStatus: .failed,
+                                 sessionStatus: .failed,
+                                 checkpointStatus: .failed,
+                                 diagnostics: "清理失败：持久化协调器未注入")
+        }
+        // 先清除恢复入口，再提交数据库屏障，避免进程中断后旧快照复活。
+        do { try clearStandbyForPrivacy(workID: nil) }
+        catch {
+            return ClearOutcome(historyStatus: .failed, sessionStatus: .failed, checkpointStatus: .failed,
+                                diagnostics: "待命快照清理失败：\(error.localizedDescription)")
+        }
+        standbyPrivacyClearRequests += 1
+        defer { standbyPrivacyClearRequests -= 1 }
+        let pair = Self.makePrivacyClearBarrier(
+            coordinator: coordinator,
+            pendingTask: pendingPersistenceTask,
+            generation: &persistenceGeneration,
+            activeWorkID: currentTrack?.workId,
+            clear: { coord, ctx in
+                await coord.clearAll(barrierContext: ctx)
+            })
+        pendingPersistenceTask = pair.tail
+        return await pair.operation.value
+    }
+
+    /// 将当前播放状态播种到新注入的协调器，使后续 tick 有有效 session。
+    /// 播放中的曲目创建 session；暂停曲目下次播放时创建 session，因为尚无可重置的基准。
+    func seedPersistenceFromCurrentState() {
+        guard currentTrack != nil else { return }
+        if let prepSnap = makePersistenceSnapshot(isActuallyPlaying: false) {
+            sendPersistenceEvent(.prepared(prepSnap))
+        }
+        if isPlaying, let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+            sendPersistenceEvent(.started(startSnap))
+            wantsToPlay = true
+            persistenceNeedsRestartAfterStop = false
+            lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        } else {
+            wantsToPlay = false
+            persistenceNeedsRestartAfterStop = true
+        }
+    }
+
+    // MARK: - 播放结束处理
+
+    /// 一曲播放结束，根据循环模式决定下一步。
+    func handleTrackEnd() {
+        guard let currentTrack, wantsToPlay, !isInterrupted else { return }
+        guard !isHandlingCompletion else { return }
+        isHandlingCompletion = true
+        defer { isHandlingCompletion = false }
+        guard !checkSleepDeadline(context: .naturalTrackEnd) else { return }
+        triggerAudioCacheMaintenance(.playbackEnd)
+        // 曲末停止优先于 A-B 和普通循环；先发送终止事件，避免重复结算。
+        switch PersistenceTrackEndAction.resolve(
+            stopAfterCurrentTrack: sleepTimerState.shouldStopAtTrackEnd(trackID: currentTrack.id)) {
+        case .stopAfterTerminal:
+            if let endSnap = makePersistenceSnapshot(isActuallyPlaying: isPlaying) {
+                sendPersistenceEvent(.trackEnded(endSnap))
+            }
+            stopPlayback(sentTerminalPersistenceEvent: true)
+            return
+        case .continueLoop:
+            break
+        }
+        if ABLoopTrackEndPolicy.shouldRestart(abLoopActive: abLoopActive, slice: abLoopSlice),
+           let slice = abLoopSlice {
+            seek(to: slice.startSeconds, source: .loop, shouldCalibrateABLoop: false)
+            return
+        }
+        guard !queue.isEmpty else { return }
+        // 先结束已完成的 session 并清除断点，再按循环模式继续或停止。
+        if let endSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+            sendPersistenceEvent(.trackEnded(endSnap))
+        }
+        switch loopMode {
+        case .single:
+            if currentTrack.needsExternalMediaResolution(at: externalMediaNow(), startingPlayback: true) {
+                if let standby = standbyItem, standby.isReady,
+                   standby.targetIndex == currentIndex,
+                   standby.track.id == queue[currentIndex].id {
+                    playStandbyItem(standby, at: currentIndex)
+                    return
+                }
+                loadAndPlay(at: currentIndex, preservingSleepTimer: true)
+                return
+            }
+            seekRevision &+= 1
+            performTimelineSeek(to: .zero)
+            updatePositionTracking(0)
+            notifyPiPLyricPositionListeners(0)
+            wantsToPlay = true
+            didClearNearEnd = false
+            didTriggerGaplessPreload = false
+            lastCheckpointPosition = 0
+            lastCheckpointTime = Date()
+            lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+            updateNowPlayingInfoProgress()
+            // 每轮单曲循环创建新 session，并清除 stop 后重播标志。
+            persistenceNeedsRestartAfterStop = false
+            if let snap = makePersistenceSnapshot(isActuallyPlaying: true) {
+                sendPersistenceEvent(.started(snap))
+            }
+        case .list:
+            let next = (currentIndex + 1) % queue.count
+            if let standby = standbyItem, standby.isReady, standby.targetIndex == next, standby.track.id == queue[next].id {
+                playStandbyItem(standby, at: next)
+            } else {
+                loadAndPlay(at: next, preservingSleepTimer: true)
+            }
+        case .random:
+            let next = (standbyItem?.isReady == true && standbyItem?.targetIndex != currentIndex && queue.indices.contains(standbyItem!.targetIndex))
+                ? standbyItem!.targetIndex
+                : randomIndex(excluding: currentIndex)
+            if let standby = standbyItem, standby.isReady, standby.targetIndex == next, standby.track.id == queue[next].id {
+                playStandbyItem(standby, at: next)
+            } else {
+                loadAndPlay(at: next, preservingSleepTimer: true)
+            }
+        case .off:
+            let next = currentIndex + 1
+            if next >= queue.count {
+                stop()
+            } else if let standby = standbyItem, standby.isReady, standby.targetIndex == next, standby.track.id == queue[next].id {
+                playStandbyItem(standby, at: next)
+            } else {
+                loadAndPlay(at: next, preservingSleepTimer: true)
+            }
+        }
+    }
+
+    // MARK: - 跨音轨无缝连播预缓冲 (True Gapless Preload)
+
+    /// 计算下一首曲目索引；队列为空时返回 nil。
+    private func calculateNextTrackIndex() -> Int? {
+        guard !queue.isEmpty else { return nil }
+        switch loopMode {
+        case .single:
+            return currentIndex
+        case .list:
+            return (currentIndex + 1) % queue.count
+        case .random:
+            guard queue.count > 1 else { return currentIndex }
+            return randomIndex(excluding: currentIndex)
+        case .off:
+            let next = currentIndex + 1
+            return next < queue.count ? next : nil
+        }
+    }
+
+    /// 在周期观察器中当上一轨播放进入最后 20 秒且未预取时，触发后台预构建下一轨。
+    private func maybeTriggerGaplessPreload() {
+        guard duration > 0, duration - position < 20, duration - position >= 0 else { return }
+        guard !didTriggerGaplessPreload else { return }
+        guard standbyItem == nil, standbyPreloadTask == nil else { return }
+        guard wantsToPlay, isPlaying, !isInterrupted else { return }
+        if let currentTrack, sleepTimerState.shouldStopAtTrackEnd(trackID: currentTrack.id) {
+            return
+        }
+        if sleepTimerState.isWaitingForTrackEnd || sleepDeadline.map({ $0 <= sleepNow() }) == true {
+            return
+        }
+        guard let nextIndex = calculateNextTrackIndex() else { return }
+        guard queue.indices.contains(nextIndex) else { return }
+
+        let targetTrack = queue[nextIndex]
+        // 外部 HLS 启用音效时必须走 prepareExternalAudioEffects，不能用裸预建 item 绕过音效管线。
+        if audioEffects.settings.isEnabled && canPrepareExternalAudioEffects(for: targetTrack) {
+            return
+        }
+
+        // 单曲循环无需刷新外部媒体时，handleTrackEnd 原位 Seek 即可，不进行新 item 构建
+        if loopMode == .single && !targetTrack.needsExternalMediaResolution(at: externalMediaNow(), startingPlayback: true) {
+            return
+        }
+
+        didTriggerGaplessPreload = true
+        let currentGen = playbackGeneration
+        let targetGen = playbackGeneration + 1
+
+        standbyPreloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let standby = try await self.preloadStandbyTrack(targetTrack, at: nextIndex, generation: targetGen)
+                guard !Task.isCancelled, self.playbackGeneration == currentGen else {
+                    standby.resourceLoader?.cancel()
+                    return
+                }
+                self.standbyItem = standby
+                self.standbyPreloadTask = nil
+            } catch {
+                guard !Task.isCancelled, self.playbackGeneration == currentGen else { return }
+                self.standbyPreloadTask = nil
+            }
+        }
+    }
+
+    /// 后台预拉取 5~8MB 音频数据并完成音轨头解析，构建待机槽 item。
+    private func preloadStandbyTrack(_ rawTrack: AudioTrack, at index: Int, generation: Int) async throws -> StandbyItem {
+        var track = rawTrack
+        if audioEffects.settings.isEnabled && canPrepareExternalAudioEffects(for: track) {
+            throw CancellationError()
+        }
+        if track.needsExternalMediaResolution(at: externalMediaNow(), startingPlayback: true) {
+            if let resolver = externalMediaResolver, let ref = track.validatedSourceTrackRef {
+                let media = try await resolver(ref)
+                track = try track.resolvingExternalMedia(media)
+                if queue.indices.contains(index), queue[index].id == rawTrack.id {
+                    queue[index] = track
+                }
+            }
+        }
+        if audioEffects.settings.isEnabled && canPrepareExternalAudioEffects(for: track) {
+            throw CancellationError()
+        }
+
+        if let sourcePath = track.sourcePath, FileManager.default.fileExists(atPath: sourcePath) {
+            let asset = AVURLAsset(url: URL(fileURLWithPath: sourcePath))
+            await withCheckedContinuation { continuation in
+                asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) {
+                    continuation.resume()
+                }
+            }
+            try Task.checkCancellation()
+            try validatePreloadedAsset(asset)
+            let item = AVPlayerItem(asset: asset)
+            return StandbyItem(targetIndex: index, track: track, playerItem: item, resourceLoader: nil, preparedAudio: nil, generation: generation, isReady: true)
+        }
+
+        guard let rawURL = track.streamUrl, let url = URL(string: rawURL) else {
+            throw AudioCacheResourceLoaderError.invalidSourceURL
+        }
+
+        let cacheKey = AudioCacheKey(track: track)
+        let route = AudioPlaybackRouting.route(forStreamURL: url, cacheKey: cacheKey, cachingEnabled: isAudioCachingEnabled)
+
+        if route == .customLoader, let cacheKey {
+            // 预拉取 6MB（契约 5~8MB 范围）
+            await prefetchAudioData(for: track, url: url, key: cacheKey, targetBytes: 6 * 1024 * 1024)
+            try Task.checkCancellation()
+
+            guard let customURL = AudioCacheResourceLoader.assetURL(for: url, key: cacheKey, generation: generation) else {
+                throw AudioCacheResourceLoaderError.invalidSourceURL
+            }
+            let standbyGate = AudioResourceGenerationGate(initialValue: generation)
+            let loader = AudioCacheResourceLoader(
+                sourceURL: url,
+                cacheKey: cacheKey,
+                generation: generation,
+                generationGate: standbyGate,
+                cacheStore: audioRangeCacheStore,
+                resolver: audioStreamResolver,
+                onNativeFallback: { [weak self] fallbackGeneration, fallbackURL in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        if (self.player.currentItem?.asset as? AVURLAsset)?.url == customURL {
+                            self.replaceCurrentItemWithNativeStream(
+                                fallbackURL,
+                                generation: fallbackGeneration)
+                        } else if (self.standbyItem?.playerItem.asset as? AVURLAsset)?.url == customURL {
+                            self.discardStandbyPreload()
+                        }
+                    }
+                },
+                contentTypeHint: (track.title as NSString).pathExtension
+            )
+
+            let asset = AVURLAsset(url: customURL)
+            asset.resourceLoader.setDelegate(loader, queue: loader.delegateQueue)
+
+            await withCheckedContinuation { continuation in
+                asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) {
+                    continuation.resume()
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                try validatePreloadedAsset(asset)
+            } catch {
+                loader.cancel()
+                throw error
+            }
+
+            let item = AVPlayerItem(asset: asset)
+            return StandbyItem(targetIndex: index, track: track, playerItem: item, resourceLoader: loader, preparedAudio: nil, generation: generation, isReady: true)
+        } else {
+            let item: AVPlayerItem
+            if case .external(let extRoute) = track.mediaRoute {
+                item = makeNativePlayerItem(for: url, headers: extRoute.headers, userAgent: extRoute.userAgent)
+            } else {
+                item = makeNativePlayerItem(for: url, headers: ["Referer": Self.asmrOneReferer], userAgent: APIClient.browserUserAgent)
+            }
+            if let asset = item.asset as? AVURLAsset {
+                await withCheckedContinuation { continuation in
+                    asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) {
+                        continuation.resume()
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            try validatePreloadedAsset(item.asset)
+            return StandbyItem(targetIndex: index, track: track, playerItem: item, resourceLoader: nil, preparedAudio: nil, generation: generation, isReady: true)
+        }
+    }
+
+    private func validatePreloadedAsset(_ asset: AVAsset) throws {
+        for key in ["tracks", "duration"] {
+            var loadError: NSError?
+            let status = asset.statusOfValue(forKey: key, error: &loadError)
+            guard status == .loaded else {
+                throw loadError ?? AudioCacheResourceLoaderError.invalidSourceURL
+            }
+        }
+    }
+
+    /// 预拉取指定字节数的数据并写入 Range 缓存。
+    private func prefetchAudioData(for track: AudioTrack, url: URL, key: AudioCacheKey, targetBytes: Int64) async {
+        guard isAudioCachingEnabled else { return }
+        guard let checkRange = ByteRange(lower: 0, upper: min(targetBytes - 1, 65535)) else { return }
+        if let existing = try? await audioRangeCacheStore.read(key: key, range: checkRange), !existing.isEmpty {
+            return
+        }
+
+        let candidates = audioStreamResolver.candidates(for: url)
+        guard !candidates.isEmpty else { return }
+
+        for candidate in candidates {
+            var request = URLRequest(url: candidate)
+            request.httpMethod = "GET"
+            request.setValue("bytes=0-\(targetBytes - 1)", forHTTPHeaderField: "Range")
+            request.setValue(Self.asmrOneReferer, forHTTPHeaderField: "Referer")
+            request.setValue(APIClient.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("*/*", forHTTPHeaderField: "Accept")
+            request.timeoutInterval = 10
+
+            do {
+                let (data, response) = try await AppNetworkSessions.shared.current(AppNetworkSessions.defaultSession).data(for: request)
+                guard let http = response as? HTTPURLResponse, (http.statusCode == 206 || http.statusCode == 200), !data.isEmpty else {
+                    continue
+                }
+                var parsedLength: Int64 = Int64(data.count)
+                if let contentRangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                   let parsed = AudioResourceHTTPPolicy.parseContentRange(contentRangeHeader) {
+                    parsedLength = parsed.contentLength
+                }
+                if let writtenRange = ByteRange(lower: 0, upper: Int64(data.count) - 1) {
+                    let epoch = await audioRangeCacheStore.currentWriteEpoch()
+                    _ = try? await audioRangeCacheStore.write(
+                        key: key,
+                        range: writtenRange,
+                        data: data,
+                        contentLength: parsedLength,
+                        expectedEpoch: epoch
+                    )
+                }
+                break
+            } catch {
+                continue
+            }
+        }
+    }
+
+    /// 待机槽就绪时执行原子接驳切轨，消除 1~3 秒停顿。
+    private func playStandbyItem(_ standby: StandbyItem, at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        if standby.track.needsExternalMediaResolution(at: externalMediaNow(), startingPlayback: false)
+            || (standby.preparedAudio == nil && audioEffects.settings.isEnabled && canPrepareExternalAudioEffects(for: standby.track)) {
+            discardStandbyPreload()
+            loadAndPlay(at: index, preservingSleepTimer: true)
+            return
+        }
+        let context: SleepDeadlineContext = .trackEndAlreadyRecorded
+        guard !checkSleepDeadline(context: context) else { return }
+        if sleepTimerState.isWaitingForTrackEnd {
+            stopPlayback(sentTerminalPersistenceEvent: true)
+            return
+        }
+        error = nil
+        mediaResetPendingSeek = nil
+        clearABLoopState()
+        if !isRecoveryRebuild {
+            cancelPendingRecovery(.reset)
+        }
+        saveCurrentCheckpointIfAny()
+
+        audioResourceLoader?.cancel()
+        audioResourceLoader = standby.resourceLoader
+
+        playbackGeneration += 1
+        persistenceGeneration += 1
+        audioResourceGenerationGate.advance(to: playbackGeneration)
+        artworkGeneration += 1
+        artworkTask?.cancel()
+        artworkTask = nil
+        let gen = playbackGeneration
+
+        didClearNearEnd = false
+        didTriggerGaplessPreload = false
+        standbyItem = nil
+        standbyPreloadTask?.cancel()
+        standbyPreloadTask = nil
+        pendingSeek = nil
+        pendingABLoopSlice = nil
+        setupAudioSession()
+        if systemIntegrationEnabled && !isInterrupted {
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+
+        currentIndex = index
+        let track = standby.track
+        currentTrack = track
+        standbyQueueNeedsHydration = false
+        standbySuppressed = false
+        if let workID = track.workId { standbySuppressedWorks.remove(workID) }
+        NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
+        syncABLoopMediaId(track.id)
+        updatePositionTracking(0)
+        notifyPiPLyricPositionListeners(0)
+        duration = track.duration ?? 0
+        saveStandbySnapshot()
+
+        // 切轨保持当前睡眠淡出增益，避免最后 60 秒无缝接驳突然回弹
+        player.volume = volume * Float(sleepTimerState.fadeGain(at: sleepNow()))
+
+        wantsToPlay = true
+        migrateAudioCacheProtection(to: audioResourceLoader == nil ? nil : AudioCacheKey(track: track))
+        installPlayerItem(standby.playerItem, mediaRoute: track.mediaRoute, generation: gen,
+                          allowsAutomaticPlayback: true, preparedAudio: standby.preparedAudio)
+
+        if let prepSnap = makePersistenceSnapshot(isActuallyPlaying: false) {
+            sendPersistenceEvent(.prepared(prepSnap))
+        }
+        if let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+            sendPersistenceEvent(.started(startSnap))
+        }
+        persistenceNeedsRestartAfterStop = false
+        lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+
+        setupRemoteCommandsIfNeeded()
+        systemNowPlayingSession?.session.nowPlayingInfoCenter.nowPlayingInfo = nil
+        updateNowPlayingInfo()
+        loadArtwork(for: track)
+    }
+
+    /// 废除当前待机槽与进行中的预缓冲任务。
+    private func discardStandbyPreload() {
+        standbyPreloadTask?.cancel()
+        standbyPreloadTask = nil
+        if let standby = standbyItem {
+            standby.resourceLoader?.cancel()
+            standbyItem = nil
+        }
+        didTriggerGaplessPreload = false
+    }
+
+    // MARK: - 内部：加载并播放
+
+    /// 加载并播放指定索引的曲目；可绑定恢复位置与冷启动 A-B 循环区间，仅由本次 item 消费。
+    private func loadAndPlay(at index: Int, seekTo: Double? = nil, abLoopSlice: Slice? = nil, preservingSleepTimer: Bool = false) {
+        guard queue.indices.contains(index) else { return }
+        discardStandbyPreload()
+        if preservingSleepTimer {
+            let context: SleepDeadlineContext = isHandlingCompletion ? .trackEndAlreadyRecorded : .playback
+            guard !checkSleepDeadline(context: context) else { return }
+            if isHandlingCompletion && sleepTimerState.isWaitingForTrackEnd {
+                stopPlayback(sentTerminalPersistenceEvent: true)
+                return
+            }
+        } else {
+            // 手动换轨不把已到期、针对旧曲目的停止计划带给新曲目。
+            sleepTimerState.trackWillChange(at: sleepNow())
+            scheduleSleepDeadline()
+        }
+        player.volume = volume * Float(sleepTimerState.fadeGain(at: sleepNow()))
+        error = nil
+        // 自动重建须保留当前恢复任务及已消耗的失败预算。
+        mediaResetPendingSeek = nil
+        clearABLoopState()
+        if !isRecoveryRebuild {
+            cancelPendingRecovery(.reset)
+        }
+        saveCurrentCheckpointIfAny()
+        // 替换 currentTrack 前发送旧轨快照，供协调器关闭 session 并保存最终断点。
+        if currentTrack != nil, let oldSnap = makePersistenceSnapshot(isActuallyPlaying: isPlaying) {
+            sendPersistenceEvent(.trackWillChange(oldSnap))
+        }
+        // 先取消旧资源 loader，再推进代次；旧请求即使迟到也不能响应新 asset。
+        audioResourceLoader?.cancel()
+        audioResourceLoader = nil
+        // 构造新 item 后一次提交保护迁移，避免分步释放遗漏旧 key 的 unmark。
+        playbackGeneration += 1
+        persistenceGeneration += 1
+        audioResourceGenerationGate.advance(to: playbackGeneration)
+        artworkGeneration += 1
+        artworkTask?.cancel()
+        artworkTask = nil
+        let gen = playbackGeneration
+        didClearNearEnd = false
+        pendingSeek = seekTo.flatMap { $0.isFinite ? max(0, $0) : nil }
+        pendingABLoopSlice = abLoopSlice
+        setupAudioSession()
+        if systemIntegrationEnabled && !isInterrupted {
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+
+        currentIndex = index
+        let track = queue[index]
+        currentTrack = track
+        NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
+        syncABLoopMediaId(track.id)
+        updatePositionTracking(0)
+        notifyPiPLyricPositionListeners(0)
+        duration = track.duration ?? 0
+        saveStandbySnapshot()
+
+        wantsToPlay = true
+        guard loadPlayerItem(for: track, generation: gen) else {
+            if let center = systemNowPlayingSession?.session.nowPlayingInfoCenter {
+                center.nowPlayingInfo = nil
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            }
+            return
+        }
+        // 持久化事件反映播放意图，不依赖 item 是否已开始出声。
+        if let prepSnap = makePersistenceSnapshot(isActuallyPlaying: false) {
+            sendPersistenceEvent(.prepared(prepSnap))
+        }
+        if let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+            sendPersistenceEvent(.started(startSnap))
+        }
+        persistenceNeedsRestartAfterStop = false
+        lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+
+        setupRemoteCommandsIfNeeded()
+        // 清除旧曲封面，避免合并 NowPlaying 信息时与新曲错配。
+        systemNowPlayingSession?.session.nowPlayingInfoCenter.nowPlayingInfo = nil
+        updateNowPlayingInfo()
+        loadArtwork(for: track)
+    }
+
+    /// 只有当前安装的轨道解析媒体，稳定引用支持签名刷新和过期地址重取。
+    private func loadPlayerItem(for track: AudioTrack, generation: Int,
+                                allowsAutomaticPlayback: Bool = true,
+                                failureMessage: String = "无效的播放地址") -> Bool {
+        cancelExternalMediaResolution()
+        cancelExternalAudioEffectsPreparation()
+        guard track.needsExternalMediaResolution(at: externalMediaNow(), startingPlayback: true) else {
+            return installResolvedPlayerItem(for: track, generation: generation,
+                                             allowsAutomaticPlayback: allowsAutomaticPlayback,
+                                             failureMessage: failureMessage)
+        }
+        preparePlayerItemReplacement(allowsAutomaticPlayback: allowsAutomaticPlayback)
+        migrateAudioCacheProtection(to: nil)
+        guard let reference = track.validatedSourceTrackRef else {
+            recordPlayerItemLoadFailure("外部音源的轨道身份不匹配")
+            return false
+        }
+        guard let resolver = externalMediaResolver else {
+            recordPlayerItemLoadFailure(
+                NetworkErrorText.message(for: ExternalSourceError.providerUnavailable, fallback: "音频或视频播放失败，请重试")
+            )
+            return false
+        }
+        externalMediaResolutionTask = Task { @MainActor [weak self] in
+            do {
+                try Task.checkCancellation()
+                let media = try await resolver(reference)
+                try Task.checkCancellation()
+                guard let self, self.externalMediaRequestIsCurrent(track, generation: generation) else { return }
+                let resolved = try track.resolvingExternalMedia(media)
+                guard !resolved.needsExternalMediaResolution(at: self.externalMediaNow(),
+                                                             startingPlayback: false) else {
+                    throw ExternalSourceError.signedURLExpired
+                }
+                self.externalMediaResolutionTask = nil
+                self.currentTrack = resolved
+                NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
+                if self.queue.indices.contains(self.currentIndex),
+                   self.queue[self.currentIndex].id == track.id,
+                   self.queue[self.currentIndex].sourceTrackRef == reference {
+                    self.queue[self.currentIndex] = resolved
+                }
+                // 解析期间的暂停、手动恢复和媒体重置许可必须在安装时再次读取。
+                _ = self.installResolvedPlayerItem(for: resolved, generation: generation,
+                                                   allowsAutomaticPlayback: self.itemAllowsAutomaticPlayback,
+                                                   failureMessage: failureMessage)
+            } catch {
+                guard !Task.isCancelled, let self,
+                      self.externalMediaRequestIsCurrent(track, generation: generation) else { return }
+                self.externalMediaResolutionTask = nil
+                self.recordPlayerItemLoadFailure(
+                    "解析外部音源失败：\(NetworkErrorText.message(for: error, fallback: "音频或视频播放失败，请重试"))"
+                )
+            }
+        }
+        return true
+    }
+
+    private func externalMediaRequestIsCurrent(_ track: AudioTrack, generation: Int) -> Bool {
+        generation == playbackGeneration && currentTrack?.id == track.id
+            && currentTrack?.sourceTrackRef == track.sourceTrackRef
+    }
+
+    private func cancelExternalMediaResolution() {
+        externalMediaResolutionTask?.cancel()
+        externalMediaResolutionTask = nil
+    }
+
+    private func installResolvedPlayerItem(for track: AudioTrack, generation: Int,
+                                            allowsAutomaticPlayback: Bool,
+                                            failureMessage: String) -> Bool {
+        if audioEffects.settings.isEnabled, canPrepareExternalAudioEffects,
+           case .external(let route) = track.mediaRoute, route.kind == .hls {
+            return prepareExternalAudioEffects(for: track, generation: generation,
+                                               allowsAutomaticPlayback: allowsAutomaticPlayback)
+        }
+        guard let item = makePlayerItem(for: track, generation: generation) else {
+            recordPlayerItemLoadFailure(failureMessage)
+            return false
+        }
+        migrateAudioCacheProtection(to: audioResourceLoader == nil ? nil : AudioCacheKey(track: track))
+        installPlayerItem(item, mediaRoute: track.mediaRoute, generation: generation,
+                          allowsAutomaticPlayback: allowsAutomaticPlayback)
+        return true
+    }
+
+    private func prepareExternalAudioEffects(for track: AudioTrack, generation: Int,
+                                              allowsAutomaticPlayback: Bool) -> Bool {
+        guard let reference = track.validatedSourceTrackRef,
+              let raw = track.streamUrl, let url = URL(string: raw) else {
+            recordPlayerItemLoadFailure("外部音源的轨道身份或地址无效")
+            return false
+        }
+        preparePlayerItemReplacement(allowsAutomaticPlayback: allowsAutomaticPlayback)
+        migrateAudioCacheProtection(to: nil)
+        externalEffectsPreparation = .preparing(.init(completedSegments: 0, totalSegments: 0, downloadedBytes: 0))
+        let revision = itemPreparationRevision
+        let trackID = track.id
+        let identity = reference.identityKey
+        let context = SourceRequestContext(userAgent: track.mediaRoute.userAgent, referer: nil,
+                                           additionalHeaders: track.mediaRoute.headers)
+        let prepare = externalAudioEffectsPreparer
+        externalAudioEffectsPreparationTask = Task { @MainActor [weak self] in
+            do {
+                let prepared = try await prepare(url, context, identity) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.externalEffectsPreparationIsCurrent(
+                            trackID: trackID, identity: identity, generation: generation, revision: revision) else { return }
+                        self.externalEffectsPreparation = .preparing(progress)
+                    }
+                }
+                try Task.checkCancellation()
+                guard let self else { return }
+                guard self.externalEffectsPreparationIsCurrent(
+                    trackID: trackID, identity: identity, generation: generation, revision: revision) else {
+                    self.repairStrandedExternalEffectsPreparation(generation: generation, revision: revision)
+                    return
+                }
+                guard prepared.sourceIdentity == identity, prepared.url.isFileURL,
+                      prepared.duration.isFinite, prepared.duration > 0 else {
+                    throw ExternalSourceError.invalidResponse
+                }
+                self.externalAudioEffectsPreparationTask = nil
+                self.duration = prepared.duration
+                let asset = AVURLAsset(url: prepared.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                let item = AVPlayerItem(asset: asset)
+                self.installPlayerItem(item, mediaRoute: track.mediaRoute, generation: generation,
+                                       allowsAutomaticPlayback: self.itemAllowsAutomaticPlayback, preparedAudio: prepared)
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                guard self.externalEffectsPreparationIsCurrent(
+                    trackID: trackID, identity: identity, generation: generation, revision: revision) else {
+                    self.repairStrandedExternalEffectsPreparation(generation: generation, revision: revision)
+                    return
+                }
+                self.externalAudioEffectsPreparationTask = nil
+                self.failExternalAudioEffectsPreparation(
+                    NetworkErrorText.message(for: error, fallback: "音频或视频播放失败，请重试")
+                )
+            }
+        }
+        return true
+    }
+
+    /// 准备任务因守卫失败退出时的收尾，避免 `externalEffectsPreparation` 滞留 `.preparing`。
+    ///
+    /// 滞留的后果不只是不下载：`isPreparingExternalAudioEffects` 为真时，周期时间观察器
+    /// 会**持续跳过**位置跟踪、缓冲进度、锁屏进度、睡眠到期检查与断点写入。
+    ///
+    /// 只清理**确实属于本次准备**的残留：若守卫是因为 generation/revision 已推进而失败，
+    /// 说明新一轮准备已经接管，这里必须什么都不做。
+    private func repairStrandedExternalEffectsPreparation(generation: Int, revision: UInt64) {
+        guard generation == playbackGeneration, revision == itemPreparationRevision else { return }
+        guard isPreparingExternalAudioEffects else { return }
+        externalAudioEffectsPreparationTask = nil
+        externalEffectsPreparation = .idle
+    }
+
+    private func externalEffectsPreparationIsCurrent(trackID: String, identity: String,
+                                                      generation: Int, revision: UInt64) -> Bool {
+        externalAudioEffectsPreparationTask != nil
+            && generation == playbackGeneration && revision == itemPreparationRevision
+            && currentTrack?.id == trackID && currentTrack?.validatedSourceTrackRef?.identityKey == identity
+            && audioEffects.settings.isEnabled
+    }
+
+    private func cancelExternalAudioEffectsPreparation() {
+        externalAudioEffectsPreparationTask?.cancel()
+        externalAudioEffectsPreparationTask = nil
+        externalEffectsPreparation = .idle
+    }
+
+    private func failExternalAudioEffectsPreparation(_ reason: String) {
+        preservePositionForEffectsReplacement()
+        let message = "准备音效失败：\(reason)"
+        itemEffectsState = .failed
+        // 这条路径不会再 reconcile；门禁与看门狗必须一起释放，否则 `play()`
+        // 会被 `reconcilePlaybackIfReady` 静默拒绝。
+        releasePlaybackSeekGate()
+        externalEffectsPreparation = .failed(message)
+        audioEffects.markFailed(message)
+        player.pause()
+        isPlaying = false
+        error = message
+        // 下载失败不改用户最后的播放/暂停意图；明确重试或关闭音效后才继续。
+        updateNowPlayingInfoProgress()
+    }
+
+    /// 解析失败保留当前引用和待处理位置，用户重试时仍从同一轨道和位置继续。
+    private func recordPlayerItemLoadFailure(_ message: String) {
+        itemEffectsState = .failed
+        audioEffects.markFailed(message)
+        migrateAudioCacheProtection(to: nil)
+        pauseAfterPlaybackFailure(message)
+    }
+
+    func configureExternalMediaResolver(_ resolver: @escaping ExternalMediaResolver) {
+        externalMediaResolver = resolver
+    }
+
+    /// 构造本地或网络播放项；可缓存 HTTP 音频使用加载器，其他资源使用原生资产。
+    /// 外部音源在 `itemFactory` 之后立即分流，既不进入离线文件分支，也不构造缓存身份。
+    private func makePlayerItem(for track: AudioTrack, generation: Int) -> AVPlayerItem? {
+        guard track.pendingSourceTrackRef == nil else { return nil }
+        if let itemFactory { return itemFactory(track) }
+        if case .external(let route) = track.mediaRoute {
+            // 待解析轨道在统一安装入口处理；缺少地址时明确失败，不回退 asmr.one。
+            guard let rawURL = track.streamUrl, let url = URL(string: rawURL) else {
+                error = "无效的播放地址"
+                return nil
+            }
+            return makeNativePlayerItem(for: url,
+                                        headers: route.headers,
+                                        userAgent: route.userAgent)
+        }
+        if let sourcePath = track.sourcePath,
+           FileManager.default.fileExists(atPath: sourcePath) {
+            let url = URL(fileURLWithPath: sourcePath)
+            return AVPlayerItem(asset: AVURLAsset(url: url))
+        }
+
+        guard let rawURL = track.streamUrl, let url = URL(string: rawURL) else { return nil }
+        let cacheKey = AudioCacheKey(track: track)
+        guard AudioPlaybackRouting.route(
+            forStreamURL: url,
+            cacheKey: cacheKey,
+            cachingEnabled: isAudioCachingEnabled) == .customLoader,
+            let customURL = AudioCacheResourceLoader.assetURL(
+                for: url,
+                key: cacheKey,
+                generation: generation) else {
+            return makeNativePlayerItem(for: url,
+                                        headers: ["Referer": Self.asmrOneReferer],
+                                        userAgent: APIClient.browserUserAgent)
+        }
+
+        let loader = AudioCacheResourceLoader(
+            sourceURL: url,
+            cacheKey: cacheKey,
+            generation: generation,
+            generationGate: audioResourceGenerationGate,
+            cacheStore: audioRangeCacheStore,
+            resolver: audioStreamResolver,
+            onNativeFallback: { [weak self] fallbackGeneration, fallbackURL in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          (self.player.currentItem?.asset as? AVURLAsset)?.url == customURL else { return }
+                    self.replaceCurrentItemWithNativeStream(
+                        fallbackURL,
+                        generation: fallbackGeneration)
+                }
+            },
+            // 缓存命中时无网络响应 MIME，由曲目标题扩展名补全媒体类型，避免回落 public.audio。
+            contentTypeHint: (track.title as NSString).pathExtension)
+        let asset = AVURLAsset(url: customURL)
+        asset.resourceLoader.setDelegate(loader, queue: loader.delegateQueue)
+        audioResourceLoader = loader
+        return AVPlayerItem(asset: asset)
+    }
+
+    // MARK: - 每个 item 的音效准备与播放门禁
+
+    private enum ItemEffectsState { case idle, preparing, ready, failed }
+
+    /// 同代次回退也会生成新修订号，旧音轨读取不能替换新 item 的图。
+    private func installPlayerItem(_ item: AVPlayerItem, mediaRoute: AudioMediaRoute, generation: Int,
+                                   allowsAutomaticPlayback: Bool = true,
+                                   preparedAudio: HLSAudioPreparation.PreparedAudio? = nil) {
+        preparePlayerItemReplacement(allowsAutomaticPlayback: allowsAutomaticPlayback)
+        preparedExternalAudio = preparedAudio
+        if preparedAudio != nil {
+            externalEffectsPreparation = .installing
+        }
+        item.audioTimePitchAlgorithm = playbackPitchMode.algorithm
+        player.insert(item, after: nil)
+        observeStatus(of: item, generation: generation)
+        observeTimeControl(generation: generation)
+        prepareItemEffects(item, mediaRoute: mediaRoute, generation: generation, revision: itemPreparationRevision,
+                           requiresPreparedEffects: preparedAudio != nil)
+        startEffectDiagnostics()
+    }
+
+    /// 解析媒体时也要退役旧 item，避免界面已切轨而上一曲继续发声或回写状态。
+    private func preparePlayerItemReplacement(allowsAutomaticPlayback: Bool) {
+        cancelItemPreparation()
+        effectDiagnosticsTask?.cancel()
+        effectDiagnosticsTask = nil
+        player.pause()
+        isPlaying = false
+        if let previous = player.currentItem { audioEffects.retireAttachment(for: previous) }
+        statusObservation?.invalidate()
+        timeControlObservation?.invalidate()
+        observedPlayerItem = nil
+        itemAllowsAutomaticPlayback = allowsAutomaticPlayback
+        reportedSourceFailureItem = nil
+        tapSourceFailureWantsToPlay = false
+        itemEffectsState = .preparing
+        audioEffects.markPreparing()
+        player.removeAllItems()
+        preparedExternalAudio = nil
+        // 缓冲进度属于上一首的 loadedTimeRanges：不在这里归零，换歌后到首次周期观察器
+        // 落地之前，进度条会显示上一首的缓冲量（观察器还可能被 isPreparingExternalAudioEffects 跳过）。
+        bufferedProgress = 0
+    }
+
+    private func cancelItemPreparation() {
+        itemPreparationRevision &+= 1
+        itemPreparationTask?.cancel()
+        itemPreparationTask = nil
+        cancelExternalAudioEffectsPreparation()
+        // 门禁与看门狗一起释放：旧 item 的定位已经无关紧要（修订号也已被推进），
+        // 留下看门狗会多持有一个已退役 item，留下门禁会永久拒绝播放。
+        releasePlaybackSeekGate()
+        if itemEffectsState == .preparing {
+            player.currentItem?.asset.cancelLoading()
+            itemEffectsState = .idle
+        }
+    }
+
+    private func preparationIsCurrent(_ item: AVPlayerItem, generation: Int, revision: UInt64) -> Bool {
+        generation == playbackGeneration && revision == itemPreparationRevision
+            && item === player.currentItem && currentTrack != nil
+    }
+
+    /// 不捕获 self 跨越网络 await；取消后 AVFoundation 的迟到结果仍须核对身份。
+    private func prepareItemEffects(_ item: AVPlayerItem, mediaRoute: AudioMediaRoute,
+                                    generation: Int, revision: UInt64, requiresPreparedEffects: Bool = false) {
+        let loadTrack = effectTrackLoader
+        itemPreparationTask = Task { @MainActor [weak self] in
+            let result: AudioEffectTrackLoadResult
+            do {
+                // 能力属于当前 item 的轨道；缓存自定义 URL 和本地文件不能靠 host 判源。
+                if requiresPreparedEffects || mediaRoute.supportsAudioEffects {
+                    result = try await loadTrack(item)
+                } else {
+                    result = .unsupported("外部音源暂不支持音效，继续播放原声")
+                }
+                try Task.checkCancellation()
+            } catch {
+                guard !Task.isCancelled, let self,
+                      self.preparationIsCurrent(item, generation: generation, revision: revision) else { return }
+                self.itemPreparationTask = nil
+                if requiresPreparedEffects {
+                    self.failExternalAudioEffectsPreparation(
+                        NetworkErrorText.message(for: error, fallback: "音频或视频播放失败，请重试")
+                    )
+                    return
+                }
+                // 音源读取失败继续使用现有网络错误分类，不新增 DSP 重试预算。
+                self.playerItemFailed(item, generation: generation, error: error)
+                return
+            }
+            guard let self,
+                  self.preparationIsCurrent(item, generation: generation, revision: revision) else { return }
+            self.itemPreparationTask = nil
+            switch result {
+            case .unsupported(let reason):
+                if requiresPreparedEffects {
+                    self.failExternalAudioEffectsPreparation(reason)
+                    return
+                }
+                self.audioEffects.markUnsupported(reason)
+            case .track(let track):
+                do {
+                    try self.audioEffects.attach(to: item, track: track)
+                } catch {
+                    self.audioEffectsFailed(
+                        item,
+                        message: NetworkErrorText.message(for: error, fallback: "音频或视频播放失败，请重试")
+                    )
+                    return
+                }
+            }
+            if requiresPreparedEffects { self.externalEffectsPreparation = .idle }
+            self.itemEffectsState = .ready
+            self.reconcilePlaybackIfReady()
+        }
+    }
+
+    private static func loadEffectTrack(_ item: AVPlayerItem) async throws -> AudioEffectTrackLoadResult {
+        if let url = (item.asset as? AVURLAsset)?.url,
+           AudioResourceHTTPPolicy.isHLS(contentType: nil, url: url) {
+            return .unsupported("HLS 流无法直接应用音效")
+        }
+        // 用 AVFoundation 的资产能力判断无扩展名或重定向后的流，不额外发网络探测。
+        guard try await item.asset.load(.isComposable) else {
+            return .unsupported("当前音源不支持音频混音")
+        }
+        let tracks = try await item.asset.loadTracks(withMediaType: .audio)
+        guard tracks.count == 1, let track = tracks.first else {
+            return .unsupported(tracks.isEmpty ? "未找到可处理的音轨" : "多音轨音源暂不支持音效")
+        }
+        return .track(track)
+    }
+
+    /// 装配完成即可启动；不能等待 processCount>0，否则 play 与 Tap 互相等待。
+    private func reconcilePlaybackIfReady() {
+        guard !checkSleepDeadline() else { return }
+        guard let item = player.currentItem, item.status == .readyToPlay,
+              itemEffectsState == .ready else { return }
+        if pendingSeek != nil || mediaResetPendingSeek != nil || pendingABLoopSlice != nil {
+            let hadPendingSeek = pendingSeek != nil || mediaResetPendingSeek != nil
+            applyPendingSeek(for: item, generation: playbackGeneration)
+            if hadPendingSeek { return }
+        }
+        guard pendingPlaybackSeekRevision == nil else { return }
+        guard wantsToPlay, !isInterrupted, itemAllowsAutomaticPlayback else {
+            player.pause()
+            return
+        }
+        setupRemoteCommandsIfNeeded()
+        player.play()
+        player.rate = speed
+        systemNowPlayingSession?.activateIfPossible()
+    }
+
+    private func startEffectDiagnostics() {
+        effectDiagnosticsTask?.cancel()
+        effectDiagnosticsTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 250_000_000) }
+                catch { return }
+                guard let self, let item = self.player.currentItem else { return }
+                guard self.itemEffectsState == .ready else { continue }
+                self.audioEffects.refreshDiagnostics(for: item)
+                if case .failed(let message) = self.audioEffects.availability {
+                    self.audioEffectsFailed(item, sourceError: self.audioEffects.diagnostics.sourceError,
+                                            message: message)
+                }
+            }
+        }
+    }
+
+    func audioEffectsFailed(_ item: AVPlayerItem, sourceError: Int32 = 0, message: String) {
+        guard item === player.currentItem, itemEffectsState != .failed else { return }
+        if preparedExternalAudio != nil {
+            failExternalAudioEffectsPreparation(message)
+            return
+        }
+        var failureMessage = message
+        if sourceError != 0 {
+            let underlying = item.error ?? item.errorLog()?.events.last.flatMap { event -> Error? in
+                guard !event.errorDomain.isEmpty else { return nil }
+                return NSError(domain: event.errorDomain, code: event.errorStatusCode,
+                               userInfo: [NSLocalizedDescriptionKey: message])
+            }
+            if let underlying, PlaybackRecoveryPolicy.classify(error: underlying) != .unknown {
+                // 取源错误已有可靠 domain 时立即走同一恢复入口，不等待可能永不到达的 KVO。
+                playerItemFailed(item, generation: playbackGeneration, error: underlying)
+                return
+            }
+            if let underlying {
+                failureMessage = NetworkErrorText.message(for: underlying, fallback: "音频或视频播放失败，请重试")
+            }
+            // 裸 OSStatus 不等于 URLError；保留意图供稍后带具体原因的 item 失败复用。
+            tapSourceFailureWantsToPlay = wantsToPlay
+        }
+        itemEffectsState = .failed
+        // 失败路径不再 reconcile，门禁必须连看门狗一起释放（见 releasePlaybackSeekGate）。
+        releasePlaybackSeekGate()
+        pauseAfterPlaybackFailure("音效处理失败：\(failureMessage)")
+        audioEffects.markFailed(failureMessage)
+    }
+
+    private func settlePlayingTail() {
+        guard isPlaying, let snapshot = makePersistenceSnapshot(isActuallyPlaying: true) else { return }
+        sendPersistenceEvent(.tick(snapshot))
+    }
+
+    private func pauseAfterPlaybackFailure(_ message: String) {
+        settlePlayingTail()
+        player.pause()
+        isPlaying = false
+        wantsToPlay = false
+        error = message
+        updateNowPlayingInfoProgress()
+    }
+
+    /// 启用 Range 缓存并注入存储、流端点解析器和可选的维护协调器。
+    /// 未提供维护协调器时缓存仍可读写，但不会触发清理或保护当前缓存 key。
+    @MainActor
+    func configureAudioCache(store: any AudioRangeCacheStore,
+                            resolver: AudioStreamEndpointResolver = .default,
+                            maintenance: AudioCacheMaintenance? = nil) {
+        // 先释放旧缓存保护；已提交的迁移会持有维护器直至完成。
+        protectionCoordinator?.migrate(to: nil)
+        audioRangeCacheStore = store
+        audioStreamResolver = resolver
+        audioCacheMaintenance = maintenance
+        protectionCoordinator = maintenance.map { AudioCacheProtectionCoordinator(maintenance: $0) }
+        isAudioCachingEnabled = true
+    }
+
+    // MARK: - 缓存维护与运行时保护
+
+    private func migrateAudioCacheProtection(to newKey: AudioCacheKey?) {
+        protectionCoordinator?.migrate(to: newKey)
+    }
+
+    private func triggerAudioCacheMaintenance(_ trigger: AudioCacheMaintenanceTrigger) {
+        let maintenance = audioCacheMaintenance
+        guard maintenance != nil else { return }
+        Task { @MainActor in
+            maintenance?.trigger(trigger)
+        }
+    }
+
+    /// 构造附带服务端所需请求头的原生 HTTP/HLS 播放项。
+    /// 请求头必填：asmr.one 与外部音源各自提供自己的来源信息，不互相借用。
+    private func makeNativePlayerItem(for url: URL,
+                                      headers: [String: String],
+                                      userAgent: String) -> AVPlayerItem {
+        var requestHeaders = headers.filter { $0.key.caseInsensitiveCompare("User-Agent") != .orderedSame }
+        requestHeaders["User-Agent"] = userAgent
+        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": requestHeaders])
+        return AVPlayerItem(asset: asset)
+    }
+
+    /// 观察 item 就绪与失败状态，包括降级后的原生资产；代次和 item identity 守卫会丢弃迟到回调。
+    private func observeStatus(of item: AVPlayerItem, generation: Int) {
+        observedPlayerItem = item
+        statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
+            // KVO 可能在后台线程触发，切回主线程更新状态。
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard generation == self.playbackGeneration else { return }
+                guard observed === self.player.currentItem else { return }
+                switch observed.status {
+                case .readyToPlay:
+                    let d = observed.duration.seconds
+                    if d.isFinite, d > 0 {
+                        self.duration = d
+                        self.updateNowPlayingInfo()
+                    }
+                    self.reconcilePlaybackIfReady()
+                case .failed:
+                    // 失败不按自然结束处理；先保存原播放意图，供恢复策略判断。
+                    self.playerItemFailed(observed, generation: generation, error: observed.error)
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    /// ready 回调的唯一延迟定位入口；内部恢复不得重新打开失败重试窗口。
+    func applyPendingSeek(for item: AVPlayerItem, generation: Int) {
+        guard generation == playbackGeneration, item === player.currentItem,
+              item.status == .readyToPlay, itemEffectsState == .ready else { return }
+        if let resetSeek = mediaResetPendingSeek {
+            mediaResetPendingSeek = nil
+            if MediaResetSeekGate.shouldConsume(seekGeneration: resetSeek.generation, currentGeneration: generation) {
+                applyMediaResetSeek(to: resetSeek.position)
+            }
+        } else if let pending = pendingSeek {
+            pendingSeek = nil
+            seek(to: pending, source: .restoration, shouldCalibrateABLoop: true)
+            if let slice = pendingABLoopSlice {
+                pendingABLoopSlice = nil
+                setABLoop(slice: slice, restartAtStart: false)
+            }
+        } else if let slice = pendingABLoopSlice {
+            pendingABLoopSlice = nil
+            setABLoop(slice: slice, restartAtStart: false)
+        }
+    }
+
+    /// 处理 item 失败事件，并以相同的 item identity 与播放代次守卫拒绝过期回调。
+    func playerItemFailed(_ item: AVPlayerItem, generation: Int, error underlyingError: Error?) {
+        guard generation == playbackGeneration, item === player.currentItem else { return }
+        // 音轨读取和 item KVO 可能同时报告同一次源失败，只消耗一次恢复预算。
+        guard item !== reportedSourceFailureItem else { return }
+        reportedSourceFailureItem = item
+        if preparedExternalAudio != nil {
+            // 取消会清除进行中的 seek 标记，先固定用户最新目标。
+            preservePositionForEffectsReplacement()
+            cancelItemPreparation()
+            let failureText = underlyingError.map {
+                NetworkErrorText.message(for: $0, fallback: "音频或视频播放失败，请重试")
+            } ?? "音频缓存无法播放"
+            failExternalAudioEffectsPreparation(failureText)
+            return
+        }
+        let failedWantsToPlay = wantsToPlay || tapSourceFailureWantsToPlay
+        tapSourceFailureWantsToPlay = false
+        cancelItemPreparation()
+        itemEffectsState = .failed
+        pendingSeek = nil
+        mediaResetPendingSeek = nil
+        let failureText = underlyingError.map {
+            NetworkErrorText.message(for: $0, fallback: "音频或视频播放失败，请重试")
+        } ?? "播放失败"
+        pauseAfterPlaybackFailure(failureText)
+        audioEffects.markFailed(error ?? "音源读取失败")
+        handlePlaybackFailure(underlyingError: underlyingError,
+                              failedGeneration: generation,
+                              failedWantsToPlay: failedWantsToPlay)
+    }
+
+    /// 以 AVPlayer 的时间控制状态同步实际播放状态，并拒绝已替换 item 的迟到回调。
+    private func observeTimeControl(generation: Int) {
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard generation == self.playbackGeneration else { return }
+                guard self.player.currentItem != nil else { return }
+                let decision = PlaybackStateDecision.resolve(timeControlStatus: self.player.timeControlStatus)
+                let wasPlaying = self.isPlaying
+                if wasPlaying && !decision.isActuallyPlaying,
+                   let snap = self.makePersistenceSnapshot(isActuallyPlaying: true) {
+                    self.sendPersistenceEvent(.tick(snap))
+                }
+                if !wasPlaying && decision.isActuallyPlaying {
+                    if let snap = self.makePersistenceSnapshot(isActuallyPlaying: false) {
+                        self.sendPersistenceEvent(.seekCommitted(snap))
+                    }
+                    self.lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+                }
+                switch decision {
+                case .playing:
+                    self.isPlaying = true
+                    self.error = nil
+                case .paused:
+                    self.isPlaying = false
+                case .waiting:
+                    // 缓冲期间未实际出声，但仍保留播放意图，不发送暂停事件或自动切歌。
+                    self.isPlaying = false
+                }
+                self.updateNowPlayingInfoProgress()
+            }
+        }
+    }
+
+    /// 不支持 Range 或 HLS 时切换为原生资产，保留曲目与 session。
+    /// 恢复位置优先使用待处理 seek，否则取当前播放时间，交由新 item 就绪后消费。
+    func replaceCurrentItemWithNativeStream(_ url: URL, generation: Int) {
+        guard generation == playbackGeneration, let track = currentTrack else { return }
+        settlePlayingTail()
+        // 原生降级替换 item 后，旧时间线的 A-B 观察器已失效，需清除区间。
+        clearABLoopState()
+        // item 切换时 timeControl 可能短暂非 playing；按用户意图决定是否续播。
+        let liveSeconds = player.currentTime().seconds
+        let resumePosition = pendingSeek ?? mediaResetPendingSeek?.position
+            ?? (liveSeconds.isFinite ? liveSeconds : 0)
+        if mediaResetPendingSeek != nil {
+            mediaResetPendingSeek = (position: resumePosition, generation: generation)
+            pendingSeek = nil
+        } else {
+            pendingSeek = resumePosition
+        }
+        audioResourceLoader?.cancel()
+        audioResourceLoader = nil
+        // 降级不是播放失败，保留失败预算；递增 token 使旧重建请求失效。
+        cancelPendingRecovery(.keep)
+        // 原生资产不读取缓存，释放当前 key 的运行时保护。
+        migrateAudioCacheProtection(to: nil)
+
+        let item = makeNativePlayerItem(for: url,
+                                        headers: track.mediaRoute.headers,
+                                        userAgent: track.mediaRoute.userAgent)
+        error = nil
+        installPlayerItem(item, mediaRoute: track.mediaRoute, generation: generation,
+                          allowsAutomaticPlayback: itemAllowsAutomaticPlayback)
+        updateNowPlayingInfoProgress()
+    }
+
+    // MARK: - 网络恢复
+
+    /// 仅在失败前仍有播放意图且具备缓存身份时评估自动恢复；否则保留可重试错误。
+    /// 符合策略预算时安排延迟重建，执行前再次核对播放代次和曲目身份。
+    private func handlePlaybackFailure(underlyingError: Error?,
+                                       failedGeneration: Int,
+                                       failedWantsToPlay: Bool) {
+        guard failedWantsToPlay, !isInterrupted, failedGeneration == playbackGeneration else { return }
+        guard let underlyingError,
+              let track = currentTrack,
+              let trackKey = AudioCacheKey(track: track) else { return }
+
+        let request = PlaybackRecoveryRequest(
+            trackKey: trackKey,
+            trackID: track.id,
+            position: position,
+            wantsToPlay: failedWantsToPlay,
+            generationSnapshot: failedGeneration)
+
+        let decision = recoveryPolicy.evaluate(
+            request: request, error: underlyingError, clock: recoveryClock)
+
+        switch decision {
+        case .giveUp:
+            return
+        case .scheduleRebuild(_, let delaySeconds):
+            scheduleRecoveryRebuild(request: request, delaySeconds: delaySeconds)
+        }
+    }
+
+    /// 安排一次可取消的延迟重建；执行前核对请求 token、播放代次和曲目身份。
+    private func scheduleRecoveryRebuild(request: PlaybackRecoveryRequest, delaySeconds: TimeInterval) {
+        recoveryTask?.cancel()
+        recoveryToken &+= 1
+        let myToken = recoveryToken
+        let safeNanos = Self.recoveryDelayNanoseconds(delaySeconds)
+        let sleep = recoverySleep
+        recoveryTask = Task { [weak self] in
+            do {
+                try await sleep(safeNanos)
+            } catch {
+                return
+            }
+            if Task.isCancelled { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.performRecoveryRebuildIfStillValid(request: request, token: myToken)
+            }
+        }
+    }
+
+    /// 将正延迟转换为纳秒；非有限值返回零，可表示但超过 UInt64 范围时饱和。
+    nonisolated static func recoveryDelayNanoseconds(_ delaySeconds: TimeInterval) -> UInt64 {
+        guard delaySeconds.isFinite, delaySeconds > 0 else { return 0 }
+        let nanosDouble = delaySeconds * 1_000_000_000
+        guard nanosDouble.isFinite, nanosDouble > 0 else { return 0 }
+        if nanosDouble >= Double(UInt64.max) { return UInt64.max }
+        return UInt64(nanosDouble.rounded())
+    }
+
+    /// 仅当 token、播放代次、曲目 ID、缓存键和队列索引仍匹配时执行重建。
+    /// 播放意图不作守卫：失败处理会清除它，用户操作则通过 token 使请求失效。
+    private func performRecoveryRebuildIfStillValid(request: PlaybackRecoveryRequest, token: UInt64) {
+        guard !isInterrupted else { return }
+        let currentTrack = self.currentTrack
+        let input = RecoveryRebuildGuard.Input(
+            scheduledToken: token,
+            currentToken: recoveryToken,
+            generationSnapshot: request.generationSnapshot,
+            currentGeneration: playbackGeneration,
+            trackID: request.trackID,
+            currentTrackID: currentTrack?.id,
+            trackKey: request.trackKey,
+            currentTrackKey: currentTrack.flatMap { AudioCacheKey(track: $0) },
+            queueIndexValid: queue.indices.contains(currentIndex))
+        guard RecoveryRebuildGuard.shouldRebuild(input) else {
+            // 仅清理仍属于本次请求的任务，避免误清新调度的任务。
+            if token == recoveryToken { recoveryTask = nil }
+            return
+        }
+        rebuildForRecovery(request: request)
+    }
+
+    /// 复用 loadAndPlay 重建当前 item，保留恢复位置、播放意图与失败预算。
+    /// 重建会推进播放代次；同一失败窗口内再次失败时不安排第二次重建。
+    private func rebuildForRecovery(request: PlaybackRecoveryRequest) {
+        isRecoveryRebuild = true
+        defer { isRecoveryRebuild = false }
+        recoveryTask = nil
+        loadAndPlay(at: currentIndex, seekTo: request.position, preservingSleepTimer: true)
+    }
+
+    /// 用户操作后的恢复策略处理方式。
+    enum RecoveryPolicyAction {
+        /// 仅取消任务，保留失败窗口状态。
+        case keep
+        /// 取消任务并重置失败窗口，供新的用户意图重试。
+        case reset
+        /// 取消任务并抑制自动重建，直到策略显式重置。
+        case cancel
+    }
+
+    /// 取消待执行的自动重建，并按指定动作保留、重置或抑制失败策略。
+    private func cancelPendingRecovery(_ policyAction: RecoveryPolicyAction) {
+        recoveryToken &+= 1
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        switch policyAction {
+        case .keep:
+            break
+        case .reset:
+            tapSourceFailureWantsToPlay = false
+            recoveryPolicy.reset()
+        case .cancel:
+            tapSourceFailureWantsToPlay = false
+            recoveryPolicy.cancel()
+        }
+    }
+
+    // MARK: - 随机索引
+
+    /// 返回一个不等于 `excluding` 的随机索引；队列只有一首时返回 0。
+    private func randomIndex(excluding excluded: Int) -> Int {
+        guard queue.count > 1 else { return 0 }
+        let candidates = (0..<queue.count).filter { $0 != excluded }
+        return candidates.randomElement() ?? excluded
+    }
+
+    private func clampIndex(_ index: Int, in collection: [AudioTrack]) -> Int {
+        guard !collection.isEmpty else { return 0 }
+        return min(max(0, index), collection.count - 1)
+    }
+
+    // MARK: - 锁屏遥控
+
+    /// 注册锁屏遥控命令，并保存 target 以供释放时移除。
+    private func setupRemoteCommandsIfNeeded() {
+        guard let center = systemNowPlayingSession?.session.remoteCommandCenter else { return }
+        refreshRemoteCommandAvailability()
+        guard !didSetupRemoteCommands else { return }
+        didSetupRemoteCommands = true
+        registerRemoteCommand(center.playCommand, action: .play)
+        registerRemoteCommand(center.pauseCommand, action: .pause)
+        registerRemoteCommand(center.nextTrackCommand, action: .nextTrack)
+        registerRemoteCommand(center.previousTrackCommand, action: .previousTrack)
+        registerRemoteCommand(center.skipForwardCommand, action: .skipForward)
+        registerRemoteCommand(center.skipBackwardCommand, action: .skipBackward)
+        remoteCommandTargets.append((center.changePlaybackPositionCommand, center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let self,
+                  let posEvent = event as? MPChangePlaybackPositionCommandEvent,
+                  posEvent.positionTime.isFinite, posEvent.positionTime >= 0
+            else { return .commandFailed }
+            let position = posEvent.positionTime
+            Task { @MainActor in self.dispatchSystemRemoteCommand(.changePosition(position)) }
+            return .success
+        }))
+    }
+
+    private func registerRemoteCommand(_ command: MPRemoteCommand, action: SystemRemotePlaybackCommand) {
+        remoteCommandTargets.append((command, command.addTarget { [weak self] _ in
+            guard let self else { return .commandFailed }
+            Task { @MainActor in self.dispatchSystemRemoteCommand(action) }
+            return .success
+        }))
+    }
+
+    private func refreshRemoteCommandAvailability() {
+        guard let center = systemNowPlayingSession?.session.remoteCommandCenter else { return }
+        let commands: [MPRemoteCommand] = [center.playCommand, center.pauseCommand, center.nextTrackCommand,
+            center.previousTrackCommand, center.skipForwardCommand, center.skipBackwardCommand,
+            center.changePlaybackPositionCommand]
+        commands.forEach { $0.isEnabled = currentTrack != nil }
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.preferredIntervals = [15]
+    }
+
+    /// 原生远控与界面操作共用播放、暂停和定位入口，不按来源建立另一套状态。
+    @discardableResult
+    func dispatchSystemRemoteCommand(_ command: SystemRemotePlaybackCommand) -> MPRemoteCommandHandlerStatus {
+        guard currentTrack != nil else { return .noSuchContent }
+        switch command {
+        case .play: play()
+        case .pause: pause()
+        case .nextTrack: playNext()
+        case .previousTrack: playPrevious()
+        case .skipForward: skip(by: 15)
+        case .skipBackward: skip(by: -15)
+        case .changePosition(let seconds):
+            guard seconds.isFinite, seconds >= 0 else { return .commandFailed }
+            seek(to: seconds)
+        }
+        return .success
+    }
+
+    // MARK: - NowPlayingInfo
+
+    // MARK: - 锁屏绅士伪装（F01）
+    static let lockScreenDisguiseStorageKey = "neiro.privacy.disguiseLockScreen"
+    private(set) var isLockScreenDisguised: Bool = UserDefaults.standard.bool(forKey: "neiro.privacy.disguiseLockScreen")
+    @ObservationIgnored private var currentDecodedArtworkImage: (trackID: String, image: UIImage)?
+    @ObservationIgnored private var cachedDisguiseCustomCover: UIImage?
+    @ObservationIgnored private var didLoadDisguiseCustomCover = false
+
+    func setLockScreenDisguised(_ enabled: Bool) {
+        guard isLockScreenDisguised != enabled else { return }
+        isLockScreenDisguised = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.lockScreenDisguiseStorageKey)
+        refreshNowPlayingDisguiseState()
+    }
+
+    func triggerDisguiseRefresh() {
+        isLockScreenDisguised = UserDefaults.standard.bool(forKey: Self.lockScreenDisguiseStorageKey)
+        cachedDisguiseCustomCover = DisguiseCoverStore.loadCustomCover()
+        didLoadDisguiseCustomCover = true
+        refreshNowPlayingDisguiseState()
+    }
+
+    static let currentTrackChangedNotification = Notification.Name("neiro.player.currentTrackChanged")
+
+    private var effectiveDisguiseArtwork: UIImage {
+        if !didLoadDisguiseCustomCover {
+            didLoadDisguiseCustomCover = true
+            cachedDisguiseCustomCover = DisguiseCoverStore.loadCustomCover()
+        }
+        return cachedDisguiseCustomCover ?? NowPlayingCoordinator.defaultDisguisedLockScreenArtwork
+    }
+
+    static var disguisedLockScreenArtwork: UIImage {
+        NowPlayingCoordinator.disguisedLockScreenArtwork
+    }
+
+    private func shouldDisguiseNowPlaying(for _: AudioTrack) -> Bool {
+        isLockScreenDisguised
+    }
+
+    private func refreshNowPlayingDisguiseState() {
+        guard let track = currentTrack else { return }
+        updateNowPlayingInfo()
+        if shouldDisguiseNowPlaying(for: track) {
+            NowPlayingCoordinator.shared.publishArtwork(image: effectiveDisguiseArtwork, session: systemNowPlayingSession)
+        } else if let cached = currentDecodedArtworkImage, cached.trackID == track.id {
+            NowPlayingCoordinator.shared.publishArtwork(image: cached.image, session: systemNowPlayingSession)
+        }
+    }
+
+    /// 更新锁屏播放信息；合并现有封面，避免 item 就绪时丢失 artwork。
+    private func updateNowPlayingInfo() {
+        guard let track = currentTrack else {
+            NowPlayingCoordinator.shared.publish(
+                track: nil,
+                duration: 0,
+                isPlaying: false,
+                speed: speed,
+                elapsedTime: 0,
+                isDisguised: false,
+                artworkImage: nil,
+                session: systemNowPlayingSession
+            )
+            return
+        }
+
+        let isDisguised = shouldDisguiseNowPlaying(for: track)
+        let artwork: UIImage? = isDisguised
+            ? effectiveDisguiseArtwork
+            : (currentDecodedArtworkImage?.trackID == track.id ? currentDecodedArtworkImage?.image : nil)
+
+        NowPlayingCoordinator.shared.publish(
+            track: track,
+            duration: duration,
+            isPlaying: isPlaying,
+            speed: speed,
+            elapsedTime: nowPlayingElapsedTime,
+            isDisguised: isDisguised,
+            artworkImage: artwork,
+            session: systemNowPlayingSession
+        )
+    }
+
+    /// 仅更新进度与倍速，不覆盖已加载的封面。
+    private func updateNowPlayingInfoProgress() {
+        guard currentTrack != nil else { return }
+        NowPlayingCoordinator.shared.publishProgress(
+            elapsedTime: nowPlayingElapsedTime,
+            isPlaying: isPlaying,
+            speed: speed,
+            session: systemNowPlayingSession
+        )
+    }
+
+    private var nowPlayingElapsedTime: Double {
+        // 定位门禁持有中、或看门狗已释放但真实结果未到达时，实时时间尚未跳到目标，
+        // 用它会让锁屏进度短暂回跳；此时 `position` 就是定位目标。
+        guard pendingSeek == nil, pendingPlaybackSeekRevision == nil,
+              !awaitsReleasedSeekConfirmation,
+              player.currentItem?.status == .readyToPlay else { return position }
+        return authoritativePlaybackTime
+    }
+
+    /// 通过共享图片会话加载锁屏封面；失败不影响播放，迟到结果须匹配曲目与加载代次。
+    private func loadArtwork(for track: AudioTrack) {
+        // 没有封面地址就没有花色可取：先清空，避免进度条继续用上一首封面的颜色。
+        // 这一句留在 `systemIntegrationEnabled` 之前，取色与锁屏集成无关。
+        if track.artworkUrl?.isEmpty ?? true { playedPalette = .empty }
+        guard systemIntegrationEnabled else { return }
+        guard let artworkUrlString = track.artworkUrl,
+              let url = URL(string: artworkUrlString)
+        else { return }
+        let artGen = artworkGeneration
+        let trackID = track.id
+        artworkTask?.cancel()
+        artworkTask = Task { [weak self] in
+            do {
+                let req = ImageLoader.makeImageRequest(url, sourceContext: track.imageRequestContext)
+                let data = try await ImageLoader.imageData(for: req, session: ImageLoader.imageSession)
+                try Task.checkCancellation()
+                let decodeRequest = ImageDecodeRequest(url: url, pointSize: CGSize(width: 600, height: 600), scale: 2, mode: .fit)
+                guard let image = await ImageDecoder.shared.decode(data, request: decodeRequest) else { return }
+                try Task.checkCancellation()
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          self.artworkGeneration == artGen,
+                          self.currentTrack?.id == trackID
+                    else { return }
+                    // 已播放段花色与锁屏封面共用这次加载：不新增下载，也不新增第二份缓存。
+                    self.loadPlayedPalette(from: image, request: decodeRequest, trackID: trackID)
+                    self.currentDecodedArtworkImage = (trackID, image)
+                    let shouldDisguise = self.shouldDisguiseNowPlaying(for: track)
+                    let displayImage = shouldDisguise ? self.effectiveDisguiseArtwork : image
+                    NowPlayingCoordinator.shared.publishArtwork(image: displayImage, session: self.systemNowPlayingSession)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                // 封面加载失败不影响播放；同时清空花色，避免进度条继续显示上一首的颜色。
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          self.artworkGeneration == artGen,
+                          !Task.isCancelled,
+                          self.currentTrack?.id == trackID
+                    else { return }
+                    self.playedPalette = .empty
+                }
+            }
+        }
+    }
+
+    /// 用已解码封面刷新已播放段花色；取色在 actor 上执行，主线程只接收结果。
+    ///
+    /// 结果落地前重新核对曲目与加载代次：慢速取色可能在新曲已经开始播放后才返回，
+    /// 直接写入会让进度条显示上一首封面的花色。`decodeRequest.cacheKey` 已包含 URL
+    /// 与来源上下文，actor 侧按它缓存，因此切回上一首不会重新扫像素。
+    private func loadPlayedPalette(from image: UIImage, request: ImageDecodeRequest, trackID: String) {
+        let key = request.cacheKey as String
+        Task { [weak self] in
+            let palette = await ArtworkColorExtractor.shared.playedPalette(from: image, key: key)
+            guard let self, self.currentTrack?.id == trackID else { return }
+            self.playedPalette = palette ?? .empty
+        }
+    }
+}
+
+// MARK: - 系统媒体事件适配
+// 系统事件由协调器统一提交持久化记录，适配方法避免重复结算。
+
+extension AudioPlayerService: SystemMediaPlayerAdapter {
+
+    // MARK: - 状态读取
+
+    var isActuallyPlaying: Bool { isPlaying }
+
+    var currentTrackID: String? { currentTrack?.id }
+
+    // MARK: - 中断处理
+
+    /// 中断开始时暂停播放器但保留播放意图；协调器已在物理暂停前发送持久化事件。
+    func suspendForInterruption() {
+        isInterrupted = true
+        cancelPendingRecovery(.keep)
+        player.pause()
+        isPlaying = false
+        updateNowPlayingInfoProgress()
+    }
+
+    /// 中断结束后恢复当前曲目；会话激活失败时不播放并返回 `false`。
+    @discardableResult
+    func resumeFromInterruption() -> Bool {
+        isInterrupted = false
+        itemAllowsAutomaticPlayback = true
+        return resumePlayback(fromInterruption: true)
+    }
+
+    /// 恢复未成功时清除残留播放意图，使用户可手动再次播放；可重复调用。
+    func clearInterruptionContext() {
+        isInterrupted = false
+        cancelPendingRecovery(.keep)
+        if !isPlaying {
+            wantsToPlay = false
+            tapSourceFailureWantsToPlay = false
+        }
+        updateNowPlayingInfoProgress()
+    }
+
+    // MARK: - 路由变化
+
+    /// 路由变化时物理暂停，不发送持久化事件；协调器须先提交路由事件以结算末段时长。
+    func pauseForRouteChange() {
+        cancelPendingRecovery(.reset)
+        player.pause()
+        isPlaying = false
+        wantsToPlay = false
+        updateNowPlayingInfoProgress()
+    }
+
+    // MARK: - 媒体服务重置
+
+    /// 在新 item 就绪后恢复重置前的位置，不发送普通 seek 或 tick 事件。
+    private func applyMediaResetSeek(to target: Double) {
+        guard target.isFinite else { return }
+        let clamped = max(0, min(target, duration.isFinite && duration > 0 ? duration : target))
+        updatePositionTracking(clamped)
+        notifyPiPLyricPositionListeners(clamped)
+        let time = CMTime(seconds: clamped, preferredTimescale: 600)
+        seekRevision &+= 1
+        performTimelineSeek(to: time)
+        if duration <= 0 || (duration - clamped >= 10 && duration - clamped >= 0) {
+            didClearNearEnd = false
+            lastCheckpointPosition = clamped
+            lastCheckpointTime = Date()
+        }
+        updateNowPlayingInfoProgress()
+    }
+
+    /// 媒体服务重置后仅重建当前 item，保留曲目、队列、位置和播放意图。
+    /// 不复用 `loadAndPlay`，避免误记切轨或新 session；协调器须在重建前 flush 旧状态。
+    func rebuildCurrentItemAfterMediaReset(allowResume: Bool) {
+        guard !checkSleepDeadline(), let track = currentTrack,
+              queue.indices.contains(currentIndex) else { return }
+        let savedPosition = pendingSeek ?? mediaResetPendingSeek?.position ?? position
+        let savedWants = wantsToPlay
+        // 重建 item 会使旧边界观察器失效，因此清除 A-B 区间，需由用户重新设置。
+        clearABLoopState()
+
+        // 媒体服务重置可能清除音频类别；直接重配，避免重复启动协调器。
+        let session = AVAudioSession.sharedInstance()
+        if systemIntegrationEnabled { try? session.setCategory(.playback, mode: .default, options: []) }
+
+        audioResourceLoader?.cancel()
+        audioResourceLoader = nil
+        // 保留失败预算；播放代次推进会使旧恢复请求失效。
+        cancelPendingRecovery(.keep)
+        playbackGeneration += 1
+        persistenceGeneration += 1
+        audioResourceGenerationGate.advance(to: playbackGeneration)
+        let gen = playbackGeneration
+
+        mediaResetPendingSeek = (position: savedPosition, generation: gen)
+        pendingSeek = nil
+        didClearNearEnd = false
+
+        guard loadPlayerItem(for: track, generation: gen, allowsAutomaticPlayback: allowResume,
+                             failureMessage: "媒体服务重置后重建播放失败") else { return }
+
+        // 恢复受用户意图、中断状态和 allowResume 共同约束；激活会话失败时保持可重试的暂停。
+        if savedWants && allowResume && !isInterrupted {
+            do {
+                if systemIntegrationEnabled { try AVAudioSession.sharedInstance().setActive(true) }
+            } catch {
+                self.error = "媒体服务重置后激活会话失败：\(NetworkErrorText.message(for: error, fallback: "音频会话配置失败，请重试"))"
+                isPlaying = false
+                wantsToPlay = false
+                updateNowPlayingInfoProgress()
+                return
+            }
+            reconcilePlaybackIfReady()
+            lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        } else if savedWants {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.pause()
+            isPlaying = false
+        }
+        updateNowPlayingInfoProgress()
+    }
+
+    // MARK: - 系统事件的持久化快照
+
+    /// 发送中断事件；暂停前传入真实播放状态，恢复结束时以 `false` 重置基准。
+    func sendInterruptionEvent(actual: Bool) {
+        guard let snap = makePersistenceSnapshot(isActuallyPlaying: actual) else { return }
+        sendPersistenceEvent(.interruption(snap))
+    }
+
+    /// 发送路由变化事件，记录物理暂停前的实际播放状态。
+    func sendRouteChangeEvent(actual: Bool) {
+        guard let snap = makePersistenceSnapshot(isActuallyPlaying: actual) else { return }
+        sendPersistenceEvent(.routeChange(snap))
+    }
+
+    /// 在重建前用旧播放快照结算末段时长并重置基准；重建后不重复 flush。
+    func sendMediaServicesResetFlushEvent(actual: Bool) {
+        guard let snap = makePersistenceSnapshot(isActuallyPlaying: actual) else { return }
+        sendPersistenceEvent(.background(snap))
+    }
+
+    // MARK: - 待命快照与迷你播放器常驻
+
+    /// 保存一个一致的队列、当前身份与目标位置；合法单曲与多曲同等对待。
+    func saveStandbySnapshot() {
+        guard let standbyStore, !standbySuppressed, standbyPrivacyClearRequests == 0,
+              let track = currentTrack, queue.indices.contains(currentIndex),
+              queue[currentIndex].id == track.id,
+              track.workId.map({ !standbySuppressedWorks.contains($0) }) ?? true else { return }
+        let retained = queue.enumerated().filter {
+            $0.element.workId.map { !standbySuppressedWorks.contains($0) } ?? true
+        }
+        guard let index = retained.firstIndex(where: { $0.offset == currentIndex }) else { return }
+        let target = pendingSeek ?? mediaResetPendingSeek?.position ?? position
+        let currentPosition = target.isFinite && target >= 0 ? target : 0
+        let snapshot = StandbyQueueSnapshot(
+            tracks: retained.map { StandbyTrackSnapshot(track: $0.element, position: $0.offset == currentIndex ? currentPosition : 0) },
+            currentIndex: index, position: currentPosition, queueIsComplete: !standbyQueueNeedsHydration)
+        do { try standbyStore.save(snapshot) }
+        catch { self.error = "保存待命队列失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))" }
+    }
+
+    func restoreStandbyTrackIfNeeded() {
+        guard currentTrack == nil, let standbyStore else { return }
+        do {
+            guard let snapshot = try standbyStore.load() else { return }
+            let tracks = snapshot.tracks.map { $0.toAudioTrack() }
+            queue = tracks
+            currentIndex = snapshot.currentIndex
+            currentTrack = tracks[currentIndex]
+            duration = currentTrack?.duration ?? 0
+            position = snapshot.position
+            pendingSeek = snapshot.position > 0 ? snapshot.position : nil
+            standbyQueueNeedsHydration = snapshot.queueIsComplete == false
+            itemEffectsState = .idle
+            NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
+        } catch {
+            self.error = "恢复待命队列失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))"
+        }
+    }
+
+    /// 仅补齐旧版单轨快照；用户显式建立的单曲队列不会被后台扩张。
+    func hydrateQueueUsingTrackSelectionPolicy(api: AsmrAPI?) async {
+        guard standbyQueueNeedsHydration, let api, let track = currentTrack,
+              !track.mediaRoute.isExternal, track.sourceMount == nil, track.sourcePath == nil,
+              abLoopSlice == nil, let workID = track.workId, workID > 0, queue.count == 1 else { return }
+        let generation = playbackGeneration
+        do {
+            let placeholder = try Work(id: workID, title: track.album ?? "", sourceId: track.sourceId)
+            let model = WorkDetailViewModel(work: placeholder, api: api)
+            await model.load()
+            guard !Task.isCancelled, generation == playbackGeneration,
+                  standbyQueueNeedsHydration, currentTrack == track, queue.count == 1 else { return }
+            if let failure = model.error {
+                self.error = "补全待命队列失败：\(failure)"
+                return
+            }
+            let defaults = UserDefaults.standard
+            let order = TrackSelectionPolicy.effectiveAudioFormatOrder(
+                storedValue: defaults.string(forKey: TrackSelectionPolicy.audioFormatOrderStorageKey),
+                preferLossyFormats: defaults.bool(forKey: TrackSelectionPolicy.preferLossyFormatsStorageKey))
+            guard let restored = model.resumePlaybackQueue(track: track, formatOrder: order) else {
+                self.error = "无法唯一确认待命曲目所在目录，已保留原队列。"
+                return
+            }
+            if let loadedWork = model.work {
+                cacheWork(loadedWork)
+            }
+            queue = restored.tracks
+            currentIndex = restored.startIndex
+            currentTrack = restored.tracks[restored.startIndex]
+            standbyQueueNeedsHydration = false
+            saveStandbySnapshot()
+            NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
+        } catch {
+            self.error = "补全待命队列失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))"
+        }
+    }
+
+    /// 停止生命周期由统一入口负责；关闭额外忘记待命快照。
+    func clearCurrentTrack() {
+        stopPlayback()
+        standbyQueueNeedsHydration = false
+        do { try standbyStore?.clear() }
+        catch { self.error = "清除待命队列失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))" }
+    }
+
+    private func clearStandbyForPrivacy(workID: Int?) throws {
+        try standbyStore?.clear(workID: workID)
+        if let workID {
+            standbySuppressedWorks.insert(workID)
+            workMetadataCache.removeValue(forKey: workID)
+            workMetadataCacheOrder.removeAll { $0 == workID }
+        } else {
+            standbySuppressed = true
+            workMetadataCache.removeAll()
+            workMetadataCacheOrder.removeAll()
+        }
+    }
+
+}
+
+// MARK: - 媒体重置 seek 代次门禁
+
+/// 丢弃绑定代次已过期的恢复位置，防止新曲消费旧曲进度。
+enum MediaResetSeekGate {
+    static func shouldConsume(seekGeneration: Int, currentGeneration: Int) -> Bool {
+        seekGeneration == currentGeneration
+    }
+}
+
+/// 根据当前保护 key 和目标意图计算迁移动作，不执行 I/O。
+/// 协调器按提交顺序应用结果，避免旧 key 遗留为受保护状态。
+enum AudioCacheProtectionTransition {
+    enum Intent: Sendable, Equatable {
+        case protect(AudioCacheKey?)
+        case release
+    }
+
+    struct Transition: Equatable, Sendable {
+        let unmarkKey: AudioCacheKey?
+        let markKey: AudioCacheKey?
+        let shouldSchedule: Bool
+    }
+
+    /// 更换 key 时先解除旧保护；相同 key 或释放空状态时不调度迁移。
+    static func resolve(currentProtectedKey oldKey: AudioCacheKey?, intent: Intent) -> Transition {
+        switch intent {
+        case .protect(let newKey):
+            let unchanged = (newKey == oldKey)
+            let unmark = (oldKey != nil && oldKey != newKey) ? oldKey : nil
+            return Transition(unmarkKey: unmark, markKey: newKey, shouldSchedule: !unchanged)
+        case .release:
+            return Transition(unmarkKey: oldKey, markKey: nil, shouldSchedule: oldKey != nil)
+        }
+    }
+}
+
+// MARK: - 缓存保护串行迁移协调器
+
+/// 按提交顺序串行迁移运行时缓存保护，确保旧 key 一定解除保护。
+/// 不以代次过滤旧任务，否则可能丢失 unmark 并使缓存永久无法淘汰。
+/// 锁保护任务链和当前 key；维护操作在主 actor 执行。
+final class AudioCacheProtectionCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastTask: Task<Void, Never>?
+    private var _currentProtectedKey: AudioCacheKey?
+    private let maintenance: AudioCacheMaintenance
+
+    init(maintenance: AudioCacheMaintenance) {
+        self.maintenance = maintenance
+    }
+
+    /// 当前保护 key（线程安全读取）。
+    var currentProtectedKey: AudioCacheKey? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _currentProtectedKey
+    }
+
+    /// 按提交顺序解除旧 key 并保护新 key；目标未变时不调度任务。
+    func migrate(to newKey: AudioCacheKey?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let transition = AudioCacheProtectionTransition.resolve(
+            currentProtectedKey: _currentProtectedKey, intent: .protect(newKey))
+        guard transition.shouldSchedule else { return }
+        let maintenance = self.maintenance
+        let unmarkKey = transition.unmarkKey
+        let markKey = transition.markKey
+        let prev = lastTask
+        let task = Task { @MainActor in
+            _ = await prev?.value
+            if let unmarkKey {
+                maintenance.unmarkProtected(unmarkKey)
+            }
+            if let markKey {
+                maintenance.markProtected(markKey)
+            }
+        }
+        lastTask = task
+        _currentProtectedKey = newKey
+    }
+
+    /// 等待调用时已提交的迁移完成，供需要确认保护状态的调用方使用。
+    func flushPendingMigrations() async {
+        let task: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return lastTask
+        }()
+        _ = await task?.value
+    }
+}
+
+// MARK: - A-B seekability 适配
+
+/// 将 AVPlayer 可定位区间转成毫秒；起点允许为零，终点须严格大于起点。
+enum ABLoopSeekabilityAdapter {
+    static func ranges(from item: AVPlayerItem?) -> [ABLoopSeekabilityPolicy.SeekableRange] {
+        guard let item else { return [] }
+        return item.seekableTimeRanges.compactMap { value in
+            let range = value.timeRangeValue
+            let start = range.start.seconds
+            let end = range.end.seconds
+            guard start.isFinite, end.isFinite, end > start else { return nil }
+            guard let startMs = SliceLoopTime.millisecondsAllowingZero(from: max(0, start)),
+                  let endMs = SliceLoopTime.milliseconds(from: end) else { return nil }
+            return ABLoopSeekabilityPolicy.SeekableRange(startMs: startMs, endMs: endMs)
+        }
+    }
+}
+
+// MARK: - 待命快照数据模型
+
+/// 供冷启动快速唤醒迷你播放器的轻量待命快照。
+struct StandbyTrackSnapshot: Codable, Sendable {
+    let id: String
+    let title: String
+    let streamUrl: String?
+    let artist: String?
+    let album: String?
+    let artworkUrl: String?
+    let duration: Double?
+    let workId: Int?
+    let sourceId: String?
+    let hash: String?
+    var position: Double? = 0
+    var lyricUrl: String? = nil
+    var sourcePath: String? = nil
+    var sourceMount: SourceMountIdentity? = nil
+    var isExternal: Bool? = false
+    var sourceTrackRef: SourceTrackRef? = nil
+    /// 本地字幕音轨身份；旧快照解码为 nil，恢复后仍能匹配与选择字幕。
+    var subtitleContext: SubtitleTrackContext? = nil
+    /// 作品声优名单；旧快照缺少该字段时解码为 nil，保持向后兼容。
+    var voiceActors: [String]? = nil
+
+    func toAudioTrack() -> AudioTrack {
+        let route: AudioMediaRoute
+        if isExternal == true {
+            let capabilities = sourceTrackRef?.work.descriptor.capabilities
+            route = .external(ExternalMediaRoute(
+                headers: [:], userAgent: ExternalSourceRequestFactory.userAgent,
+                supportsByteRangeCache: capabilities?.supportsByteRangeCache ?? false,
+                supportsAudioEffects: capabilities?.supportsAudioEffects ?? false,
+                requiresPerPlaybackResolution: true,
+                kind: capabilities?.supportsProgressiveDownload == false ? .hls : .progressiveAudio))
+        } else {
+            route = .asmrOne
+        }
+        return AudioTrack(
+            id: id,
+            title: title,
+            streamUrl: isExternal == true ? nil : streamUrl,
+            artist: artist,
+            album: album,
+            artworkUrl: artworkUrl,
+            duration: duration,
+            lyricUrl: lyricUrl,
+            workId: workId,
+            sourceId: sourceId,
+            hash: hash,
+            sourcePath: sourcePath,
+            sourceMount: sourceMount,
+            mediaRoute: route,
+            sourceTrackRef: sourceTrackRef,
+            subtitleContext: subtitleContext,
+            voiceActors: voiceActors
+        )
+    }
+}
+
+/// 供冷启动恢复整张专辑完整播放列表的队列快照。
+struct StandbyQueueSnapshot: Codable, Sendable {
+    let tracks: [StandbyTrackSnapshot]
+    let currentIndex: Int
+    let position: Double
+    var queueIsComplete: Bool? = true
+}
+
+
+extension StandbyTrackSnapshot {
+    init(track: AudioTrack, position: Double) {
+        self.init(id: track.id, title: track.title, streamUrl: track.mediaRoute.isExternal ? nil : track.streamUrl,
+                  artist: track.artist, album: track.album, artworkUrl: track.artworkUrl,
+                  duration: track.duration.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil },
+                  workId: track.workId, sourceId: track.sourceId, hash: track.hash,
+                  position: position, lyricUrl: track.lyricUrl, sourcePath: track.sourcePath,
+                  sourceMount: track.sourceMount, isExternal: track.mediaRoute.isExternal,
+                  sourceTrackRef: track.sourceTrackRef, subtitleContext: track.subtitleContext,
+                  voiceActors: track.voiceActors)
+    }
+}

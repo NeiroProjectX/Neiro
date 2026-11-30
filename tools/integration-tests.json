@@ -1,0 +1,42 @@
+{
+  "suites": [
+    "ExternalModelConstructionTests",
+    "ExternalPlaybackQueueTests",
+    "ExternalPlaybackResolutionTests",
+    "ExternalFilePreviewTests",
+    "AsmrHentaiSourceProviderTests",
+    "Asmr18FansSourceProviderTests",
+    "ExternalSourceFilteringTests",
+    "ExternalSourcePaginationTests",
+    "FixedPageSourcePagerTests",
+    "NumericPaginationBarTests",
+    "ExternalSourceMetadataTests",
+    "ExternalSourcePresentationTests",
+    "HentaiAsmrSourceProviderTests",
+    "AListSourceProviderTests",
+    "HLSAudioPreparationTests",
+    "MPEGTransportAudioExtractorTests",
+    "ExternalAudioEffectsTests",
+    "JapaneseAsmrSourceProviderTests",
+    "JapaneseAsmrVerificationTests",
+    "JapaneseAsmrVerificationViewTests",
+    "SourceAudioChaptersTests",
+    "TrackSelectionPolicyTests",
+    "LyricsStoreTests",
+    "SubtitleMatchingTests",
+    "SubtitleLibraryStoreTests",
+    "SubtitleArchiveReaderTests",
+    "FilePreviewAppearanceTests",
+    "ArtworkPaletteTests",
+    "SettingsSymbolTests",
+    "SettingsPresentationTests",
+    "PlayerDetailPresentationTests",
+    "ModalPlayerPresentationTests",
+    "StorageAccountingTests",
+    "TemporaryStorageCleanerTests"
+  ],
+  "supportFiles": [
+    "HLSAudioTestFixture.swift",
+    "Support/FakeKeychain.swift"
+  ]
+}

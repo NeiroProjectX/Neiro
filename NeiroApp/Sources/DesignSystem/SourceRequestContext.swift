@@ -1,0 +1,73 @@
+import SwiftUI
+
+// MARK: - 来源请求上下文
+
+/// 外源请求所需的来源信息；由视图树注入，避免按 Host 猜测或全局复用 asmr.one 的请求头。
+struct SourceRequestContext: Hashable, Sendable {
+    let userAgent: String
+    /// asmr.one 媒体需要站点 Referer；外部音源不使用该头。
+    let referer: String?
+    let additionalHeaders: [String: String]
+
+    /// asmr.one 内容使用的固定上下文，与既有请求头保持一致。
+    static let asmrOne = SourceRequestContext(
+        userAgent: APIClient.browserUserAgent,
+        referer: AudioPlayerService.asmrOneReferer,
+        additionalHeaders: [:])
+
+    /// 外部音源内容使用的中性上下文：不携带 asmr.one 的 Referer。
+    static let external = SourceRequestContext(
+        userAgent: ExternalSourceRequestFactory.userAgent,
+        referer: nil,
+        additionalHeaders: [:])
+
+    /// 应用请求头；`additionalHeaders` 只补充未显式指定的键。
+    func apply(to request: inout URLRequest) {
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(referer, forHTTPHeaderField: "Referer")
+        for (key, value) in additionalHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+    }
+
+    /// 长度前缀使任意请求头值都不会与相邻字段拼出相同的缓存身份。
+    fileprivate var cacheIdentity: String {
+        let fields = [userAgent, referer.map { "1\($0)" } ?? "0"]
+            + additionalHeaders.sorted { $0.key < $1.key }.flatMap { [$0.key, $0.value] }
+        return fields.map { "\($0.utf8.count):\($0)" }.joined()
+    }
+}
+
+/// 同一图片 URL 在不同来源上下文中必须重新加载，并使用各自的缓存。
+struct SourceImageRequest: Hashable, Sendable {
+    let url: URL?
+    let context: SourceRequestContext
+
+    var cacheIdentity: String {
+        let address = url?.absoluteString ?? "nil"
+        // 保留官方图片的既有缓存键；外源内容进入独立命名空间。
+        if context == .asmrOne { return address }
+        return "source:\(context.cacheIdentity)|url:\(address)"
+    }
+}
+
+extension AudioTrack {
+    /// 封面不继承音频签名头，也不依赖播放器所在页面的来源环境。
+    var imageRequestContext: SourceRequestContext {
+        mediaRoute.isExternal ? .external : .asmrOne
+    }
+}
+
+// MARK: - 环境注入
+
+private struct SourceRequestContextKey: EnvironmentKey {
+    static let defaultValue: SourceRequestContext = .asmrOne
+}
+
+extension EnvironmentValues {
+    /// 当前视图树内容所属来源的请求上下文；默认 asmr.one，外源入口在子树根覆盖。
+    var sourceRequestContext: SourceRequestContext {
+        get { self[SourceRequestContextKey.self] }
+        set { self[SourceRequestContextKey.self] = newValue }
+    }
+}
