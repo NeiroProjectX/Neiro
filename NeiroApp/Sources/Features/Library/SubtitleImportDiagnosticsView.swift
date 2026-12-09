@@ -1,208 +1,238 @@
 import SwiftUI
-import UIKit
 
+/// 原生半屏可拖拽导入说明弹窗：按问题类别精简归类，超过单页时使用数字分页栏，无冗余展开/收起按钮。
 struct SubtitleImportDiagnosticsView: View {
     let diagnostics: [SubtitleImportDiagnostic]
-    @Environment(\.dismiss) private var dismiss
+    var onOpenWorkByRJ: ((String) -> Void)? = nil
+    var onAssociateRJ: ((String) -> Void)? = nil
+
+    @State private var selectedCategory: Category = .all
     @State private var page = 1
-    @State private var pageSize = 40
+    @State private var pageSize = 20
+    @State private var expandedIndices: Set<Int> = []
 
-    var body: some View {
-        let pagination = SubtitleWorkPage(itemCount: diagnostics.count, page: page, pageSize: pageSize)
-        PagedScrollView(page: "\(pagination.number):\(pageSize)") {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                Text("\(diagnostics.count) 条处理说明")
-                    .font(.subheadline.weight(.semibold))
-                ForEach(pagination.range, id: \.self) { index in
-                    SubtitleImportDiagnosticRow(diagnostic: diagnostics[index])
-                        .accessibilityIdentifier("subtitles.import.diagnostic.\(index)")
-                }
-                if !diagnostics.isEmpty {
-                    NumericPaginationBar(page: $page, totalPages: pagination.totalPages, pageSize: $pageSize,
-                                         totalCount: diagnostics.count)
-                        .accessibilityIdentifier("subtitles.import.diagnostics.pagination")
-                }
-            }
-            .foregroundStyle(NeiroTheme.textPrimary)
-            .padding(.horizontal, 20)
-            .padding(.top, TransparentHeaderStyle.secondary.slotHeight)
-            .miniPlayerContentPadding()
-        }
-        .background(NeiroTheme.background)
-        .transparentHeader(.secondary, NeiroLocalization.string("处理说明")) { dismiss() }
-    }
-}
+    enum Category: String, CaseIterable, Identifiable {
+        case all, encoding, association, skipped
 
-struct SubtitleImportDiagnosticRow: View {
-    let diagnostic: SubtitleImportDiagnostic
-    var tint: Color = NeiroTheme.textSecondary
+        var id: String { rawValue }
 
-    var body: some View {
-        let path = preview(diagnostic.path, limit: 240)
-        let message = preview(diagnostic.message, limit: 360)
-        let hasDetails = path != diagnostic.path || message != diagnostic.message
-            || message.split(separator: "\n", maxSplits: 3, omittingEmptySubsequences: false).count > 3
-        if hasDetails {
-            NavigationLink {
-                SubtitleImportDiagnosticDetailView(diagnostic: diagnostic)
-            } label: { card(path: path, message: message, hasDetails: true) }
-            .buttonStyle(.plain)
-            .accessibilityHint("查看完整说明")
-        } else {
-            card(path: path, message: message, hasDetails: false)
-                .accessibilityElement(children: .combine)
-        }
-    }
-
-    private func card(path: String, message: String, hasDetails: Bool) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(path)
-                    .font(.subheadline.weight(.medium)).lineLimit(hasDetails ? 2 : nil)
-                    .foregroundStyle(NeiroTheme.textPrimary)
-                Text(message)
-                    .font(.caption).lineLimit(hasDetails ? 3 : nil).foregroundStyle(tint)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if hasDetails {
-                Image(systemName: "chevron.right").font(.caption)
-                    .foregroundStyle(NeiroTheme.textTertiary)
+        var title: LocalizedStringKey {
+            switch self {
+            case .all: return "全部"
+            case .encoding: return "编码"
+            case .association: return "关联"
+            case .skipped: return "跳过"
             }
         }
-        .padding(14).neiroCardSurface(cornerRadius: 14)
     }
 
-    // 先截取文本再布局；仅用 lineLimit 仍会把整份解析错误交给文本系统。
-    private func preview(_ text: String, limit: Int) -> String {
-        guard let end = text.index(text.startIndex, offsetBy: limit, limitedBy: text.endIndex),
-              end < text.endIndex else { return text }
-        return String(text[..<end]) + "…"
+    private struct Entry: Identifiable {
+        let id: Int
+        let category: Category
+        let diagnostic: SubtitleImportDiagnostic
+        let fileName: String
+        let scopeText: String
+        let conciseTag: String
+        let detectedRJ: String?
     }
-}
 
-struct SubtitleLookupExplanation: View {
-    let message: String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isExpanded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { isExpanded.toggle() }
-            } label: {
-                HStack(spacing: 12) {
-                    Text("作品匹配说明").font(.callout.weight(.semibold))
-                        .foregroundStyle(NeiroTheme.textPrimary)
-                    Spacer(minLength: 8)
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption).foregroundStyle(NeiroTheme.textTertiary)
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+    private var entries: [Entry] {
+        diagnostics.enumerated().map { index, item in
+            let cat = classify(item.message)
+            let fileName = (item.path as NSString).lastPathComponent
+            let parent = (item.path as NSString).deletingLastPathComponent
+            let detectedRJ = SubtitleRJ.extract(from: item.path).first
+            let scope = detectedRJ ?? (parent.isEmpty ? item.message : parent)
+            let tag: String
+            switch cat {
+            case .encoding: tag = "需选编码"
+            case .association: tag = "需关联"
+            case .skipped: tag = skippedTypeLabel(for: fileName)
+            case .all: tag = ""
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(isExpanded ? "已展开" : "已收起")
-            .accessibilityIdentifier("subtitles.lookup.explanation")
-            if isExpanded {
-                SubtitleLookupMessageText(message: message)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 8)
-                    .accessibilityIdentifier("subtitles.lookup.explanation.message")
-            }
+            return Entry(
+                id: index,
+                category: cat,
+                diagnostic: item,
+                fileName: fileName.isEmpty ? item.path : fileName,
+                scopeText: scope,
+                conciseTag: tag,
+                detectedRJ: detectedRJ
+            )
         }
-        .padding(.horizontal, 14).padding(.vertical, 8)
-        .neiroCardSurface(cornerRadius: 14)
     }
-}
-
-/// 原生文本区域独立处理纵向滚动，展开长说明时不让整页承担其高度。
-private struct SubtitleLookupMessageText: UIViewRepresentable {
-    let message: String
-
-    func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
-        view.isEditable = false
-        view.isSelectable = true
-        view.isScrollEnabled = true
-        view.backgroundColor = .clear
-        view.textContainerInset = .zero
-        view.textContainer.lineFragmentPadding = 0
-        view.contentInsetAdjustmentBehavior = .never
-        view.showsVerticalScrollIndicator = true
-        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return view
-    }
-
-    func updateUIView(_ view: UITextView, context: Context) {
-        view.font = .preferredFont(forTextStyle: .callout)
-        view.adjustsFontForContentSizeCategory = true
-        view.textColor = UIColor(NeiroTheme.textSecondary)
-        if view.text != message { view.text = message }
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        guard let width = proposal.width, width > 0 else { return nil }
-        let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: width, height: min(240, max(44, ceil(fitting.height))))
-    }
-}
-
-private struct SubtitleImportDiagnosticDetailView: View {
-    let diagnostic: SubtitleImportDiagnostic
-    @Environment(\.dismiss) private var dismiss
-    @State private var fragments: [String]?
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                Text(diagnostic.path)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-                    .textSelection(.enabled)
-                    .padding(.bottom, 16)
-                if let fragments {
-                    ForEach(fragments.indices, id: \.self) { index in
-                        Text(fragments[index])
-                            .font(.body).foregroundStyle(NeiroTheme.textSecondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+        let allEntries = entries
+        let counts: [Category: Int] = [
+            .all: allEntries.count,
+            .encoding: allEntries.filter { $0.category == .encoding }.count,
+            .association: allEntries.filter { $0.category == .association }.count,
+            .skipped: allEntries.filter { $0.category == .skipped }.count
+        ]
+        let filtered = selectedCategory == .all
+            ? allEntries
+            : allEntries.filter { $0.category == selectedCategory }
+        let pagination = SubtitleWorkPage(itemCount: filtered.count, page: page, pageSize: pageSize)
+        let visible = Array(filtered[pagination.range])
+
+        VStack(spacing: 12) {
+            Text("导入说明")
+                .font(.headline)
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .padding(.top, 18)
+
+            categoryBar(counts: counts)
+
+            PagedScrollView(page: "\(pagination.number):\(pageSize):\(selectedCategory.rawValue)") {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if visible.isEmpty {
+                        InlineEmptyState(title: "暂无记录", systemImage: "checkmark.circle")
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(Array(visible.enumerated()), id: \.element.id) { index, entry in
+                                diagnosticRow(entry)
+                                if index < visible.count - 1 {
+                                    Divider().padding(.leading, 14)
+                                }
+                            }
+                        }
+                        .neiroCardSurface(cornerRadius: 12)
+
+                        NumericPaginationBar(page: $page,
+                                             totalPages: pagination.totalPages,
+                                             pageSize: $pageSize,
+                                             totalCount: filtered.count)
+                            .accessibilityIdentifier("subtitles.import.diagnostics.pagination")
                     }
-                } else {
-                    ProgressView("正在载入说明…").frame(maxWidth: .infinity)
                 }
+                .padding(.bottom, 20)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, TransparentHeaderStyle.secondary.slotHeight)
-            .miniPlayerContentPadding()
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.basedOnSize)
         }
+        .foregroundStyle(NeiroTheme.textPrimary)
+        .padding(.horizontal, 20)
         .background(NeiroTheme.background)
-        .transparentHeader(.secondary, NeiroLocalization.string("说明详情")) { dismiss() }
-        .task {
-            let message = diagnostic.message
-            let preparation = Task.detached(priority: .userInitiated) { Self.splitForDisplay(message) }
-            await withTaskCancellationHandler {
-                let result = await preparation.value
-                guard !Task.isCancelled else { return }
-                fragments = result
-            } onCancel: {
-                preparation.cancel()
-            }
-        }
     }
 
-    // 打开详情后才分段，保留全部原文，并让长说明按可见区域逐段布局。
-    nonisolated private static func splitForDisplay(_ text: String) -> [String] {
-        var result: [String] = []
-        var start = text.startIndex
-        while start < text.endIndex && !Task.isCancelled {
-            var end = text.index(start, offsetBy: 1_600, limitedBy: text.endIndex) ?? text.endIndex
-            if end < text.endIndex, let newline = text[start..<end].lastIndex(of: "\n") {
-                end = text.index(after: newline)
+    private func categoryBar(counts: [Category: Int]) -> some View {
+        HStack(spacing: 3) {
+            ForEach(Category.allCases) { category in
+                let isSelected = selectedCategory == category
+                let count = counts[category] ?? 0
+                Button {
+                    selectedCategory = category
+                    page = 1
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(category.title)
+                        Text("\(count)")
+                            .monospacedDigit()
+                    }
+                    .font(.caption.weight(isSelected ? .bold : .semibold))
+                    .foregroundStyle(NeiroTheme.selectionForeground(isSelected))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(
+                        isSelected ? NeiroTheme.accentCrimson : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            result.append(String(text[start..<end]))
-            start = end
         }
-        return result
+        .padding(3)
+        .background(NeiroTheme.controlFill,
+                    in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
+    }
+
+    private func diagnosticRow(_ entry: Entry) -> some View {
+        let isExpanded = expandedIndices.contains(entry.id)
+        let tagColor: Color = {
+            switch entry.category {
+            case .encoding: return NeiroTheme.warningText
+            case .association: return NeiroTheme.accentText
+            case .skipped, .all: return NeiroTheme.textTertiary
+            }
+        }()
+        let canJump = (entry.category == .encoding && entry.detectedRJ != nil && onOpenWorkByRJ != nil)
+            || (entry.category == .association && entry.detectedRJ != nil && onAssociateRJ != nil)
+
+        return Button {
+            if entry.category == .encoding, let rj = entry.detectedRJ, let onOpenWorkByRJ {
+                onOpenWorkByRJ(rj)
+            } else if entry.category == .association, let rj = entry.detectedRJ, let onAssociateRJ {
+                onAssociateRJ(rj)
+            } else {
+                if !expandedIndices.insert(entry.id).inserted {
+                    expandedIndices.remove(entry.id)
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.fileName)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(entry.scopeText)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text(NeiroLocalization.string(entry.conciseTag))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(tagColor)
+                        .fixedSize()
+
+                    if canJump {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                    }
+                }
+                if isExpanded {
+                    Text(entry.diagnostic.message)
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("subtitles.import.diagnostic.\(entry.id)")
+    }
+
+    private func classify(_ message: String) -> Category {
+        if message.contains("编码") || message.contains("BOM") || message.contains("UTF-8")
+            || message.contains("时间") || message.contains("无效") || message.contains("规整") {
+            return .encoding
+        }
+        if message.contains("关联") || message.contains("RJ") || message.contains("重叠")
+            || message.contains("层压缩包") || message.contains("编号") {
+            return .association
+        }
+        return .skipped
+    }
+
+    private func skippedTypeLabel(for fileName: String) -> String {
+        switch (fileName as NSString).pathExtension.lowercased() {
+        case "jpg", "jpeg", "png", "webp", "gif", "bmp": return "图片"
+        case "mp3", "wav", "flac", "m4a", "aac", "ogg", "opus": return "音频"
+        case "mp4", "mkv", "mov", "avi": return "视频"
+        case "pdf": return "PDF"
+        default: return "已跳过"
+        }
     }
 }

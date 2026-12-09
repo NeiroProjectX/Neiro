@@ -33,8 +33,8 @@ enum PlayerEdgeDragDirectionLock {
     }
 }
 
-/// 为后台歌词模式选取已加载的同步文档；必须仍有当前曲目和可加载来源。
-enum LyricsBackgroundModeStartupPolicy {
+/// 为悬浮歌词选取已加载的非空同步字幕；须同时具备当前曲目与字幕来源。
+enum FloatingLyricsStartupPolicy {
     static func resolvedDocument(state: LyricsStore.State, hasTrack: Bool, hasSource: Bool) -> SubtitleDocument? {
         guard hasTrack, hasSource else { return nil }
         guard case .loaded(let doc) = state, doc.isSynchronized, !doc.entries.isEmpty else { return nil }
@@ -114,10 +114,24 @@ struct PlayerWorkRequest: Hashable {
     }
 }
 
-/// 外源署名来自稳定挂载身份；主源继续显示真实社团和声优。
+/// 外源优先展示已解析的社团与声优，缺失时回退来源网站名；主源显示社团和声优。
 enum PlayerTrackSubtitle {
     static func text(for track: AudioTrack, work: Work?) -> String? {
         if let mount = track.sourceMount {
+            if let work, PlayerWorkRequest(track: track)?.matches(work) == true,
+               let formatted = format(
+                   circle: work.resolvedExternalCircleName ?? "",
+                   voiceActors: work.resolvedExternalVoiceActors
+               ) {
+                return formatted
+            }
+            if track.validatedSourceTrackRef != nil {
+                let artist = track.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let trackVaNames = AudioTrack.normalizedVoiceActorNames(track.voiceActors)
+                if let formatted = format(circle: artist, voiceActors: trackVaNames) {
+                    return formatted
+                }
+            }
             return ExternalSourceID.displayName(for: "\(mount.providerID)|\(mount.instanceID)")
         }
         if let work, PlayerWorkRequest(track: track)?.matches(work) == true {
@@ -246,7 +260,9 @@ struct FullScreenPlayerView: View {
     }
 
     private var currentArtworkImage: UIImage? {
-        artworkPaletteRequest.image == nil ? UIImage(named: "NeiroLogo") : backgroundImageLoader.image
+        artworkPaletteRequest.image == nil
+            ? ExternalFallbackArtwork.image(for: player.currentTrack?.sourceMount)
+            : backgroundImageLoader.image
     }
 
     private var currentArtworkPalette: ArtworkPalette? {
@@ -267,8 +283,9 @@ struct FullScreenPlayerView: View {
             let size = proxy.size
             let top = topSafeArea
             let bottom = max(bottomSafeArea, 10)
+            let pageSize = CGSize(width: size.width, height: max(0, size.height - top - bottom))
             let metrics = PlayerLayoutMetrics(
-                contentHeight: max(0, size.height - top - bottom),
+                contentHeight: pageSize.height,
                 width: max(0, size.width - 32),
                 bottom: bottom
             )
@@ -282,16 +299,16 @@ struct FullScreenPlayerView: View {
                     .ignoresSafeArea()
 
                 PlayerPagingContainer(
-                    pageSize: CGSize(width: size.width, height: max(0, size.height - top - bottom)),
+                    pageSize: pageSize,
                     pages: activePlayerPages,
                     isInteractionEnabled: coordinator.activeSurface == .player && !childPresented,
                     verticalDismissDistance: verticalDismissDistance
                 ) {
-                    playerContent(metrics: metrics)
+                    playerPageMain(metrics: metrics, pageSize: pageSize)
                 } pageContent: { descriptor in
                     featurePageView(for: descriptor, metrics: metrics)
                 }
-                .frame(width: size.width, height: max(0, size.height - top - bottom), alignment: .top)
+                .frame(width: pageSize.width, height: pageSize.height, alignment: .top)
                 .padding(.top, top)
                 .allowsHitTesting(coordinator.activeSurface == .player)
                 .accessibilityHidden(coordinator.activeSurface != .player)
@@ -325,9 +342,11 @@ struct FullScreenPlayerView: View {
             .overlay(alignment: .top) {
                 if let toast = activeToast {
                     HStack(spacing: 8) {
-                        Image(systemName: toast.iconName)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(NeiroTheme.accentCrimson)
+                        if let iconName = toast.iconName {
+                            Image(systemName: iconName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(NeiroTheme.accentCrimson)
+                        }
                         Text(toast.message)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(NeiroTheme.textPrimary)
@@ -346,22 +365,6 @@ struct FullScreenPlayerView: View {
                     .padding(.top, top + 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(100)
-                }
-            }
-            .overlay(alignment: .trailing) {
-                // 切页入口：位于屏幕右缘封面与标题间隙。
-                if coordinator.phase == .expanded,
-                   !coordinator.isLyricsPresented,
-                   !activePlayerPages.isEmpty,
-                   coordinator.currentPageIndex == 0 {
-                    PlayerEdgeChevronBadge(systemName: "chevron.right",
-                                           accessibilityKey: "进入功能页") {
-                        coordinator.selectPage(at: 1, pageCount: activePlayerPages.count + 1)
-                    }
-                    // 放置于封面右缘外侧间隙。
-                    .padding(.trailing, -14)
-                    .padding(.top, chevronTopOffset(metrics: metrics, canvasHeight: size.height))
-                    .opacity(max(0, 1 - Double(coordinator.pagingProgress) * 3))
                 }
             }
             .frame(width: size.width, height: size.height)
@@ -410,12 +413,13 @@ struct FullScreenPlayerView: View {
                     coordinator.openLyrics()
                 })
                 .presentationBackground(NeiroTheme.background)
+                .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: Binding(
                 get: { children.shareURL != nil },
                 set: { if !$0 { children.shareURL = nil } }
             ), onDismiss: childDidDismiss) {
-                if let url = children.shareURL { NeiroLinkShareSheet(url: url) }
+                if let url = children.shareURL { NeiroLinkShareSheet(url: url).tint(.blue) }
             }
             .background {
                 if let api {
@@ -697,6 +701,25 @@ struct FullScreenPlayerView: View {
         .frame(height: metrics.headerHeight)
     }
 
+    private func playerPageMain(metrics: PlayerLayoutMetrics, pageSize: CGSize) -> some View {
+        playerContent(metrics: metrics)
+            .frame(width: pageSize.width, height: pageSize.height, alignment: .top)
+            .overlay(alignment: .trailing) {
+                // 切页入口与第 0 页封面、声优/社团信息绑定同行，展开及返回主画布时同步显现。
+                if !activePlayerPages.isEmpty {
+                    PlayerEdgeChevronBadge(systemName: "chevron.right",
+                                           accessibilityKey: "进入功能页") {
+                        coordinator.selectPage(at: 1, pageCount: activePlayerPages.count + 1)
+                    }
+                    // 放置于封面右缘外侧间隙。
+                    .padding(.trailing, -14)
+                    .padding(.top, chevronTopOffset(metrics: metrics, canvasHeight: pageSize.height))
+                    .allowsHitTesting(coordinator.currentPageIndex == 0 && !coordinator.isPaging)
+                    .accessibilityHidden(coordinator.currentPageIndex != 0 || coordinator.phase != .expanded)
+                }
+            }
+    }
+
     @ViewBuilder
     private func playerContent(metrics: PlayerLayoutMetrics) -> some View {
         if metrics.requiresScrolling {
@@ -704,7 +727,7 @@ struct FullScreenPlayerView: View {
                 playerMain(metrics: metrics)
                     .frame(minHeight: metrics.minimumContentHeight)
             }
-            .scrollIndicators(.visible)
+            .scrollIndicators(.hidden)
         } else {
             playerMain(metrics: metrics)
                 .contentShape(Rectangle())
@@ -718,7 +741,6 @@ struct FullScreenPlayerView: View {
 
             Spacer(minLength: metrics.sectionSpacing)
 
-            // 封面展示视图。
             artwork(metrics: metrics)
 
             Spacer(minLength: metrics.sectionSpacing)
@@ -809,7 +831,8 @@ struct FullScreenPlayerView: View {
                 .scaledToFill()
         } else {
             WorkArtworkImage(url: coverURL,
-                             isExternal: player.currentTrack?.mediaRoute.isExternal == true)
+                             isExternal: player.currentTrack?.mediaRoute.isExternal == true,
+                             fallbackSourceMount: player.currentTrack?.sourceMount)
                 .environment(\.sourceRequestContext, currentImageContext)
         }
     }
@@ -919,7 +942,9 @@ struct FullScreenPlayerView: View {
         PlayerDetailArtworkHost(endpoint: detailArtworkSource, workID: currentWorkId, url: coverURL,
                                 cornerRadius: 12,
                                 backgroundColor: UIColor(colorScheme == .dark ? Color.black.opacity(0.18) : NeiroTheme.controlFill)) {
-            WorkArtworkImage(url: coverURL, isExternal: player.currentTrack?.mediaRoute.isExternal == true, onLoadedImage: { url, image in
+            WorkArtworkImage(url: coverURL, isExternal: player.currentTrack?.mediaRoute.isExternal == true,
+                             fallbackSourceMount: player.currentTrack?.sourceMount,
+                             onLoadedImage: { url, image in
                 // 同一实例交给迷你头栏复用，避免同图二次解码、发糊与外源 Referer 缺失。
                 detailArtworkSource.receive(image, from: url)
                 heroArtworkImage = image
@@ -959,7 +984,7 @@ struct FullScreenPlayerView: View {
 
 
     private static let abLoopScissorsWidth: CGFloat = 44
-    /// 剪刀和字幕共同使用原有的固定行高。
+    /// 剪刀按钮与行内字幕共用的固定行高。
     fileprivate static let abLoopScissorsSlotHeight: CGFloat = 36
     /// 仅移动字幕文字绘制位置，不改变所在行或周围控件的布局。
     fileprivate static let inlineSubtitleVerticalOffset: CGFloat = -4
@@ -996,20 +1021,7 @@ struct FullScreenPlayerView: View {
                 .allowsHitTesting(false)
                 .padding(.trailing, 10)
 
-                Image(systemName: "scissors")
-                    .font(.system(size: 18, weight: .semibold))
-                    // 循环生效时应用封面配色，未生效或无配色时回退单色。
-                    .foregroundStyle(abLoopScissorsGradient ?? AnyShapeStyle(abLoopScissorsTint))
-                    .frame(width: 32, height: 30)
-                    .frame(width: Self.abLoopScissorsWidth, height: Self.abLoopScissorsSlotHeight)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        toggleABLoop()
-                    }
-                    .onLongPressGesture(minimumDuration: 0.5) {
-                        handleScissorsLongPress()
-                    }
-                    .accessibilityLabel(abLoopScissorsAccessibilityLabel)
+                abLoopScissorsButton
             }
             .frame(width: metrics.width, height: Self.abLoopScissorsSlotHeight)
 
@@ -1062,12 +1074,63 @@ struct FullScreenPlayerView: View {
 
     // MARK: - A-B 循环交互
 
-    /// 剪刀未激活时的颜色，以及激活状态下无封面配色时的兜底颜色。
-    private var abLoopScissorsTint: Color {
-        abLoopUIState == .idle ? playerControlTint : NeiroTheme.accentCrimson
+    /// 无边框三态纯图标剪刀按钮：未激活为中性灰；点击选段显现应用当前主题色；循环锁定时以封面动态取色直接填充图标，不套用边框或底块。
+    @ViewBuilder
+    private var abLoopScissorsButton: some View {
+        Image(systemName: "scissors")
+            .font(.system(size: 18, weight: .semibold))
+            .foregroundStyle(abLoopScissorsForegroundStyle)
+            .animation(.easeInOut(duration: 0.16), value: abLoopUIState)
+            .frame(width: Self.abLoopScissorsWidth, height: Self.abLoopScissorsSlotHeight)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                toggleABLoop()
+            }
+            .onLongPressGesture(minimumDuration: 0.5) {
+                handleScissorsLongPress()
+            }
+            .accessibilityLabel(abLoopScissorsAccessibilityLabel)
     }
 
-    /// A-B 循环激活且有封面配色时使用的渐变样式。
+    private var abLoopScissorsForegroundStyle: AnyShapeStyle {
+        let idleTint = colorScheme == .light
+            ? NeiroTheme.textSecondary.opacity(0.75)
+            : NeiroTheme.mediaSecondary.opacity(0.78)
+        let themeTint: Color = colorScheme == .light
+            ? NeiroTheme.accentText
+            : NeiroTheme.accentCrimson
+
+        switch abLoopUIState {
+        case .idle:
+            return AnyShapeStyle(idleTint)
+        case .selectingFirst, .selectingSecond:
+            return AnyShapeStyle(themeTint)
+        case .looping:
+            if colorScheme == .light {
+                if let palette = currentArtworkPalette, let accent = palette.lightAccent {
+                    if let secondary = palette.lightSecondaryAccent {
+                        return AnyShapeStyle(LinearGradient(
+                            colors: [Color(accent), Color(secondary)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ))
+                    }
+                    return AnyShapeStyle(Color(accent))
+                }
+                return AnyShapeStyle(playerAccent)
+            } else {
+                if let gradient = abLoopScissorsGradient {
+                    return gradient
+                }
+                if let accent = currentArtworkPalette?.lightAccent {
+                    return AnyShapeStyle(Color(accent))
+                }
+                return AnyShapeStyle(playerPrimary)
+            }
+        }
+    }
+
+    /// A-B 循环激活且有封面配色时在深色模式使用的渐变样式。
     private var abLoopScissorsGradient: AnyShapeStyle? {
         guard abLoopUIState != .idle, !player.playedPalette.colors.isEmpty else { return nil }
         let stops = ArtworkColorExtractor.shared.playedGradientStops(player.playedPalette)
@@ -1109,7 +1172,7 @@ struct FullScreenPlayerView: View {
     }
 
     private func handleScissorsLongPress() {
-        // 必须在偏好设定中开启了「音频拾忆」时，长按剪刀才具备胶囊保存功能；关闭时恢复原有用法，绝不保存任何胶囊
+        // 仅在开启「音频拾忆」功能页时允许长按剪刀保存书签；关闭时仅保留原有切片逻辑，不写入书签。
         guard playerPagingEnabled else { return }
 
         switch abLoopUIState {
@@ -1189,7 +1252,7 @@ struct FullScreenPlayerView: View {
         showToast(NeiroLocalization.string("已将片段存入音频拾忆"))
     }
 
-    private func showToast(_ message: String, icon: String = "bookmark") {
+    private func showToast(_ message: String, icon: String? = nil) {
         toastTask?.cancel()
         withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
             activeToast = PlayerToastItem(message: message, iconName: icon)
@@ -1299,7 +1362,7 @@ struct FullScreenPlayerView: View {
                             accessibilityLabel: "快退") { player.skip(by: -5) }
             Spacer()
             Button { player.togglePlayPause() } label: {
-                Image(systemName: player.wantsToPlay ? "pause.fill" : "play.fill")
+                Image(systemName: player.showsPauseControl ? "pause.fill" : "play.fill")
                     .font(.system(size: 30, weight: .bold))
                     .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
                     .frame(width: 72, height: 72)
@@ -1312,7 +1375,7 @@ struct FullScreenPlayerView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(player.wantsToPlay ? LocalizedStringKey("暂停") : LocalizedStringKey("播放"))
+            .accessibilityLabel(player.showsPauseControl ? LocalizedStringKey("暂停") : LocalizedStringKey("播放"))
             Spacer()
             transportButton("goforward.5", symbolSize: 30, touch: 52, tint: playerSecondaryAccent,
                             accessibilityLabel: "快进") { player.skip(by: 5) }
@@ -1391,14 +1454,16 @@ struct FullScreenPlayerView: View {
             .accessibilityIdentifier("player.subtitles")
             .frame(maxWidth: .infinity)
 
-            Button { toggleBackgroundMode() } label: {
+            Button { toggleFloatingLyrics() } label: {
                 footerItem(systemName: pipIconName, label: "悬浮",
                            tint: pipTint, isSelected: lyricsPiPManager.modeEnabled && !pipDisabled)
             }
             .buttonStyle(.plain)
             .disabled(pipDisabled)
-            .accessibilityLabel("后台悬浮歌词")
+            .accessibilityLabel("悬浮歌词")
             .accessibilityValue(pipAccessibilityValue)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: lyricsPiPManager.modeEnabled)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: lyricsPiPManager.state == .stopping)
             .frame(maxWidth: .infinity)
 
             Button { children.sleepTimer = true } label: {
@@ -1425,6 +1490,7 @@ struct FullScreenPlayerView: View {
         VStack(spacing: 4) {
             Image(systemName: systemName)
                 .font(.system(size: 22))
+                .contentTransition(.symbolEffect(.replace))
                 .frame(width: 28, height: 26, alignment: .center)
             Text(label)
                 .font(.caption2)
@@ -1475,7 +1541,7 @@ struct FullScreenPlayerView: View {
     private var currentSubtitle: String? {
         guard let track = player.currentTrack else { return nil }
         let computed = PlayerTrackSubtitle.text(for: track, work: resolvedCurrentWork)
-        // 音轨切换时作废缓存。
+        // 仅在同一音轨重载期间回退缓存副标题，切轨后不沿用旧缓存。
         if track.id == subtitleTrackID {
             if let computed, !computed.isEmpty { return computed }
             return stickySubtitle ?? computed
@@ -1540,6 +1606,9 @@ struct FullScreenPlayerView: View {
     }
 
     private var pipDisabled: Bool {
+        if lyricsPiPManager.state == .stopping {
+            return true
+        }
         if lyricsAvailability != .available || !LyricsPiPController.isSupported {
             return true
         }
@@ -1547,22 +1616,26 @@ struct FullScreenPlayerView: View {
     }
 
     private var pipAccessibilityValue: String {
-        lyricsPiPManager.modeEnabled ? "后台悬浮已开启，再次点击关闭" : "开启后台悬浮"
+        lyricsPiPManager.modeEnabled
+            ? NeiroLocalization.string("悬浮歌词已开启，再次点击关闭")
+            : NeiroLocalization.string("开启悬浮歌词")
     }
 
-    // 开启只准备后台模式，由进入后台触发画中画启动；关闭立即交给 Manager 收束。
-    private func toggleBackgroundMode() {
+    // 点击立即在前台切换悬浮歌词；若当前暂停则同步恢复播放以激活系统画中画权限。
+    private func toggleFloatingLyrics() {
         if lyricsPiPManager.modeEnabled {
-            lyricsPiPManager.disableBackgroundMode()
+            lyricsPiPManager.disableFloatingLyrics()
         } else {
             guard lyricsAvailability == .available, LyricsPiPController.isSupported else { return }
-            // 字幕重试成功不会改变任务标识，开启 PiP 前须重新配置已加载文档。
             let track = player.currentTrack
             let request = subtitleRequest
             guard let doc = request.document(from: lyricsStore.state(for: request.key)),
                   doc.isSynchronized, !doc.entries.isEmpty else { return }
+            if !player.isPlaying {
+                player.play()
+            }
             lyricsPiPManager.configure(document: doc, track: track)
-            lyricsPiPManager.enableBackgroundMode()
+            lyricsPiPManager.enableFloatingLyrics()
         }
     }
 
@@ -1609,7 +1682,6 @@ struct FullScreenPlayerView: View {
 
 
 /// 分配控件与封面的纵向空间，不足最小高度时启用滚动。
-
 @MainActor
 struct PlayerLayoutMetrics {
     let width: CGFloat
@@ -1630,7 +1702,7 @@ struct PlayerLayoutMetrics {
         let isCompact = contentHeight < 560
         self.width = width
         headerHeight = 60
-        // 标题区域容纳两行标题和一行来源，短屏通过滚动避让，不压缩封面比例。
+        // 为标题与来源行预留固定区域高度，短屏通过滚动避让，不压缩封面比例。
         titleHeight = 84
         progressHeight = FullScreenPlayerView.abLoopScissorsSlotHeight + 44
         sectionSpacing = isCompact ? 8 : 12
@@ -1797,7 +1869,7 @@ private struct PlayerWorkDetailCover: View {
 
 private struct PlayerToastItem: Equatable {
     let message: String
-    let iconName: String
+    let iconName: String?
 }
 
 private struct PlayerErrorToastWatcher: View {

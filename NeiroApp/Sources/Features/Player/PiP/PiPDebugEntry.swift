@@ -75,7 +75,7 @@ struct PiPDebugButton: View {
     private func handleTap() {
         switch manager.state {
         case .active, .starting:
-            manager.disableBackgroundMode()
+            manager.disableFloatingLyrics()
         case .inactive, .failed, .unavailable:
             manager.start()
         case .stopping:

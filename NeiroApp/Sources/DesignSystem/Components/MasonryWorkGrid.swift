@@ -61,28 +61,81 @@ struct MasonryWorkGrid: View {
     var onTapWork: ((Work) -> Void)? = nil
     var onContextAction: ((Work, WorkContextAction) -> Void)? = nil
     var favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil
+    var onRefreshWorkMetadata: ((Work) -> Void)? = nil
 
     var appliesBlocklist: Bool = true
+    var showsBlockedNotice: Bool = true
+    var blockedNoticeTotalCount: Int? = nil
+    var hidesUnenrichedExternalTags: Bool = false
+    var hidesLegacyUpdatedDate: Bool = false
+    var isExternalWorkPendingEnrichment: ((Work) -> Bool)? = nil
+    var viewportHeight: CGFloat = 0
+    var viewportCoordinateSpaceName: String = "externalMasonryViewport"
+    var onWorkVisibilityChanged: ((Work, Bool) -> Void)? = nil
     @Environment(BlocklistStore.self) private var blocklist
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private let spacing: CGFloat = 12
 
     var body: some View {
-        let visibleWorks = appliesBlocklist ? blocklist.filter(works) : works
+        let unblockedCount = appliesBlocklist ? blocklist.filter(works).count : works.count
+        let hiddenCount = works.count - unblockedCount
+        let visibleWorks = appliesBlocklist ? blocklist.visibleWorks(in: works) : works
         VStack(spacing: 0) {
-            BlockedWorksNotice(hiddenCount: works.count - visibleWorks.count, allHidden: visibleWorks.isEmpty)
+            if showsBlockedNotice {
+                BlockedWorksNotice(
+                    totalCount: blockedNoticeTotalCount,
+                    hiddenCount: hiddenCount,
+                    allHidden: unblockedCount == 0
+                )
+            }
             MasonryLayout(columns: typeSize.isAccessibilitySize ? 1 : 2, spacing: spacing) {
                 ForEach(visibleWorks) { work in
+                    let shouldSuppressRawTags = work.sourceMount != nil
+                        && (isExternalWorkPendingEnrichment?(work)
+                            ?? (hidesUnenrichedExternalTags && work.externalMetadata?.hasCatalogEnrichment != true))
                     WorkCard(work: work, coverURL: coverURLs[work.id],
                              density: density, onTap: { onTapWork?(work) },
                              onContextAction: onContextAction,
-                             favouriteLabel: favouriteLabel)
+                             favouriteLabel: favouriteLabel,
+                             onRefreshMetadata: onRefreshWorkMetadata,
+                             suppressesRawExternalTags: shouldSuppressRawTags,
+                             hidesLegacyUpdatedDate: hidesLegacyUpdatedDate,
+                             appliesBlocklistBadge: appliesBlocklist)
                         .frame(maxWidth: .infinity, alignment: .top)
+                        .background {
+                            if let onWorkVisibilityChanged, viewportHeight > 0 {
+                                WorkViewportObserver(
+                                    work: work,
+                                    viewportHeight: viewportHeight,
+                                    coordinateSpaceName: viewportCoordinateSpaceName,
+                                    onVisibilityChanged: onWorkVisibilityChanged
+                                )
+                            }
+                        }
                 }
             }
         }
         .padding(.top, visibleWorks.count == works.count ? 5 : 0)
         // 页面横向留白由调用方提供，避免重复叠加。
+    }
+}
+
+/// 真实探测非线性瀑布流卡片是否滑入/滑出外层 ScrollView 可视区域。
+private struct WorkViewportObserver: View {
+    let work: Work
+    let viewportHeight: CGFloat
+    let coordinateSpaceName: String
+    let onVisibilityChanged: (Work, Bool) -> Void
+
+    var body: some View {
+        GeometryReader { proxy in
+            let frame = proxy.frame(in: .named(coordinateSpaceName))
+            let isVisible = frame.width > 0 && frame.maxY >= -80 && frame.minY <= viewportHeight + 160
+            Color.clear
+                .onChange(of: isVisible, initial: true) { _, visible in
+                    onVisibilityChanged(work, visible)
+                }
+        }
     }
 }

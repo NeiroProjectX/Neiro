@@ -8,12 +8,14 @@ struct WorkDetailView: View {
     let api: AsmrAPI
     private let externalSourceRegistry: ExternalSourceRegistry?
     private let onExternalEntitySelected: ((SourceEntityRef) -> Void)?
+    private let onExternalKeywordSearch: ((ExternalKeywordFilter) -> Void)?
 
     @State private var vm: WorkDetailViewModel
     @AppStorage("mergeWorkMultiEditions")
     private var mergeWorkMultiEditions = false
     @State private var fileTreeOpacity: Double = 1.0
     @State private var isSwitchingEdition = false
+    @State private var selectedExternalLanguage: ExternalSourceContentLanguage = .chinese
     @State private var listenedTrackHashes: Set<String> = []
     @AppStorage(TrackSelectionPolicy.audioFormatOrderStorageKey)
     private var storedAudioFormatOrder = TrackSelectionPolicy.defaultAudioFormatOrderStorageValue
@@ -21,6 +23,9 @@ struct WorkDetailView: View {
     private var preferNoSoundEffects = false
     @AppStorage(TrackSelectionPolicy.preferLossyFormatsStorageKey)
     private var preferLossyFormats = false
+    @AppStorage(FileBrowserPreferencesKeys.hideSubtitles)
+    private var defaultHideSubtitles = false
+    @State private var subtitleVisibilityOverride: Bool? = nil
     @State private var showPosterExport = false
     @State private var pendingSharePosterURL: URL? = nil
     @State private var selectedTag: Tag?
@@ -59,6 +64,7 @@ struct WorkDetailView: View {
     @State private var showLoginFromDetail = false
     @State private var resumePresentationID: Int?
     @State private var tasteMatchScore: TasteMatchScore?
+    @State private var isComputingTasteMatch = false
     @State private var showTasteMatchBreakdownSheet = false
     /// 同一详情生命周期不重复弹续播（本地防 .task 重入；全局指纹由 ResumePromptCoordinator 维护）。
     @State private var restoreShownInThisLifecycle = false
@@ -99,6 +105,8 @@ struct WorkDetailView: View {
             }
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
+        .neiroSoftTopOverscroll()
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         // 返回按钮、RJ 标题与菜单共用中心行，避免系统工具栏独立布局造成垂直错位。
         .transparentHeader(.compact, detailNavigationTitle, onBack: { dismiss() }) {
@@ -230,6 +238,14 @@ struct WorkDetailView: View {
                 if !enabled { dismissResumePrompt() }
             }
             .task(id: vm.activeWorkID) {
+                let entryWork = displayWork
+                let accountReadsAllowed = allowsAsmrAccountReads
+                review.hydrate(from: entryWork)
+                async let completeReviewTask: Void = ensureCompleteReviewOnEntry(
+                    for: entryWork.id,
+                    allowed: accountReadsAllowed
+                )
+                async let initialTasteTask: Void = computeRealTasteMatchScore()
                 if !vm.didAttemptLoad { await vm.load() }
                 guard !Task.isCancelled else { return }
                 let targetWork = displayWork
@@ -246,17 +262,22 @@ struct WorkDetailView: View {
                 review.hydrate(from: targetWork)
                 await checkRestoreCheckpoint()
                 guard !Task.isCancelled else { return }
-                // 契合度计算与完整评价拉取并行执行，并随作品切换或离页自动取消。
-                async let tasteScoreTask: Void = computeRealTasteMatchScore()
-                if allowsAsmrAccountReads {
-                    await review.ensureCompleteReview(for: targetWork.id)
+                // 元数据补全后复算一次契合度，同时收尾首轮并发任务。
+                _ = await (completeReviewTask, initialTasteTask)
+                if !Task.isCancelled,
+                   targetWork.tags != entryWork.tags
+                    || targetWork.vas != entryWork.vas
+                    || targetWork.circle?.id != entryWork.circle?.id
+                    || tasteMatchScore == nil {
+                    await computeRealTasteMatchScore()
                 }
-                _ = await tasteScoreTask
             }
             .onChange(of: vm.activeWorkID) { oldID, newID in
                 guard oldID != newID else { return }
-                cancelActiveCachingUI()
+                selectedExternalLanguage = .chinese
+                resetLocalCacheBannerState()
                 tasteMatchScore = nil
+                isComputingTasteMatch = false
                 creatorWorks.cancel(workID: oldID)
                 similarWorks.cancel(workID: oldID)
             }
@@ -325,7 +346,7 @@ struct WorkDetailView: View {
                 editionSwitchTask = nil
                 isSwitchingEdition = false
                 fileTreeOpacity = 1.0
-                cancelActiveCachingUI()
+                resetLocalCacheBannerState()
                 restoreRetryTask?.cancel()
                 restoreRetryTask = nil
                 dismissResumePrompt()
@@ -333,15 +354,18 @@ struct WorkDetailView: View {
                 creatorWorks.cancel(workID: displayWork.id)
                 similarWorks.cancel(workID: displayWork.id)
                 if let circleID = displayWork.circleId { creatorWorks.cancelCircleCatalogLoading(circleID: circleID) }
+                vm.cancelBackgroundEnrichment()
             }
     }
 
     init(work: Work, api: AsmrAPI, externalSources: ExternalSourceRegistry? = nil,
-         onExternalEntitySelected: ((SourceEntityRef) -> Void)? = nil) {
+         onExternalEntitySelected: ((SourceEntityRef) -> Void)? = nil,
+         onExternalKeywordSearch: ((ExternalKeywordFilter) -> Void)? = nil) {
         self.work = work
         self.api = api
         self.externalSourceRegistry = externalSources
         self.onExternalEntitySelected = onExternalEntitySelected
+        self.onExternalKeywordSearch = onExternalKeywordSearch
         _vm = State(initialValue: WorkDetailViewModel(work: work, api: api,
                                                       externalSources: externalSources))
         // 主站作品按传入 id 直接绑定选择状态；外源作品不接入离线缓存，保持 workID 0 的占位。
@@ -350,26 +374,37 @@ struct WorkDetailView: View {
     }
     private var displayWork: Work { vm.work ?? work }
 
-    /// 离线预取进行中：管理栏据此禁用「开始缓存」。
+    /// 外源详情若含多语言文本视图（如 JASMR 的中/日/英），按当前选中语言实时映射，不改变本地 ID 或音轨。
+    private var presentedExternalWork: Work {
+        let base = displayWork
+        guard let metadata = base.externalMetadata,
+              let variant = metadata.resolvedVariant(for: selectedExternalLanguage) else {
+            return base
+        }
+        return base.applyingExternalVariant(variant)
+    }
+
+    /// 离线预取进行中：用于禁用管理栏「开始」按钮并在面包屑栏显示「取消缓存」。
     @State private var isCachingTracks = false
     /// 缓存结束后的紧凑数据提示；nil 表示不显示。
     @State private var cacheResultText: String?
+    @State private var cacheResultIsError = false
     /// 提示条自动消除任务；再次缓存、切作品或离页时取消旧任务。
     @State private var cacheResultDismissTask: Task<Void, Never>?
-    /// 当前离线缓存批次任务；切作品或离页时取消，避免跨作品提示条与忙碌状态残留。
+    /// 当前离线缓存批次任务；仅在显式取消或重启同页面批次时取消，离页后继续在后台完成。
     @State private var cacheTask: Task<Void, Never>?
     @State private var cacheTaskGeneration: UInt64 = 0
     /// 版本或系列作品切换任务；离页时取消以防迟到回写。
     @State private var editionSwitchTask: Task<Void, Never>?
 
-    private func cancelActiveCachingUI() {
+    /// 重置当前详情页的本地缓存提示与忙碌视图态，不中止已在后台运行的下载批次。
+    private func resetLocalCacheBannerState() {
         cacheTaskGeneration &+= 1
-        cacheTask?.cancel()
-        cacheTask = nil
         isCachingTracks = false
         cacheResultDismissTask?.cancel()
         cacheResultDismissTask = nil
         cacheResultText = nil
+        cacheResultIsError = false
     }
 
     /// 缓存对账任务标识：作品 ID 与文件树规模共同决定，切作品或树补齐都重新对账。
@@ -394,7 +429,9 @@ struct WorkDetailView: View {
               let cache = audioDiskCache else { return }
         let workID = displayWork.id
         let keys = vm.tracks.flatMap { $0.flattenAudio() }.compactMap { node -> AudioCacheKey? in
-            guard let hash = node.hash, !hash.isEmpty else { return nil }
+            guard let rawHash = node.hash else { return nil }
+            let hash = rawHash.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !hash.isEmpty else { return nil }
             return AudioCacheKey(workId: workID, hash: hash)
         }
         guard !keys.isEmpty else { return }
@@ -415,11 +452,6 @@ struct WorkDetailView: View {
             showCacheResult(message: NeiroLocalization.string("无法开始缓存"))
             return
         }
-        if let cache = audioDiskCache {
-            await cache.setUserRetained(keys: keys, retained: pinned)
-        }
-        guard generation == cacheTaskGeneration, !Task.isCancelled, displayWork.id == targetWork.id else { return }
-
         guard let coordinator = prefetchCoordinator else {
             showCacheResult(message: NeiroLocalization.string("无法开始缓存"))
             return
@@ -428,7 +460,9 @@ struct WorkDetailView: View {
         let nodesByHash = Dictionary(vm.tracks
             .flatMap { $0.flattenAudio() }
             .compactMap { node -> (String, TrackNode)? in
-                guard let hash = node.hash, !hash.isEmpty else { return nil }
+                guard let rawHash = node.hash else { return nil }
+                let hash = rawHash.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !hash.isEmpty else { return nil }
                 return (hash, node)
             }, uniquingKeysWith: { first, _ in first })
 
@@ -477,33 +511,83 @@ struct WorkDetailView: View {
             showCacheResult(message: NeiroLocalization.string("无法开始缓存"))
             return
         }
-        isCachingTracks = true
+        let validKeys = requests.map(\.key)
+        if let cache = audioDiskCache {
+            await cache.setUserRetained(keys: validKeys, retained: pinned)
+        }
+        let isSameActiveView = generation == cacheTaskGeneration && displayWork.id == targetWork.id
+        guard !Task.isCancelled else { return }
+
+        if isSameActiveView {
+            isCachingTracks = true
+        }
         defer {
             if generation == cacheTaskGeneration {
                 isCachingTracks = false
             }
         }
-        await AudioCacheProgressStore.shared.enqueue(keys: requests.map(\.key), workID: targetWork.id)
-        guard generation == cacheTaskGeneration, !Task.isCancelled, displayWork.id == targetWork.id else { return }
+        let priorHashes: Set<String> = snapshot.map { Set($0.tracks.keys) } ?? []
+        let newlyAddedHashes = validKeys.map(\.hash).filter { !priorHashes.contains($0) }
+        CachedWorkMetadataStore.shared.recordTracks(
+            workID: targetWork.id,
+            sourceID: targetWork.sourceId ?? "",
+            title: targetWork.title,
+            circleName: targetWork.circleTitle,
+            coverURLString: coverURLString,
+            tracks: trackMetadata
+        )
+        await AudioCacheProgressStore.shared.enqueue(keys: validKeys, workID: targetWork.id)
+        if Task.isCancelled {
+            AudioCacheProgressStore.shared.cleanupUnfinished(keys: validKeys, workID: targetWork.id)
+            if !newlyAddedHashes.isEmpty {
+                CachedWorkMetadataStore.shared.removeTracks(workID: targetWork.id, hashes: newlyAddedHashes)
+            }
+            return
+        }
         let outcome = await coordinator.prefetch(workID: targetWork.id, requests: requests)
-        guard generation == cacheTaskGeneration, !Task.isCancelled, displayWork.id == targetWork.id else { return }
-        isCachingTracks = false
-        await reconcileCacheProgress()
-        guard generation == cacheTaskGeneration, !Task.isCancelled, displayWork.id == targetWork.id else { return }
 
         // 以磁盘清单为准统计结果，不信任批次聚合终态。
         let cache = audioDiskCache
         let readyCount = await Task.detached(priority: .utility) { () -> Int in
             guard let cache else { return 0 }
             var count = 0
-            for key in keys {
+            for key in validKeys {
                 if let manifest = try? cache.manifest(for: key), manifest.isFullyCached {
                     count += 1
                 }
             }
             return count
         }.value
+
+        // 批次被取消或 0 轨写入即中止时，清理尚未落盘字节的新增空条目，避免在展柜留下 0 字节无效条目。
+        if (outcome == .workAborted && readyCount == 0) || outcome == .cancelled {
+            if !newlyAddedHashes.isEmpty {
+                let emptyHashes: [String]
+                if let cache {
+                    emptyHashes = await Task.detached(priority: .utility) {
+                        newlyAddedHashes.filter { hash in
+                            guard let key = AudioCacheKey(workId: targetWork.id, hash: hash),
+                                  let manifest = try? cache.manifest(for: key) else {
+                                return true
+                            }
+                            return manifest.cachedBytes <= 0 && !manifest.isFullyCached
+                        }
+                    }.value
+                } else {
+                    emptyHashes = newlyAddedHashes
+                }
+                if !emptyHashes.isEmpty {
+                    CachedWorkMetadataStore.shared.removeTracks(workID: targetWork.id, hashes: emptyHashes)
+                }
+            }
+        }
+
+        if generation == cacheTaskGeneration, displayWork.id == targetWork.id {
+            isCachingTracks = false
+            await reconcileCacheProgress()
+        }
         guard generation == cacheTaskGeneration, !Task.isCancelled, displayWork.id == targetWork.id else { return }
+        if outcome == .cancelled { return }
         // 批次提前中止且 0 轨完成时给出原因；.workAborted 也来自非主站端点，故按低盘条件区分。
         if outcome == .workAborted, readyCount == 0 {
             let blockedMessage = await cacheStartBlockedMessage()
@@ -511,7 +595,7 @@ struct WorkDetailView: View {
             showCacheResult(message: blockedMessage)
             return
         }
-        showCacheResult(ready: readyCount, total: keys.count)
+        showCacheResult(ready: readyCount, total: validKeys.count)
     }
 
     /// `.workAborted` 的成因包含低盘熔断与非主站端点：仅空间未知或低于阈值时归因可用空间。
@@ -529,29 +613,38 @@ struct WorkDetailView: View {
 
     /// 显示单条结果文案：未开始缓存的失败原因，无完成/未完成统计。
     private func showCacheResult(message: String) {
-        presentCacheResult(message)
+        presentCacheResult(message, isError: true)
     }
 
     /// 缓存结束后按完成与未完成轨数生成结果文案。
     private func showCacheResult(ready: Int, total: Int) {
         let text: String
+        let isError: Bool
         if ready >= total {
             text = String(format: NeiroLocalization.string("%lld 轨 • 已缓存"), Int64(ready))
+            isError = false
         } else {
             text = String(format: NeiroLocalization.string("%lld 轨 • 已缓存 · %lld 轨 • 未完成"),
                           Int64(ready), Int64(total - ready))
+            isError = ready == 0
         }
-        presentCacheResult(text)
+        presentCacheResult(text, isError: isError)
     }
 
     /// 浮现紧凑数据提示条，并在数秒后自动消除。
-    private func presentCacheResult(_ text: String) {
+    private func presentCacheResult(_ text: String, isError: Bool = false) {
         cacheResultDismissTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.18)) { cacheResultText = text }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            cacheResultText = text
+            cacheResultIsError = isError
+        }
         cacheResultDismissTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.18)) { cacheResultText = nil }
+            withAnimation(.easeInOut(duration: 0.18)) {
+                cacheResultText = nil
+                cacheResultIsError = false
+            }
         }
     }
 
@@ -582,7 +675,7 @@ struct WorkDetailView: View {
     /// 外部音源作品一律不读 asmr.one 账户数据，避免用虚拟 ID 发起带认证的请求。
     private var allowsAsmrAccountReads: Bool { displayWork.sourceMount == nil }
 
-    /// 外部音源第一期不加载相似作品、社团作品与声优作品。
+    /// 外部音源作品不加载相似作品、社团作品与声优作品。
     private var allowsRelatedWorks: Bool { displayWork.sourceMount == nil }
 
     /// 外部音源只有文件名级元数据：评分、价格、社团、声优、分级区块一律不展示，
@@ -676,9 +769,8 @@ struct WorkDetailView: View {
     private func actionButtonLabel(icon: String, text: LocalizedStringKey, tinted: Bool, progress: Bool = false) -> some View {
         VStack(spacing: 4) {
             if progress {
-                ProgressView()
-                    .tint(tinted ? NeiroTheme.accentText : NeiroTheme.textSecondary)
-                    .frame(width: 16, height: 16)
+                NeiroSkeletonBlock(cornerRadius: 5)
+                    .frame(width: 18, height: 18)
             } else {
                 Image(systemName: icon)
                     .font(.system(size: 16, weight: .semibold))
@@ -719,7 +811,10 @@ struct WorkDetailView: View {
             .allowsHitTesting(canRate)
             .opacity(canRate ? 1 : 0.6)
             .accessibilityHint("点击修改评分")
-        } else if auth.state == .authenticated && !loading {
+        } else if auth.state == .authenticated && loading {
+            NeiroSkeletonBlock(cornerRadius: 4)
+                .frame(width: 86, height: 15)
+        } else if auth.state == .authenticated {
             RatingStars(rating: 0, size: 15, interactive: canRate) { newRating in
                 quickRate(workID: workID, snap: snap, newRating: newRating)
             }
@@ -864,69 +959,103 @@ struct ResumeFloatingPanel: View {
     let onRestart: () -> Void
     let onCancel: () -> Void
 
+    private var progressFraction: Double {
+        guard duration > 0 else { return 0 }
+        return min(max(position / duration, 0), 1)
+    }
+
     var body: some View {
         CompactFormPanel(title: NeiroLocalization.string("继续播放？"), onClose: onCancel) {
-            VStack(spacing: 18) {
-                if !trackName.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "play.circle.fill")
-                            .font(.system(size: 18))
-                            .foregroundStyle(FloatingPanelTheme.accent)
-                        Text(trackName)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(FloatingPanelTheme.secondaryText)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(2)
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !trackName.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(FloatingPanelTheme.accent)
+                                .padding(.top, 1)
+                            Text(trackName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(FloatingPanelTheme.primaryText)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(2)
+                        }
                     }
-                }
 
-                VStack(spacing: 8) {
-                    ProgressView(value: position, total: max(duration, 1))
-                        .tint(FloatingPanelTheme.accent)
-                        .scaleEffect(y: 2)
-                    HStack {
-                        Text(formatTime(position))
-                        Spacer()
-                        Text(duration > 0 ? formatTime(duration) : "--:--")
+                    VStack(spacing: 6) {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .fill(NeiroTheme.bufferNeutral)
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .fill(NeiroTheme.accentCrimson)
+                                    .frame(width: geo.size.width * progressFraction)
+                            }
+                        }
+                        .frame(height: 4)
+                        HStack {
+                            Text(formatTime(position))
+                            Spacer()
+                            Text(duration > 0 ? formatTime(duration) : "--:--")
+                        }
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(FloatingPanelTheme.tertiaryText)
                     }
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(FloatingPanelTheme.tertiaryText)
+                    .accessibilityLabel(String(
+                        format: NeiroLocalization.string("已保存播放位置 %@，共 %@"),
+                        formatTime(position),
+                        duration > 0 ? formatTime(duration) : NeiroLocalization.string("未知")))
                 }
-                .accessibilityLabel(String(
-                    format: NeiroLocalization.string("已保存播放位置 %@，共 %@"),
-                    formatTime(position),
-                    duration > 0 ? formatTime(duration) : NeiroLocalization.string("未知")))
+                .padding(12)
+                .background(
+                    FloatingPanelTheme.fieldFill,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(FloatingPanelTheme.separator, lineWidth: 0.6)
+                }
 
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        resumeButton.fixedSize(horizontal: true, vertical: true)
-                        restartButton.fixedSize(horizontal: true, vertical: true)
+                    HStack(spacing: 10) {
+                        restartButton
+                        resumeButton
                     }
-                    VStack(spacing: 12) {
+                    .frame(maxWidth: .infinity)
+                    VStack(spacing: 8) {
                         resumeButton
                         restartButton
                     }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity, alignment: .center)
             }
         }
     }
 
     private var resumeButton: some View {
-        Button(action: onResume) { Text("继续播放").frame(maxWidth: .infinity) }
-            .buttonStyle(CompactPrimaryActionStyle())
-            .accessibilityLabel("继续播放，从上次位置 \(formatTime(position))")
+        Button(action: onResume) {
+            Text("继续播放")
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(CompactPrimaryActionStyle())
+        .accessibilityLabel("继续播放，从上次位置 \(formatTime(position))")
     }
 
     private var restartButton: some View {
-        Button(action: onRestart) { Text("从头播放").frame(maxWidth: .infinity) }
-            .buttonStyle(CompactSecondaryActionStyle())
-            .accessibilityLabel("从头播放")
+        Button(action: onRestart) {
+            Text("从头播放")
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(CompactSecondaryActionStyle())
+        .accessibilityLabel("从头播放")
     }
 }
 
 
-    /// 封面区：无封面且不处于播放器转场时整块不出现。
     /// 作品封面展示区；无封面时展示标准尺寸默认封面卡片，保持结构对称。
     @ViewBuilder
     private var coverSection: some View {
@@ -940,6 +1069,7 @@ struct ResumeFloatingPanel: View {
                                         url: artwork.url, cornerRadius: 16,
                                         backgroundColor: .secondarySystemBackground) {
                     WorkArtworkImage(url: artwork.url, isExternal: displayWork.sourceMount != nil,
+                                fallbackSourceMount: displayWork.sourceMount,
                                 initialImage: RemoteImageSeed(url: artwork.url, image: artwork.image))
                 }
                 .aspectRatio(4.0 / 3.0, contentMode: .fit)
@@ -947,7 +1077,8 @@ struct ResumeFloatingPanel: View {
                 Color(.secondarySystemBackground)
                     .aspectRatio(4.0 / 3.0, contentMode: .fit)
                     .overlay {
-                        WorkArtworkImage(url: mainCover, isExternal: displayWork.sourceMount != nil)
+                        WorkArtworkImage(url: mainCover, isExternal: displayWork.sourceMount != nil,
+                                         fallbackSourceMount: displayWork.sourceMount)
                     }
             }
         }
@@ -966,12 +1097,19 @@ struct ResumeFloatingPanel: View {
             }
             tagsSection
             externalGenresSection
+            if displayWork.sourceMount != nil && !vm.tracks.isEmpty {
+                Divider()
+                    .opacity(0.45)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
+            }
             fileBrowserSection
-                .padding(.top, displayWork.sourceMount == nil ? 24 : 0)
+                .padding(.top, displayWork.sourceMount == nil ? 24 : 8)
             sourceAudioChaptersSection
             seriesTimelineSection
             relatedWorksSection
-                .padding(.top, 12)
+                .padding(.top, 4)
         }
         .padding(.top, 14)
     }
@@ -980,15 +1118,27 @@ struct ResumeFloatingPanel: View {
     private var metadataSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             if showsBodyTitle {
-                Text(displayWork.title)
-                    .font(.system(size: 17).weight(.semibold))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-                    .multilineTextAlignment(.leading)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .neiroMenuSourceAnchor()
+                let shownTitle = displayWork.sourceMount == nil ? displayWork.title : presentedExternalWork.title
+                if shownTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && vm.isLoading {
+                    VStack(alignment: .leading, spacing: 8) {
+                        NeiroSkeletonBlock(cornerRadius: 6)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 20)
+                        NeiroSkeletonBlock(cornerRadius: 5)
+                            .frame(width: 190, height: 16)
+                    }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .neiroWorkTitleContextMenu(title: displayWork.title, sourceID: displayWork.sourceId)
+                } else {
+                    Text(shownTitle)
+                        .font(.system(size: 17).weight(.semibold))
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .multilineTextAlignment(.leading)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .neiroMenuSourceAnchor()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .neiroWorkTitleContextMenu(title: shownTitle, sourceID: displayWork.sourceId)
+                }
             }
 
             if showsCatalogMetadata {
@@ -997,7 +1147,11 @@ struct ResumeFloatingPanel: View {
                 metaRegion
 
                 priceRegion
-            } else if let metadata = displayWork.externalMetadata, metadata.hasContent {
+            } else if isRichExternalDetail, let metadata = presentedExternalWork.externalMetadata {
+                externalRichRatingRow(metadata)
+                externalRichCreatorsRow(metadata)
+                externalRichPriceRow(metadata)
+            } else if let metadata = presentedExternalWork.externalMetadata, metadata.hasContent {
                 externalMetadataRow(metadata)
                 externalCreatorsSection(metadata)
             }
@@ -1120,7 +1274,7 @@ struct ResumeFloatingPanel: View {
                     .accessibilityLabel("作品状态")
                     .accessibilityValue(progressAccessibilityValue(current: current, completeness: completeness))
             } else if review.errors[workID] != nil {
-                // 错误详情集中在评价卡，避免重复提示。
+                // 失败反馈收口在状态按钮本身，不在评价区下方额外堆叠错误提示。
                 Button {
                     Task { await review.retryCompleteReview(for: workID) }
                 } label: {
@@ -1151,7 +1305,7 @@ struct ResumeFloatingPanel: View {
         let labelText: LocalizedStringKey = joinedCount > 0 ? "已加入" : "列表"
         return Button {
             if auth.state == .authenticated {
-                floatingPanel.present(AddToPlaylistSheet(workID: displayWork.id))
+                floatingPanel.presentSheet(AddToPlaylistSheet(workID: displayWork.id), detents: [.medium, .large])
             } else if canTap {
                 showLoginPrompt = true
             }
@@ -1206,11 +1360,6 @@ struct ResumeFloatingPanel: View {
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let err = review.errors[workID] {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(NeiroTheme.dangerText)
-            }
         }
         .padding(.vertical, 6)
         .accessibilityLabel("我的评价")
@@ -1247,13 +1396,15 @@ struct ResumeFloatingPanel: View {
             .font(.caption.weight(.semibold))
             .foregroundStyle(NeiroTheme.accentText)
         case .authenticated:
-            if writing {
-                ProgressView().frame(width: 16, height: 16)
-            } else if loading {
-                ProgressView().frame(width: 16, height: 16)
+            if writing || loading {
+                NeiroSkeletonBlock(cornerRadius: 5)
+                    .frame(width: 44, height: 16)
             } else {
                 Button {
-                    floatingPanel.present(ReviewEditView(workID: displayWork.id, workTitle: displayWork.title))
+                    floatingPanel.presentSheet(
+                        ReviewEditView(workID: displayWork.id, workTitle: displayWork.title),
+                        detents: [.height(215)]
+                    )
                 } label: {
                     HStack(alignment: .center, spacing: 4) {
                         Image(systemName: "square.and.pencil")
@@ -1272,8 +1423,11 @@ struct ResumeFloatingPanel: View {
     private func computeRealTasteMatchScore() async {
         guard showsCatalogMetadata else {
             tasteMatchScore = nil
+            isComputingTasteMatch = false
             return
         }
+        isComputingTasteMatch = true
+        defer { isComputingTasteMatch = false }
         let targetWork = displayWork
         let store = persistenceStore
         // 参照时刻取一次并在本次计算内复用，避免衰减系数在多次调用间漂移。
@@ -1323,9 +1477,15 @@ struct ResumeFloatingPanel: View {
                 }
                 .padding(.vertical, 2)
             }
-            if showsCatalogMetadata, let match = tasteMatchScore {
-                Spacer(minLength: 8)
-                tasteMatchBadge(match: match)
+            if showsCatalogMetadata {
+                if let match = tasteMatchScore {
+                    Spacer(minLength: 8)
+                    tasteMatchBadge(match: match)
+                } else if isComputingTasteMatch || vm.isLoading {
+                    Spacer(minLength: 8)
+                    NeiroSkeletonBlock(cornerRadius: 5)
+                        .frame(width: 68, height: 22)
+                }
             }
         }
         .font(.subheadline)
@@ -1560,8 +1720,183 @@ struct ResumeFloatingPanel: View {
 
     // MARK: - 标签
 
-    /// 外部来源的元数据行：只展示来源真实提供的字段，缺项不占位。
-    /// 与主线的评分、社团、价格行区分开，避免把外站数值混进 asmr.one 的语义。
+    private var isRichExternalDetail: Bool {
+        guard let providerID = displayWork.sourceMount?.providerID,
+              ExternalSourceID.usesRichCatalogPresentation(providerID: providerID),
+              let metadata = displayWork.externalMetadata else {
+            return false
+        }
+        return metadata.hasRichCatalogFields || metadata.updatedDate == nil
+    }
+
+    private func externalAgeLabel(from raw: String?) -> String? {
+        guard let age = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !age.isEmpty else {
+            return nil
+        }
+        let lower = age.lowercased()
+        if lower.contains("adult") || lower.contains("r18") || lower.contains("extreme") || age.contains("18") || age.contains("成年") {
+            return "R18"
+        }
+        if lower.contains("r15") || lower.contains("r-15") || age.contains("15") { return "R15" }
+        if lower.contains("general") || lower.contains("all") || age.contains("全") {
+            return "全年龄"
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func externalRichRatingRow(_ metadata: ExternalWorkMetadata) -> some View {
+        let totalDur = metadata.totalDurationSeconds ?? displayWork.duration
+        if (metadata.rating ?? 0) > 0 || (totalDur ?? 0) > 0 || (metadata.salesCount ?? 0) > 0 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    if let rating = metadata.rating, rating > 0 {
+                        HStack(spacing: 4) {
+                            Image(systemName: "star.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(NeiroTheme.starColor)
+                            Text(String(format: "%.1f", rating))
+                            if let count = metadata.ratingCount, count > 0 {
+                                Text("(\(count))")
+                                    .foregroundStyle(NeiroTheme.textSecondary)
+                            }
+                        }
+                    }
+                    if let totalDur, totalDur > 0 {
+                        Label(formatDuration(totalDur), systemImage: "clock")
+                    }
+                    if let sales = metadata.salesCount, sales > 0 {
+                        Label("\(sales)", systemImage: "arrow.down.circle")
+                            .accessibilityLabel("销量 \(sales)")
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .font(.subheadline)
+            .foregroundStyle(NeiroTheme.textSecondary)
+        }
+    }
+
+    private func externalCreatorAction(for name: String, taxonomy: ExternalSourceTaxonomy,
+                                       metadata: ExternalWorkMetadata) -> (() -> Void)? {
+        let matched = metadata.creators.first { $0.taxonomy == taxonomy && $0.name == name }
+        if let matched, displayWork.sourceMount?.belongs(to: matched.descriptor) == true {
+            return { openExternalEntity(matched) }
+        }
+        let kind: ExternalKeywordFilter.Kind = taxonomy == .cv ? .voiceActor : .circle
+        return onExternalKeywordSearch.map { search in { search(ExternalKeywordFilter(term: name, kind: kind)) } }
+    }
+
+    @ViewBuilder
+    private func externalRichCreatorsRow(_ metadata: ExternalWorkMetadata) -> some View {
+        let fallbackCircles = metadata.creators.filter { $0.taxonomy == .circle }.map(\.name)
+        let fallbackVAs = metadata.creators.filter { $0.taxonomy == .cv }.map(\.name)
+        let activeCircleTitle = presentedExternalWork.circleTitle
+        let circle = activeCircleTitle.isEmpty
+            ? (metadata.circleName ?? (fallbackCircles.isEmpty ? "" : fallbackCircles.joined(separator: " / ")))
+            : activeCircleTitle
+        let vas = metadata.voiceActors.isEmpty ? fallbackVAs : metadata.voiceActors
+        if !circle.isEmpty || !vas.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    if !circle.isEmpty {
+                        Text(circle)
+                            .foregroundStyle(NeiroTheme.accentText)
+                            .padding(.vertical, 2)
+                            .neiroMenuSourceAnchor()
+                            .blockContextMenu(
+                                target: .circle(id: nil, name: circle),
+                                onOpen: externalCreatorAction(for: circle, taxonomy: .circle, metadata: metadata)
+                            )
+                        if !vas.isEmpty { vaCircleSeparator }
+                    }
+                    ForEach(Array(vas.enumerated()), id: \.offset) { idx, va in
+                        if idx > 0 { vaDotSeparator }
+                        Text(va)
+                            .foregroundStyle(NeiroTheme.accentText)
+                            .padding(.vertical, 2)
+                            .neiroMenuSourceAnchor()
+                            .blockContextMenu(
+                                target: .voiceActor(id: nil, name: va),
+                                onOpen: externalCreatorAction(for: va, taxonomy: .cv, metadata: metadata)
+                            )
+                    }
+                }
+                .font(.subheadline)
+            }
+        } else {
+            externalCreatorsSection(metadata)
+        }
+    }
+
+    @ViewBuilder
+    private func externalRichPriceRow(_ metadata: ExternalWorkMetadata) -> some View {
+        let dlsite = detailDLSiteURL ?? sourceURL
+        let ageLabel = externalAgeLabel(from: metadata.ageRating)
+        let hasPrice = (metadata.price ?? -1) >= 0
+        let languages = metadata.availableContentLanguages
+        let showsLanguageSwitcher = languages.count > 1
+        let hasLeftItems = hasPrice || dlsite != nil || ageLabel != nil
+        if hasLeftItems || showsLanguageSwitcher {
+            HStack(alignment: .center, spacing: 0) {
+                if let price = metadata.price, price >= 0 {
+                    Group {
+                        if price == 0 { Text("免费") } else { Text("\(price) JPY") }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.accentText)
+                    if dlsite != nil || ageLabel != nil { metaSeparator }
+                }
+                if let dlsite {
+                    Link(destination: dlsite) {
+                        Text("DLsite")
+                            .foregroundStyle(NeiroTheme.accentText)
+                    }
+                    if ageLabel != nil { metaSeparator }
+                }
+                if let ageLabel {
+                    Text(ageLabel.neiroLocalized)
+                        .foregroundStyle(NeiroTheme.accentText)
+                }
+                if hasLeftItems && showsLanguageSwitcher {
+                    vaCircleSeparator
+                }
+                if showsLanguageSwitcher {
+                    externalLanguageSwitcherView(languages: languages)
+                }
+                Spacer(minLength: 0)
+            }
+            .font(.subheadline)
+        }
+    }
+
+    private func externalLanguageSwitcherView(languages: [ExternalSourceContentLanguage]) -> some View {
+        let effectiveLanguage = languages.contains(selectedExternalLanguage)
+            ? selectedExternalLanguage
+            : (languages.first ?? selectedExternalLanguage)
+        return HStack(spacing: 0) {
+            ForEach(Array(languages.enumerated()), id: \.element) { index, language in
+                if index > 0 {
+                    Text(" • ")
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .padding(.horizontal, 2)
+                }
+                let isSelected = effectiveLanguage == language
+                Button {
+                    guard selectedExternalLanguage != language else { return }
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        selectedExternalLanguage = language
+                    }
+                } label: {
+                    Text(NeiroLocalization.string(language.displayName))
+                        .font(.subheadline.weight(isSelected ? .bold : .regular))
+                        .foregroundStyle(isSelected ? NeiroTheme.accentText : NeiroTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     @ViewBuilder
     private func externalMetadataRow(_ metadata: ExternalWorkMetadata) -> some View {
         FlowLayout(spacing: 12) {
@@ -1663,17 +1998,41 @@ struct ResumeFloatingPanel: View {
         }
     }
 
-    /// 外源标签：只读展示来源自带的词条，不参与屏蔽判定、不提供编辑入口。
-    /// 与长按预览共用完整标签样式。无标签时整块不出现，不留空白。
+    /// 外源标签：rich 模式保持与主站一致的尺寸、圆角与长按菜单；其余来源维持只读展示。
     @ViewBuilder
     private var externalGenresSection: some View {
-        let genres = displayWork.externalMetadata?.genres ?? []
+        let genres = presentedExternalWork.externalMetadata?.genres ?? []
         if !allowsAsmrAccountReads, !genres.isEmpty {
-            ExternalWorkTags(genres: genres, presentation: .full)
-            .padding(.horizontal, 20)
-            .padding(.bottom, 8)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("来源标签")
+            if isRichExternalDetail {
+                FlowLayout(spacing: 8) {
+                    ForEach(Array(genres.enumerated()), id: \.offset) { _, genre in
+                        Text(genre)
+                            .font(.caption)
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .lineLimit(1)
+                            .neiroMenuSourceAnchor()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(NeiroTheme.surface)
+                            )
+                            .blockContextMenu(
+                                target: .tag(Tag(id: 0, name: genre, upvote: nil,
+                                                 downvote: nil, myVote: nil, voteStatus: nil)),
+                                onOpen: onExternalKeywordSearch.map { search in { search(ExternalKeywordFilter(term: genre, kind: .tag)) } }
+                            )
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 6)
+            } else {
+                ExternalWorkTags(genres: genres, presentation: .full)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 8)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("来源标签")
+            }
         }
     }
 
@@ -1690,6 +2049,22 @@ struct ResumeFloatingPanel: View {
                         detailTagChip(tag)
                     }
                     addTagButton
+                }
+                .padding(.horizontal, 20)
+            } else if vm.isLoading {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        NeiroSkeletonBlock(cornerRadius: 8).frame(width: 58, height: 26)
+                        NeiroSkeletonBlock(cornerRadius: 8).frame(width: 74, height: 26)
+                        NeiroSkeletonBlock(cornerRadius: 8).frame(width: 50, height: 26)
+                        NeiroSkeletonBlock(cornerRadius: 8).frame(width: 64, height: 26)
+                        Spacer(minLength: 0)
+                    }
+                    HStack(spacing: 8) {
+                        NeiroSkeletonBlock(cornerRadius: 8).frame(width: 52, height: 26)
+                        NeiroSkeletonBlock(cornerRadius: 8).frame(width: 78, height: 26)
+                        Spacer(minLength: 0)
+                    }
                 }
                 .padding(.horizontal, 20)
             } else {
@@ -1730,13 +2105,14 @@ struct ResumeFloatingPanel: View {
             case .restoring, .authenticating: return
             case .loggedOut, .expired: showLoginPrompt = true
             case .authenticated:
-                floatingPanel.present(
+                floatingPanel.presentSheet(
                     AddTagsToWorkView(
                         workID: displayWork.id,
                         workSnapshot: displayWork,
                         accountKey: "\(auth.state)|\(auth.user?.name ?? "")|\(auth.user?.recommenderUuid ?? "")",
                         api: api
-                    )
+                    ),
+                    detents: [.medium, .large]
                 )
             }
         } label: {
@@ -1783,24 +2159,49 @@ struct ResumeFloatingPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             if displayWork.sourceMount != nil, let error = vm.error {
                 if vm.browserVerificationURL != nil {
-                    Label("需要网站验证", systemImage: "lock.shield")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(NeiroTheme.textPrimary)
-                    Text("完成网页验证后，即可重新加载此作品。")
-                        .font(.footnote)
-                        .foregroundStyle(NeiroTheme.textSecondary)
-                    Button("打开验证") { showsSourceVerification = true }
-                        .buttonStyle(NeiroTextActionStyle())
+                    VStack(spacing: 14) {
+                        Image(systemName: "lock.shield")
+                            .font(.system(size: 36, weight: .regular))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                        Text("需要网站验证")
+                            .font(.headline)
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                        Text("完成网页验证后，即可重新加载此作品。")
+                            .font(.subheadline)
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: 280)
+                        Button("打开验证") { showsSourceVerification = true }
+                            .buttonStyle(CompactPrimaryActionStyle())
+                            .padding(.top, 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 36)
                 } else {
-                    Label(error, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(NeiroTheme.dangerText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 40, weight: .regular))
+                            .foregroundStyle(NeiroTheme.dangerText)
+                        Text(error)
+                            .font(.headline)
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: 300)
+                        Button("重试") { Task { await vm.load(refreshSource: true) } }
+                            .buttonStyle(NeiroTextActionStyle())
+                            .padding(.top, 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 36)
                 }
             }
             if vm.isLoading && vm.tracks.isEmpty {
-                LoadingView(text: "加载文件列表…", fillsSpace: false)
-                    .padding(.vertical, 20)
+                DirectoryRowsSkeleton(count: 5, horizontalPadding: 20)
+                    .padding(.vertical, 8)
             } else if vm.tracks.isEmpty {
                 if vm.error == nil {
                     InlineEmptyState(title: "无文件", systemImage: "folder")
@@ -1822,6 +2223,7 @@ struct ResumeFloatingPanel: View {
                     onLoadFolder: { path in
                         Task { await vm.fillDirectory(at: path) }
                     },
+                    hidesSubtitles: effectiveHidesSubtitles,
                     // 外源作品不接入离线缓存：选择状态与回调一律不传。
                     selection: displayWork.sourceMount == nil ? $cacheSelection : nil,
                     onStartCaching: { keys, pinned in
@@ -1832,14 +2234,31 @@ struct ResumeFloatingPanel: View {
                             await startCaching(keys: keys, pinned: pinned, generation: generation)
                         }
                     },
-                    cachingBusy: isCachingTracks,
+                    onCancelCaching: {
+                        let workID = displayWork.id
+                        cacheTaskGeneration &+= 1
+                        cacheTask?.cancel()
+                        cacheTask = nil
+                        isCachingTracks = false
+                        AudioCacheProgressStore.cancelCaching(
+                            workID: workID,
+                            coordinator: prefetchCoordinator,
+                            diskCache: audioDiskCache
+                        )
+                    },
+                    cachingBusy: isCachingTracks || (cacheProgressStore?.isActive(workID: displayWork.id) ?? false),
                     // 结果提示条只对主站展示，渲染在管理栏下方；消除与自动消失逻辑仍由本页持有。
                     cacheStatusText: displayWork.sourceMount == nil ? cacheResultText : nil,
+                    cacheStatusIsError: displayWork.sourceMount == nil && cacheResultIsError,
                     onDismissCacheStatus: {
-                        withAnimation(.easeInOut(duration: 0.18)) { self.cacheResultText = nil }
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            self.cacheResultText = nil
+                            self.cacheResultIsError = false
+                        }
                     },
                     listenedTrackHashes: listenedTrackHashes
                 )
+                .padding(.vertical, 4)
                 .task(id: cacheReconcileTaskKey) {
                     // 选择状态按作品 ID 绑定；同一详情页重复出现时保留既有选择。
                     if displayWork.sourceMount == nil, cacheSelection.workID != displayWork.id {
@@ -1847,7 +2266,6 @@ struct ResumeFloatingPanel: View {
                     }
                     await reconcileCacheProgress()
                 }
-                .padding(.vertical, displayWork.sourceMount == nil ? 4 : 0)
             }
         }
         .opacity(fileTreeOpacity)
@@ -1857,16 +2275,17 @@ struct ResumeFloatingPanel: View {
 
     @ViewBuilder
     private var sourceAudioChaptersSection: some View {
-        if displayWork.sourceMount != nil, displayWork.externalMetadata?.audioChapters.isEmpty == false {
+        let activeWork = presentedExternalWork
+        if activeWork.sourceMount != nil, activeWork.externalMetadata?.audioChapters.isEmpty == false {
             SourceAudioChaptersView(
-                work: displayWork,
+                work: activeWork,
                 tracks: vm.audioTracks,
                 isLoading: vm.isLoading,
                 onSelect: { chapter in
                     // 章节点击取代尚未完成的文件树播放意图。
                     filePlaybackRequestRevision += 1
                     guard !vm.isLoading,
-                          SourceAudioChapterPlayback.select(chapter, work: displayWork, tracks: vm.audioTracks,
+                          SourceAudioChapterPlayback.select(chapter, work: activeWork, tracks: vm.audioTracks,
                                                             player: player) else {
                         presentFilePlaybackError("章节音频暂不可用，请重新加载作品后重试。")
                         return
@@ -1940,7 +2359,7 @@ struct ResumeFloatingPanel: View {
                 state: RelatedWorksPresenter.voiceActorSectionState(
                     overall: cst.state, vaOrder: cst.vaOrder, voiceActors: cst.voiceActors
                 ),
-                totalCount: nil,
+                totalCount: RelatedWorksPresenter.voiceActorTotalCount(in: cst),
                 hasMore: RelatedWorksPresenter.vaHasMore(
                     mergedCount: cst.vaMerged.count, canLoadMore: creatorWorks.hasMoreVoiceActorWorks(workID)
                 ),
@@ -2213,10 +2632,20 @@ struct ResumeFloatingPanel: View {
         return api.coverURL(workId: workID, type: "main")
     }
 
+    private var effectiveHidesSubtitles: Bool {
+        subtitleVisibilityOverride ?? defaultHideSubtitles
+    }
+
     private var detailTopMenu: some View {
         NeiroCompactMenu {
-            NeiroMenuButton("刷新", systemImage: "arrow.clockwise") {
+            NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath") {
                 refreshDetail()
+            }
+            NeiroMenuButton(
+                effectiveHidesSubtitles ? "显示字幕" : "隐藏字幕",
+                systemImage: effectiveHidesSubtitles ? "eye" : "captions.bubble"
+            ) {
+                subtitleVisibilityOverride = !effectiveHidesSubtitles
             }
             if displayWork.sourceMount == nil {
                 NeiroMenuButton("生成海报", systemImage: "photo.artframe") {
@@ -2270,6 +2699,11 @@ struct ResumeFloatingPanel: View {
         ).dlsiteURL
     }
 
+    private func ensureCompleteReviewOnEntry(for workID: Int, allowed: Bool) async {
+        guard allowed else { return }
+        await review.ensureCompleteReview(for: workID)
+    }
+
     /// 刷新详情数据但不改变当前播放；关闭的关联来源不发起请求。
     /// 外部音源作品只重新加载来源数据，不触发任何 asmr.one 账户或关联请求。
     private func refreshDetail() {
@@ -2277,7 +2711,7 @@ struct ResumeFloatingPanel: View {
             async let workTask: Void = vm.load(refreshSource: true)
             if allowsAsmrAccountReads, auth.state == .authenticated {
                 await library.loadFavouriteStatus(workID: displayWork.id)
-                await review.ensureCompleteReview(for: displayWork.id)
+                await review.ensureCompleteReview(for: displayWork.id, forceRefresh: true)
             }
             if allowsRelatedWorks, relatedDisplay.showSimilarWorks {
                 await similarWorks.loadFirst(workID: displayWork.id, excludeWorkID: displayWork.id)
@@ -2352,7 +2786,10 @@ struct ResumeFloatingPanel: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity)
                     Button(action: dismissFilePlaybackError) {
-                        Text("好").frame(maxWidth: .infinity)
+                        Text("好")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(CompactPrimaryActionStyle())
                 }
@@ -2495,6 +2932,20 @@ enum RelatedWorksPresenter {
 
     static func vaHasMore(mergedCount: Int, canLoadMore: Bool, previewCount: Int = 8) -> Bool {
         mergedCount > previewCount || canLoadMore
+    }
+
+    static func voiceActorTotalCount(in state: CreatorWorksService.WorkState) -> Int? {
+        if state.vaOrder.count == 1, let onlyID = state.vaOrder.first {
+            let total = state.voiceActors[onlyID]?.totalCount ?? 0
+            return total > 0 ? total : nil
+        }
+        let hasMorePages = state.vaOrder.contains { (state.voiceActors[$0]?.totalPages ?? 1) > 1 }
+        if !hasMorePages, !state.vaMerged.isEmpty {
+            return state.vaMerged.count
+        }
+        let counts = state.vaOrder.compactMap { state.voiceActors[$0]?.totalCount }.filter { $0 > 0 }
+        guard !counts.isEmpty else { return nil }
+        return counts.reduce(0, +)
     }
 
     /// 按作品标识生成封面映射，重复标识保留首项。

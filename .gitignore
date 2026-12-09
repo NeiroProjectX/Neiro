@@ -40,7 +40,7 @@ build/xcodebuild-archive.log
 # 本地规划/参考目录位于仓库外；保留规则防止误复制回仓库
 phase */
 references/
-Neiro_local_docs/
+Neiro-Docs/
 Neiro_references/
 
 # Local contributor guidance and working notes
@@ -50,6 +50,7 @@ Neiro_references/
 /CHANGELOG_ZH.md
 /RELEASE_NOTES_ZH.md
 /CLAUDE.md
+/AGENTS.md
 /HANDOVER.md
 /RELEASE_NOTES_0.8.7.md
 

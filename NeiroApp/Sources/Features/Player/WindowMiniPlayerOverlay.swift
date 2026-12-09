@@ -106,9 +106,12 @@ final class WindowMiniPlayerOverlay {
     fileprivate func observeTransition(_ controller: UIViewController) {
         guard let transition = controller.transitionCoordinator, transition.isAnimated else { refresh(); return }
         let id = ObjectIdentifier(transition as AnyObject)
-        guard transitionIDs.insert(id).inserted else { refresh(); return }
+        guard transitionIDs.insert(id).inserted else {
+            if !transition.isInteractive { refresh() }
+            return
+        }
         let registered = transition.animate(alongsideTransition: { [weak self] context in
-            // 交互式转场中跳过同步刷新，待转场完成后再核对状态。
+            // 交互式手势中跳过同步刷新，待转场完成后再核对状态。
             if !context.isInteractive {
                 self?.refresh()
             }
@@ -122,7 +125,9 @@ final class WindowMiniPlayerOverlay {
             DispatchQueue.main.async { [weak self] in self?.refresh() }
         }
         if !registered { transitionIDs.remove(id) }
-        refresh()
+        if !transition.isInteractive {
+            refresh()
+        }
     }
 
     fileprivate func refresh() {
@@ -352,19 +357,28 @@ final class WindowMiniPlayerRegistrationController: UIViewController {
         // 非动画关闭也等 UIKit 完成 presentedViewController 的解绑，再核对归属。
         DispatchQueue.main.async { [weak overlay] in overlay?.refresh() }
     }
-    private var isAnyAncestorBeingDismissed: Bool {
+    private var isAnyAncestorOrPresentedDismissing: Bool {
+        var owner = parent
+        while let next = owner?.parent { owner = next }
         var current: UIViewController? = self
         while let c = current {
             if c.isBeingDismissed { return true }
+            if let transition = c.transitionCoordinator, transition.isInteractive { return true }
             current = c.parent ?? c.presentingViewController
+        }
+        var presented = owner?.presentedViewController
+        while let modal = presented {
+            if modal.isBeingDismissed { return true }
+            if let transition = modal.transitionCoordinator, transition.isInteractive { return true }
+            presented = modal.presentedViewController
         }
         return false
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        // 当前或祖先控制器关闭期间跳过布局刷新，待 UIKit 完成解绑后复核。
-        guard !isAnyAncestorBeingDismissed else { return }
+        // 本页、祖先或上方弹窗关闭过渡期跳过布局刷新，避免松手瞬间父容器抢帧，待解绑后复核。
+        guard !isAnyAncestorOrPresentedDismissing else { return }
         overlay?.refresh()
     }
     override func didMove(toParent parent: UIViewController?) { super.didMove(toParent: parent); overlay?.refresh() }

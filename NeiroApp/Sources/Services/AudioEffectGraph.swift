@@ -195,21 +195,14 @@ final class AudioEffectGraph {
     func setStereoWidth(_ width: Float, persist: Bool = true) { update(\.stereoWidth, width, persist: persist) }
     func setOrbitEnabled(_ enabled: Bool) { update(\.orbitEnabled, enabled) }
 
-    /// 2D 声像摇杆专用：单次 settings 赋值 + 单次 publish。
-    ///
-    /// 摇杆拖动时以 30Hz 发坐标。如果分别调用 `setBalance` / `setStereoWidth`，
-    /// 每帧都会走两遍 `apply`（两次 `settingsStore.save`：JSONEncoder + UserDefaults
-    /// 落盘，两次参数发布）——拖动就变成了持续的磁盘 I/O。这里把它收成一次赋值、一次发布。
+    /// 原子更新声像平衡与声场宽度并关闭冲突的 `orbitEnabled`，避免 2D 摇杆拖动触发双倍持久化与参数发布。
     ///
     /// - Parameters:
-    ///   - balance: 左右平衡；越界按 -1…1 钳位，NaN/Inf 直接拒绝且不改动任何设置。
-    ///   - stereoWidth: 声场宽度；越界按 0…2 钳位，NaN/Inf 直接拒绝。
-    ///   - persist: `false` 表示"拖动中"，跳过落盘只更新内存设置与实时参数；
-    ///     `true`（默认）用于松手、复位等最终位置，落盘一次。
+    ///   - rawBalance: 左右平衡，钳位至 `-1...1`；`NaN`/`Inf` 直接记录错误并忽略，不改动任何设置。
+    ///   - rawStereoWidth: 声场宽度，钳位至 `0...2`；`NaN`/`Inf` 直接忽略。
+    ///   - persist: `false` 跳过落盘仅更新内存与实时 DSP 参数（用于高频拖动）；`true` 执行落盘（用于松手与复位）。
     ///
-    /// 手动声像与自动环绕争夺同一个自由度，因此本方法会关闭 `orbitEnabled`，
-    /// 否则用户刚拖到的位置会被 DSP 的环绕立刻拉走。
-    /// 本方法不触碰 `gainDB`：正增益会触发 `AppVolumeSafety` 确认并覆盖用户主增益。
+    /// 手动声像与自动环绕共用声场自由度，且本方法刻意不触碰 `gainDB`，避免意外触发正增益安全确认或覆盖主增益。
     func setSoundstage(balance rawBalance: Float, stereoWidth rawStereoWidth: Float,
                        persist: Bool = true) {
         guard rawBalance.isFinite, rawStereoWidth.isFinite else {
@@ -222,10 +215,7 @@ final class AudioEffectGraph {
         updated.balance = balance
         updated.stereoWidth = stereoWidth
         updated.orbitEnabled = false
-        // 拖动中坐标没变就什么都不做：C 侧每次发布都要重算并下推系数，
-        // 手指停在原地时的重复发布纯属浪费。
-        // persist == true 时即便数值未变也必须走一次：拖动过程不落盘，
-        // 松手位置恰好等于最后一个节流点时，唯一一次落盘就在这次调用。
+        // 拖动中未变化跳过重复发布；`persist == true` 时即使值与最后节流点相同仍须执行唯一一次落盘。
         if !persist, updated == settings { return }
         commit(updated, persist: persist)
     }
@@ -268,11 +258,7 @@ final class AudioEffectGraph {
         apply(updated)
     }
 
-    /// 还原音效设置到默认值。
-    ///
-    /// **必须保留用户自建预设**：预设是用户自己攒下来的资产，"重置当前调节"是回到
-    /// 默认参数，不是把预设库清空。整份 `AudioEffectSettings()` 会连 `userPresets`
-    /// 一起归零，所以这里显式带回。
+    /// 还原默认音效参数，显式保留 `isEnabled` 总开关与 `userPresets` 自建预设列表（避免默认构造清空预设库）。
     func resetEffects() {
         var updated = AudioEffectSettings()
         updated.isEnabled = settings.isEnabled
@@ -295,12 +281,8 @@ final class AudioEffectGraph {
         AudioEffectFactoryPreset.allCases.first { $0.snapshot() == equivalentSettingsForPresetMatch() }
     }
 
-    /// 当前生效的**用户**预设。
-    ///
-    /// 必须和 `selectedFactoryPreset` 用同一个等价比较：`AudioEffectPreset.snapshot`
-    /// 为了不递归存整份设置，捕获时把 `userPresets` 清空了；而 `settings.userPresets`
-    /// 里显然还存着这条预设本身。直接 `preset.snapshot == settings` **永远不相等**，
-    /// 界面拿它判断选中态就永远是"没选中"——自定义预设点了没有视觉反馈就是这么来的。
+    /// 当前命中的用户预设；通过 `equivalentSettingsForPresetMatch()` 剔除 `userPresets` 后比较，
+    /// 避免因 `preset.snapshot` 清空了自身列表以防递归而与 `settings` 直接判等失配。
     var selectedUserPreset: AudioEffectPreset? {
         let comparable = equivalentSettingsForPresetMatch()
         return settings.userPresets.first { $0.snapshot == comparable }
@@ -383,6 +365,21 @@ final class AudioEffectGraph {
         var updated = settings
         updated.eqGains[index] = gainDB
         apply(updated, persist: persist)
+    }
+
+    func zeroEQBands() {
+        var updated = settings
+        updated.eqGains = AudioEffectSettings().eqGains
+        apply(updated)
+    }
+
+    func resetSoundstage() {
+        let baseline = AudioEffectSettings()
+        var updated = settings
+        updated.channelMode = baseline.channelMode
+        updated.balance = baseline.balance
+        updated.stereoWidth = baseline.stereoWidth
+        apply(updated)
     }
 
     func setEQPreset(_ preset: AudioEQPreset) {
@@ -483,7 +480,7 @@ final class AudioEffectGraph {
                 return
             }
         }
-        diagnostics = AudioEffectDiagnostics(
+        let nextDiagnostics = AudioEffectDiagnostics(
             sourceError: value.sourceError,
             processCount: value.processCount,
             processedFrames: UInt64(value.processedFrames),
@@ -492,20 +489,23 @@ final class AudioEffectGraph {
             invalidFrames: value.invalidSampleCount,
             peak: value.outputPeak
         )
-        sampleRate = value.sampleRate.isFinite && value.sampleRate > 0 ? value.sampleRate : nil
+        if diagnostics != nextDiagnostics { diagnostics = nextDiagnostics }
+        let nextSampleRate: Double? = value.sampleRate.isFinite && value.sampleRate > 0 ? value.sampleRate : nil
+        if sampleRate != nextSampleRate { sampleRate = nextSampleRate }
         if value.sourceError != 0 {
             markFailed("音频处理器读取源音频失败（\(value.sourceError)）。")
         } else if value.invalidBufferCount > 0 {
             markFailed("音频缓冲布局或帧数无效，已停止音效播放。")
         } else if value.formatStatus == UInt32(NeiroDSPFormatUnsupported) {
-            availability = .unsupported("当前音源的 PCM 格式不支持音效")
+            let nextAvailability: Availability = .unsupported("当前音源的 PCM 格式不支持音效")
+            if availability != nextAvailability { availability = nextAvailability }
         } else if case .failed = availability {
             // A processing fault is sticky until the player rebuilds the item.
             return
         } else if value.formatStatus == UInt32(NeiroDSPFormatSupported), value.processedFrames > 0 {
-            availability = .active
+            if availability != .active { availability = .active }
         } else {
-            availability = .attached
+            if availability != .attached { availability = .attached }
         }
     }
 

@@ -302,8 +302,7 @@ struct NeiroAnchoredMenuPlacement {
         } else if height <= above {
             desiredY = min(anchor.minY, bounds.maxY) + flipOverlap - height
         } else {
-            // 两级都放不下：居中在**来源本身**上。`anchor.midY` 一定落在可用区内，
-            // 钳制不会像"继续往下压"那样把菜单推到屏幕边缘（早期版本这么写过，反而更远）。
+            // 上下均不足以容纳时以来源中心对齐：`anchor.midY` 位于可用区内，避免钳制后偏离触发元素过远。
             desiredY = anchor.midY - height / 2
         }
         let y = min(max(desiredY, bounds.minY), max(bounds.minY, bounds.maxY - height))
@@ -591,7 +590,9 @@ private struct NeiroMenuPreviewViewport: View {
         FittingViewportLayout(maximumWidth: maximumSize.width, maximumHeight: maximumSize.height) {
             ViewThatFits(in: .vertical) {
                 content.fixedSize(horizontal: false, vertical: true)
-                ScrollView { content }.scrollBounceBehavior(.basedOnSize)
+                ScrollView { content }
+                    .scrollIndicators(.hidden)
+                    .scrollBounceBehavior(.basedOnSize)
             }
         }
     }

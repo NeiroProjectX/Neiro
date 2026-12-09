@@ -25,6 +25,12 @@ enum WorkMenuPageBackdrop {
         }
     }
 
+    /// 仅渲染单张目标模糊半径的窗口快照，供静态背景浮层直接复用。
+    static func captureBlurredSnapshot(window: UIWindow, radius: CGFloat = blurRadius) throws -> UIImage {
+        let snapshot = try captureSnapshot(window: window)
+        return try blur(image: snapshot, radius: radius)
+    }
+
     /// 一次窗口采样预生成模糊帧，转场仅替换 contents。
     static func captureFrames(window: UIWindow) throws -> [UIImage] {
         let snapshot = try captureSnapshot(window: window)

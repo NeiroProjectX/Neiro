@@ -14,10 +14,34 @@ struct ReviewEditView: View {
     @State private var draftLoadGeneration: UInt64 = 0
 
     var body: some View {
-        CompactFormPanel(title: NeiroLocalization.string("编辑评论"), onClose: { floatingPanel.dismiss() }, footer: footer) {
+        let canEdit = auth.state == .authenticated && !isLoading && hasLoadedDraft
+            && snap?.completeness == .complete
+        ScrollView {
             contentView
-                .padding(.top, 4)
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(
+            title: NeiroLocalization.string("编辑评论"),
+            leading: {
+                if canEdit && !draft.reviewText.isEmpty {
+                    Button("清空") {
+                        draft.reviewText = ""
+                    }
+                    .buttonStyle(NeiroTextActionStyle())
+                    .disabled(isWriting)
+                }
+            },
+            trailing: {
+                if canEdit {
+                    saveButton
+                }
+            }
+        )
         .task(id: taskKey) { await loadDraft(retry: false) }
     }
 
@@ -46,12 +70,6 @@ struct ReviewEditView: View {
     private var isWriting: Bool { review.writingWorks.contains(workID) }
     private var loadError: String? { review.errors[workID] }
 
-    private var footer: AnyView? {
-        guard auth.state == .authenticated, !isLoading, hasLoadedDraft,
-              snap?.completeness == .complete else { return nil }
-        return AnyView(saveButton)
-    }
-
     // MARK: - 内容分支
 
     @ViewBuilder
@@ -69,9 +87,13 @@ struct ReviewEditView: View {
     @ViewBuilder
     private var authenticatedContent: some View {
         if isLoading {
-            ProgressView()
-                .tint(FloatingPanelTheme.primaryText)
-                .frame(maxWidth: .infinity, minHeight: 100)
+            VStack(alignment: .leading, spacing: 12) {
+                NeiroSkeletonBlock(cornerRadius: 5)
+                    .frame(width: 140, height: 22)
+                NeiroSkeletonBlock(cornerRadius: 10)
+                    .frame(height: 76)
+            }
+            .frame(maxWidth: .infinity, minHeight: 100, alignment: .topLeading)
         } else if hasLoadedDraft, snap?.completeness == .complete {
             editForm
         } else {
@@ -126,37 +148,20 @@ struct ReviewEditView: View {
     // MARK: - 评论文本
 
     private var textSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                if !draft.reviewText.isEmpty {
-                    Button("清空") {
-                        draft.reviewText = ""
-                    }
-                    .buttonStyle(NeiroTextActionStyle())
-                    .disabled(isWriting)
-                }
-                Spacer()
+        TextField("写下对作品的评价…", text: $draft.reviewText, axis: .vertical)
+            .lineLimit(3...4)
+            .font(.subheadline)
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(minHeight: 74, alignment: .topLeading)
+            .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
             }
-            TextEditor(text: $draft.reviewText)
-                .frame(height: 96)
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(FloatingPanelTheme.secondaryButtonFill))
-                .foregroundStyle(FloatingPanelTheme.primaryText)
-                .scrollContentBackground(.hidden)
-                .disabled(isWriting)
-                .overlay(alignment: .topLeading) {
-                    if draft.reviewText.isEmpty {
-                        // 占位文字与输入文本对齐，避免和光标重叠。
-                        Text("说点什么吧…")
-                            .font(.subheadline)
-                            .foregroundStyle(FloatingPanelTheme.tertiaryText)
-                            .padding(.leading, 14)
-                            .padding(.top, 14)
-                            .allowsHitTesting(false)
-                    }
-                }
-        }
+            .foregroundStyle(NeiroTheme.textPrimary)
+            .disabled(isWriting)
     }
 
     // MARK: - 保存
@@ -184,14 +189,13 @@ struct ReviewEditView: View {
             }
         } label: {
             if isWriting {
-                ProgressView().tint(NeiroTheme.textTertiary)
+                ProgressView().scaleEffect(0.85)
             } else {
                 Text("保存")
             }
         }
-        .buttonStyle(CompactPrimaryActionStyle(width: 112))
+        .buttonStyle(NeiroTextActionStyle())
         .disabled(isWriting)
-        .frame(maxWidth: .infinity)
     }
 }
 

@@ -11,9 +11,8 @@ struct LyricsBodyMaskLayout: Equatable {
     }
 }
 
-/// 全屏字幕视图，使用显式安全区与不透明底栏。
-/// 安全区由根视图传入，避免忽略安全区后的测量归零。
-/// 不透明歌词前景整体滑入，背景保持静止；底栏遮挡滚动文字，仅返回按钮退出。
+/// 全屏字幕视图，使用显式安全区与底部渐隐控制栏。
+/// 安全区由根视图传入，避免忽略安全区后的测量归零；歌词前景整体滑入，仅通过返回按钮退出。
 struct ExpandedLyricsView: View {
     let surfaceColor: Color
     let topSafeArea: CGFloat
@@ -44,7 +43,7 @@ struct ExpandedLyricsView: View {
                 lyricsArea
             }
 
-            // 底部控制区：恢复半透渐隐背景过渡，保持原有设计质感。
+            // 底部控制区顶部采用渐隐过渡，避免滚动歌词被生硬截断。
             bottomBar
                 .background(
                     LinearGradient(
@@ -242,6 +241,7 @@ struct ExpandedLyricsView: View {
                 .padding(.top, 12)
                 .padding(.bottom, controlBarHeight + 145)
         }
+        .scrollIndicators(.hidden)
     }
 
     private var bottomBar: some View {
@@ -276,7 +276,7 @@ struct ExpandedLyricsView: View {
                         .fill(.white)
                         .frame(width: 64, height: 64)
                         .overlay {
-                            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            Image(systemName: player.showsPauseControl ? "pause.fill" : "play.fill")
                                 .font(.system(size: 28, weight: .bold))
                                 .foregroundStyle(.black)
                         }

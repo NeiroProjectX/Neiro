@@ -59,7 +59,6 @@ struct RelatedWorksListView: View {
     /// 长按回调携带弹窗本地协调器与登录绑定，确保操作面板和登录页在可见窗口内呈现。
     var onContextAction: ((Work, WorkContextAction, FloatingPanelCoordinator, Binding<Bool>) -> Void)? = nil
     var favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil
-    var loadingText: String = "加载中…"
     // 空状态与错误标题要用 LocalizedStringKey 才会查表，String 会原样显示中文。
     var emptyTitle: LocalizedStringKey = "暂无作品"
     var errorTitle: LocalizedStringKey = "加载失败"
@@ -85,6 +84,8 @@ struct RelatedWorksListView: View {
     @State private var showLogin = false
 
     @State private var selectedWork: Work? = nil
+    @State private var scrollTracker = NeiroScrollOffsetTracker()
+    @Environment(BlocklistStore.self) private var blocklist: BlocklistStore?
 
 
     init(
@@ -99,7 +100,6 @@ struct RelatedWorksListView: View {
         destination: ((Work) -> AnyView)? = nil,
         onContextAction: ((Work, WorkContextAction, FloatingPanelCoordinator, Binding<Bool>) -> Void)? = nil,
         favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil,
-        loadingText: String = "加载中…",
         emptyTitle: LocalizedStringKey = "暂无作品",
         errorTitle: LocalizedStringKey = "加载失败",
         voiceActorSources: [Va] = [],
@@ -117,7 +117,6 @@ struct RelatedWorksListView: View {
         self.destination = destination
         self.onContextAction = onContextAction
         self.favouriteLabel = favouriteLabel
-        self.loadingText = loadingText
         self.emptyTitle = emptyTitle
         self.errorTitle = errorTitle
         self.voiceActorSources = voiceActorSources
@@ -255,9 +254,15 @@ struct RelatedWorksListView: View {
 
     var body: some View {
         NavigationStack {
-            PagedScrollView(page: "\(selectedSourceID ?? "")-\(localPage)-\(localPageSize)") {
+            PagedScrollView(
+                page: "\(selectedSourceID ?? "")-\(localPage)-\(localPageSize)",
+                showsQuickScrollButtons: true,
+                topOverscrollPolicy: .bounded(maxDistance: 28),
+                scrollTracker: scrollTracker
+            ) {
                 VStack(spacing: 0) {
                     voiceActorSourcePicker
+                        .modifier(NeiroScrollFadeOutModifier(tracker: scrollTracker, fadeStart: 4, fadeEnd: 20))
                     filterBar
                     contentView
                     paginationFooter
@@ -266,7 +271,18 @@ struct RelatedWorksListView: View {
             }
             .scrollIndicators(.hidden)
             .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
-            .neiroSheetHeader(title: title, onClose: nil)
+            .neiroSheetHeader(title: title, onClose: nil) {
+                if !displayedWorks.isEmpty, voiceActorSources.count > 1 || hasFilterConfiguration {
+                    let hasSources = voiceActorSources.count > 1
+                    NeiroDockedTransitionHost(
+                        tracker: scrollTracker,
+                        dockStart: hasSources ? 28 : 4,
+                        dockEnd: hasSources ? 48 : 16
+                    ) {
+                        stickyControlsBar
+                    }
+                }
+            }
             .navigationDestination(item: $selectedWork) { work in
                 if let destination = destination {
                     destination(work)
@@ -305,8 +321,84 @@ struct RelatedWorksListView: View {
     }
 
 
+    private var hasFilterConfiguration: Bool {
+        if case .none = filterConfiguration { return false }
+        return true
+    }
+
+    private var selectedVoiceActorName: String {
+        voiceActorSources.first(where: { $0.id == selectedSourceID })?.name
+            ?? voiceActorSources.first?.name
+            ?? ""
+    }
+
+    @ViewBuilder
+    private var stickyControlsBar: some View {
+        if !displayedWorks.isEmpty {
+            HStack(spacing: 8) {
+                if voiceActorSources.count > 1 {
+                    NeiroCompactMenu(minHitWidth: 0, minHitHeight: 28) {
+                        ForEach(voiceActorSources, id: \.id) { source in
+                            let selected = source.id == selectedSourceID
+                            NeiroMenuButton(LocalizedStringKey(source.name), isSelected: selected) {
+                                guard !selected else { return }
+                                onSourceChange?(source.id)
+                            }
+                            if source.id != voiceActorSources.last?.id {
+                                Divider().padding(.horizontal, 14)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(selectedVoiceActorName)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(NeiroTheme.accentCrimson,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .frame(minHeight: 28)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .layoutPriority(1)
+                    .disabled(isLoadingState)
+                }
+
+                filterBarContent(showsCounts: false)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, -4)
+            .padding(.bottom, 4)
+        }
+    }
+
     @ViewBuilder
     private var filterBar: some View {
+        let hasSources = voiceActorSources.count > 1
+        filterBarContent(
+            showsCounts: true,
+            fadeTracker: scrollTracker,
+            fadeStart: hasSources ? 26 : 2,
+            fadeEnd: hasSources ? 46 : 14
+        )
+    }
+
+    @ViewBuilder
+    private func filterBarContent(
+        showsCounts: Bool,
+        fadeTracker: NeiroScrollOffsetTracker? = nil,
+        fadeStart: CGFloat = 0,
+        fadeEnd: CGFloat = 1
+    ) -> some View {
+        let items = displayedWorks
+        let unblockedCount = (blocklist?.filter(items) ?? items).count
+        let hiddenCount = items.count - unblockedCount
         switch filterConfiguration {
         case .none:
             EmptyView()
@@ -316,6 +408,12 @@ struct RelatedWorksListView: View {
                 sort: $localSort,
                 subtitle: $localSubtitle,
                 totalCount: totalCount,
+                hiddenCount: hiddenCount,
+                allHidden: unblockedCount == 0,
+                showsCounts: showsCounts,
+                fadeTracker: fadeTracker,
+                fadeStart: fadeStart,
+                fadeEnd: fadeEnd,
                 onApply: {
                     onApply(localOrder, localSort, localSubtitle)
                 }
@@ -327,6 +425,12 @@ struct RelatedWorksListView: View {
                 sort: $localSort,
                 subtitle: $localSubtitle,
                 totalCount: (localFilterActive && localSubtitle) ? displayedWorks.count : totalCount,
+                hiddenCount: hiddenCount,
+                allHidden: unblockedCount == 0,
+                showsCounts: showsCounts,
+                fadeTracker: fadeTracker,
+                fadeStart: fadeStart,
+                fadeEnd: fadeEnd,
                 onApply: {
                     if localOrder == .random {
                         localRandomSeed &+= 1
@@ -343,12 +447,9 @@ struct RelatedWorksListView: View {
         let items = displayedWorks
         switch displayState {
         case .idle, .loading:
-            if items.isEmpty {
-                LoadingView(text: loadingText)
-                    .frame(minHeight: 260)
-            } else {
-                worksContent(items: items, topLoading: true, errorBanner: nil)
-            }
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
         case .error(let msg):
             if items.isEmpty {
                 EmptyStateView(
@@ -360,28 +461,23 @@ struct RelatedWorksListView: View {
                 )
                 .frame(minHeight: 260)
             } else {
-                worksContent(items: items, topLoading: false, errorBanner: msg)
+                worksContent(items: items, errorBanner: msg)
             }
         case .loaded:
             if items.isEmpty {
                 EmptyStateView(title: emptyTitle, systemImage: "sparkles")
                     .frame(minHeight: 260)
             } else {
-                worksContent(items: items, topLoading: false, errorBanner: nil)
+                worksContent(items: items, errorBanner: nil)
             }
         }
     }
 
-    /// 展示作品瀑布流与分页控件，刷新和错误提示叠加在已有列表上方。
+    /// 展示作品瀑布流与分页控件，错误提示叠加在已有列表上方。
     @ViewBuilder
-    private func worksContent(items: [Work], topLoading: Bool, errorBanner: String?) -> some View {
+    private func worksContent(items: [Work], errorBanner: String?) -> some View {
         let adapter = contextActionAdapter
         VStack(spacing: 0) {
-            if topLoading {
-                ProgressView()
-                    .tint(NeiroTheme.accentCrimson)
-                    .padding(.vertical, 8)
-            }
             if let banner = errorBanner {
                 errorBannerView(banner)
             }
@@ -397,7 +493,8 @@ struct RelatedWorksListView: View {
                     }
                 },
                 onContextAction: adapter,
-                favouriteLabel: favouriteLabel
+                favouriteLabel: favouriteLabel,
+                showsBlockedNotice: false
             )
             .padding(.horizontal, 14)
 
@@ -415,11 +512,11 @@ struct RelatedWorksListView: View {
                                     .font(.footnote.weight(.semibold))
                                     .lineLimit(1)
                                     .foregroundStyle(source.id == selectedSourceID ? Color.white : NeiroTheme.textSecondary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5)
                                     .background(source.id == selectedSourceID ? NeiroTheme.accentCrimson : NeiroTheme.controlFill,
                                                 in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
-                                    .frame(minHeight: 44)
+                                    .frame(minHeight: 34)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -429,7 +526,8 @@ struct RelatedWorksListView: View {
                     .padding(.horizontal, 14)
                 }
                 .disabled(isLoadingState)
-                .padding(.bottom, 8)
+                .padding(.top, 2)
+                .padding(.bottom, 2)
             }
         }
     }

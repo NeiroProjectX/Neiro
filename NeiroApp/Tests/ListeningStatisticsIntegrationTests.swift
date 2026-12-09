@@ -678,7 +678,7 @@ final class ListeningStatisticsIntegrationTests: XCTestCase {
         XCTAssertEqual(RowInteractionDecision.resolveDrag(translationWidth: 50, translationHeight: 10), .close)
     }
 
-    /// drag 决策：纵向为主 → none（绝不导航，避免与垂直滚动冲突）。
+    /// drag 决策：纵向为主 → none（禁止触发导航，避免与垂直滚动冲突）。
     func testRowInteractionDragVerticalReturnsNone() {
         XCTAssertEqual(RowInteractionDecision.resolveDrag(translationWidth: -50, translationHeight: 100), .none)
         XCTAssertEqual(RowInteractionDecision.resolveDrag(translationWidth: 10, translationHeight: 50), .none)

@@ -5,7 +5,7 @@ import Foundation
 /// 统一构造外部音源请求：仅 HTTPS、固定超时、中性浏览器 UA。
 /// 构造隔离网络请求，不注入主站凭据与外站 Cookie。
 enum ExternalSourceRequestFactory {
-    /// 中性桌面浏览器 UA；实测简化 UA 曾被站点的防护拒绝。
+    /// 中性桌面浏览器 UA，避免简化 UA 触发站点防护拦截。
     static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
         + "(KHTML, like Gecko) Version/17.0 Safari/605.1.15"
@@ -32,7 +32,7 @@ enum ExternalSourceRequestFactory {
         try makeRequest(url, method: "GET", accept: accept)
     }
 
-    /// 构造 POST 请求，用于 AList 的 `fs/*` 接口。
+    /// 构造 JSON POST 请求；非 HTTPS 直接抛错。
     static func makePOST(_ url: URL, body: Data, accept: String? = nil) throws -> URLRequest {
         var request = try makeRequest(url, method: "POST", accept: accept)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

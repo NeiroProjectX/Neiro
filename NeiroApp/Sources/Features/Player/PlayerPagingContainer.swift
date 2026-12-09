@@ -137,7 +137,7 @@ struct PlayerPagingContainer<Main: View, PageContent: View>: View {
         let fade = min(1, max(0, coordinator.pagingProgress))
         let outgoingOpacity = max(0, 1 - fade * 2)
         let incomingOpacity = max(0, fade * 2 - 1)
-        // 仅在当前页完全处于稳态时渲染对应视图，避免非当前页残留可见度。
+        // 仅允许当前半区归属页保留不透明度，避免相邻页在切页边界残留可见度。
         let mainIsCurrent = isDisplayedPage(0)
         ZStack(alignment: .topLeading) {
             main
@@ -288,8 +288,6 @@ struct PlayerEdgeChevronBadge: View {
         .accessibilityLabel(NeiroLocalization.string(accessibilityKey))
     }
 }
-
-// MARK: - 画布手势优先级
 
 // MARK: - 功能页占位
 

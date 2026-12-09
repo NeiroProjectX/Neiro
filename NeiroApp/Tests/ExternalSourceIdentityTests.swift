@@ -188,14 +188,17 @@ final class ExternalSourceIdentityTests: XCTestCase {
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.hentaiAsmr), "HentaiASMR", "角标短名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.alistProvider), ExternalSourceID.alistProvider,
                        "只传 providerID 时未命中品牌名，回退为原值")
-        XCTAssertEqual(ExternalSourceID.defaultProviderID, ExternalSourceID.hentaiAsmr)
-        XCTAssertEqual(ExternalSourceID.allProviderIDs, [ExternalSourceID.hentaiAsmr, ExternalSourceID.asmrHentai,
-                                                        ExternalSourceID.asmr18Fans, ExternalSourceID.japaneseAsmr,
+        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.jasmr), "JASMR", "JASMR 展示名")
+        XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.jasmr), "JASMR", "JASMR 角标短名")
+        XCTAssertEqual(ExternalSourceID.defaultProviderID, ExternalSourceID.jasmr)
+        XCTAssertEqual(ExternalSourceID.allProviderIDs, [ExternalSourceID.jasmr, ExternalSourceID.asmrHentai,
+                                                        ExternalSourceID.asmr18Fans, ExternalSourceID.hentaiAsmr,
+                                                        ExternalSourceID.japaneseAsmr,
                                                         ExternalSourceID.alistMoon,
                                                         ExternalSourceID.alistGay])
     }
 
-    func testOpeningBrowserActivatesHentaiWithoutOverridingChoicesWithinThePage() throws {
+    func testOpeningBrowserActivatesDefaultProviderWithoutOverridingChoicesWithinThePage() throws {
         let suite = "ExternalSourceIdentityTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -206,14 +209,14 @@ final class ExternalSourceIdentityTests: XCTestCase {
         let current = ExternalSourcesSettings(defaults: defaults)
         current.activateForBrowsing()
         XCTAssertTrue(current.isEnabled)
-        XCTAssertEqual(current.selectedProviderID, ExternalSourceID.hentaiAsmr)
+        XCTAssertEqual(current.selectedProviderID, ExternalSourceID.defaultProviderID)
         current.setSelectedProviderID(ExternalSourceID.alistGay)
         XCTAssertEqual(current.selectedProviderID, ExternalSourceID.alistGay)
         let reopened = ExternalSourcesSettings(defaults: defaults)
         XCTAssertEqual(reopened.selectedProviderID, ExternalSourceID.alistGay)
         reopened.activateForBrowsing()
         XCTAssertTrue(reopened.isEnabled)
-        XCTAssertEqual(reopened.selectedProviderID, ExternalSourceID.hentaiAsmr)
+        XCTAssertEqual(reopened.selectedProviderID, ExternalSourceID.defaultProviderID)
     }
 
     func testCanonicallyEquivalentRemoteNamesKeepDistinctReferencesAndLocalIDs() throws {

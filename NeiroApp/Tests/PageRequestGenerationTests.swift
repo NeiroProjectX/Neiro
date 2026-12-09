@@ -350,7 +350,8 @@ final class PageRequestGenerationTests: XCTestCase {
     }
 
     func testDelayedMenuCannotTransferIntentAcrossLogoutOrRelogin() async throws {
-        for nextAccount in [nil, "alice", "bob"] as [String?] {
+        for (offset, nextAccount) in ([nil, "alice", "bob"] as [String?]).enumerated() {
+            let workID = 90_000 + offset
             let host = UUID().uuidString.lowercased() + ".test"
             let started = expectation(description: "菜单元数据请求挂起")
             let gate = UIRequestGate(started: [started])
@@ -375,24 +376,28 @@ final class PageRequestGenerationTests: XCTestCase {
             let router = WorkContextActionRouter(auth: auth, library: library, floatingPanel: panel, onLogin: {})
             let now = Date()
             let record = WorkPlaybackHistoryRecord(from: WorkPlaybackHistory(
-                workID: 1, lastPlayedAt: now, createdAt: now, updatedAt: now))
-            let loader = SnapshotWorkMenuLoader()
+                workID: workID, lastPlayedAt: now, createdAt: now, updatedAt: now))
+            let loader = SnapshotWorkMenuLoader(
+                playerCachedWork: { _ in nil },
+                cachePlayerWork: { _ in },
+                recordSnapshotWork: { _ in }
+            )
             loader.perform(record: record, action: .mark, api: api, router: router,
                            floatingPanel: panel, onLogin: {})
             await fulfillment(of: [started], timeout: 2)
             auth.logout()
             if let nextAccount { await auth.login(name: nextAccount, password: "test-password") }
             XCTAssertNotEqual(auth.sessionRevision, originalRevision)
-            gate.respond(0, json: #"{"id":1,"title":"work"}"#)
+            gate.respond(0, json: #"{"id":\#(workID),"title":"work"}"#)
             await loader.actionTask?.value
-            XCTAssertFalse(panel.isPresented, "旧会话点击不得在新身份下呈现业务面板")
+            XCTAssertFalse(panel.hasActivePresentation, "旧会话点击不得在新身份下呈现业务面板")
             XCTAssertNil(loader.loadingWorkID)
             XCTAssertNil(loader.errorWorkID)
             if nextAccount != nil {
                 // 新身份再次点击可复用公共元数据，业务动作仍能正常完成。
                 loader.perform(record: record, action: .mark, api: api, router: router,
                                floatingPanel: panel, onLogin: {})
-                XCTAssertTrue(panel.isPresented)
+                XCTAssertTrue(panel.hasActivePresentation)
             }
         }
     }

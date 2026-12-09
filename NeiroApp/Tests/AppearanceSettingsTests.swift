@@ -173,4 +173,66 @@ final class AppearanceSettingsTests: XCTestCase {
             }
         }
     }
+
+    func testPiPColorsFollowAppearanceByDefaultAndResetRestoresAutoFollow() throws {
+        let suite = "AppearanceSettingsTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppearanceSettings(defaults: defaults)
+        XCTAssertTrue(settings.pipFollowsAppearance)
+        XCTAssertEqual(settings.resolvedPiPColors(isDarkSystemStyle: true).background, 0x000000)
+        XCTAssertEqual(settings.resolvedPiPColors(isDarkSystemStyle: true).text, 0xFFFFFF)
+        XCTAssertEqual(settings.resolvedPiPColors(isDarkSystemStyle: false).background, 0xFFFFFF)
+        XCTAssertEqual(settings.resolvedPiPColors(isDarkSystemStyle: false).text, 0x000000)
+
+        settings.setMode(.light)
+        XCTAssertEqual(settings.resolvedPiPColors(isDarkSystemStyle: true).background, 0xFFFFFF)
+        XCTAssertEqual(settings.resolvedPiPColors(isDarkSystemStyle: true).text, 0x000000)
+
+        // 在浅色跟随态下单独修改背景时，文字应继续保持浅色下的黑色而不跳回白色。
+        settings.setPiPBackgroundRGB(0xF6F4EF, isDarkSystemStyle: false)
+        XCTAssertFalse(settings.pipFollowsAppearance)
+        XCTAssertEqual(settings.resolvedPiPColors().background, 0xF6F4EF)
+        XCTAssertEqual(settings.resolvedPiPColors().text, 0x000000)
+
+        let restored = AppearanceSettings(defaults: defaults)
+        XCTAssertFalse(restored.pipFollowsAppearance)
+        XCTAssertEqual(restored.pipBackgroundRGB, 0xF6F4EF)
+        XCTAssertEqual(restored.pipTextRGB, 0x000000)
+
+        restored.resetPiPColors()
+        XCTAssertTrue(restored.pipFollowsAppearance)
+        XCTAssertEqual(restored.resolvedPiPColors().background, 0xFFFFFF)
+    }
+
+    func testSavedColorSwatchesDeduplicateCapAndPersist() throws {
+        let suite = "AppearanceSettingsTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppearanceSettings(defaults: defaults)
+        XCTAssertEqual(settings.savedColorSwatches, AppearanceSettings.defaultSavedColorSwatches)
+
+        settings.addSavedColorSwatch(0x39C5BB)
+        let countAfterDup = settings.savedColorSwatches.count
+        XCTAssertEqual(countAfterDup, AppearanceSettings.defaultSavedColorSwatches.count)
+
+        for idx in 1...10 {
+            settings.addSavedColorSwatch(UInt32(0x101000 + idx))
+        }
+        XCTAssertEqual(settings.savedColorSwatches.count, AppearanceSettings.maxSavedColorSwatches)
+        XCTAssertEqual(settings.savedColorSwatches.last, 0x10100A)
+
+        settings.removeSavedColorSwatch(0x10100A)
+        XCTAssertFalse(settings.savedColorSwatches.contains(0x10100A))
+
+        let reloaded = AppearanceSettings(defaults: defaults)
+        XCTAssertEqual(reloaded.savedColorSwatches, settings.savedColorSwatches)
+
+        for swatch in settings.savedColorSwatches {
+            settings.removeSavedColorSwatch(swatch)
+        }
+        XCTAssertEqual(AppearanceSettings(defaults: defaults).savedColorSwatches, [])
+    }
 }

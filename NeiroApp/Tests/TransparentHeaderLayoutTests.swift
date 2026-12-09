@@ -205,13 +205,14 @@ private struct HeaderLayoutProbe: View {
     }
 
     private var page: some View {
-        VStack(spacing: 0) {
-            // Use the same slot contract as production pages; measure the rendered result.
-            Color.clear.frame(height: style.slotHeight)
-            Color.clear
-                .frame(height: 32)
-                .background(frameProbe("content"))
-            Spacer(minLength: 0)
+        ScrollView {
+            VStack(spacing: 0) {
+                // 与生产页面共用可滚动占位槽契约，测量实际渲染几何。
+                Color.clear.frame(height: style.slotHeight)
+                Color.clear
+                    .frame(height: 32)
+                    .background(frameProbe("content"))
+            }
         }
         .transparentHeader(style, "布局测试", onBack: {}) {
             Color.clear.background(frameProbe("trailing"))

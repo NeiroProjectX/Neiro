@@ -195,16 +195,12 @@ enum SearchExpressionSerializer {
     }
 }
 
-// MARK: - 表达式工具
-
-/// 表达式工具：构造、解析、长度判断。
+/// 搜索表达式的序列化、解析与稳定性校验入口。
 enum SearchExpression {
-    /// 序列化 token 列表。
     static func serialize(_ tokens: [SearchToken]) -> String {
         SearchExpressionSerializer.serialize(tokens)
     }
 
-    /// 解析表达式字符串。
     static func parse(_ raw: String) -> [SearchToken] {
         SearchExpressionParser.parse(raw)
     }

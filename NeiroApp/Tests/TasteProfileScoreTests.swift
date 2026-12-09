@@ -111,7 +111,7 @@ final class TasteProfileScoreTests: XCTestCase {
         XCTAssertTrue(totals.isEmpty)
     }
 
-    /// 雷达画像专用门槛：累计收听低于 5 分钟（300 秒）的作品被彻底排除。
+    /// 雷达画像专用门槛：累计收听低于 5 分钟（300 秒）的作品不计入画像。
     func testWeightedSecondsFiltersShortWorksForRadar() {
         let session10 = session(workID: 10, seconds: 240, startedAt: date(hour: 1))
         let session20 = session(workID: 20, seconds: 360, startedAt: date(hour: 1))
@@ -452,5 +452,33 @@ final class TasteProfileScoreTests: XCTestCase {
         XCTAssertEqual(scores[0].name, "社团甲")
         XCTAssertEqual(scores[0].totalSeconds, 900)
         XCTAssertEqual(scores[0].workCount, 2)
+    }
+
+    /// 工作日/周末深夜汇总、四时段合计 100% 及昼夜作息排序连续性验证。
+    func testLateNightReportSplitsWeekdayWeekendAndCircadianOrder() {
+        // 2026-12-04 (周五) 与 2026-12-05 (周六)
+        let fridayComps = DateComponents(timeZone: calendar.timeZone, year: 2026, month: 12, day: 4, hour: 1, minute: 0)
+        let saturdayComps = DateComponents(timeZone: calendar.timeZone, year: 2026, month: 12, day: 5, hour: 2, minute: 0)
+        let afternoonComps = DateComponents(timeZone: calendar.timeZone, year: 2026, month: 12, day: 5, hour: 14, minute: 0)
+        let friDate = calendar.date(from: fridayComps)!
+        let satDate = calendar.date(from: saturdayComps)!
+        let aftDate = calendar.date(from: afternoonComps)!
+
+        let sessions = [
+            session(workID: 1, seconds: 600, startedAt: friDate),
+            session(workID: 2, seconds: 900, startedAt: satDate),
+            session(workID: 3, seconds: 300, startedAt: aftDate)
+        ]
+        let report = TasteProfileScore.lateNightReport(sessions: sessions, calendar: calendar)
+        XCTAssertEqual(report.weekdayLateNightSeconds, 600, accuracy: 1e-9)
+        XCTAssertEqual(report.weekdayLateNightPeakHour, 1)
+        XCTAssertEqual(report.weekendLateNightSeconds, 900, accuracy: 1e-9)
+        XCTAssertEqual(report.weekendLateNightPeakHour, 2)
+
+        let shares = report.periodShares()
+        XCTAssertEqual(shares.map(\.percent).reduce(0, +), 100)
+        XCTAssertEqual(TasteProfileScore.circadianDisplayHours.first, 8)
+        XCTAssertEqual(TasteProfileScore.circadianDisplayHours.last, 7)
+        XCTAssertEqual(Set(TasteProfileScore.circadianDisplayHours).count, 24)
     }
 }

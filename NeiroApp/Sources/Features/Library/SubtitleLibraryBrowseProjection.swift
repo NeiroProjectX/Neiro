@@ -20,15 +20,21 @@ struct SubtitleFileItem: Identifiable, Sendable {
     let entryIDs: Set<String>
     let title: String
     let matchSummary: String
+    var format: String = ""
+    var encoding: SubtitleTextEncoding = .automatic
+    var boundTrackCount: Int = 0
+    var needsParseReview: Bool = false
 
     var localizedMatchSummary: String {
         NeiroLocalization.string(matchSummary)
     }
 }
 
-/// 统计、文件夹和删除范围均由同一索引投影，不另存一份目录。
+    /// 统计、文件夹和删除范围均由同一索引投影，不另存一份目录。
 struct SubtitleLibraryBrowseProjection: Sendable {
     let folders: [SubtitleWorkFolder]
+    private let associatedFolders: [SubtitleWorkFolder]
+    private let unassociatedFolders: [SubtitleWorkFolder]
     private let entries: [SubtitleLibraryEntry]
     private let assets: [String: SubtitleLibraryAsset]
     private let groups: [String: SubtitleWorkGroup]
@@ -36,8 +42,14 @@ struct SubtitleLibraryBrowseProjection: Sendable {
     private let workKeysByGroup: [String: String]
     private let folderIndicesByGroup: [String: Int]
     private let folderIndicesByRJ: [String: Set<Int>]
-    private let folderIndicesByPackage: [String: Set<Int>]
+    private let folderIndicesByWorkIdentity: [String: Set<Int>]
+    private let sortedFolderIndicesByPackage: [String: [Int]]
+    private let countsByPackage: [String: (all: Int, associated: Int, pending: Int)]
     private let boundTrackCounts: [WorkAssetKey: Int]
+    private let boundTrackBindings: [WorkAssetKey: [SubtitleTrackBinding]]
+    let totalAssetByteCount: Int64
+    let associatedCount: Int
+    let pendingCount: Int
     /// 待自动匹配与已确认未收录的组数量；视图渲染按 revision 缓存，避免逐帧全表扫描。
     let pendingLookupGroupCount: Int
     let lookupMissedGroupCount: Int
@@ -48,10 +60,13 @@ struct SubtitleLibraryBrowseProjection: Sendable {
         let entryIndicesByGroup = Dictionary(grouping: snapshot.entries.indices) { snapshot.entries[$0].groupID }
         self.entries = snapshot.entries
         self.assets = Dictionary(uniqueKeysWithValues: snapshot.assets.map { ($0.id, $0) })
+        self.totalAssetByteCount = snapshot.assets.reduce(0) { $0 + $1.byteCount }
         self.groups = groups
         self.entryIndicesByGroup = entryIndicesByGroup
         self.workKeysByGroup = workKeysByGroup
-        self.boundTrackCounts = Self.bindingCounts(snapshot.bindings)
+        let bindingData = Self.bindingEntries(snapshot.bindings)
+        self.boundTrackCounts = bindingData.counts
+        self.boundTrackBindings = bindingData.bindings
         let grouped = Dictionary(grouping: snapshot.groups.filter { entryIndicesByGroup[$0.id] != nil }) {
             workKeysByGroup[$0.id]!
         }
@@ -75,25 +90,51 @@ struct SubtitleLibraryBrowseProjection: Sendable {
             return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
         }
         self.folders = folders
+        var associatedList: [SubtitleWorkFolder] = []
+        var unassociatedList: [SubtitleWorkFolder] = []
+        associatedList.reserveCapacity(folders.count)
+        for folder in folders {
+            if folder.isFullyAssociated {
+                associatedList.append(folder)
+            } else {
+                unassociatedList.append(folder)
+            }
+        }
+        self.associatedFolders = associatedList
+        self.unassociatedFolders = unassociatedList
+        self.associatedCount = associatedList.count
+        self.pendingCount = unassociatedList.count
         var folderIndicesByGroup: [String: Int] = [:]
         for (index, folder) in folders.enumerated() {
             for groupID in folder.groupIDs { folderIndicesByGroup[groupID] = index }
         }
         self.folderIndicesByGroup = folderIndicesByGroup
         var folderIndicesByRJ: [String: Set<Int>] = [:]
+        var folderIndicesByWorkIdentity: [String: Set<Int>] = [:]
+        var folderIndicesByPackage: [String: Set<Int>] = [:]
         for group in snapshot.groups {
             guard let index = folderIndicesByGroup[group.id] else { continue }
             for sourceID in [group.detectedSourceID, group.resolvedWork?.sourceID].compactMap(SubtitleRJ.normalized) {
                 folderIndicesByRJ[sourceID, default: []].insert(index)
             }
-        }
-        self.folderIndicesByRJ = folderIndicesByRJ
-        var folderIndicesByPackage: [String: Set<Int>] = [:]
-        for group in snapshot.groups {
-            guard let index = folderIndicesByGroup[group.id] else { continue }
+            if let work = group.resolvedWork {
+                folderIndicesByWorkIdentity[work.identityKey, default: []].insert(index)
+            }
             folderIndicesByPackage[group.packageID, default: []].insert(index)
         }
-        self.folderIndicesByPackage = folderIndicesByPackage
+        self.folderIndicesByRJ = folderIndicesByRJ
+        self.folderIndicesByWorkIdentity = folderIndicesByWorkIdentity
+        var sortedByPkg: [String: [Int]] = [:]
+        var countsByPkg: [String: (all: Int, associated: Int, pending: Int)] = [:]
+        for (pkgID, indexSet) in folderIndicesByPackage {
+            let sortedIndices = indexSet.sorted()
+            sortedByPkg[pkgID] = sortedIndices
+            var associated = 0
+            for idx in sortedIndices where folders[idx].isFullyAssociated { associated += 1 }
+            countsByPkg[pkgID] = (sortedIndices.count, associated, sortedIndices.count - associated)
+        }
+        self.sortedFolderIndicesByPackage = sortedByPkg
+        self.countsByPackage = countsByPkg
         pendingLookupGroupCount = snapshot.groups.lazy.filter(Self.canAutoLookup).count
         lookupMissedGroupCount = snapshot.groups.lazy.filter { $0.lookupMissed && $0.resolvedWork == nil }.count
     }
@@ -103,9 +144,74 @@ struct SubtitleLibraryBrowseProjection: Sendable {
             && group.associationIssue == nil && group.detectedSourceID != nil && !group.lookupMissed
     }
 
+    func scopeCounts(packageID: String?) -> (all: Int, associated: Int, pending: Int) {
+        if let packageID {
+            return countsByPackage[packageID] ?? (0, 0, 0)
+        }
+        return (folders.count, associatedCount, pendingCount)
+    }
+
+    /// 播放主站作品前判定本地库是否存在需建立或刷新关联的字幕组，避免无字幕作品触发整库重压写盘。
+    func hasPendingPlaybackAssociation(for work: SubtitleWorkReference) -> Bool {
+        var candidates: Set<Int> = []
+        if let normalizedRJ = SubtitleRJ.normalized(work.sourceID),
+           let byRJ = folderIndicesByRJ[normalizedRJ] {
+            candidates.formUnion(byRJ)
+        }
+        if let byWork = folderIndicesByWorkIdentity[work.identityKey] {
+            candidates.formUnion(byWork)
+        }
+        guard !candidates.isEmpty else { return false }
+        for folderIndex in candidates {
+            for groupID in folders[folderIndex].groupIDs {
+                guard let group = groups[groupID],
+                      !group.isManuallyAssociated,
+                      group.recognitionIssue == nil else { continue }
+                if group.resolvedWork != work {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// 指定包内含字幕的 folder 列表，查表实现，避免渲染时全库过滤。
     func folders(inPackage packageID: String) -> [SubtitleWorkFolder] {
-        (folderIndicesByPackage[packageID] ?? []).sorted().map { folders[$0] }
+        (sortedFolderIndicesByPackage[packageID] ?? []).map { folders[$0] }
+    }
+
+    /// 统一主页关键词搜索与可选批次范围过滤，支持 RJ 编号及作品标题。
+    func folders(matchingQuery query: String,
+                 association: SubtitleWorkAssociationFilter = .all,
+                 packageID: String? = nil) -> [SubtitleWorkFolder] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if packageID == nil && trimmed.isEmpty {
+            switch association {
+            case .all: return folders
+            case .associated: return associatedFolders
+            case .unassociated: return unassociatedFolders
+            }
+        }
+        let base: [SubtitleWorkFolder]
+        if let packageID {
+            base = (sortedFolderIndicesByPackage[packageID] ?? []).map { folders[$0] }
+        } else {
+            base = folders
+        }
+        let byAssociation = association == .all ? base : base.filter(association.includes)
+        guard !trimmed.isEmpty else { return byAssociation }
+        let normalizedRJ = SubtitleRJ.normalized(trimmed)
+        return byAssociation.filter { folder in
+            if let normalizedRJ,
+               folder.sourceID == normalizedRJ || (folderIndicesByRJ[normalizedRJ].map { indices in
+                   indices.contains { folders[$0].id == folder.id }
+               } ?? false) {
+                return true
+            }
+            if folder.title.localizedCaseInsensitiveContains(trimmed) { return true }
+            if let sourceID = folder.sourceID, sourceID.localizedCaseInsensitiveContains(trimmed) { return true }
+            return false
+        }
     }
 
     func folders(matching filter: SubtitleWorkFilter,
@@ -148,8 +254,17 @@ struct SubtitleLibraryBrowseProjection: Sendable {
             else if sourceGroups.contains(where: { $0.resolvedWork == nil || $0.associationIssue != nil }) {
                 summary = Self.associationSummary(sourceGroups)
             } else { summary = "已关联作品 · 播放时匹配" }
-            return SubtitleFileItem(id: key.id, assetID: asset.id, entryIDs: Set(indices.map { entries[$0].id }),
-                                    title: first.fileName, matchSummary: summary)
+            return SubtitleFileItem(
+                id: key.id,
+                assetID: asset.id,
+                entryIDs: Set(indices.map { entries[$0].id }),
+                title: first.fileName,
+                matchSummary: summary,
+                format: asset.format.uppercased(),
+                encoding: asset.encoding,
+                boundTrackCount: boundTracks,
+                needsParseReview: asset.parseIssue != nil && !asset.isSynchronized
+            )
         }.sorted {
             let comparison = $0.title.localizedStandardCompare($1.title)
             return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
@@ -172,6 +287,22 @@ struct SubtitleLibraryBrowseProjection: Sendable {
                                   })
     }
 
+    func boundTracks(in groupIDs: Set<String>, assetID: String) -> [SubtitleTrackBinding] {
+        let works = Set(groupIDs.compactMap { workKeysByGroup[$0] })
+        var seen: Set<String> = []
+        var result: [SubtitleTrackBinding] = []
+        for work in works {
+            for binding in boundTrackBindings[WorkAssetKey(work: work, assetID: assetID)] ?? [] {
+                if seen.insert(binding.id).inserted { result.append(binding) }
+            }
+        }
+        return result.sorted {
+            let lhs = $0.context.relativePath.joined(separator: "/")
+            let rhs = $1.context.relativePath.joined(separator: "/")
+            return lhs == rhs ? $0.id < $1.id : lhs < rhs
+        }
+    }
+
     private func groupedEntries(in groupIDs: Set<String>) -> [ScopedFileKey: [Int]] {
         var grouped: [ScopedFileKey: [Int]] = [:]
         // 来源只保存行位置；展开一个作品时不扫描或复制其他作品的条目。
@@ -184,14 +315,18 @@ struct SubtitleLibraryBrowseProjection: Sendable {
         return grouped
     }
 
-    private static func bindingCounts(_ bindings: [SubtitleTrackBinding]) -> [WorkAssetKey: Int] {
+    private static func bindingEntries(_ bindings: [SubtitleTrackBinding])
+        -> (counts: [WorkAssetKey: Int], bindings: [WorkAssetKey: [SubtitleTrackBinding]]) {
         var counts: [WorkAssetKey: Int] = [:]
+        var grouped: [WorkAssetKey: [SubtitleTrackBinding]] = [:]
         for binding in bindings {
             guard case .asset(let assetID) = binding.selection else { continue }
             let work = SubtitleContentHash.identity([binding.context.catalogueID, String(binding.context.workID)])
-            counts[WorkAssetKey(work: "work:\(work)", assetID: assetID), default: 0] += 1
+            let key = WorkAssetKey(work: "work:\(work)", assetID: assetID)
+            counts[key, default: 0] += 1
+            grouped[key, default: []].append(binding)
         }
-        return counts
+        return (counts, grouped)
     }
 
     private static func workKey(_ group: SubtitleWorkGroup) -> String {

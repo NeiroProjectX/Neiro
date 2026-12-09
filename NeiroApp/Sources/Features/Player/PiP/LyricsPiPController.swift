@@ -14,16 +14,38 @@ enum LyricsPiPState: Equatable {
     case failed(String)         // 启动/停止失败（受控，不阻断主播放）
 }
 
+// MARK: - 代理共享状态锁
+
+/// 线程安全维护代理暂停上报开关，保证任意系统回调队列读取时零数据竞争。
+private final class PiPPauseReportingGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var enabled = false
+
+    func setEnabled(_ value: Bool) {
+        lock.lock()
+        enabled = value
+        lock.unlock()
+    }
+
+    func isEnabled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return enabled
+    }
+}
+
 // MARK: - Sample Buffer Playback Delegate
 
-/// 将画中画播放控制转发给现有音频服务；画中画只渲染歌词，不另起播放器。
+/// 将画中画播放控制转发给现有音频服务；画中画仅渲染歌词，不创建独立音频播放器。
 final class LyricsPiPPlaybackDelegate: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate {
 
     private weak var audioPlayer: AudioPlayerService?
+    private let pauseReportingGate: PiPPauseReportingGate
     var onRenderSizeChange: ((CMVideoDimensions) -> Void)?
 
-    init(audioPlayer: AudioPlayerService) {
+    fileprivate init(audioPlayer: AudioPlayerService, pauseReportingGate: PiPPauseReportingGate) {
         self.audioPlayer = audioPlayer
+        self.pauseReportingGate = pauseReportingGate
         super.init()
     }
 
@@ -42,12 +64,13 @@ final class LyricsPiPPlaybackDelegate: NSObject, AVPictureInPictureSampleBufferP
     func pictureInPictureControllerTimeRangeForPlayback(
         _ pictureInPictureController: AVPictureInPictureController
     ) -> CMTimeRange {
-        // 优先返回实际时长，避免系统将有限音频当成直播，改变进度与播放控制。
-        // 读取线程安全快照，不同步等待主队列。
-        guard let snapshot = audioPlayer?.systemPlaybackSnapshot else { return .invalid }
-        let d = snapshot.duration
-        if d.isFinite, d > 0 {
-            return CMTimeRange(start: .zero, duration: CMTime(seconds: d, preferredTimescale: 600))
+        Self.resolvedTimeRange(duration: audioPlayer?.systemPlaybackSnapshot.duration)
+    }
+
+    /// 优先返回静态有限时长 `[0, duration]`，与 `requiresLinearPlayback` 配合屏蔽系统直播角标与 15 秒跳播控件；时长尚未就绪时回落无穷大。
+    static func resolvedTimeRange(duration: Double?) -> CMTimeRange {
+        if let duration, duration.isFinite, duration > 0 {
+            return CMTimeRange(start: .zero, duration: CMTime(seconds: duration, preferredTimescale: 600))
         }
         return CMTimeRange(start: .zero, duration: .positiveInfinity)
     }
@@ -55,7 +78,9 @@ final class LyricsPiPPlaybackDelegate: NSObject, AVPictureInPictureSampleBufferP
     func pictureInPictureControllerIsPlaybackPaused(
         _ pictureInPictureController: AVPictureInPictureController
     ) -> Bool {
-        audioPlayer?.systemPlaybackSnapshot.isPlaying != true
+        // 启动与预热窗口固定上报非暂停以防起播缓冲阻断弹出；激活后按播放会话状态实时同步。
+        guard pauseReportingGate.isEnabled() else { return false }
+        return audioPlayer?.systemPlaybackSnapshot.isSessionActive != true
     }
 
     func pictureInPictureController(
@@ -76,8 +101,6 @@ final class LyricsPiPPlaybackDelegate: NSObject, AVPictureInPictureSampleBufferP
         }
     }
 
-    // MARK: - skipByInterval（PiP 窗口快进/快退）
-
     func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         skipByInterval skipInterval: CMTime,
@@ -92,8 +115,8 @@ final class LyricsPiPPlaybackDelegate: NSObject, AVPictureInPictureSampleBufferP
 
 // MARK: - PiP Controller
 
-/// 管理用户主动启动的歌词画中画，并向 Manager 回报生命周期与解码失败。
-/// 等待系统允许启动时设超时，避免状态永久停留在 starting。
+/// 管理基于 `AVSampleBufferDisplayLayer` 的悬浮歌词画中画会话，支持提前预热与前台点击即刻弹出。
+/// 启动阶段若底层宿主暂被遮挡未就绪，会在极短检查后请求上浮解遮挡并在 `didStart` 时立即归位。
 final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate {
 
     /// 状态变化回调（主线程）。
@@ -104,37 +127,45 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
         didSet { playbackDelegate.onRenderSizeChange = onRenderSizeChange }
     }
 
-    /// 启动前通知 Manager 推送首帧并开始媒体时间观察。
+    /// 启动前通知 Manager 刷新首帧。
     var onWillStart: (() -> Void)?
 
-    /// 停止前通知 Manager 保留末帧，媒体时间观察持续到 didStop。
+    /// 停止前通知 Manager 恢复宿主视图默认层级。
     var onWillStop: (() -> Void)?
 
-    /// 通知 Manager 系统请求恢复界面，以记录诊断。
+    /// 通知 Manager 系统请求恢复界面。
     var onRestoreUI: (() -> Void)?
 
-    /// 在主线程发布系统是否允许启动的变化。
-    var onPossibleChange: ((Bool) -> Void)?
+    /// 通知 Manager 临时调整宿主视图层级，以在底层宿主暂未就绪时短时解遮挡，常态保持后置。
+    var onForegroundElevationChange: ((Bool) -> Void)?
 
     private let renderer: LyricsPiPRenderer
+    private let pauseReportingGate = PiPPauseReportingGate()
     private let playbackDelegate: LyricsPiPPlaybackDelegate
     private var pipController: AVPictureInPictureController?
     private var possibleObservation: NSKeyValueObservation?
     private var decodeFailureObserver: NSObjectProtocol?
 
     private var pendingStart = false
+    private var pendingElevationTask: Task<Void, Never>?
     private var pendingStartTimeout: Task<Void, Never>?
-    private static let pendingStartTimeoutSeconds: UInt64 = 4
+    private static let foregroundElevationDelayMs: UInt64 = 100
+    private static let pendingStartTimeoutSeconds: UInt64 = 8
 
     init(renderer: LyricsPiPRenderer, audioPlayer: AudioPlayerService) {
         self.renderer = renderer
-        self.playbackDelegate = LyricsPiPPlaybackDelegate(audioPlayer: audioPlayer)
+        self.playbackDelegate = LyricsPiPPlaybackDelegate(
+            audioPlayer: audioPlayer,
+            pauseReportingGate: pauseReportingGate
+        )
         super.init()
         observeDecodeFailure()
     }
 
     deinit {
         possibleObservation?.invalidate()
+        pendingElevationTask?.cancel()
+        pendingStartTimeout?.cancel()
         if let obs = decodeFailureObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -154,16 +185,12 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
         pipController?.isPictureInPictureActive ?? false
     }
 
-    var pipIsSuspended: Bool {
-        pipController?.isPictureInPictureSuspended ?? false
-    }
-
-    /// 前台启动前重新评估画中画可用性，避免依赖应用进入后台触发状态更新。
+    /// 通知系统画中画代理重读当前播放状态与倍速。
     func invalidatePlaybackState() {
         pipController?.invalidatePlaybackState()
     }
 
-    /// 建立画中画内容源和观察；实际启动须由用户调用 start。
+    /// 建立采样显示层画中画内容源并开启就绪状态观察；提前调用不会自动弹出悬浮窗。
     @discardableResult
     func prepare() -> Bool {
         guard Self.isSupported else {
@@ -174,9 +201,11 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
 
         let contentSource = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: renderer.displayLayer,
-            playbackDelegate: playbackDelegate)
+            playbackDelegate: playbackDelegate
+        )
         let controller = AVPictureInPictureController(contentSource: contentSource)
         controller.delegate = self
+        // 仅由「悬浮」按钮主动触发，不接管退桌面自动弹出以保持系统原生收起动画。
         controller.canStartPictureInPictureAutomaticallyFromInline = false
         controller.requiresLinearPlayback = true
         pipController = controller
@@ -185,27 +214,35 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
         return true
     }
 
-    /// 用户启动画中画；系统暂不允许时等待状态变化，超时后报告失败。
+    /// 在前台立即启动画中画；若暂受底层遮挡未就绪则短暂等待后上浮解遮挡并即刻弹出。
     func start() {
         guard prepare() else { return }
         guard let controller = pipController else {
             onStateChange?(.failed("PiP 控制器未初始化"))
             return
         }
+        pauseReportingGate.setEnabled(false)
         onStateChange?(.starting)
-        log("start: possible=\(controller.isPictureInPicturePossible)")
+        log("start(sampleBuffer): possible=\(controller.isPictureInPicturePossible)")
         if controller.isPictureInPicturePossible {
+            pendingStart = false
+            cancelPendingTasks()
+            onForegroundElevationChange?(false)
             controller.startPictureInPicture()
         } else {
             pendingStart = true
+            controller.invalidatePlaybackState()
+            scheduleForegroundElevationCheck()
             startPendingStartTimeout()
-            log("start: waiting for possible (pendingStart)")
+            log("start(sampleBuffer): waiting for possible (pendingStart)")
         }
     }
 
     /// 停止画中画或取消尚未完成的启动。
     func stop() {
-        cancelPendingStartTimeout()
+        cancelPendingTasks()
+        onForegroundElevationChange?(false)
+        pauseReportingGate.setEnabled(false)
         guard let controller = pipController else { return }
         if controller.isPictureInPictureActive {
             onStateChange?(.stopping)
@@ -220,15 +257,20 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
     /// 结束画中画并释放观察与渲染资源。
     func tearDown() {
         pendingStart = false
-        cancelPendingStartTimeout()
+        cancelPendingTasks()
+        onForegroundElevationChange?(false)
+        pauseReportingGate.setEnabled(false)
         possibleObservation?.invalidate()
         possibleObservation = nil
         if let obs = decodeFailureObserver {
             NotificationCenter.default.removeObserver(obs)
             decodeFailureObserver = nil
         }
-        if let controller = pipController, controller.isPictureInPictureActive {
-            controller.stopPictureInPicture()
+        if let controller = pipController {
+            controller.canStartPictureInPictureAutomaticallyFromInline = false
+            if controller.isPictureInPictureActive {
+                controller.stopPictureInPicture()
+            }
         }
         pipController = nil
         renderer.tearDown()
@@ -248,7 +290,10 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
         _ pictureInPictureController: AVPictureInPictureController
     ) {
         pendingStart = false
-        cancelPendingStartTimeout()
+        cancelPendingTasks()
+        pauseReportingGate.setEnabled(true)
+        onForegroundElevationChange?(false)
+        pictureInPictureController.invalidatePlaybackState()
         log("didStart: active")
         onStateChange?(.active)
     }
@@ -256,6 +301,10 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
     func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
+        pendingStart = false
+        cancelPendingTasks()
+        pauseReportingGate.setEnabled(false)
+        onForegroundElevationChange?(false)
         log("didStop: inactive")
         onStateChange?(.inactive)
     }
@@ -265,7 +314,9 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
         failedToStartPictureInPictureWithError error: Error
     ) {
         pendingStart = false
-        cancelPendingStartTimeout()
+        cancelPendingTasks()
+        pauseReportingGate.setEnabled(false)
+        onForegroundElevationChange?(false)
         log("failedToStart: \(error.localizedDescription)")
         onStateChange?(.failed("启动失败：\(error.localizedDescription)"))
     }
@@ -274,6 +325,7 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStopPictureInPictureWithError error: Error
     ) {
+        onForegroundElevationChange?(false)
         log("failedToStop: \(error.localizedDescription)")
         onStateChange?(.failed("停止失败：\(error.localizedDescription)"))
     }
@@ -281,6 +333,8 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
     func pictureInPictureControllerWillStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
+        pauseReportingGate.setEnabled(false)
+        onForegroundElevationChange?(false)
         log("willStop: stopping")
         onStateChange?(.stopping)
         onWillStop?()
@@ -288,7 +342,6 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
 
     // MARK: - restoreUserInterface
 
-    /// 停止时通知系统恢复播放界面并执行系统标准恢复动画。
     func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
@@ -300,42 +353,62 @@ final class LyricsPiPController: NSObject, AVPictureInPictureControllerDelegate 
 
     // MARK: - 私有
 
-    // 使用 initial 立即读取当前启动条件，避免仅等待后续变化而漏掉首次启动。
     private func observePossible(_ controller: AVPictureInPictureController) {
         possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, change in
             let possible = change.newValue ?? ctrl.isPictureInPicturePossible
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.log("possible changed: \(possible) (pendingStart=\(self.pendingStart))")
-                self.onPossibleChange?(possible)
                 if possible && self.pendingStart {
                     self.pendingStart = false
-                    self.cancelPendingStartTimeout()
-                    ctrl.startPictureInPicture()
+                    self.cancelPendingTasks()
+                    self.pipController?.startPictureInPicture()
                 }
             }
         }
     }
 
-    // MARK: - pendingStart 超时
+    private func scheduleForegroundElevationCheck() {
+        pendingElevationTask?.cancel()
+        pendingElevationTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(Self.foregroundElevationDelayMs))
+            guard !Task.isCancelled else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pendingStart, let ctrl = self.pipController else { return }
+                if ctrl.isPictureInPicturePossible {
+                    self.pendingStart = false
+                    self.cancelPendingTasks()
+                    ctrl.startPictureInPicture()
+                } else {
+                    self.log("pendingStart still false in background layer → elevate host view briefly")
+                    self.onForegroundElevationChange?(true)
+                }
+            }
+        }
+    }
 
     private func startPendingStartTimeout() {
-        cancelPendingStartTimeout()
+        pendingStartTimeout?.cancel()
         pendingStartTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(Self.pendingStartTimeoutSeconds))
             guard !Task.isCancelled else { return }
-            // 控制器未隔离到 MainActor，超时状态必须显式派发回主线程。
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.pendingStart else { return }
                 self.pendingStart = false
                 self.pendingStartTimeout = nil
+                self.pendingElevationTask?.cancel()
+                self.pendingElevationTask = nil
+                self.pauseReportingGate.setEnabled(false)
+                self.onForegroundElevationChange?(false)
                 self.log("start timeout: possible never became true")
                 self.onStateChange?(.failed("PiP 启动超时（未变为 possible）"))
             }
         }
     }
 
-    private func cancelPendingStartTimeout() {
+    private func cancelPendingTasks() {
+        pendingElevationTask?.cancel()
+        pendingElevationTask = nil
         pendingStartTimeout?.cancel()
         pendingStartTimeout = nil
     }

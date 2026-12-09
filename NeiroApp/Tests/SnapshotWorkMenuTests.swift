@@ -111,7 +111,7 @@ final class SnapshotWorkMenuTests: XCTestCase {
 
     func testFavouriteLabelResolvedNotCollected() {
         let r = SnapshotWorkMenu.favouriteLabelResolved(isFavourite: false, inProgress: false, isVerifyingAccount: false)
-        XCTAssertEqual(r.title, "收藏")
+        XCTAssertEqual(r.title, "收藏作品")
         XCTAssertEqual(r.image, "heart")
         XCTAssertFalse(r.disabled)
     }
@@ -119,7 +119,7 @@ final class SnapshotWorkMenuTests: XCTestCase {
     /// 未知收藏状态（nil）按未收藏渲染，可点击触发 load-then-toggle。
     func testFavouriteLabelResolvedUnknownTreatedAsNotCollected() {
         let r = SnapshotWorkMenu.favouriteLabelResolved(isFavourite: nil, inProgress: false, isVerifyingAccount: false)
-        XCTAssertEqual(r.title, "收藏")
+        XCTAssertEqual(r.title, "收藏作品")
         XCTAssertEqual(r.image, "heart")
         XCTAssertFalse(r.disabled)
     }
@@ -148,5 +148,39 @@ final class SnapshotWorkMenuTests: XCTestCase {
     func testFavouriteLabelResolvedExpiredNotDisabled() {
         let r = SnapshotWorkMenu.favouriteLabelResolved(isFavourite: true, inProgress: false, isVerifyingAccount: false)
         XCTAssertFalse(r.disabled)
+    }
+
+    // MARK: - 缓存命中优先与离线快照屏蔽判定
+
+    func testEffectiveCachedWorkPrefersLoadedCacheOverPlayerCache() {
+        let loaded = Work.seedPlaceholder(id: 1001, title: "Loaded", sourceId: "RJ01001001")
+        let playerCached = Work.seedPlaceholder(id: 1001, title: "PlayerCached", sourceId: "RJ01001001")
+        let resolved = SnapshotWorkMenu.effectiveCachedWork(
+            workID: 1001,
+            loadedCache: [1001: loaded],
+            playerCached: playerCached
+        )
+        XCTAssertEqual(resolved?.title, "Loaded")
+
+        let fallback = SnapshotWorkMenu.effectiveCachedWork(
+            workID: 1001,
+            loadedCache: [:],
+            playerCached: playerCached
+        )
+        XCTAssertEqual(fallback?.title, "PlayerCached")
+    }
+
+    @MainActor
+    func testBlocklistSnapshotMatchesWorkIDAndSourceID() throws {
+        let suite = "SnapshotWorkMenuTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = BlocklistStore(defaults: defaults, key: "test.blocklist")
+        let work = Work.seedPlaceholder(id: 4242, title: "Snapshot Blocked", sourceId: "RJ01234567")
+        try store.blockWork(work)
+
+        XCTAssertTrue(store.isBlocked(workID: 4242, sourceID: nil, circleName: nil))
+        XCTAssertTrue(store.isBlocked(workID: 9999, sourceID: "rj01234567", circleName: nil))
+        XCTAssertFalse(store.isBlocked(workID: 9999, sourceID: "RJ09999999", circleName: nil))
     }
 }

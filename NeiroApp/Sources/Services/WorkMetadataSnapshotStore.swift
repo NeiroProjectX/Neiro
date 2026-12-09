@@ -10,19 +10,15 @@ final class WorkMetadataSnapshotStore {
     /// 与播放数据清理通知对齐：全量清理时不带 `workID` 键。
     static let clearedNotification = Notification.Name("neiro.playbackDataCleared")
 
-    /// 条目存储上限。
     static let maximumEntries = 8_000
-    /// 当前行格式版本。
     static let currentLineVersion = 1
-    /// 索引文件大小上限（32MB）。
     static let maximumFileBytes = 32 * 1024 * 1024
-    /// 超限淘汰时的陈旧判定天数阈值。
     static let maximumStaleDays = 180
 
     private(set) var diagnostic: String?
 
     @ObservationIgnored private var entries: [Int: WorkTasteMetadata]
-    @ObservationIgnored private let fileURL: URL?
+    @ObservationIgnored private var fileURL: URL?
     @ObservationIgnored private let writeOperations: (Data, URL) throws -> Void
     @ObservationIgnored private var isDirty = false
     /// 只读降级标记；文件异常时置位以避免覆写磁盘文件。
@@ -148,6 +144,35 @@ final class WorkMetadataSnapshotStore {
 
     static func empty() -> WorkMetadataSnapshotStore { WorkMetadataSnapshotStore(directory: nil) }
 
+    /// 切换账户时重定向癖好雷达画像元数据库目录并重载对应数据，防止跨账号污染。
+    func switchDirectory(_ newDirectory: URL?) {
+        let resolved = newDirectory ?? Self.defaultDirectory()
+        let nextURL = resolved?.appendingPathComponent("work_metadata_v1.jsonl", isDirectory: false)
+        if nextURL != fileURL {
+            fileURL = nextURL
+            entries = [:]
+        }
+        isDirty = false
+        isReadOnly = false
+        diagnostic = nil
+        guard let fileURL else {
+            diagnostic = "无法解析应用支持目录，作品画像缓存已禁用。"
+            return
+        }
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let result = Self.readEntries(at: fileURL, decoder: decoder)
+        if let loaded = result.entries {
+            entries = loaded
+        } else {
+            entries = [:]
+            isReadOnly = true
+        }
+        if let failure = result.failure { diagnostic = failure }
+    }
+
     var count: Int { entries.count }
 
     func metadata(forWorkID workID: Int) -> WorkTasteMetadata? { entries[workID] }
@@ -211,19 +236,17 @@ final class WorkMetadataSnapshotStore {
         return true
     }
 
-    /// 只清诊断，不动机密数据；供界面在用户确认后收起提示。
+    /// 仅清除诊断提示，保留内存与磁盘画像缓存。
     func clearDiagnostic() { diagnostic = nil }
 
     // MARK: - 隐私清理
 
-    /// 删除单部作品的画像。
     func remove(workID: Int) {
         guard entries.removeValue(forKey: workID) != nil else { return }
         isDirty = true
         persist(at: Date())
     }
 
-    /// 清空全部画像。
     func clearAll() {
         guard !entries.isEmpty else { return }
         entries.removeAll()
@@ -284,7 +307,6 @@ final class WorkMetadataSnapshotStore {
             let sorted = entries.values.sorted { $0.workID < $1.workID }
             payload.reserveCapacity(sorted.count * 256)
             for record in sorted {
-                // 编码包含版本号的行信封。
                 var line = try encoder.encode(LineEnvelope(v: Self.currentLineVersion, payload: record))
                 line.append(0x0A)
                 payload.append(line)

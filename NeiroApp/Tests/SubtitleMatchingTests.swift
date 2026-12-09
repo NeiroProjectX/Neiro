@@ -278,4 +278,113 @@ final class SubtitleMatchingTests: XCTestCase {
                                               relativePath: ["01_序章.wav"], trackHash: nil, duration: 40)
         XCTAssertNotNil(SubtitleMatching.resolve(context: shortTrack, snapshot: snapshot(ending: 300)).automaticCandidate)
     }
+
+    func testFreeTalkAndBonusTracksNeverBorrowMainOrdinalSubtitles() {
+        let work = SubtitleWorkReference(workID: 101, sourceID: "RJ00000101", title: "Synthetic")
+        var snapshot = SubtitleLibrarySnapshot(groups: [
+            .init(id: "g1", packageID: "p1", scopePath: "RJ00000101", detectedSourceID: work.sourceID,
+                  recognitionIssue: nil, resolvedWork: work)
+        ])
+        snapshot.entries = [
+            .init(id: "e1", packageID: "p1", groupID: "g1", assetID: "main1",
+                  originalPath: "RJ00000101/01_序章.lrc", relativeTrackPath: "01_序章.lrc")
+        ]
+        snapshot.assets = [
+            .init(id: "main1", relativeStoragePath: "Assets/main1.lrc",
+                  byteCount: 20, format: "lrc", isSynchronized: true)
+        ]
+
+        let freeTalk = SubtitleTrackContext(workID: work.workID, sourceID: work.sourceID,
+                                            relativePath: ["01_フリートーク.wav"], trackHash: nil, duration: nil)
+        let talkResolution = SubtitleMatching.resolve(context: freeTalk, snapshot: snapshot)
+        XCTAssertNil(talkResolution.automaticCandidate)
+        XCTAssertEqual(talkResolution.candidates.count, 1)
+
+        let bonus = SubtitleTrackContext(workID: work.workID, sourceID: work.sourceID,
+                                         relativePath: ["01_自由访谈.mp3"], trackHash: nil, duration: nil)
+        XCTAssertNil(SubtitleMatching.resolve(context: bonus, snapshot: snapshot).automaticCandidate)
+
+        let main = SubtitleTrackContext(workID: work.workID, sourceID: work.sourceID,
+                                        relativePath: ["01_开篇.wav"], trackHash: nil, duration: nil)
+        XCTAssertEqual(SubtitleMatching.resolve(context: main, snapshot: snapshot).automaticCandidate?.assetID, "main1")
+
+        // 双方都带访谈身份且同名时仍应精准自动命中。
+        snapshot.entries.append(.init(id: "e2", packageID: "p1", groupID: "g1", assetID: "talk1",
+                                      originalPath: "RJ00000101/01_フリートーク.lrc",
+                                      relativeTrackPath: "01_フリートーク.lrc"))
+        snapshot.assets.append(.init(id: "talk1", relativeStoragePath: "Assets/talk1.lrc",
+                                     byteCount: 20, format: "lrc", isSynchronized: true))
+        XCTAssertEqual(SubtitleMatching.resolve(context: freeTalk, snapshot: snapshot).automaticCandidate?.assetID, "talk1")
+    }
+
+    func testUnresolvedMainSiteWorkResolvesImmediatelyByRJAndToleratesTitleWrappers() {
+        var snapshot = SubtitleLibrarySnapshot(groups: [
+            .init(id: "g1", packageID: "p1", scopePath: "RJ00910003 作品标题", detectedSourceID: "RJ00910003",
+                  recognitionIssue: nil, resolvedWork: nil)
+        ])
+        snapshot.entries = [
+            .init(id: "e1", packageID: "p1", groupID: "g1", assetID: "a1",
+                  originalPath: "RJ00910003 作品标题/字幕/01_耳舐め.lrc",
+                  relativeTrackPath: "RJ00910003 作品标题/字幕/01_耳舐め.lrc")
+        ]
+        snapshot.assets = [
+            .init(id: "a1", relativeStoragePath: "Assets/a1.lrc",
+                  byteCount: 20, format: "lrc", isSynchronized: true)
+        ]
+
+        let mainSiteByStem = SubtitleTrackContext(workID: 910003, sourceID: "RJ910003",
+                                                  relativePath: ["01_耳舐め.wav"], trackHash: "910003/1", duration: nil)
+        XCTAssertEqual(SubtitleMatching.resolve(context: mainSiteByStem, snapshot: snapshot).automaticCandidate?.assetID, "a1")
+
+        let mainSiteByOrdinal = SubtitleTrackContext(workID: 910003, sourceID: "RJ910003",
+                                                     relativePath: ["01_开篇.wav"], trackHash: "910003/2", duration: nil)
+        XCTAssertEqual(SubtitleMatching.resolve(context: mainSiteByOrdinal, snapshot: snapshot).automaticCandidate?.assetID, "a1")
+
+        // 非主站目录标识不得跨来源直接按 RJ 挂载本地字幕。
+        let externalTrack = SubtitleTrackContext(catalogueID: "external:test", workID: 910003, sourceID: "RJ910003",
+                                                 relativePath: ["01_耳舐め.wav"], trackHash: nil, duration: nil)
+        XCTAssertTrue(SubtitleMatching.resolve(context: externalTrack, snapshot: snapshot).candidates.isEmpty)
+    }
+
+    func testMultiFormatAudioAndMegaPackWrappersAutoMatchUniqueWorkTracks() {
+        let grouped = SubtitleGrouping.group(
+            path: "20260101[100部]示例整合包/分类目录/RJ01910002 【作品标题】/track1_主线.lrc",
+            packageName: "20260101[100部]示例整合包.zip"
+        )
+        XCTAssertEqual(grouped.sourceID, "RJ01910002")
+        XCTAssertEqual(grouped.relativeTrackPath, "RJ01910002 【作品标题】/track1_主线.lrc")
+
+        // 已按旧规则入库、仍带整合包外层目录与纯序命名的条目，也能在不重导的情况下自动对齐多格式音轨。
+        var snapshot = SubtitleLibrarySnapshot(groups: [
+            .init(id: "g1", packageID: "p1", scopePath: "RJ01910002", detectedSourceID: "RJ01910002", recognitionIssue: nil)
+        ])
+        for index in 1...5 {
+            let path = "20260101[100部]示例整合包/RJ01910002 【作品标题】/0\(index).lrc"
+            snapshot.entries.append(.init(
+                id: "e\(index)", packageID: "p1", groupID: "g1", assetID: "a\(index)",
+                originalPath: path, relativeTrackPath: path
+            ))
+            snapshot.assets.append(.init(
+                id: "a\(index)", relativeStoragePath: "Assets/a\(index).lrc",
+                byteCount: 20, format: "lrc", isSynchronized: true
+            ))
+        }
+
+        for folder in [["MP3 (320kbps)"], ["高音質 WAV"], ["音声", "WAV 24bit"]] {
+            let ctx = SubtitleTrackContext(
+                workID: 1910002, sourceID: "RJ01910002",
+                relativePath: folder + ["track1_主线音轨.mp3"],
+                trackHash: nil, duration: 600
+            )
+            let resolved = SubtitleMatching.resolve(context: ctx, snapshot: snapshot)
+            XCTAssertEqual(resolved.automaticCandidate?.assetID, "a1", folder.joined(separator: "/"))
+        }
+
+        // 自由访谈等非正篇角色音轨仍保持严格隔离，不借用正篇 track1 字幕。
+        let talkCtx = SubtitleTrackContext(
+            workID: 1910002, sourceID: "RJ01910002",
+            relativePath: ["MP3", "01_フリートーク.mp3"], trackHash: nil, duration: 600
+        )
+        XCTAssertNil(SubtitleMatching.resolve(context: talkCtx, snapshot: snapshot).automaticCandidate)
+    }
 }

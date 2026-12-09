@@ -47,6 +47,38 @@ extension TasteDimension {
         case .nobleLady:          return Color(red: 0xBF/255.0, green: 0x67/255.0, blue: 0x66/255.0) // 长春
         }
     }
+
+    /// 适配浅/深色背景的可读和色（浅色白底适度加深明度，深色背景保留通透传统和色）。
+    func traditionalTextColor(for colorScheme: ColorScheme) -> Color {
+        guard colorScheme == .light else { return traditionalColor }
+        switch self {
+        case .earCleaning:        return Color(red: 0x18/255.0, green: 0x7A/255.0, blue: 0xA8/255.0)
+        case .earLicking:         return Color(red: 0x1B/255.0, green: 0x72/255.0, blue: 0x80/255.0)
+        case .whisperBreath:      return Color(red: 0x25/255.0, green: 0x7D/255.0, blue: 0x73/255.0)
+        case .manipulation:       return Color(red: 0x38/255.0, green: 0x54/255.0, blue: 0x84/255.0)
+        case .guidance:           return Color(red: 0xB3/255.0, green: 0x71/255.0, blue: 0x00/255.0)
+        case .hypnosisMind:       return Color(red: 0xA6/255.0, green: 0x79/255.0, blue: 0x0A/255.0)
+        case .tabooImmoral:       return Color(red: 0x9E/255.0, green: 0x4E/255.0, blue: 0x14/255.0)
+        case .yuriAffection:      return Color(red: 0xBE/255.0, green: 0x67/255.0, blue: 0x18/255.0)
+        case .femaleSubmission:   return Color(red: 0x65/255.0, green: 0x4E/255.0, blue: 0x8D/255.0)
+        case .verbalMasochism:    return Color(red: 0x5B/255.0, green: 0x26/255.0, blue: 0x6C/255.0)
+        case .forcedDrain:        return Color(red: 0x6D/255.0, green: 0x42/255.0, blue: 0x6F/255.0)
+        case .yandereObsession:   return Color(red: 0x62/255.0, green: 0x46/255.0, blue: 0x99/255.0)
+        case .pureLove:           return Color(red: 0xB5/255.0, green: 0x47/255.0, blue: 0x66/255.0)
+        case .gentleHealing:      return Color(red: 0xA6/255.0, green: 0x54/255.0, blue: 0x70/255.0)
+        case .maternalAffection:  return Color(red: 0xB2/255.0, green: 0x3D/255.0, blue: 0x5D/255.0)
+        case .childhoodMaiden:    return Color(red: 0xB5/255.0, green: 0x45/255.0, blue: 0x5D/255.0)
+        case .devotedServant:     return Color(red: 0xB5/255.0, green: 0x47/255.0, blue: 0x66/255.0)
+        case .nobleLady:          return Color(red: 0x94/255.0, green: 0x44/255.0, blue: 0x44/255.0)
+        }
+    }
+
+    /// 入口卡 Top 3 维度进度条填充比例：保留未填满留白，避免如 `18%` 的低占比被视觉拉伸成 `100%` 满条。
+    static func entryBarFraction(_ intensity: Double, topIntensity: Double) -> Double {
+        guard intensity.isFinite, intensity > 0, topIntensity.isFinite, topIntensity > 0 else { return 0 }
+        let ceiling = max(topIntensity / 0.68, 0.34)
+        return min(0.84, max(0.08, intensity / ceiling))
+    }
 }
 
 // MARK: - 癖好雷达图谱视图
@@ -65,7 +97,8 @@ struct TasteRadarView: View {
     @State private var sessions: [ListeningSessionRecord] = []
     @State private var metadata: [WorkTasteMetadata] = []
     @State private var didReceiveClear = false
-    @State private var isLoading = false
+    @State private var didSwitchAccount = false
+    @State private var loadGeneration: UInt64 = 0
     @State private var selectedDimension: TasteDimension = .earCleaning
     @State private var selectedTag: TasteTagScore?
     @State private var selectedVa: TasteEntityScore?
@@ -80,9 +113,6 @@ struct TasteRadarView: View {
         case waffle = 1
     }
     @State private var chartMode: ChartViewMode = .arc
-
-    /// 18 维度标准排列顺序
-    private static let radarAxes: [TasteDimension] = TasteDimension.allCases
 
     /// 华夫饼矩阵总格数（20 列 × 20 行）
     private static let waffleTotalBlocks: Int = 400
@@ -107,11 +137,13 @@ struct TasteRadarView: View {
 
     private var effectiveSessions: [ListeningSessionRecord] {
         if didReceiveClear { return [] }
+        if didSwitchAccount { return sessions }
         return sessions.isEmpty ? initialSessions : sessions
     }
 
     private var effectiveMetadata: [WorkTasteMetadata] {
         if didReceiveClear { return [] }
+        if didSwitchAccount { return metadata }
         return metadata.isEmpty ? initialMetadata : metadata
     }
 
@@ -123,7 +155,7 @@ struct TasteRadarView: View {
     }
 
     /// 画像聚合快照，缓存画像计算结果以避免重复计算。
-    struct ProfileSnapshot {
+    struct ProfileSnapshot: Sendable {
         let referenceDate: Date
         let recordedSessionCount: Int
         let recordedMetadataCount: Int
@@ -186,10 +218,7 @@ struct TasteRadarView: View {
         }
     }
 
-    /// 当前快照；未缓存或输入已变时重建一次。
-    ///
-    /// 重建发生在 body 求值内，保证首帧就有数据；结果写回 `@State`，
-    /// 之后选中维度、点格子、切换图表都不会再触发全量聚合。
+    /// 当前快照；优先使用后台聚合写入 `@State` 的结果，仅在未缓存或输入已变时兜底计算。
     private var profile: ProfileSnapshot {
         if let snapshot,
            snapshot.referenceDate == referenceDate,
@@ -207,9 +236,6 @@ struct TasteRadarView: View {
                                    metadata: effectiveMetadata,
                                    referenceDate: referenceDate)
     }
-
-    /// 每部作品的有效会话数，供复合排名的频次项使用；三个榜单共用同一份。
-    private var activeDaysByWork: [Int: Int] { profile.activeDaysByWork }
 
     private var dimensionScores: [TasteDimensionScore] { profile.dimensionScores }
 
@@ -242,20 +268,19 @@ struct TasteRadarView: View {
                 Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
 
                 VStack(spacing: 24) {
-                    // 1. 玉玦罗盘 / 华夫饼图主卡片
-                    chartCard
+                    if snapshot == nil {
+                        TasteRadarSkeleton(showsWaffle: chartMode == .waffle)
+                    } else {
+                        chartCard
 
-                    // 2. 选中维度代表作列表
-                    dimensionTopWorksSection
+                        dimensionTopWorksSection
 
-                    // 3. 声优偏好排行
-                    vaRankingSection
+                        vaRankingSection
 
-                    // 3b. 社团偏好排行（与声优榜同一套复合得分口径，便于横向比较）
-                    circleRankingSection
+                        circleRankingSection
 
-                    // 4. 高频性癖标签排行
-                    xpTagChipsSection
+                        xpTagChipsSection
+                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 16)
@@ -266,18 +291,39 @@ struct TasteRadarView: View {
         .transparentHeader(.secondary, NeiroLocalization.string("癖好雷达")) { dismiss() }
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         .navigationDestination(item: $selectedWorkID) { workID in
-            PlaybackHistoryWorkDestination(workID: workID)
+            let meta = effectiveMetadata.first(where: { $0.workID == workID })
+            PlaybackHistoryWorkDestination(
+                workID: workID,
+                snapshot: meta.map {
+                    PlaybackWorkSnapshot(
+                        workID: $0.workID,
+                        title: $0.title,
+                        circle: $0.circleName.isEmpty ? nil : $0.circleName,
+                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                    )
+                }
+            )
         }
         .task {
             await loadDataIfNeeded()
         }
         // 本地播放数据被清理后，画像快照必须失效，并屏蔽初始参数回落。
         .onReceive(NotificationCenter.default.publisher(for: WorkMetadataSnapshotStore.clearedNotification)) { _ in
+            loadGeneration &+= 1
             didReceiveClear = true
             sessions = []
             metadata = []
             refreshSnapshot()
             selectDominantDimension()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
+            loadGeneration &+= 1
+            didReceiveClear = false
+            didSwitchAccount = true
+            sessions = []
+            metadata = []
+            snapshot = nil
+            Task { await loadDataIfNeeded() }
         }
         .sheet(item: $selectedTag) { tag in
             NavigationStack {
@@ -325,30 +371,81 @@ struct TasteRadarView: View {
     // MARK: - 数据加载与快照补偿
 
     private func loadDataIfNeeded() async {
-        // 首次进入先把快照算好，避免视图层每帧惰性重建。
-        refreshSnapshot()
-        guard let api else {
-            selectDominantDimension()
-            return
-        }
-        let allWorkIDs = Set(effectiveSessions.map(\.workID)).filter { $0 > 0 }
-        let missing = WorkMetadataSnapshotStore.shared.missingWorkIDs(in: allWorkIDs, limit: 100)
-        if !missing.isEmpty {
-            for workID in missing {
-                guard !Task.isCancelled else { break }
-                if let work = try? await api.getWork(id: workID) {
-                    WorkMetadataSnapshotStore.shared.record(mainSiteWork: work)
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        if didSwitchAccount, let store = persistenceStore {
+            let yearsResult = await store.availableSessionYears(referenceDate: Date(), calendar: .current)
+            guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
+            var loadedSessions: [ListeningSessionRecord] = []
+            if case .success(let years) = yearsResult {
+                for year in years {
+                    guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
+                    if case .success(let page) = await store.fetchSessions(
+                        statisticalDayPrefix: "\(year)-",
+                        offset: 0,
+                        limit: 10_000
+                    ), !page.isEmpty {
+                        loadedSessions = page
+                        break
+                    }
                 }
             }
-            guard !Task.isCancelled, !didReceiveClear else { return }
-            let updated = WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: allWorkIDs)
-            if !updated.isEmpty {
-                self.metadata = updated
-                // 元数据补齐后必须重建快照，否则榜单仍按缺数据的状态渲染。
-                refreshSnapshot()
-            }
+            guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
+            self.sessions = loadedSessions
+            let workIDs = Set(loadedSessions.map(\.workID)).filter { $0 > 0 }
+            self.metadata = WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: workIDs)
+        }
+
+        // 将快照计算移至后台线程，确保页面秒开并先呈现专用骨架。
+        let currentSessions = effectiveSessions
+        let currentMetadata = effectiveMetadata
+        let refDate = referenceDate
+        let initialComputed = await Task.detached(priority: .userInitiated) {
+            ProfileSnapshot(sessions: currentSessions,
+                            metadata: currentMetadata,
+                            referenceDate: refDate)
+        }.value
+        guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
+        withAnimation(.easeOut(duration: 0.18)) {
+            self.snapshot = initialComputed
         }
         selectDominantDimension()
+
+        guard let api else { return }
+        let allWorkIDs = Set(currentSessions.map(\.workID)).filter { $0 > 0 }
+        let missing = WorkMetadataSnapshotStore.shared.missingWorkIDs(in: allWorkIDs, limit: 100)
+        if !missing.isEmpty {
+            await withTaskGroup(of: Work?.self) { group in
+                for workID in missing.prefix(6) {
+                    group.addTask { @MainActor in try? await api.getWork(id: workID) }
+                }
+                var nextIndex = min(6, missing.count)
+                while let work = await group.next() {
+                    if let work {
+                        WorkMetadataSnapshotStore.shared.record(mainSiteWork: work)
+                    }
+                    if nextIndex < missing.count, !Task.isCancelled, generation == loadGeneration {
+                        let id = missing[nextIndex]
+                        nextIndex += 1
+                        group.addTask { @MainActor in try? await api.getWork(id: id) }
+                    }
+                }
+            }
+            guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
+            let updatedMetadata = WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: allWorkIDs)
+            if !updatedMetadata.isEmpty {
+                self.metadata = updatedMetadata
+                let latestSessions = effectiveSessions
+                let refreshed = await Task.detached(priority: .userInitiated) {
+                    ProfileSnapshot(sessions: latestSessions,
+                                    metadata: updatedMetadata,
+                                    referenceDate: refDate)
+                }.value
+                guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
+                self.snapshot = refreshed
+                selectDominantDimension()
+            }
+        }
     }
 
     private func selectDominantDimension() {
@@ -362,7 +459,6 @@ struct TasteRadarView: View {
 
     private var chartCard: some View {
         VStack(spacing: 16) {
-            // 头部：标题与覆盖统计 + 模式切换
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(chartMode == .arc ? NeiroLocalization.string("玉玦罗盘") : NeiroLocalization.string("华夫饼图"))
@@ -372,7 +468,7 @@ struct TasteRadarView: View {
                                 coveredDimensionCount,
                                 dimensionTotalCount,
                                 coveredWorkCount))
-                        .font(.system(size: 11))
+                        .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(NeiroTheme.textTertiary)
                 }
                 Spacer()
@@ -380,7 +476,6 @@ struct TasteRadarView: View {
                 viewModeToggleCapsule
             }
 
-            // 图表视口切换
             ZStack {
                 if chartMode == .arc {
                     concentricJadeArcView
@@ -392,10 +487,8 @@ struct TasteRadarView: View {
             }
             .animation(.spring(response: 0.35, dampingFraction: 0.8), value: chartMode)
 
-            // 维度信息摘要条
             smartHudBanner
 
-            // 18 维度快捷横向选择栏
             dimensionSelectorRow
         }
         .padding(16)
@@ -472,9 +565,8 @@ struct TasteRadarView: View {
                                             topIntensity: topIntensity,
                                             rank: rankByDimension[dim] ?? dimensionScores.count) * maxSweep)
                     let currentTrackW: CGFloat = isSelected ? 6.8 : trackW
-                    let opacity: Double = isSelected ? 1.0 : (selectedDimension == dim ? 1.0 : 0.22)
+                    let opacity: Double = isSelected ? 1.0 : 0.22
 
-                    // 底轨
                     Circle()
                         .stroke(colorScheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.04), lineWidth: trackW)
                         .frame(width: r * 2, height: r * 2)
@@ -707,7 +799,7 @@ struct TasteRadarView: View {
             Spacer(minLength: 8)
 
             Text(String(format: NeiroLocalization.string("%d 部作品"), workCount))
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(textColor)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
@@ -1052,7 +1144,7 @@ struct TasteRadarView: View {
                     Spacer(minLength: 4)
 
                     Text(String(format: NeiroLocalization.string("%d 部作品"), score.workCount))
-                        .font(.caption2)
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(NeiroTheme.textTertiary)
                         .lineLimit(1)
 

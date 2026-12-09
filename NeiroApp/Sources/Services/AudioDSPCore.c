@@ -42,11 +42,7 @@
 #define DSP_CROSSFEED_CUT_HZ 700.0
 #define DSP_CROSSFEED_LEVEL_DB 4.5
 
-/* 动态消齿音。参数由 Python 数值实验标定（见 TempFiles/neiro_dsp_sim/phase2_deesser.py）：
- * 7 kHz 探针（-14 dBFS）被压 4.54 dB，而 1 kHz 元音探针（-20 dBFS）输出变化 0.00 dB
- * ——这就是"消掉齿音但没改变音色"的可测代理。
- * 分带用 LR4（两级同系数巴特沃斯级联），满足 `H_lp² + H_hp² = 1`：
- * 关掉消齿音时 `low + high` 必须逐样本等于原信号，这条不变量写在 C 测试里。 */
+/* 动态消齿音：4 kHz LR4（两级同系数巴特沃斯级联）互补分频（全通幅度平坦 |H_lp^2 + H_hp^2| = 1）+ 6.5 kHz Q=2.0 侧链，-30 dBFS 门限、最大衰减 6 dB。 */
 #define DSP_DEESSER_SPLIT_HZ 4000.0
 #define DSP_DEESSER_SIDE_HZ 6500.0
 #define DSP_DEESSER_SIDE_Q 2.0
@@ -58,9 +54,7 @@
  * 门限落在中间才是选择性的。实测 -25 以上完全不触发、-20 只压 2.1 dB。 */
 #define DSP_DEESSER_THRESHOLD_DB (-30.0)
 
-/* 底噪扩展门。参数由 Python 数值实验标定（phase2_expander.py）：
- * -54 dBFS 门限在 -58 dBFS 底噪上给出 4.78 dB 衰减，同时把 -45 dBFS 呼吸的
- * 最小增益变化限制在 2.26 dB；迟滞从 0 提到 6 dB 把开合次数从 3630/10s 降到 14/10s。 */
+/* 底噪扩展门：-54 dBFS 门限、2:1 向下扩展，配合 6 dB 迟滞防止门限附近频繁开合（最大衰减 30 dB）。 */
 #define DSP_EXPANDER_THRESHOLD_DB (-54.0)
 #define DSP_EXPANDER_RATIO 2.0
 #define DSP_EXPANDER_DETECTOR_MS 1.0
@@ -114,7 +108,7 @@ typedef struct {
 } EdgeBiquad;
 
 /* 消齿音：LR4 分带的低通 + 高通各两级（级联两次得到 4 阶陡度），
- * 再加一条 6.5 kHz 侧链带通。`low + high` 必须逐样本等于输入。 */
+ * 再加一条 6.5 kHz 侧链带通。`low + high` 须维持全通平坦幅频响应。 */
 typedef struct {
     EdgeBiquad low[2][2];
     EdgeBiquad high[2][2];
@@ -127,7 +121,7 @@ typedef struct {
     double threshold;
 } DeEsserState;
 
-/* 底噪扩展门：单条检波双二阶（低通与去直流），带迟滞状态与平滑增益。 */
+/* 底噪扩展门：每声道一条 1 kHz 二阶低通检波双二阶，带迟滞状态与平滑增益。 */
 typedef struct {
     EdgeBiquad detector[2];
     double envelope;
@@ -280,7 +274,6 @@ static bool valid_rate(double rate) {
     return isfinite(rate) && rate >= 8000.0 && rate <= 192000.0;
 }
 
-/* 前向声明：`reset_effect_history` 清历史时统一调用各效果的 reset 辅助函数。 */
 static void crossfeed_reset(NeiroDSPContext *context);
 static void limiter_reset(NeiroDSPContext *context);
 static void de_esser_reset(NeiroDSPContext *context);
@@ -292,7 +285,6 @@ static void identity_coefficients(double coefficients[NEIRO_DSP_COEFFICIENT_COUN
     }
 }
 
-/* 与 identity_coefficients 的期望值逐项比较，供 configure_bank 的旁路判定使用。 */
 static bool is_identity_coefficients(const double coefficients[NEIRO_DSP_COEFFICIENT_COUNT]) {
     for (unsigned i = 0; i < NEIRO_DSP_COEFFICIENT_COUNT; ++i) {
         if (coefficients[i] != (i % 5 == 0 ? 1 : 0)) return false;
@@ -387,10 +379,7 @@ bool NeiroDSPComputeEQ(const float *gains, double sampleRate,
     return true;
 }
 
-/* 六段 → 十段的增益搬运。旧频点 [60,250,1k,4k,8k,16k] 恰好是十段表
- * [31,60,125,250,500,1k,2k,4k,8k,16k] 的下标 1,3,5,7,8,9，因此原地搬过去
- * 不改变曲线形状，新频点补零。映射表放在这里，与 kEQFrequencies 同源，
- * 避免 Swift 侧再手写一份可能漂移的下标表。 */
+/* 6 段至 10 段 EQ 索引映射，与 `kEQFrequencies` 同源以防 Swift/C 下标漂移。 */
 static const unsigned kEQLegacyBandTargets[6] = {1, 3, 5, 7, 8, 9};
 
 void NeiroDSPMigrateEQGains(const float *legacyGains, float *migratedGains) {
@@ -477,10 +466,7 @@ static bool make_snapshot(ParameterSnapshot *snapshot, const NeiroDSPSettings *s
         const float flat[NEIRO_DSP_EQ_BANDS] = {0};
         NeiroDSPComputeEQ(settings->eqEnabled ? settings->eqDB : flat, rate,
                           snapshot->coefficients, &snapshot->unsupportedMask);
-        /* 低切排在用户 EQ 之前：EQ 首段是 60 Hz 低搁架，若把低切放在它后面，搁架提升
-         * 会被高通重新削掉，两段在 45–60 Hz 重叠处还会叠出一个凹陷。先清次声再让用户
-         * 的搁架作用于干净信号，两条曲线互不干扰。
-         * 位置独立于 eqEnabled：低切是单独的开关，不应该因为关掉均衡器就失效。 */
+        /* 低切写入独立 section 10，独立于 `eqEnabled` 生效，并与 0–9 段用户 EQ 在同一 biquadm 矩阵中级联。 */
         if (settings->lowCutEnabled) {
             compute_low_cut(rate, snapshot->coefficients + NEIRO_DSP_SECTION_LOW_CUT * 5);
         }
@@ -823,9 +809,8 @@ static void biquad_set(EdgeBiquad *filter, double b0, double b1, double b2,
 }
 
 /* 二阶巴特沃斯低通/高通分子系数，共用同一个分母。
- * 该分母下 `H_lp + H_hp = 1`，但每一支的通带增益是 0.5；级联两次
- * （LR4）后 `H_lp^2 + H_hp^2 = 1`，两支通带增益各为 1，因此
- * `low + high` 才逐样本等于输入。单级直接用会让整个分频段掉 6 dB。 */
+ * 单级在分频点反相相消；级联两次为 LR4 后两支在分频点各 -6 dB 且同相，
+ * 合成全通响应（|H_lp^2 + H_hp^2| = 1），未触发时保持总幅频响应平坦。 */
 static void butterworth_pair(double frequency, double rate, double *low,
                              double *high, double *denominator) {
     const double k = tan(DSP_PI * frequency / rate);

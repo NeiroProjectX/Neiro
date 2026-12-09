@@ -108,7 +108,7 @@ final class ExternalSystemMediaPlaybackTests: XCTestCase {
             service.pause()
 
             // AVKit 可以选择不接管纯音频；用公开 API 明确制造真实的会话竞争。
-            // 竞争者只使用 AVPlayerLayer，绝不把 AVKit 管理的 player 再绑定第二个 session。
+            // 竞争者只使用 AVPlayerLayer，避免为已由 AVKit 管理的 player 重复绑定第二个 session。
             let competitor = AVPlayer(url: url)
             let competingSession = MPNowPlayingSession(players: [competitor])
             competingSession.automaticallyPublishesNowPlayingInfo = false

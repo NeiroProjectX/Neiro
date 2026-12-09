@@ -162,6 +162,54 @@ final class ListeningStatisticsRuntimeFixTests: XCTestCase {
         XCTAssertEqual(RowInteractionDecision.resolveDrag(translationWidth: 5, translationHeight: 50), .none, "纵向不处理")
     }
 
+    func testTimelineSwipePhysicsClampingProgressAndRelease() {
+        let openOffset = TimelineSwipeLayout.cardOffset(isOpen: true)
+        XCTAssertEqual(TimelineSwipeLayout.clampedOffset(origin: 0, translation: -29, openOffset: openOffset), -29)
+        XCTAssertEqual(TimelineSwipeLayout.clampedOffset(origin: 0, translation: 20, openOffset: openOffset), 0)
+        XCTAssertEqual(TimelineSwipeLayout.clampedOffset(origin: 0, translation: -120, openOffset: openOffset), openOffset)
+        XCTAssertEqual(TimelineSwipeLayout.revealProgress(offset: openOffset / 2, openOffset: openOffset), 0.5, accuracy: 0.001)
+
+        let group = TimelineSwipeTarget.group("group-a")
+        XCTAssertEqual(TimelineSwipeTarget.resolvedAfterDragEnd(
+            origin: 0, target: group, canDelete: true, translationWidth: -35, cancelled: false), group)
+        XCTAssertNil(TimelineSwipeTarget.resolvedAfterDragEnd(
+            origin: 0, target: group, canDelete: true, translationWidth: -15, cancelled: false))
+        XCTAssertEqual(TimelineSwipeTarget.resolvedAfterDragEnd(
+            origin: openOffset, target: group, canDelete: true, translationWidth: 15, cancelled: false), group)
+        XCTAssertNil(TimelineSwipeTarget.resolvedAfterDragEnd(
+            origin: openOffset, target: group, canDelete: true, translationWidth: 35, cancelled: false))
+        XCTAssertEqual(TimelineSwipeTarget.resolvedAfterDragEnd(
+            origin: openOffset, target: group, canDelete: true, translationWidth: 40, cancelled: true), group)
+    }
+
+    func testFeaturedSourceCodePrefersRecordSourceThenSnapshotFallback() {
+        let now = Date()
+        let withSource = ListeningSessionRecord(from: ListeningSession(
+            sessionID: "s1", workID: 1474424, trackHash: nil, trackTitle: "",
+            startedAt: now, endedAt: nil, listenSeconds: 60, isClosed: true,
+            revision: 1, createdAt: now, updatedAt: now,
+            workTitle: "Work", circleName: "Circle", sourceID: "rj01474424",
+            lastActiveAt: now, trackCount: 1, completed: false, statisticalDay: "2026-12-06", artworkURL: ""
+        ))
+        XCTAssertEqual(
+            SummaryFeaturedSelector.resolvedSourceCode(featuredWorkID: 1474424, records: [withSource]),
+            "RJ01474424"
+        )
+
+        let noSource = ListeningSessionRecord(from: ListeningSession(
+            sessionID: "s2", workID: 16572, trackHash: nil, trackTitle: "",
+            startedAt: now, endedAt: nil, listenSeconds: 60, isClosed: true,
+            revision: 1, createdAt: now, updatedAt: now,
+            workTitle: "Work2", circleName: "Circle", sourceID: "",
+            lastActiveAt: now, trackCount: 1, completed: false, statisticalDay: "2026-12-06", artworkURL: ""
+        ))
+        XCTAssertEqual(
+            SummaryFeaturedSelector.resolvedSourceCode(featuredWorkID: 16572, records: [noSource]),
+            "RJ016572"
+        )
+        XCTAssertNil(SummaryFeaturedSelector.resolvedSourceCode(featuredWorkID: nil, records: [withSource]))
+    }
+
     // MARK: - PlaybackWorkSnapshot + destination
 
     /// PlaybackWorkSnapshot 值类型：Sendable Equatable，承载 workID/title/circle/artworkURL。
@@ -869,7 +917,7 @@ final class ListeningStatisticsRuntimeFixTests: XCTestCase {
                        "清空失败，请重试")
     }
 
-    /// LibraryView 不再含清空入口与两处灰字（源码守护）。
+    /// 验证 LibraryView 不含隐私清空入口与对应说明副标题（源码契约）。
     func testLibraryViewNoClearEntryOrGraySubtitles() throws {
         let source = try sourceFile(relativeToNeiroApp: "Sources/Features/Library/LibraryView.swift")
         let withoutComments = withoutComments(source)

@@ -6,7 +6,7 @@
 1. Base / en / ja / zh-Hans 四表键集必须完全一致，且任一语言表不得存在重复键。
 2. 代码引用到的中文键必须全覆盖（含 Text / 按钮标题 / alert 首参 / 无障碍标签 / .neiroLocalized 等全部形态）。
 3. 同一键在四种语言里的 `printf` 占位符必须同型同序（否则 `String(format:)` 会错位或崩溃）。
-4. 18 个性癖维度的 nameKey / 正则必须唯一，且 `TasteRadarView.radarAxes` 恰好用完 18 个维度。
+4. 18 个性癖维度的 nameKey / 正则及 4 个象限标题必须唯一并齐备于语言表（注：脚本当前读取了 `TasteRadarView.swift`，尚未对 `radarAxes` 做遍历校验）。
 
 用法：python tools/check_strings_and_dimensions.py
 退出码 0 表示全部通过。
@@ -26,8 +26,7 @@ CALL_RE = re.compile(r'NeiroLocalization\.string\("((?:[^"\\]|\\.)*)"\)')
 LOCALIZED_KEY_RE = re.compile(r'LocalizedStringKey\("((?:[^"\\]|\\.)*)"\)')
 TEXT_RE = re.compile(r'Text\("((?:[^"\\]|\\.)*)"\)')
 
-# 其余会把字面量当作语言键的调用形态。这些形态此前完全没有被校验，
-# 于是「新写的弹窗/按钮文案漏进 zh-Hans」这类回归不会被门禁发现。
+# 其余会把字面量当作语言键的调用形态，纳入扫描以防弹窗/按钮/无障碍文案漏进 zh-Hans。
 ADDITIONAL_KEY_RES = (
     re.compile(r'\.alert\("((?:[^"\\]|\\.)*)"'),
     re.compile(r'confirmationDialog\("((?:[^"\\]|\\.)*)"'),

@@ -20,7 +20,7 @@ struct PlaybackCheckpointSnapshot: Sendable {
 /// Missing writers disable writes. Signing out does not remove checkpoints.
 actor PlaybackCheckpointStore {
     private(set) var diagnostics: String?
-    private let container: ModelContainer?
+    private var container: ModelContainer?
     private let writer: PlaybackPersistenceStore?
 
     init(container: ModelContainer?, writer: PlaybackPersistenceStore?) {
@@ -28,6 +28,16 @@ actor PlaybackCheckpointStore {
         self.writer = writer
         if container == nil {
             diagnostics = "断点存储未初始化：本地数据库不可用，断点功能已禁用"
+        }
+    }
+
+    /// 切换账号后更新底层 SwiftData 容器，立即隔离后续断点读取。
+    func switchContainer(_ newContainer: ModelContainer?) {
+        self.container = newContainer
+        if newContainer == nil {
+            diagnostics = "断点存储未初始化：本地数据库不可用，断点功能已禁用"
+        } else {
+            diagnostics = nil
         }
     }
 

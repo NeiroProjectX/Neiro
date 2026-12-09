@@ -20,16 +20,29 @@ struct SubtitleSelectionView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     if let track = player.currentTrack {
-                        Text(track.title).font(.title3.weight(.semibold)).lineLimit(2)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity)
+                        Text(TrackTitleFormatter.displayTitle(from: track.title))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .center)
+
                         selectionControls
+
+                        activeSubtitleSummary(track: track)
+
                         if let diagnostic = resolution.diagnostic,
                            resolution.status != .disabled && resolution.status != .none {
-                            Text(diagnostic).font(.caption).foregroundStyle(NeiroTheme.textSecondary)
+                            Text(diagnostic.neiroLocalized)
+                                .font(.caption)
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity)
                         }
+
                         if let context = track.subtitleContext {
                             timingControls(context: context)
                             if case .remote? = resolution.source {
@@ -38,10 +51,17 @@ struct SubtitleSelectionView: View {
                         }
                     } else {
                         Text("播放音轨后，可以在这里选择字幕。")
+                            .font(.subheadline)
                             .foregroundStyle(NeiroTheme.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 12)
                     }
                     if let errorMessage {
-                        Text(errorMessage).font(.subheadline).foregroundStyle(NeiroTheme.dangerText)
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(NeiroTheme.dangerText)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
                     }
                     if let track = player.currentTrack, !resolution.candidates.isEmpty {
                         candidateFolder(track: track)
@@ -50,12 +70,15 @@ struct SubtitleSelectionView: View {
                 }
                 .foregroundStyle(NeiroTheme.textPrimary)
                 .padding(.horizontal, 20)
-                .padding(.top, TransparentHeaderStyle.secondary.slotHeight)
+                .padding(.top, 10)
                 .padding(.bottom, 24)
             }
             .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(.hidden)
             .background(NeiroTheme.background)
-            .transparentHeader(.secondary, NeiroLocalization.string("字幕")) { dismiss() }
+            .neiroSheetHeader(
+                title: NeiroLocalization.string("选择字幕")
+            )
             .allowsHitTesting(!floatingPanel.isPresented)
         }
         .overlay { FloatingPanelHost() }
@@ -79,17 +102,89 @@ struct SubtitleSelectionView: View {
         .disabled(player.currentTrack?.subtitleContext == nil)
     }
 
+    @ViewBuilder
+    private func activeSubtitleSummary(track: AudioTrack) -> some View {
+        if track.subtitleContext != nil {
+            let manualAssetID: String? = {
+                if case .asset(let id) = resolution.selection { return id }
+                return nil
+            }()
+            let localAssetID: String? = {
+                if case .local(let id, _, _, _) = resolution.source { return id }
+                return manualAssetID
+            }()
+            if let assetID = localAssetID {
+                let normalizedRJ = SubtitleRJ.normalized(track.subtitleContext?.sourceID)
+                let fileName = resolution.candidates.first(where: { $0.assetID == assetID })?.fileName
+                    ?? normalizedRJ.flatMap { rj in
+                        library.browseProjection.folders
+                            .first(where: { $0.sourceID == rj })
+                            .flatMap { library.browseProjection.files(in: $0.groupIDs).first(where: { $0.assetID == assetID })?.title }
+                    }
+                    ?? NeiroLocalization.string("已选字幕")
+                let isManual = manualAssetID != nil
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(fileName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(isManual ? LocalizedStringKey("手动指定") : LocalizedStringKey("自动匹配"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(isManual ? NeiroTheme.accentText : NeiroTheme.successText)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if isManual {
+                        Button("清除绑定") {
+                            select(.automatic)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.accentText)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30)
+                        .background(NeiroTheme.controlFill,
+                                    in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                                .strokeBorder(NeiroTheme.hairline, lineWidth: 0.7)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("subtitles.selection.clear")
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .neiroCardSurface(cornerRadius: 12)
+            }
+        }
+    }
+
     /// `title` 用 `LocalizedStringKey`：`Text(String)` 是原样显示的重载，不会查语言表。
     private func selectionChoice(_ title: LocalizedStringKey, selection: SubtitleSelection, isAvailable: Bool = true) -> some View {
-        Button { select(selection) } label: {
-            Text(title).lineLimit(1).minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity, minHeight: 32)
-                .neiroSelection(isSelected: resolution.selection == selection)
+        let isSelected = resolution.selection == selection
+        return Button { select(selection) } label: {
+            Text(title)
+                .font(.subheadline.weight(isSelected ? .bold : .semibold))
+                .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 0.8)
+                }
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain)
-            .disabled(!isAvailable)
-            .opacity(isAvailable ? 1 : 0.38)
-            .accessibilityAddTraits(resolution.selection == selection ? .isSelected : [])
+        }
+        .buttonStyle(.plain)
+        .disabled(!isAvailable)
+        .opacity(isAvailable ? 1 : 0.38)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func candidateFolder(track: AudioTrack) -> some View {
@@ -118,6 +213,7 @@ struct SubtitleSelectionView: View {
     private var subtitleActions: some View {
         let request = playbackRequest
         let state = lyrics.state(for: request.key)
+        let canRead = request.readableDocument(from: state) != nil
         return VStack(spacing: 12) {
             if request.source != nil, case .failed(let message) = state {
                 Text(message).font(.caption).foregroundStyle(NeiroTheme.dangerText)
@@ -127,66 +223,129 @@ struct SubtitleSelectionView: View {
                     }
                 }.buttonStyle(NeiroTextActionStyle())
             }
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button(action: onShowLyrics) {
-                    HStack(spacing: 6) {
-                        SubtitleListIcon(role: .file, tint: .white)
-                        Text("查看字幕")
-                    }
+                    Text("查看字幕")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(canRead ? NeiroTheme.textPrimary : NeiroTheme.textTertiary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 38)
+                        .background(
+                            RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                                .fill(NeiroTheme.surface)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                                .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
+                        }
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(SubtitleCompactActionStyle())
-                .disabled(request.readableDocument(from: state) == nil)
+                .buttonStyle(.plain)
+                .disabled(!canRead)
+                .opacity(canRead ? 1 : 0.5)
                 .accessibilityIdentifier("subtitles.read")
 
                 NavigationLink {
                     SubtitleLibraryView()
                 } label: {
-                    HStack(spacing: 6) {
-                        SubtitleListIcon(role: .manage, tint: .white)
-                        Text("管理字幕")
-                    }
+                    Text("管理字幕")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 38)
+                        .background(
+                            RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                                .fill(NeiroTheme.accentCrimson)
+                        )
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(SubtitleCompactActionStyle())
+                .buttonStyle(.plain)
                 .accessibilityIdentifier("subtitles.manage")
             }
         }
+        .padding(.top, 4)
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
     private func timingControls(context: SubtitleTrackContext) -> some View {
-        HStack(spacing: 8) {
-            Text("字幕偏移").font(.caption).foregroundStyle(NeiroTheme.textSecondary)
-            HStack(spacing: 2) {
-                offsetButton(systemImage: "minus", delta: -0.25, context: context)
-                Text(String(format: "%+.2f 秒", resolution.offset))
-                    .font(.subheadline.weight(.medium)).monospacedDigit()
-                    .frame(minWidth: 76)
-                offsetButton(systemImage: "plus", delta: 0.25, context: context)
+        VStack(spacing: 10) {
+            HStack {
+                Text("字幕偏移")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                Spacer()
+                HStack(spacing: 8) {
+                    Text(String(format: NeiroLocalization.string("%+.2f 秒"), resolution.offset))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                    if abs(resolution.offset) >= 0.01 {
+                        Button("归零") {
+                            applyOffset(0, context: context)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.accentText)
+                        .buttonStyle(.plain)
+                        .frame(minWidth: 44, minHeight: 28)
+                        .contentShape(Rectangle())
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                offsetStepButton(label: "-0.5s", delta: -0.5, context: context)
+                offsetStepButton(label: "-0.25s", delta: -0.25, context: context)
+                offsetStepButton(label: "+0.25s", delta: 0.25, context: context)
+                offsetStepButton(label: "+0.5s", delta: 0.5, context: context)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.horizontal, 14).padding(.vertical, 6)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .neiroCardSurface(cornerRadius: 12)
     }
 
-    private func offsetButton(systemImage: String, delta: Double, context: SubtitleTrackContext) -> some View {
-        Button {
-            do {
-                try library.setOffset(resolution.offset + delta, for: context)
-                errorMessage = nil
-            } catch {
-                errorMessage = NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试")
-            }
+    private func offsetStepButton(label: String, delta: Double, context: SubtitleTrackContext) -> some View {
+        let disabled = delta < 0 ? resolution.offset <= -60 : resolution.offset >= 60
+        return Button {
+            applyOffset(resolution.offset + delta, context: context)
         } label: {
-            Image(systemName: systemImage).font(.subheadline.weight(.semibold))
-                .frame(width: 32, height: 30)
-                .background(NeiroTheme.controlFill,
-                            in: RoundedRectangle(cornerRadius: 6))
-                .frame(width: 44, height: 44).contentShape(Rectangle())
+            Text(verbatim: label)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(disabled ? NeiroTheme.textTertiary : NeiroTheme.textPrimary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
+                .background(
+                    NeiroTheme.controlFill,
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(NeiroTheme.hairline, lineWidth: 0.6)
+                }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(delta < 0 ? resolution.offset <= -60 : resolution.offset >= 60)
-        .accessibilityLabel(delta < 0 ? "字幕提前 0.25 秒" : "字幕延后 0.25 秒")
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+        .accessibilityLabel(offsetAccessibilityLabel(for: delta))
+    }
+
+    private func offsetAccessibilityLabel(for delta: Double) -> LocalizedStringKey {
+        if delta <= -0.5 { return "字幕提前 0.5 秒" }
+        if delta < 0 { return "字幕提前 0.25 秒" }
+        if delta >= 0.5 { return "字幕延后 0.5 秒" }
+        return "字幕延后 0.25 秒"
+    }
+
+    private func applyOffset(_ target: Double, context: SubtitleTrackContext) {
+        let clamped = max(-60, min(60, target))
+        do {
+            try library.setOffset(clamped, for: context)
+            errorMessage = nil
+        } catch {
+            errorMessage = NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试")
+        }
     }
 
     private func remoteEncodingControls(context: SubtitleTrackContext) -> some View {
@@ -197,7 +356,7 @@ struct SubtitleSelectionView: View {
             } catch {
                 errorMessage = NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试")
             }
-        }.padding(12).neiroCardSurface(cornerRadius: 12)
+        }
     }
 
     private func select(_ selection: SubtitleSelection) {
@@ -240,20 +399,81 @@ private struct SubtitleCandidateListView: View {
     var body: some View {
         let resolved = resolution
         let details = SubtitleCandidateDisambiguation.details(for: resolved.candidates)
+        let isManualSelection: Bool = {
+            if case .asset = resolved.selection { return true }
+            return false
+        }()
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 if let errorMessage {
                     Text(errorMessage).font(.caption).foregroundStyle(NeiroTheme.dangerText)
                 }
+                if let context = player.currentTrack?.subtitleContext,
+                   isManualSelection || resolved.selection != .disabled {
+                    HStack(spacing: 8) {
+                        if isManualSelection {
+                            Button("恢复自动匹配") {
+                                applySelection(.automatic, context: context, dismissAfter: false)
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .background(NeiroTheme.surface,
+                                        in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("subtitles.candidates.clear")
+                        }
+                        if resolved.selection != .disabled {
+                            Button("关闭字幕") {
+                                applySelection(.disabled, context: context, dismissAfter: true)
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .background(NeiroTheme.controlFill,
+                                        in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("subtitles.candidates.disable")
+                        }
+                    }
+                }
                 ForEach(resolved.candidates) { candidate in
+                    let directory = (candidate.relativePath as NSString).deletingLastPathComponent
                     VStack(alignment: .leading, spacing: 0) {
                         Button { select(candidate) } label: {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 6) {
                                     Text(candidate.fileName).font(.subheadline.weight(.semibold)).lineLimit(2)
-                                    if let sourceID = player.currentTrack?.subtitleContext?.sourceID {
-                                        Text(sourceID).font(.caption).foregroundStyle(NeiroTheme.textSecondary)
+                                    HStack(spacing: 5) {
+                                        if let sourceID = player.currentTrack?.subtitleContext?.sourceID {
+                                            Text(sourceID)
+                                            Text("·")
+                                        }
+                                        Group {
+                                            if directory.isEmpty {
+                                                Text("作品根目录")
+                                            } else {
+                                                Text(verbatim: directory)
+                                            }
+                                        }
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        if candidate.isAutomaticMatch {
+                                            Text("·")
+                                            Text("自动推荐")
+                                                .foregroundStyle(NeiroTheme.successText)
+                                        }
                                     }
+                                    .font(.caption)
+                                    .foregroundStyle(NeiroTheme.textSecondary)
                                     if let detail = details[candidate.assetID] {
                                         Text(detail).font(.caption).foregroundStyle(NeiroTheme.textSecondary)
                                     }
@@ -283,6 +503,7 @@ private struct SubtitleCandidateListView: View {
             .padding(.top, TransparentHeaderStyle.secondary.slotHeight)
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .background(NeiroTheme.background)
         .transparentHeader(.secondary, player.currentTrack?.album
                               ?? NeiroLocalization.string("本地候选")) { dismiss() }
@@ -290,9 +511,16 @@ private struct SubtitleCandidateListView: View {
 
     private func select(_ candidate: SubtitleMatchCandidate) {
         guard let context = player.currentTrack?.subtitleContext else { return }
+        applySelection(.asset(candidate.assetID), context: context, dismissAfter: true)
+    }
+
+    private func applySelection(_ selection: SubtitleSelection,
+                                context: SubtitleTrackContext,
+                                dismissAfter: Bool) {
         do {
-            try library.setSelection(.asset(candidate.assetID), for: context)
-            dismiss()
+            try library.setSelection(selection, for: context)
+            errorMessage = nil
+            if dismissAfter { dismiss() }
         } catch {
             errorMessage = NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试")
         }

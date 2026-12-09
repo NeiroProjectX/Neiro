@@ -8,7 +8,9 @@ struct TagWorksView: View {
     @Environment(AuthSession.self) private var auth
     @Environment(UserLibraryService.self) private var library
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+    @Environment(BlocklistStore.self) private var blocklist: BlocklistStore?
     @State private var showLogin = false
+    @State private var scrollTracker = NeiroScrollOffsetTracker()
 
     private let isSheetPresentation: Bool
 
@@ -18,7 +20,7 @@ struct TagWorksView: View {
     }
 
     var body: some View {
-        applyHeader(to: scrollBody)
+        applyHeader(to: pagedScroll)
             .navigationDestination(item: $selectedWork) { work in
                 WorkDetailView(work: work, api: vm.api)
             }
@@ -26,27 +28,35 @@ struct TagWorksView: View {
             .sheet(isPresented: $showLogin) { LoginView() }
     }
 
-    @ViewBuilder
-    private var scrollBody: some View {
-        if isSheetPresentation {
-            pagedScroll
-        } else {
-            pagedScroll
-                .neiroRefreshable { await vm.loadFirst() }
-        }
+    private var visibleWorks: [Work] {
+        blocklist?.filter(vm.works) ?? vm.works
+    }
+
+    private var hiddenCount: Int {
+        vm.works.count - visibleWorks.count
     }
 
     private var pagedScroll: some View {
-        PagedScrollView(page: [vm.currentPage, vm.pageSize]) {
+        PagedScrollView(
+            page: [vm.currentPage, vm.pageSize],
+            showsQuickScrollButtons: true,
+            topOverscrollPolicy: isSheetPresentation ? .bounded(maxDistance: 28) : .bounded(maxDistance: 52),
+            scrollTracker: scrollTracker
+        ) {
             VStack(spacing: 0) {
                 if !isSheetPresentation {
-                    Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
+                    Color.clear.frame(height: TransparentHeaderStyle.secondary.visualHeight)
                 }
                 WorksFilterBar(
                     order: $vm.order,
                     sort: $vm.sort,
                     subtitle: $vm.subtitle,
                     totalCount: vm.totalCount,
+                    hiddenCount: hiddenCount,
+                    allHidden: visibleWorks.isEmpty,
+                    fadeTracker: scrollTracker,
+                    fadeStart: isSheetPresentation ? 2 : 6,
+                    fadeEnd: isSheetPresentation ? 14 : 22,
                     onApply: { Task { await vm.applyFilters() } }
                 )
                 content
@@ -63,11 +73,43 @@ struct TagWorksView: View {
                 .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
                 .neiroSheetHeader(title: vm.tag.name) {
                     addToSearchButton
+                } subbar: {
+                    if !vm.works.isEmpty {
+                        NeiroDockedTransitionHost(tracker: scrollTracker, dockStart: 4, dockEnd: 16) {
+                            WorksStickyFilterSubbar(
+                                isVisible: true,
+                                isSheetPresentation: true,
+                                order: $vm.order,
+                                sort: $vm.sort,
+                                subtitle: $vm.subtitle,
+                                totalCount: vm.totalCount,
+                                hiddenCount: hiddenCount,
+                                onApply: { Task { await vm.applyFilters() } }
+                            )
+                            .padding(.horizontal, 16)
+                        }
+                    }
                 }
         } else {
             content
                 .transparentHeader(.secondary, vm.tag.name, onBack: { dismiss() }) {
                     addToSearchButton
+                } subbar: {
+                    if !vm.works.isEmpty {
+                        NeiroDockedTransitionHost(tracker: scrollTracker, dockStart: 8, dockEnd: 24) {
+                            WorksStickyFilterSubbar(
+                                isVisible: true,
+                                isSheetPresentation: false,
+                                order: $vm.order,
+                                sort: $vm.sort,
+                                subtitle: $vm.subtitle,
+                                totalCount: vm.totalCount,
+                                hiddenCount: hiddenCount,
+                                onApply: { Task { await vm.applyFilters() } }
+                            )
+                            .padding(.horizontal, 16)
+                        }
+                    }
                 }
                 .background(NeiroTheme.background)
         }
@@ -93,7 +135,7 @@ struct TagWorksView: View {
     // MARK: - 长按上下文菜单（复用首页 WorkContextActionRouter）
 
     /// 与首页同一状态机：copy 始终可用；favourite/mark/addToPlaylist 要求登录，
-    /// 未登录经全局 FloatingPanelCoordinator 弹 LoginPromptFloatingCard，确认后本页 present LoginView。
+    /// 未登录经当前 FloatingPanelCoordinator 弹 LoginPromptFloatingCard，确认后本页 present LoginView。
     private var contextRouter: WorkContextActionRouter {
         WorkContextActionRouter(
             auth: auth,
@@ -113,8 +155,10 @@ struct TagWorksView: View {
 
     @ViewBuilder
     private var content: some View {
-        if vm.isLoading && vm.works.isEmpty {
-            LoadingView(text: "加载中…").frame(minHeight: 300)
+        if vm.isLoading {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 300, alignment: .top)
         } else if vm.works.isEmpty, let error = vm.error {
             EmptyStateView(
                 title: "加载失败",
@@ -128,12 +172,6 @@ struct TagWorksView: View {
                            systemImage: "tag",
                            message: "该标签下没有作品")
         } else {
-            // 刷新时保留旧网格，避免内容闪空。
-            if vm.isLoading {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-            }
             PaginatedWorkListContent(
                 works: vm.works,
                 coverURLs: vm.coverURLs,
@@ -145,7 +183,8 @@ struct TagWorksView: View {
                 onContextAction: contextRouter.handle,
                 favouriteLabel: favouriteLabel,
                 onApply: { Task { await vm.goToPage(vm.currentPage) } },
-                showsEmptyState: false
+                showsEmptyState: false,
+                showsBlockedNotice: false
             )
         }
     }

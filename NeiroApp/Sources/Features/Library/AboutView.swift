@@ -10,12 +10,14 @@ struct AboutView: View {
     @ScaledMetric(relativeTo: .footnote) private var versionSize: CGFloat = 14
     @ScaledMetric(relativeTo: .title3) private var actionSize: CGFloat = 20
 
+    private static let repositoryURL = URL(string: "https://github.com/NeiroProjectX/Neiro")!
+    private static let telegramURL = URL(string: "https://t.me/+kwwQcfxFvU9kZjhi")!
+
     private func bundleValue(_ key: String) -> String {
         guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String, !value.isEmpty else { return "未知" }
         return value
     }
 
-    /// 构造高亮特定关键词的本地化简介文本。
     private func highlightedBodyText(_ key: String) -> Text {
         var attributed = AttributedString(NeiroLocalization.string(key))
         if let range = attributed.range(of: "ASMR.ONE") {
@@ -54,6 +56,7 @@ struct AboutView: View {
             .padding(.top, TransparentHeaderStyle.backOnly.contentHeight + 4)
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .transparentHeader(.backOnly, "") { dismiss() }
         .background(NeiroTheme.background)
         .navigationDestination(isPresented: $showFullLicense) { LicenseFullView() }
@@ -152,25 +155,65 @@ struct AboutView: View {
     }
 
     private var sourceActions: some View {
-        AboutCenteredPair(gap: 18) {
-            // 许可标识固定显示英文，不参与翻译（`Text(verbatim:)` 绕开语言表）。
-            Button { showFullLicense = true } label: {
-                Text(verbatim: "License")
+        ViewThatFits(in: .horizontal) {
+            AboutCenteredTrio(gap: 12) {
+                licenseAction
+            } center: {
+                repositoryAction
+            } trailing: {
+                telegramAction
+            } ornament: {
+                actionSeparator
             }
-            .buttonStyle(.plain)
-            .frame(minHeight: 44)
-            .accessibilityLabel(NeiroLocalization.string("查看完整 GNU GPL V3 许可证"))
-        } trailing: {
-            Link("NeiroX", destination: URL(string: "https://github.com/NeiroProjectX/Neiro")!)
-                .accessibilityLabel("NeiroX 项目仓库")
-                .frame(minHeight: 44)
-        } ornament: {
-            Rectangle().fill(NeiroTheme.accentText.opacity(0.3))
-                .frame(width: 1, height: 14)
+
+            VStack(spacing: 4) {
+                AboutCenteredPair(gap: 16) {
+                    licenseAction
+                } trailing: {
+                    repositoryAction
+                } ornament: {
+                    actionSeparator
+                }
+                telegramAction
+            }
         }
         .font(.system(size: actionSize, weight: .bold))
         .foregroundStyle(NeiroTheme.accentText)
         .tint(NeiroTheme.accentText)
+        .frame(maxWidth: .infinity)
+    }
+
+    // 底部入口固定显示原名，不随界面语言翻译（`Text(verbatim:)` 绕开语言表）。
+    private var licenseAction: some View {
+        Button { showFullLicense = true } label: {
+            Text(verbatim: "License")
+        }
+        .buttonStyle(.plain)
+        .frame(minHeight: 44)
+        .accessibilityLabel(NeiroLocalization.string("查看完整 GNU GPL V3 许可证"))
+    }
+
+    private var repositoryAction: some View {
+        Link(destination: Self.repositoryURL) {
+            Text(verbatim: "NeiroX")
+        }
+        .frame(minHeight: 44)
+        .accessibilityLabel(NeiroLocalization.string("NeiroX 项目仓库"))
+    }
+
+    private var telegramAction: some View {
+        Link(destination: Self.telegramURL) {
+            Text(verbatim: "Telegram")
+        }
+        .frame(minHeight: 44)
+        .accessibilityLabel(NeiroLocalization.string("Telegram 交流群组"))
+    }
+
+    private var actionSeparator: some View {
+        Rectangle()
+            .fill(NeiroTheme.accentText.opacity(0.3))
+            .frame(width: 1, height: 14)
+            .accessibilityHidden(true)
     }
 
     private var footer: some View {
@@ -189,6 +232,30 @@ struct AboutView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.bottom, 8)
+    }
+}
+
+/// 左右两侧自适应等宽展开，确保中间项及两侧竖线与页面中轴严格对称，不被两端词长推移。
+private struct AboutCenteredTrio<Leading: View, Center: View, Trailing: View, Ornament: View>: View {
+    let gap: CGFloat
+    @ViewBuilder let leading: Leading
+    @ViewBuilder let center: Center
+    @ViewBuilder let trailing: Trailing
+    @ViewBuilder let ornament: Ornament
+
+    var body: some View {
+        HStack(spacing: gap) {
+            leading
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            ornament
+            center
+                .fixedSize(horizontal: true, vertical: false)
+            ornament
+            trailing
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -249,7 +316,6 @@ struct LicenseFullView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                // 许可页开头的权利与无担保提示；正文为标准 GNU GPL V3 全文。
                 licenceHeading
 
                 Rectangle()
@@ -269,6 +335,7 @@ struct LicenseFullView: View {
             .padding(.top, TransparentHeaderStyle.primary.slotHeight)
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .transparentHeader(.primary, title) { dismiss() }
         .background(NeiroTheme.background)
     }

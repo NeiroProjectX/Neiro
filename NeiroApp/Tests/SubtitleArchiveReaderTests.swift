@@ -287,6 +287,29 @@ final class SubtitleArchiveReaderTests: XCTestCase {
             }
         }
     }
+
+    func testPreserveOnCancelKeepsAlreadyExtractedSubtitles() async throws {
+        let output = destination()
+        defer { try? FileManager.default.removeItem(at: output) }
+        let input = try fixture("cancellation.zip")
+        let cancellation = ArchiveTestCancellation()
+        let expectedCount = expected.count
+        let task = Task {
+            try await SubtitleArchiveReader.extract(archiveURL: input, destination: output,
+                                                  preserveOnCancel: true) { progress in
+                if progress.entriesProcessed >= expectedCount && progress.decodedBytes >= 1024 * 1024 {
+                    cancellation.cancel()
+                }
+            }
+        }
+        cancellation.install(task)
+        let result = try await task.value
+        XCTAssertTrue(result.wasCancelled, "增量保留取消应返回已提取条目并标记 wasCancelled")
+        XCTAssertEqual(result.entries.count, expected.count)
+        for entry in result.entries {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: entry.fileURL.path))
+        }
+    }
 }
 
 private final class ArchiveTestCancellation: @unchecked Sendable {

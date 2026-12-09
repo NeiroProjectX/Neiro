@@ -22,7 +22,7 @@ struct EffectPresetNamePanel: View {
         CompactFormPanel(title: NeiroLocalization.string("保存为预设"),
                          onClose: { floatingPanel.dismiss() },
                          footer: AnyView(actionRow)) {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("预设名称")
                         .font(.subheadline.weight(.semibold))
@@ -31,19 +31,19 @@ struct EffectPresetNamePanel: View {
                         .textFieldStyle(.plain)
                         .foregroundStyle(FloatingPanelTheme.primaryText)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 14)
-                        .background(FloatingPanelTheme.secondaryButtonFill,
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.vertical, 12)
+                        .background(FloatingPanelTheme.fieldFill,
+                                    in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                                .strokeBorder(FloatingPanelTheme.separator, lineWidth: 0.6)
+                        }
                         .submitLabel(.done)
                         .onSubmit(commit)
                         // 名称修改时清除错误提示。
                         .onChange(of: name) { _, _ in errorMessage = nil }
                         .accessibilityLabel("预设名称")
                 }
-                Text("保存的是当前全部音效设置 之后可一键切换")
-                    .font(.caption)
-                    .foregroundStyle(FloatingPanelTheme.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
                 if let errorMessage {
                     Text(errorMessage)
                         .font(.caption)
@@ -56,19 +56,26 @@ struct EffectPresetNamePanel: View {
 
     /// 底部操作栏（取消与保存）。
     private var actionRow: some View {
-        HStack(spacing: 12) {
-            Button { floatingPanel.dismiss() } label: {
-                Text("取消").frame(maxWidth: .infinity)
+        HStack(spacing: 10) {
+            Button {
+                floatingPanel.dismiss()
+            } label: {
+                Text("取消")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity)
             }
             .buttonStyle(CompactSecondaryActionStyle())
-            .frame(maxWidth: .infinity)
             Button(action: commit) {
-                Text("保存").frame(maxWidth: .infinity)
+                Text("保存")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity)
             }
             .buttonStyle(CompactPrimaryActionStyle())
             .disabled(submitted || trimmed.isEmpty)
-            .frame(maxWidth: .infinity)
         }
+        .frame(maxWidth: .infinity)
     }
 
     private var trimmed: String {

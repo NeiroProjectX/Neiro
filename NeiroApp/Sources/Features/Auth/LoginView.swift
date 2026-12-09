@@ -3,17 +3,27 @@ import SwiftUI
 /// 账户登录表单，统一提交入口并在认证期间阻止重复提交。
 /// 成功或离开页面时清空密码；错误仅展示受控文案，避免暴露服务端敏感内容。
 struct LoginView: View {
+    var isAddingAccount: Bool = false
+    var initialUsername: String = ""
+    var onAuthenticated: (() -> Void)? = nil
+
     @Environment(AuthSession.self) private var auth
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
     @State private var password = ""
     @State private var hasAttempted = false
+    @State private var isSubmittingAddAccount = false
+    @State private var addAccountError: String?
+    @State private var submitTask: Task<Void, Never>?
+    @State private var isDismissed = false
     @FocusState private var focusedField: Field?
 
     private enum Field { case name, password }
 
-    private var isSubmitting: Bool { auth.state == .authenticating }
+    private var isSubmitting: Bool {
+        isAddingAccount ? isSubmittingAddAccount : (auth.state == .authenticating)
+    }
 
     private var canSubmit: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -22,56 +32,60 @@ struct LoginView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    header
-                    form
-                    if let msg = displayError {
-                        errorBanner(msg)
-                    }
-                    loginButton
-                    footnote
+        ScrollView {
+            VStack(spacing: 16) {
+                header
+                form
+                if let msg = displayError {
+                    errorBanner(msg)
                 }
-                .padding(18)
-                .frame(maxWidth: 460)
-                .frame(maxWidth: .infinity)
+                loginButton
+                footnote
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
-            .scrollIndicators(.hidden)
-            .navigationTitle("登录 ASMR.ONE")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("取消") { dismiss() }
-                        .buttonStyle(NeiroTextActionStyle())
-                        .disabled(isSubmitting)
-                }
-                .neiroToolbarActionBackground()
-            }
+            .padding(18)
+            .frame(maxWidth: 460)
+            .frame(maxWidth: .infinity)
         }
-        .presentationDetents([.large])
+        .scrollBounceBehavior(.basedOnSize)
+        .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+        .scrollIndicators(.hidden)
+        .neiroSheetHeader(title: NeiroLocalization.string("登录 ASMR.ONE"))
+        .presentationDetents(isAddingAccount ? [.medium, .large] : [.large])
         .presentationDragIndicator(.visible)
         .neiroSheetSurface()
+        .interactiveDismissDisabled(isSubmitting)
+        .onAppear {
+            isDismissed = false
+            if name.isEmpty, !initialUsername.isEmpty {
+                name = initialUsername
+            }
+        }
         .onChange(of: auth.state) { _, newState in
+            guard !isAddingAccount else { return }
             if newState == .authenticated {
                 password = ""
                 hasAttempted = false
+                onAuthenticated?()
                 dismiss()
             }
             if newState == .loggedOut || newState == .expired {
                 hasAttempted = true
             }
         }
-        .onDisappear { password = "" }
+        .onDisappear {
+            isDismissed = true
+            submitTask?.cancel()
+            submitTask = nil
+            password = ""
+        }
     }
 
     private var header: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "person.crop.circle.badge.checkmark")
-                .font(.system(size: 36))
-                .foregroundStyle(NeiroTheme.accentText)
+        VStack(spacing: 10) {
+            Image(systemName: "person.badge.plus")
+                .symbolVariant(.none)
+                .font(.system(size: 50, weight: .regular))
+                .foregroundStyle(NeiroTheme.textPrimary)
             Text("登录后可同步收藏与作品状态")
                 .font(.subheadline)
                 .foregroundStyle(NeiroTheme.textSecondary)
@@ -128,21 +142,24 @@ struct LoginView: View {
         Button {
             submit()
         } label: {
-            HStack(spacing: 8) {
-                if isSubmitting {
-                    ProgressView()
-                        .tint(NeiroTheme.textSecondary)
+            Text(NeiroLocalization.string(isSubmitting ? "登录中…" : "登录"))
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .foregroundStyle(canSubmit ? .white : NeiroTheme.textTertiary)
+                .background(
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .fill(canSubmit ? NeiroTheme.accentCrimson : NeiroTheme.surface)
+                )
+                .overlay {
+                    if isSubmitting {
+                        NeiroSkeletonBlock(cornerRadius: NeiroLayout.controlCornerRadius, opacity: 0.45)
+                            .allowsHitTesting(false)
+                    } else if !canSubmit {
+                        RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                            .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
+                    }
                 }
-                Text(isSubmitting ? "登录中…" : "登录")
-                    .font(.body.weight(.semibold))
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .foregroundStyle(canSubmit ? .white : NeiroTheme.textSecondary)
-            .background(
-                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
-                    .fill(canSubmit ? NeiroTheme.accentCrimson : NeiroTheme.controlFill)
-            )
         }
         .buttonStyle(.plain)
         .disabled(!canSubmit)
@@ -174,12 +191,35 @@ struct LoginView: View {
     private func submit() {
         guard canSubmit else { return }
         hasAttempted = true
-        Task { await auth.login(name: name, password: password) }
+        if isAddingAccount {
+            isSubmittingAddAccount = true
+            addAccountError = nil
+            let submittedName = name
+            let submittedPassword = password
+            submitTask?.cancel()
+            submitTask = Task {
+                let result = await auth.loginAddingAccount(name: submittedName, password: submittedPassword)
+                guard !Task.isCancelled, !isDismissed else { return }
+                isSubmittingAddAccount = false
+                if result.success {
+                    password = ""
+                    hasAttempted = false
+                    onAuthenticated?()
+                    dismiss()
+                } else {
+                    addAccountError = result.errorMessage
+                }
+            }
+        } else {
+            submitTask?.cancel()
+            submitTask = Task { await auth.login(name: name, password: password) }
+        }
     }
 
     /// 仅展示本次登录尝试产生的受控错误，避免把后台恢复失败混入登录表单。
     private var displayError: String? {
         guard hasAttempted else { return nil }
+        if isAddingAccount { return addAccountError }
         guard auth.state == .loggedOut || auth.state == .expired else { return nil }
         return auth.errorMessage
     }

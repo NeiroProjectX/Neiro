@@ -1,12 +1,46 @@
 import Foundation
 import WebKit
 
-/// 单站可见验证与 HTML 请求共用临时存储；不读取浏览器、主站或 URLSession 的 Cookie。
+/// 单站持久化验证容器与同指纹请求上下文；测试实例维持内存非持久化隔离。
 @MainActor
 final class JapaneseAsmrVerificationSession {
-    static let shared = JapaneseAsmrVerificationSession()
-    let dataStore = WKWebsiteDataStore.nonPersistent()
+    static let shared = JapaneseAsmrVerificationSession(
+        persistentIdentifier: UUID(uuidString: "B7F8C0D2-5E3F-4A9B-8C4D-2F6E8A9B0D02")!,
+        userDefaults: .standard,
+        userAgentKey: "neiro.verification.japaneseasmr.ua"
+    )
+
+    let dataStore: WKWebsiteDataStore
+    private let usesPersistentStore: Bool
+    private let userDefaults: UserDefaults?
+    private let userAgentKey: String?
     private var browserUserAgent: String?
+    /// 默认优先走原生 URLSession；仅当 CF 因 TLS 指纹拦截时升级至站内 WebKit。
+    private var prefersOriginWebKitClient = false
+    private lazy var originClient = VerifiedOriginWebKitClient(
+        originURL: URL(string: "https://japaneseasmr.com/")!,
+        dataStore: dataStore,
+        samePageCheck: JapaneseAsmrVerificationSession.isSamePage
+    )
+
+    init(persistentIdentifier: UUID? = nil,
+         userDefaults: UserDefaults? = nil,
+         userAgentKey: String? = nil) {
+        if let persistentIdentifier {
+            self.dataStore = WKWebsiteDataStore(forIdentifier: persistentIdentifier)
+            self.usesPersistentStore = true
+        } else {
+            self.dataStore = .nonPersistent()
+            self.usesPersistentStore = false
+        }
+        self.userDefaults = userDefaults
+        self.userAgentKey = userAgentKey
+        if let userDefaults, let userAgentKey,
+           let saved = userDefaults.string(forKey: userAgentKey),
+           Self.isValidUserAgent(saved) {
+            self.browserUserAgent = saved
+        }
+    }
 
     func request(for url: URL) async throws -> URLRequest {
         var request = try Self.anonymousRequest(for: url)
@@ -19,11 +53,52 @@ final class JapaneseAsmrVerificationSession {
 
     /// 浏览器加载前读取真实 UA，避免验证 Cookie 被另一种浏览器身份使用。
     func setBrowserUserAgent(_ userAgent: String) throws {
-        guard !userAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              userAgent.utf8.allSatisfy({ (0x20...0x7e).contains($0) }) else {
+        guard Self.isValidUserAgent(userAgent) else {
             throw ExternalSourceError.invalidResponse
         }
         browserUserAgent = userAgent
+        prefersOriginWebKitClient = false
+        originClient.resetHostWebView()
+        if let userDefaults, let userAgentKey {
+            userDefaults.set(userAgent, forKey: userAgentKey)
+        }
+    }
+
+    func invalidateWebKitFallback() {
+        prefersOriginWebKitClient = false
+        originClient.resetHostWebView()
+    }
+
+    func hasValidClearanceCookie(for url: URL) async -> Bool {
+        !(await clearanceCookies(for: url)).isEmpty
+    }
+
+    func performOriginGETIfPreferred(url: URL, accept: String? = "text/html") async throws -> (Data, URLResponse)? {
+        guard prefersOriginWebKitClient else { return nil }
+        return try await performOriginGETIfVerified(url: url, accept: accept)
+    }
+
+    func performWebKitFallbackIfVerified(url: URL, accept: String? = "text/html") async throws -> (Data, URLResponse)? {
+        guard let result = try await performOriginGETIfVerified(url: url, accept: accept) else {
+            return nil
+        }
+        prefersOriginWebKitClient = true
+        return result
+    }
+
+    func performOriginGETIfVerified(url: URL, accept: String? = "text/html") async throws -> (Data, URLResponse)? {
+        guard usesPersistentStore,
+              Self.isSourceURL(url),
+              browserUserAgent != nil,
+              await hasValidClearanceCookie(for: url) else {
+            return nil
+        }
+        return try await originClient.fetchGET(url: url, accept: accept)
+    }
+
+    private nonisolated static func isValidUserAgent(_ userAgent: String) -> Bool {
+        !userAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && userAgent.utf8.allSatisfy { (0x20...0x7e).contains($0) }
     }
 
     nonisolated static func isSourceURL(_ url: URL) -> Bool {

@@ -51,7 +51,7 @@ struct AudioEffectCard<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 11) {
             if let title {
                 Text(title)
                     .font(.headline)
@@ -62,8 +62,32 @@ struct AudioEffectCard<Content: View>: View {
             if let footer { AudioEffectFooter(text: footer) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .neiroCardSurface(cornerRadius: 12)
+    }
+}
+
+/// 标题栏右侧克制小号主题按钮，垂直高度紧贴标题文本，不向上下突出。
+struct AudioEffectInlineActionButton: View {
+    let title: LocalizedStringKey
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(NeiroTheme.accentCrimson)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -114,6 +138,7 @@ struct AudioEffectChoice: View {
 struct AudioEffectAdjustment: View {
     let title: String
     var showsTitle = true
+    var showsHeader = true
     @Binding var value: Float
     let range: ClosedRange<Float>
     let step: Float
@@ -141,16 +166,18 @@ struct AudioEffectAdjustment: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                if showsTitle {
-                    Text(title.neiroLocalized)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(NeiroTheme.textSecondary)
+            if showsHeader {
+                HStack {
+                    if showsTitle {
+                        Text(title.neiroLocalized)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                    }
+                    Spacer()
+                    Text(valueLabel.neiroLocalized)
+                        .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(NeiroTheme.textPrimary)
                 }
-                Spacer()
-                Text(valueLabel.neiroLocalized)
-                    .font(.system(size: 16, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(NeiroTheme.textPrimary)
             }
             NeiroAudioEffectSlider(value: sliderValue, range: range, step: step, detents: detents,
                                    title: title.neiroLocalized, valueLabel: valueLabel.neiroLocalized,
@@ -199,18 +226,23 @@ struct AudioEQBandChoice: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 1) {
+            VStack(spacing: 2) {
                 Text(frequency)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Text(AudioEffectsFormatting.decibels(gainDB))
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                 if !available {
                     Text("不支持").font(.system(size: 8.5))
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.vertical, 2)
-            .frame(maxWidth: .infinity, minHeight: 32)
+            .padding(.horizontal, 2)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, minHeight: 38)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(selected ? NeiroTheme.accentCrimson : NeiroTheme.controlFill)

@@ -69,15 +69,14 @@ enum PrefetchOutcome: Sendable, Equatable {
 /// 一律经 `MainActor.run` 调用，二者都不占用本 actor 的执行器。
 actor AudioPrefetchCoordinator {
 
-    /// 流式落盘的缓冲上限：单个缺口只发一次开区间请求，字节累积到该值即落盘一块。
+    /// 单次分块请求的字节上限（4 MB）；每个缺口按该粒度切分为闭区间依次拉取并落盘。
     static let chunkBytes: Int64 = 1024 * 1024 * 4
 
     /// 首次探测的 range 字节数：取整块大小，使探测与补块共用同一响应上界预算。
     /// 该区间上界可越过文件末尾，服务端按 RFC 7233 夹紧后仍由区间相交校验接受。
     private static let probeBytes: Int64 = 1024 * 1024 * 4
 
-    /// 预取单次响应接收上限，独立于播放链路的 `AudioCacheResourceLoader.maxAcceptableResponseBytes`
-    /// （2MB，播放路径内存保护）。下界须 ≥ `chunkBytes`；本轨流式串行、跨轨并发上限 2。
+    /// 单次预取响应的内存接收上限（6 MB，须 ≥ `chunkBytes`）；单轨内按缺口串行分块，跨轨并发上限为 2。
     private static let maxChunkResponseBytes: Int64 = 6 * 1024 * 1024
 
     /// 进度发布的最小字节间隔：与 1% 台阶取较大者，限制单轨跨 MainActor 的发布次数。
@@ -106,6 +105,8 @@ actor AudioPrefetchCoordinator {
 
     private let limiter: AudioPrefetchLimiter
     private var inFlight: [AudioCacheKey: Task<PrefetchOutcome, Never>] = [:]
+    private var activeBatches: [UUID: Int] = [:]
+    private var cancelledBatches: Set<UUID> = []
 
     init(diskCache: AudioDiskCache,
          maintenance: AudioCacheMaintenance,
@@ -123,10 +124,7 @@ actor AudioPrefetchCoordinator {
         self.limiter = AudioPrefetchLimiter(limit: limit)
     }
 
-    /// 预取专用客户端：20s 空闲超时 / 600s 资源超时，并由重定向代理保留 Range。
-    /// 空闲超时负责卡死检测；资源超时是开区间流的硬上限——单个 task 的寿命等于整段缺口的下载时长，
-    /// 故远高于播放链路 `AudioCacheResourceLoader` 自建会话的 15s/30s（`AudioCacheResourceLoader.swift:642-645`）。
-    /// 播放路径的 2MB 响应上限不受本改动影响（同文件 `:579`）。
+    /// 创建预取专用 HTTP 客户端（20 秒请求空闲超时 / 600 秒资源总超时），配合重定向代理保留 Range 与自定义请求头。
     static func makeHTTPClient() -> AudioCacheHTTPClient {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 20
@@ -140,9 +138,13 @@ actor AudioPrefetchCoordinator {
     // MARK: - 预取
 
     /// 预取一部作品的若干音轨；返回其中最终态最严重的一条。
-    /// 仅在作品级失败（低盘熔断 / 代次失效 / 非主站）时提前结束，单轨失败不阻断其余音轨。
+    /// 在作品级失败（低盘熔断 / 代次失效 / 非主站）或整批取消时提前结束，单轨普通失败不阻断其余音轨。
     func prefetch(workID: Int, requests: [AudioPrefetchRequest]) async -> PrefetchOutcome {
+        let batchID = UUID()
+        activeBatches[batchID] = workID
         defer {
+            activeBatches.removeValue(forKey: batchID)
+            cancelledBatches.remove(batchID)
             let unfinishedKeys = requests.map(\.key)
             Task { @MainActor in
                 AudioCacheProgressStore.shared.cleanupUnfinished(keys: unfinishedKeys, workID: workID)
@@ -150,15 +152,18 @@ actor AudioPrefetchCoordinator {
         }
         var worst = PrefetchOutcome.upToDate
         for request in requests {
-            guard !Task.isCancelled else { break }
+            if Task.isCancelled || cancelledBatches.contains(batchID) {
+                if PrefetchOutcome.cancelled.severity > worst.severity { worst = .cancelled }
+                break
+            }
             let outcome = await prefetch(request, workID: workID)
             if outcome.severity > worst.severity { worst = outcome }
-            if outcome == .workAborted { break }
+            if outcome == .workAborted || outcome == .cancelled { break }
         }
         return worst
     }
 
-    /// 预取单条音轨：同一缓存身份已有在途任务时共享其结果，不重复下载。
+    /// 预取单条音轨：同一缓存身份已有在途任务时共享其结果；调用方取消时向下透传给在途任务。
     @discardableResult
     func prefetch(_ request: AudioPrefetchRequest, workID: Int) async -> PrefetchOutcome {
         guard request.workID == workID else { return .partial }
@@ -168,19 +173,28 @@ actor AudioPrefetchCoordinator {
             return await self.run(request)
         }
         inFlight[request.key] = task
-        let outcome = await task.value
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
         inFlight[request.key] = nil
         return outcome
     }
 
-    /// 取消该作品全部在途预取；`clearWork` 前调用，避免迟到写入复活已删条目。
-    func cancel(workID: Int) {
-        for (key, task) in inFlight where key.workId == workID { task.cancel() }
-    }
-
-    /// 取消全部在途预取。
-    func cancelAll() {
-        for task in inFlight.values { task.cancel() }
+    /// 取消该作品全部在途预取与外层批次并等待收尾，`clearWork` / 剪枝前调用以避免迟到写入竞态。
+    func cancel(workID: Int) async {
+        for (batchID, batchWorkID) in activeBatches where batchWorkID == workID {
+            cancelledBatches.insert(batchID)
+        }
+        var tasks: [Task<PrefetchOutcome, Never>] = []
+        for (key, task) in inFlight where key.workId == workID {
+            task.cancel()
+            tasks.append(task)
+        }
+        for task in tasks {
+            _ = await task.value
+        }
     }
 
     // MARK: - 单条执行
@@ -594,8 +608,7 @@ actor AudioPrefetchCoordinator {
         return ordered
     }
 
-    /// 单次 Range 取回：请求头与 `AudioCacheHTTPClient.fetch` 一致，但按 `maxChunkResponseBytes` 收流。
-    /// 该上限不能走 `AudioCacheHTTPClient`：其固定的 2MB 会把放大后的分块判为超限并抛错。
+    /// 拉取单个 Range 分块；独立创建 `AudioBoundedHTTPTransfer` 以应用 6 MB 上限（`AudioCacheHTTPClient` 固定为 2 MB）。
     private func fetch(url: URL, range: ByteRange) async throws -> AudioHTTPResponse {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"

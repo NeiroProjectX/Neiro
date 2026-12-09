@@ -57,7 +57,7 @@ struct FilePreviewView: View {
                 .frame(width: 26)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(node.title)
+                Text(TrackNodeFileStyle.displayTitle(for: node))
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(NeiroTheme.textPrimary)
                     .lineLimit(1)
@@ -71,8 +71,10 @@ struct FilePreviewView: View {
 
             NeiroPanelCloseButton(action: { dismiss() })
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.leading, 16)
+        .padding(.trailing, 20)
+        .padding(.top, 22)
+        .padding(.bottom, 12)
     }
 
     private var fileMetaText: String {
@@ -82,13 +84,7 @@ struct FilePreviewView: View {
     }
 
     private var fileIcon: String {
-        if node.isVideoFile { return "film" }
-        if node.isImageFile { return "photo" }
-        if node.isSubtitleFile { return "captions.bubble" }
-        if node.fileExtension == "pdf" { return "doc.richtext" }
-        if node.isTextFile { return "doc.text" }
-        if node.isAudio { return "music.note" }
-        return "doc"
+        TrackNodeFileStyle.iconName(for: node)
     }
 
     private var iconColor: Color {
@@ -108,25 +104,19 @@ struct FilePreviewView: View {
         } else {
             switch media.phase {
             case .idle, .loading:
-                LoadingView(text: "正在获取文件…")
+                FilePreviewSkeleton(kind: .resolving)
                     .accessibilityIdentifier("file-preview-resolving")
             case .loaded(let resolvedNode, let context):
                 previewContent(resolvedNode, onRetry: { media.retry() })
                     .id(PreviewLoadRequest(nodeID: node.id, retry: media.retryID))
                     .environment(\.sourceRequestContext, context)
             case .failed(let message):
-                VStack(spacing: 12) {
-                    Label(message, systemImage: "exclamationmark.triangle")
-                        .font(.subheadline)
-                        .foregroundStyle(NeiroTheme.dangerText)
-                        .multilineTextAlignment(.center)
-                        .accessibilityIdentifier("file-preview-error")
-                    Button("重试") { media.retry() }
-                        .buttonStyle(NeiroTextActionStyle())
-                        .accessibilityIdentifier("file-preview-retry")
-                }
-                .padding(20)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                FilePreviewErrorView(
+                    title: "无法读取文件地址",
+                    message: LocalizedStringKey(message),
+                    onRetry: { media.retry() }
+                )
+                .accessibilityIdentifier("file-preview-error")
             }
         }
     }
@@ -212,7 +202,6 @@ final class FilePreviewMediaState {
 private struct ImagePreview: View {
     let node: TrackNode
     let onRetry: (() -> Void)?
-    @Environment(\.colorScheme) private var colorScheme
     /// 附件所属来源的请求上下文；外源附件不携带 asmr.one 的 Referer。
     @Environment(\.sourceRequestContext) private var sourceRequestContext
     @State private var loader = MediaDataLoader()
@@ -224,85 +213,79 @@ private struct ImagePreview: View {
     private var url: URL? { mediaURL(node) }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                NeiroTheme.background.ignoresSafeArea()
-                switch loader.state {
-                case .idle, .loading:
-                    VStack(spacing: 12) {
-                        ProgressView().controlSize(.large).tint(NeiroTheme.textPrimary)
-                        Text("加载图片…")
-                            .font(.subheadline)
-                            .foregroundStyle(NeiroTheme.textSecondary)
-                        if loader.elapsedSeconds > 0 {
-                            Text("已等待 \(loader.elapsedSeconds) 秒")
-                                .font(.caption2)
-                                .foregroundStyle(NeiroTheme.textSecondary)
+        FilePreviewFramedContainer {
+            GeometryReader { geo in
+                ZStack {
+                    NeiroTheme.surface
+                    switch loader.state {
+                    case .idle, .loading:
+                        VStack {
+                            Spacer(minLength: 0)
+                            NeiroSkeletonBlock(cornerRadius: 12)
+                                .aspectRatio(4 / 3, contentMode: .fit)
+                            Spacer(minLength: 0)
                         }
-                    }
-                    .frame(width: geo.size.width, height: geo.size.height)
-                case .loaded(let data):
-                    if let image = MediaDataLoader.image(from: data, fileExtension: node.fileExtension) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .background(NeiroTheme.surface)
-                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.24 : 0.10), radius: 6, y: 2)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .scaleEffect(scale)
-                            .offset(offset)
-                            .gesture(
-                                SimultaneousGesture(
-                                    MagnificationGesture()
-                                        .onChanged { value in
-                                            scale = max(1, min(5, lastScale * value))
-                                        }
-                                        .onEnded { _ in
-                                            lastScale = scale
-                                            if scale <= 1.01 {
-                                                withAnimation(.spring(duration: 0.3)) {
-                                                    scale = 1; lastScale = 1
-                                                    offset = .zero; lastOffset = .zero
+                        .padding(16)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                    case .loaded(let data):
+                        if let image = MediaDataLoader.image(from: data, fileExtension: node.fileExtension) {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: max(0, geo.size.width - 20), height: max(0, geo.size.height - 20))
+                                .scaleEffect(scale)
+                                .offset(offset)
+                                .gesture(
+                                    SimultaneousGesture(
+                                        MagnificationGesture()
+                                            .onChanged { value in
+                                                scale = max(1, min(5, lastScale * value))
+                                            }
+                                            .onEnded { _ in
+                                                lastScale = scale
+                                                if scale <= 1.01 {
+                                                    withAnimation(.spring(duration: 0.3)) {
+                                                        scale = 1; lastScale = 1
+                                                        offset = .zero; lastOffset = .zero
+                                                    }
+                                                } else {
+                                                    offset = clampedOffset(offset, canvas: geo.size)
+                                                    lastOffset = offset
                                                 }
-                                            } else {
-                                                // 缩放后重新 clamp offset，避免越界
-                                                offset = clampedOffset(offset, canvas: geo.size)
+                                            },
+                                        DragGesture()
+                                            .onChanged { value in
+                                                guard scale > 1 else { return }
+                                                let raw = CGSize(
+                                                    width: lastOffset.width + value.translation.width,
+                                                    height: lastOffset.height + value.translation.height)
+                                                offset = clampedOffset(raw, canvas: geo.size)
+                                            }
+                                            .onEnded { _ in
                                                 lastOffset = offset
                                             }
-                                        },
-                                    DragGesture()
-                                        .onChanged { value in
-                                            guard scale > 1 else { return }
-                                            let raw = CGSize(
-                                                width: lastOffset.width + value.translation.width,
-                                                height: lastOffset.height + value.translation.height)
-                                            offset = clampedOffset(raw, canvas: geo.size)
-                                        }
-                                        .onEnded { _ in
-                                            lastOffset = offset
-                                        }
+                                    )
                                 )
-                            )
-                            .onTapGesture(count: 2) {
-                                withAnimation(.spring(duration: 0.3)) {
-                                    if scale > 1.5 {
-                                        scale = 1; lastScale = 1
-                                        offset = .zero; lastOffset = .zero
-                                    } else {
-                                        scale = 2.5; lastScale = 2.5
-                                        offset = .zero; lastOffset = .zero
+                                .onTapGesture(count: 2) {
+                                    withAnimation(.spring(duration: 0.3)) {
+                                        if scale > 1.5 {
+                                            scale = 1; lastScale = 1
+                                            offset = .zero; lastOffset = .zero
+                                        } else {
+                                            scale = 2.5; lastScale = 2.5
+                                            offset = .zero; lastOffset = .zero
+                                        }
                                     }
                                 }
-                            }
-                    } else {
-                        errorView(NeiroLocalization.string("无法解析图片"))
+                        } else {
+                            errorView(NeiroLocalization.string("无法解析图片"))
+                        }
+                    case .error(let msg):
+                        errorView(msg)
                     }
-                case .error(let msg):
-                    errorView(msg)
                 }
+                .clipped()
             }
-            // 裁切在画布内，不覆盖顶部文件信息栏（由父 VStack topBar 控制）
-            .clipped()
         }
         .task(id: node.id) {
             if case .idle = loader.state, let url { await loader.load(from: url.absoluteString, context: sourceRequestContext) }
@@ -310,26 +293,15 @@ private struct ImagePreview: View {
     }
 
     private func errorView(_ msg: String) -> some View {
-        ZStack {
-            NeiroTheme.background.ignoresSafeArea()
-            VStack(spacing: 12) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 36))
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                Text(msg).font(.subheadline).foregroundStyle(NeiroTheme.textSecondary)
-                Button {
-                    if let onRetry { onRetry(); return }
-                    loader.reset()
-                    if let url { Task { await loader.load(from: url.absoluteString, context: sourceRequestContext) } }
-                } label: {
-                    Text("重试")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(NeiroTheme.textPrimary)
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.plain)
+        FilePreviewErrorView(
+            title: "图片加载失败",
+            message: LocalizedStringKey(msg),
+            onRetry: {
+                if let onRetry { onRetry(); return }
+                loader.reset()
+                if let url { Task { await loader.load(from: url.absoluteString, context: sourceRequestContext) } }
             }
-        }
+        )
     }
 
     /// 按画布尺寸与 scale 计算最大 offset 并 clamp，防止图片永久拖出画布。
@@ -343,7 +315,7 @@ private struct ImagePreview: View {
     }
 }
 
-// MARK: - 文本预览（圆角卡片 + 正文/原文切换）
+// MARK: - 文本与 Markdown 预览
 
 /// 预览文本附件，支持字幕时间戳清理与原文切换。
 private struct TextPreview: View {
@@ -357,11 +329,15 @@ private struct TextPreview: View {
     private var url: URL? { mediaURL(node) }
     private var isSubtitle: Bool { node.isSubtitleFile }
 
+    private var isMarkdown: Bool {
+        ["md", "markdown"].contains(node.fileExtension.lowercased())
+    }
+
     var body: some View {
         Group {
             switch initialData.map(MediaDataLoader.LoadState.loaded) ?? loader.state {
             case .idle, .loading:
-                LoadingView(text: "加载文本…")
+                FilePreviewSkeleton(kind: .text, showsModeBar: isSubtitle || isMarkdown, showsEncodingBar: true)
             case .loaded(let data):
                 SubtitleDecodedPreview(data: data, fileExtension: node.fileExtension, isSubtitle: isSubtitle)
             case .error(let msg):
@@ -376,15 +352,15 @@ private struct TextPreview: View {
     }
 
     private func errorView(_ message: String) -> some View {
-        VStack(spacing: 16) {
-            Text(message).font(.subheadline).foregroundStyle(NeiroTheme.textSecondary)
-            Button("重试") {
+        FilePreviewErrorView(
+            title: "文本读取失败",
+            message: LocalizedStringKey(message),
+            onRetry: {
                 if let onRetry { onRetry(); return }
                 loader.reset()
                 if let url { Task { await loader.load(from: url.absoluteString, context: sourceRequestContext) } }
             }
-            .buttonStyle(NeiroTextActionStyle())
-        }.padding(20)
+        )
     }
 }
 
@@ -395,8 +371,13 @@ private struct SubtitleDecodedPreview: View {
     let isSubtitle: Bool
     @State private var showRaw = false
     @State private var encoding: SubtitleTextEncoding = .automatic
+    @State private var isEncodingExpanded = false
     @State private var document: SubtitleDocument?
     @State private var failure: String?
+
+    private var isMarkdown: Bool {
+        ["md", "markdown"].contains(fileExtension.lowercased())
+    }
 
     private struct Request: Equatable, Sendable {
         let data: Data
@@ -414,7 +395,7 @@ private struct SubtitleDecodedPreview: View {
                     encodingPicker
                 }.padding(20)
             } else {
-                LoadingView(text: "解析文本…")
+                FilePreviewSkeleton(kind: .text, showsModeBar: isSubtitle || isMarkdown, showsEncodingBar: true)
             }
         }
         .task(id: Request(data: data, fileExtension: fileExtension, encoding: encoding)) {
@@ -440,28 +421,305 @@ private struct SubtitleDecodedPreview: View {
     }
 
     private func contentCard(_ document: SubtitleDocument) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if isSubtitle {
-                    SubtitleModePicker(showRaw: $showRaw)
+        FilePreviewFramedContainer {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if isSubtitle || isMarkdown {
+                        SubtitleInlineModeEncodingBar(
+                            showRaw: $showRaw,
+                            encoding: encoding,
+                            isEncodingExpanded: $isEncodingExpanded
+                        )
+                    } else {
+                        encodingPicker
+                    }
+                    if isEncodingExpanded && (isSubtitle || isMarkdown) {
+                        Divider()
+                        SubtitleEncodingMatrix(encoding: encoding) { selected in
+                            encoding = selected
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                isEncodingExpanded = false
+                            }
+                        }
+                    }
+                    if !document.diagnostics.isEmpty {
+                        SubtitleDiagnosticsView(diagnostics: document.diagnostics)
+                    }
+                    if isSubtitle || isMarkdown {
+                        Divider()
+                    }
+                    if isMarkdown && !showRaw {
+                        MarkdownDocumentView(markdown: document.rawText)
+                    } else {
+                        Text(showRaw || !document.isSynchronized
+                             ? document.rawText : document.entries.map(\.text).joined(separator: "\n\n"))
+                            .font(showRaw ? .system(size: 13.5).monospacedDigit() : .system(size: 14.5))
+                            .lineSpacing(4)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
                 }
-                encodingPicker
-                SubtitleDiagnosticsView(diagnostics: document.diagnostics)
-                Text(showRaw || !document.isSynchronized
-                     ? document.rawText : document.entries.map(\.text).joined(separator: "\n\n"))
-                    .font(.system(size: 15))
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .miniPlayerContentPadding()
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
-            .miniPlayerContentPadding()
+            .scrollIndicators(.hidden)
         }
-        .neiroCardSurface(cornerRadius: 14)
-        .padding(.horizontal, 16)
     }
 
+}
+
+// MARK: - Markdown 预览排版
+
+/// 将已解码的 Markdown 文本按块级元素排版渲染，行内样式复用 Foundation 的 Markdown 解析。
+private struct MarkdownDocumentView: View {
+    let markdown: String
+
+    private var blocks: [MarkdownBlock] {
+        MarkdownBlockParser.parse(markdown)
+    }
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                blockView(block)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tint(NeiroTheme.accentText)
+        .textSelection(.enabled)
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: MarkdownBlock) -> some View {
+        switch block {
+        case .heading(let level, let text):
+            inlineText(text)
+                .font(headingFont(level))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .padding(.top, level <= 2 ? 6 : 2)
+        case .paragraph(let text):
+            inlineText(text)
+                .font(.system(size: 15))
+                .foregroundStyle(NeiroTheme.textPrimary)
+        case .bulletListItem(let indent, let text):
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("•")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(NeiroTheme.accentText)
+                inlineText(text)
+                    .font(.system(size: 15))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, CGFloat(min(indent, 4)) * 14)
+        case .orderedListItem(let indent, let ordinal, let text):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("\(ordinal).")
+                    .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(NeiroTheme.accentText)
+                inlineText(text)
+                    .font(.system(size: 15))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, CGFloat(min(indent, 4)) * 14)
+        case .blockquote(let text):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(NeiroTheme.accentText)
+                    .frame(width: 3)
+                inlineText(text)
+                    .font(.system(size: 14))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 2)
+        case .codeBlock(_, let code):
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(10)
+            .background(
+                NeiroTheme.controlFill,
+                in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+            )
+        case .thematicBreak:
+            Divider().opacity(0.35).padding(.vertical, 4)
+        }
+    }
+
+    private func inlineText(_ raw: String) -> Text {
+        let attributed = (try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(raw)
+        return Text(attributed)
+    }
+
+    private func headingFont(_ level: Int) -> Font {
+        switch level {
+        case 1: return .title2.weight(.bold)
+        case 2: return .title3.weight(.semibold)
+        case 3: return .headline.weight(.semibold)
+        default: return .subheadline.weight(.semibold)
+        }
+    }
+}
+
+enum MarkdownBlock: Equatable {
+    case heading(level: Int, text: String)
+    case paragraph(String)
+    case bulletListItem(indent: Int, text: String)
+    case orderedListItem(indent: Int, ordinal: String, text: String)
+    case blockquote(String)
+    case codeBlock(language: String?, code: String)
+    case thematicBreak
+}
+
+enum MarkdownBlockParser {
+    static func parse(_ raw: String) -> [MarkdownBlock] {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        var blocks: [MarkdownBlock] = []
+        var paragraphLines: [String] = []
+        var quoteLines: [String] = []
+        var codeFenceMarker: Character?
+        var codeLanguage: String?
+        var codeLines: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphLines.isEmpty else { return }
+            blocks.append(.paragraph(paragraphLines.joined(separator: "\n")))
+            paragraphLines.removeAll()
+        }
+
+        func flushQuote() {
+            guard !quoteLines.isEmpty else { return }
+            blocks.append(.blockquote(quoteLines.joined(separator: "\n")))
+            quoteLines.removeAll()
+        }
+
+        for line in lines {
+            let trimmedLeading = line.drop(while: { $0 == " " || $0 == "\t" })
+            let trimmed = String(trimmedLeading).trimmingCharacters(in: .whitespaces)
+
+            if let fence = codeFenceMarker {
+                let closingPrefix = String(repeating: fence, count: 3)
+                if trimmed.hasPrefix(closingPrefix),
+                   trimmed.drop(while: { $0 == fence }).trimmingCharacters(in: .whitespaces).isEmpty {
+                    blocks.append(.codeBlock(language: codeLanguage, code: codeLines.joined(separator: "\n")))
+                    codeFenceMarker = nil
+                    codeLanguage = nil
+                    codeLines.removeAll()
+                } else {
+                    codeLines.append(line)
+                }
+                continue
+            }
+
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~"), let fence = trimmed.first {
+                flushParagraph()
+                flushQuote()
+                codeFenceMarker = fence
+                let lang = String(trimmed.drop(while: { $0 == fence })).trimmingCharacters(in: .whitespaces)
+                codeLanguage = lang.isEmpty ? nil : lang
+                codeLines.removeAll()
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph()
+                flushQuote()
+                continue
+            }
+
+            if isThematicBreak(trimmed) {
+                flushParagraph()
+                flushQuote()
+                blocks.append(.thematicBreak)
+                continue
+            }
+
+            if let heading = parseHeading(trimmed) {
+                flushParagraph()
+                flushQuote()
+                blocks.append(.heading(level: heading.level, text: heading.text))
+                continue
+            }
+
+            if trimmed.hasPrefix(">") {
+                flushParagraph()
+                let after = trimmed.dropFirst()
+                let cleaned = after.first == " " ? String(after.dropFirst()) : String(after)
+                quoteLines.append(cleaned)
+                continue
+            }
+
+            flushQuote()
+
+            let indentCount = line.prefix(while: { $0 == " " || $0 == "\t" }).count / 2
+            if let bullet = parseBullet(String(trimmedLeading)) {
+                flushParagraph()
+                blocks.append(.bulletListItem(indent: indentCount, text: bullet))
+                continue
+            }
+
+            if let ordered = parseOrdered(String(trimmedLeading)) {
+                flushParagraph()
+                blocks.append(.orderedListItem(indent: indentCount, ordinal: ordered.ordinal, text: ordered.text))
+                continue
+            }
+
+            paragraphLines.append(line)
+        }
+
+        if codeFenceMarker != nil {
+            blocks.append(.codeBlock(language: codeLanguage, code: codeLines.joined(separator: "\n")))
+        }
+        flushParagraph()
+        flushQuote()
+        return blocks
+    }
+
+    private static func isThematicBreak(_ trimmed: String) -> Bool {
+        let stripped = trimmed.replacingOccurrences(of: " ", with: "")
+        guard stripped.count >= 3, let first = stripped.first, "-*_".contains(first) else { return false }
+        return stripped.allSatisfy { $0 == first }
+    }
+
+    private static func parseHeading(_ trimmed: String) -> (level: Int, text: String)? {
+        let hashes = trimmed.prefix(while: { $0 == "#" })
+        guard (1...6).contains(hashes.count) else { return nil }
+        let rest = trimmed.dropFirst(hashes.count)
+        guard rest.first == " " || rest.first == "\t" else { return nil }
+        let content = String(rest).trimmingCharacters(in: .whitespaces)
+        return content.isEmpty ? nil : (hashes.count, content)
+    }
+
+    private static func parseBullet(_ leadingTrimmed: String) -> String? {
+        guard leadingTrimmed.count >= 2, let first = leadingTrimmed.first, "-*+".contains(first) else { return nil }
+        let rest = leadingTrimmed.dropFirst()
+        guard rest.first == " " || rest.first == "\t" else { return nil }
+        return String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func parseOrdered(_ leadingTrimmed: String) -> (ordinal: String, text: String)? {
+        let digits = leadingTrimmed.prefix(while: \.isNumber)
+        guard !digits.isEmpty else { return nil }
+        let afterDigits = leadingTrimmed.dropFirst(digits.count)
+        guard afterDigits.first == "." || afterDigits.first == ")" else { return nil }
+        let afterPunct = afterDigits.dropFirst()
+        guard afterPunct.first == " " || afterPunct.first == "\t" else { return nil }
+        let content = String(afterPunct.dropFirst()).trimmingCharacters(in: .whitespaces)
+        return (String(digits), content)
+    }
 }
 
 // MARK: - 视频预览（AVKit）
@@ -485,45 +743,34 @@ private struct VideoPreview: View {
     var body: some View {
         ZStack {
             if let failure = playbackFailure {
-                VStack(spacing: 12) {
-                    Label(failure.message, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(NeiroTheme.dangerText)
-                        .multilineTextAlignment(.center)
-                    Button("重试") {
+                FilePreviewErrorView(
+                    title: "视频无法播放",
+                    message: LocalizedStringKey(failure.message),
+                    onRetry: {
                         if let onRetry { onRetry() }
                         else {
                             playbackFailure = nil
                             player = nil
                             retryID += 1
                         }
-                    }
-                        .buttonStyle(NeiroTextActionStyle())
-                    if let sourcePageURL {
-                        Link("在源站查看", destination: sourcePageURL)
-                            .buttonStyle(NeiroTextActionStyle())
-                    }
-                    if !failure.diagnostics.isEmpty {
-                        DisclosureGroup("错误详情") {
-                            Text(failure.diagnostics)
-                                .font(.caption)
-                                .foregroundStyle(NeiroTheme.textSecondary)
-                                .textSelection(.enabled)
+                    },
+                    secondaryLinkTitle: sourcePageURL == nil ? nil : "在源站查看",
+                    secondaryLinkURL: sourcePageURL,
+                    diagnostics: failure.diagnostics
+                )
+            } else if let player, let item = player.currentItem {
+                FilePreviewFramedContainer {
+                    Group {
+                        if isExternalSource {
+                            NativeVideoPreview(player: player)
+                                .id(ObjectIdentifier(player))
+                        } else {
+                            VideoPlayer(player: player)
                         }
                     }
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(12)
                 }
-                .padding(20)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let player, let item = player.currentItem {
-                Group {
-                    if isExternalSource {
-                        NativeVideoPreview(player: player)
-                            .id(ObjectIdentifier(player))
-                    } else {
-                        VideoPlayer(player: player)
-                    }
-                }
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .padding(16)
                     .onReceive(item.publisher(for: \.status)) { status in
                         guard status == .failed else { return }
                         player.pause()
@@ -542,11 +789,13 @@ private struct VideoPreview: View {
                             comments: item.errorLog()?.events.map(\.errorComment) ?? [])
                     }
             } else if isPreparing {
-                LoadingView(text: "正在准备视频…")
+                FilePreviewSkeleton(kind: .video)
             } else {
-                EmptyStateView(title: "无法播放",
-                               systemImage: "exclamationmark.triangle",
-                               message: "视频地址不可用")
+                FilePreviewErrorView(
+                    title: "视频无法播放",
+                    message: "视频地址不可用",
+                    onRetry: nil
+                )
             }
         }
         // 系统全屏会暂时遮盖行内界面，外源播放项只在首次出现时创建。
@@ -611,12 +860,12 @@ struct VideoPreviewFailure {
 
     var message: String {
         if isExternalHLS {
-            return "系统播放器无法读取源站视频。播放清单、分片地址或媒体格式可能不兼容，请重试或在源站查看。"
+            return NeiroLocalization.string("格式或清单地址不兼容")
         }
         guard let error else {
-            return NeiroLocalization.string("音频或视频播放失败，请重试")
+            return NeiroLocalization.string("视频播放失败，请重试")
         }
-        return NetworkErrorText.message(for: error, fallback: "音频或视频播放失败，请重试")
+        return NetworkErrorText.message(for: error, fallback: "视频播放失败，请重试")
     }
 
     var diagnostics: String {
@@ -643,39 +892,101 @@ private struct OtherFilePreview: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 12) {
-                InlineEmptyState(title: LocalizedStringKey(node.title), systemImage: "doc")
+            VStack(spacing: 22) {
+                VStack(spacing: 14) {
+                    Image(systemName: fileCategoryIcon)
+                        .font(.system(size: 46, weight: .regular))
+                        .foregroundStyle(NeiroTheme.textSecondary)
 
-                VStack(spacing: 8) {
-                    if let size = node.size {
-                        Label(formatSize(size), systemImage: "internaldrive")
-                            .font(.subheadline)
-                    }
-                    if let dur = node.duration, dur > 0 {
-                        Label(String(format: NeiroLocalization.string("%lld 秒"), Int(dur)), systemImage: "clock")
-                            .font(.subheadline)
-                    }
-                    if let hash = node.hash {
-                        Label(hash, systemImage: "number")
-                            .font(.caption)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Text("无法在线预览此文件")
+                        .font(.headline)
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .multilineTextAlignment(.center)
                 }
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .frame(maxWidth: .infinity)
 
-                if let url = URL(string: node.mediaDownloadUrl ?? "") {
-                    Link(destination: url) {
-                        Label("下载文件", systemImage: "arrow.down.circle")
-                            .font(.system(size: 16, weight: .semibold))
+                if !metadataRows.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(metadataRows.enumerated()), id: \.offset) { index, row in
+                            if index > 0 {
+                                Divider().opacity(0.25)
+                            }
+                            HStack(alignment: .center, spacing: 14) {
+                                Text(row.label)
+                                    .font(.subheadline)
+                                    .foregroundStyle(NeiroTheme.textSecondary)
+                                    .fixedSize()
+                                Spacer(minLength: 12)
+                                Text(row.value)
+                                    .font(.subheadline.monospacedDigit())
+                                    .foregroundStyle(NeiroTheme.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                        }
                     }
+                    .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(NeiroTheme.hairline, lineWidth: 1)
+                    )
+                }
+
+                if let url = downloadURL {
+                    DownloadFileActionLink(url: url)
                 }
             }
-            .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 32)
         }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var downloadURL: URL? {
+        guard let raw = node.mediaDownloadUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return URL(string: raw)
+    }
+
+    private var metadataRows: [(label: LocalizedStringKey, value: String)] {
+        var rows: [(label: LocalizedStringKey, value: String)] = []
+        let ext = node.fileExtension.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !ext.isEmpty {
+            rows.append(("文件格式", ext))
+        }
+        if let size = node.size {
+            rows.append(("文件大小", formatSize(size)))
+        }
+        if let dur = node.duration, dur > 0 {
+            rows.append(("时长", String(format: NeiroLocalization.string("%lld 秒"), Int(dur))))
+        }
+        if let hash = node.hash?.trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
+            rows.append(("文件位置", hash))
+        }
+        return rows
+    }
+
+    private var fileCategoryIcon: String {
+        switch node.fileExtension.lowercased() {
+        case "zip", "rar", "7z", "tar", "gz", "bz2", "xz":
+            return "doc.zipper"
+        case "woff", "woff2", "ttf", "otf", "eot":
+            return "doc"
+        case "json", "xml", "yaml", "yml", "plist", "html", "htm", "css", "js":
+            return "curlybraces"
+        case "cue", "m3u", "m3u8":
+            return "list.bullet"
+        default:
+            return "doc"
+        }
     }
 
     private func formatSize(_ bytes: Int) -> String {
@@ -683,6 +994,16 @@ private struct OtherFilePreview: View {
         if f > 1_000_000 { return String(format: "%.1f MB", f / 1_000_000) }
         if f > 1_000 { return String(format: "%.1f KB", f / 1_000) }
         return "\(bytes) B"
+    }
+}
+
+/// 纯文字无背景文件下载链接，保持操作区视觉轻量一致。
+private struct DownloadFileActionLink: View {
+    let url: URL
+
+    var body: some View {
+        Link("下载文件", destination: url)
+            .buttonStyle(NeiroTextActionStyle(tint: nil))
     }
 }
 
@@ -703,21 +1024,13 @@ private struct PDFPreview: View {
             if let url {
                 switch loader.state {
                 case .idle, .loading:
-                    VStack(spacing: 12) {
-                        ProgressView().controlSize(.large)
-                        Text("加载 PDF…")
-                            .font(.subheadline)
-                            .foregroundStyle(NeiroTheme.textSecondary)
-                        if loader.elapsedSeconds > 0 {
-                            Text("已等待 \(loader.elapsedSeconds) 秒")
-                                .font(.caption2)
-                                .foregroundStyle(NeiroTheme.textTertiary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    FilePreviewSkeleton(kind: .pdf)
                 case .loaded(let data):
-                    // 文档由子视图状态持有，避免父视图刷新时反复解析并重置阅读位置。
-                    PDFLoadedView(data: data, node: node, onRetry: onRetry)
+                    PDFLoadedView(data: data, node: node) {
+                        if let onRetry { onRetry(); return }
+                        loader.reset()
+                        Task { await loader.load(from: url.absoluteString, context: sourceRequestContext) }
+                    }
                 case .error(let msg):
                     pdfErrorView(msg)
                 }
@@ -730,51 +1043,38 @@ private struct PDFPreview: View {
         }
     }
 
-    /// 解析失败/网络失败：显示错误及下载 Link，保留下载入口。
+    /// 加载失败时仍保留文件下载入口。
     private func pdfErrorView(_ msg: String) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 36))
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Text(msg).font(.subheadline).foregroundStyle(NeiroTheme.textSecondary)
-            if let dl = node.mediaDownloadUrl, let url = URL(string: dl) {
-                Link(destination: url) {
-                    Label("下载文件", systemImage: "arrow.down.circle")
-                        .font(.system(size: 16, weight: .semibold))
-                }
-            }
-            Button {
+        FilePreviewErrorView(
+            title: "PDF 无法加载",
+            message: LocalizedStringKey(msg),
+            onRetry: {
                 if let onRetry { onRetry(); return }
                 loader.reset()
                 if let url { Task { await loader.load(from: url.absoluteString, context: sourceRequestContext) } }
-            } label: {
-                Text("重试")
-            }
-            .buttonStyle(NeiroTextActionStyle())
+            },
+            secondaryLinkTitle: downloadURL == nil ? nil : "下载文件",
+            secondaryLinkURL: downloadURL
+        )
+    }
+
+    private var downloadURL: URL? {
+        guard let raw = node.mediaDownloadUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
         }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        return URL(string: raw)
     }
 
     private var noUrlView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "doc.richtext")
-                .font(.system(size: 36))
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Text("预览不可用")
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
-            if let dl = node.mediaDownloadUrl, let url = URL(string: dl) {
-                Link(destination: url) {
-                    Label("下载文件", systemImage: "arrow.down.circle")
-                        .font(.system(size: 16, weight: .semibold))
-                }
-            }
-        }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        FilePreviewErrorView(
+            title: "PDF 无法加载",
+            message: "预览不可用",
+            onRetry: nil,
+            secondaryLinkTitle: downloadURL == nil ? nil : "下载文件",
+            secondaryLinkURL: downloadURL,
+            systemImage: "doc.richtext"
+        )
     }
 }
 
@@ -789,12 +1089,13 @@ private struct PDFLoadedView: View {
     var body: some View {
         Group {
             if let document {
-                PDFViewRepresentable(document: document)
+                FilePreviewFramedContainer {
+                    PDFViewRepresentable(document: document)
+                }
             } else if parseFailed {
                 parseErrorView
             } else {
-                ProgressView().controlSize(.large)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                FilePreviewSkeleton(kind: .pdf)
             }
         }
         .task(id: data) {
@@ -807,30 +1108,88 @@ private struct PDFLoadedView: View {
         }
     }
 
-    /// 解析失败视图，提供重试操作与下载入口。
+    /// 解析失败视图，提供纯文字无背景重试操作与下载入口。
     private var parseErrorView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 36))
+        let downloadURL: URL? = {
+            guard let raw = node.mediaDownloadUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { return nil }
+            return URL(string: raw)
+        }()
+        return FilePreviewErrorView(
+            title: "PDF 无法加载",
+            message: "可点击重试或下载查看",
+            onRetry: onRetry,
+            secondaryLinkTitle: downloadURL == nil ? nil : "下载文件",
+            secondaryLinkURL: downloadURL
+        )
+    }
+}
+
+/// 预览弹窗共享错误视图：短句说明、纯文字无背景并排操作与可折叠诊断卡。
+private struct FilePreviewErrorView: View {
+    let title: LocalizedStringKey
+    let message: LocalizedStringKey?
+    let onRetry: (() -> Void)?
+    var secondaryLinkTitle: LocalizedStringKey? = nil
+    var secondaryLinkURL: URL? = nil
+    var diagnostics: String = ""
+    var systemImage: String = "exclamationmark.triangle"
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: systemImage)
+                .font(.system(size: 38, weight: .light))
                 .foregroundStyle(NeiroTheme.textSecondary)
-            Text("无法解析 PDF")
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
-            if let onRetry {
-                Button("重试", action: onRetry)
-                    .buttonStyle(NeiroTextActionStyle())
-                    .accessibilityIdentifier("file-preview-retry")
-            }
-            if let dl = node.mediaDownloadUrl, let url = URL(string: dl) {
-                Link(destination: url) {
-                    Label("下载文件", systemImage: "arrow.down.circle")
-                        .font(.system(size: 16, weight: .semibold))
+
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                if let message {
+                    Text(message)
+                        .font(.subheadline)
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .lineLimit(2)
                 }
+            }
+
+            if onRetry != nil || (secondaryLinkTitle != nil && secondaryLinkURL != nil) {
+                HStack(spacing: 24) {
+                    if let onRetry {
+                        Button("重试", action: onRetry)
+                            .buttonStyle(NeiroTextActionStyle())
+                            .accessibilityIdentifier("file-preview-retry")
+                    }
+                    if let secondaryTitle = secondaryLinkTitle, let url = secondaryLinkURL {
+                        Link(secondaryTitle, destination: url)
+                            .buttonStyle(NeiroTextActionStyle(tint: NeiroTheme.textSecondary))
+                    }
+                }
+                .padding(.top, 2)
+            }
+
+            if !diagnostics.isEmpty {
+                DisclosureGroup("错误详情") {
+                    Text(diagnostics)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 6)
+                        .textSelection(.enabled)
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .neiroCardSurface(cornerRadius: 12)
+                .frame(maxWidth: 320)
+                .padding(.top, 4)
             }
         }
         .multilineTextAlignment(.center)
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(NeiroTheme.background)
     }
 }
 
@@ -843,13 +1202,21 @@ private struct PDFViewRepresentable: UIViewRepresentable {
         pdfView.autoScales = true
         pdfView.displayDirection = .vertical
         pdfView.displayMode = .singlePageContinuous
+        pdfView.displayBox = .cropBox
+        pdfView.pageShadowsEnabled = false
+        pdfView.pageBreakMargins = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        pdfView.clipsToBounds = true
+        pdfView.layer.cornerRadius = 15
+        pdfView.layer.cornerCurve = .continuous
         pdfView.document = document
         FilePreviewAppearance.apply(to: pdfView, colorScheme: context.environment.colorScheme)
+        FilePreviewAppearance.hideScrollIndicators(in: pdfView)
         return pdfView
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
         FilePreviewAppearance.apply(to: uiView, colorScheme: context.environment.colorScheme)
+        FilePreviewAppearance.hideScrollIndicators(in: uiView)
         if uiView.document !== document {
             uiView.document = document
         }
@@ -862,8 +1229,39 @@ enum FilePreviewAppearance {
     static func apply(to pdfView: PDFView, colorScheme: ColorScheme) {
         let style: UIUserInterfaceStyle = colorScheme == .dark ? .dark : .light
         pdfView.overrideUserInterfaceStyle = style
-        pdfView.backgroundColor = UIColor(NeiroTheme.background)
+        pdfView.backgroundColor = UIColor(NeiroTheme.surface)
             .resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+    }
+
+    /// 隐藏 PDFView 内部嵌套滚动容器的滚动条，与整页隐形滚动交互保持一致。
+    @MainActor
+    static func hideScrollIndicators(in rootView: UIView) {
+        if let scrollView = rootView as? UIScrollView {
+            scrollView.showsVerticalScrollIndicator = false
+            scrollView.showsHorizontalScrollIndicator = false
+        }
+        for subview in rootView.subviews {
+            hideScrollIndicators(in: subview)
+        }
+    }
+}
+
+/// 统一文件预览外框包裹容器：四周 16pt/8pt/16pt 呼吸边距 + 16pt 圆角 + 细边，与外源验证卡片一致。
+private struct FilePreviewFramedContainer<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(NeiroTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(NeiroTheme.hairline, lineWidth: 1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 16)
     }
 }
 

@@ -316,6 +316,37 @@ final class BlocklistStoreTests: XCTestCase {
         }
     }
 
+    func testExternalWorkWithoutRJBlocksByNormalizedTitleAndSurvivesReload() throws {
+        let suite = "BlocklistStoreTests.ExternalTitle.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "isolated.blocklist.external"
+
+        let descriptor = ExternalSourceDescriptor(
+            providerID: ExternalSourceID.jasmrProvider,
+            instanceID: ExternalSourceID.jasmrInstance,
+            displayName: "JASMR", badgeName: "JASMR",
+            baseURL: URL(string: "https://www.jasmr.net/")!,
+            capabilities: .readOnlyExternal
+        )
+        let mount = SourceMountIdentity(
+            providerID: descriptor.providerID, instanceID: descriptor.instanceID,
+            rawWorkKey: "id:9001", catalogRJ: nil,
+            sourcePageURL: URL(string: "https://www.jasmr.net/zh/watch/9001")!,
+            coverURL: nil, displayTitle: "External Untitled RJ", sourceBadge: "JASMR"
+        )
+        let externalWork = try Work(id: 1001, title: "  External Title  ", sourceMount: mount)
+
+        let store = BlocklistStore(defaults: defaults, key: key)
+        try store.blockWork(externalWork)
+        XCTAssertTrue(store.isBlocked(externalWork))
+        XCTAssertEqual(store.rules.count, 1)
+
+        let reloaded = BlocklistStore(defaults: defaults, key: key)
+        XCTAssertTrue(reloaded.isBlocked(externalWork))
+        XCTAssertEqual(reloaded.rules.count, 1)
+    }
+
     private func withStore(_ body: (BlocklistStore, UserDefaults, String) throws -> Void) throws {
         let suite = "BlocklistStoreTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

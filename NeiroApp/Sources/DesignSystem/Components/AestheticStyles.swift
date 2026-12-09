@@ -103,12 +103,14 @@ struct PlaylistPrivacyChip: View {
 /// 无底板的单行文字动作，保留最小触控区域。
 struct NeiroTextActionStyle: ButtonStyle {
     var font: Font? = nil
+    var tint: Color? = nil
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
+        let activeColor = tint ?? NeiroTheme.accentText
         configuration.label
             .font(font ?? .system(size: 16, weight: .semibold))
-            .foregroundStyle(isEnabled ? NeiroTheme.accentText : NeiroTheme.textTertiary)
+            .foregroundStyle(isEnabled ? activeColor : NeiroTheme.textTertiary)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
             .fixedSize(horizontal: true, vertical: false)

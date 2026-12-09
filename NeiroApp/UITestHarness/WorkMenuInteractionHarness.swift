@@ -148,7 +148,7 @@ private struct WorkMenuInteractionFixture: View {
                                                          onCancel: { floatingPanel.dismiss() }))
                                                  }
                                              },
-                                             favouriteLabel: { work in ("收藏", "heart", work.id == 103) })
+                                             favouriteLabel: { work in ("收藏作品", "heart", work.id == 103) })
                                         .disabled(work.id == 102)
                                 }
                             }

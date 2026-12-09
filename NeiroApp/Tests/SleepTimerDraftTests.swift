@@ -42,8 +42,7 @@ final class SleepTimerDraftTests: XCTestCase {
         XCTAssertEqual(target.timeIntervalSince(now), 9 * 3600, accuracy: 0.01)
     }
 
-    /// 21:45:40 选 21:46 只差 20 秒，必须落在**今天**。
-    /// 原来的 30 秒宽限会把它判成已过去而顺延到明天。
+    /// 距目标时刻仅差 20 秒（21:45:40 选 21:46）时仍视为当天目标，不顺延至次日。
     func testClockTargetForTheNextMinuteStaysToday() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))

@@ -224,12 +224,17 @@ extension AudioTrack {
             url = nil
         }
 
-        let resolvedVoiceActors = voiceActors ?? AudioTrack.normalizedVoiceActors(from: work.vas)
+        let resolvedCircle = circleName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmptyOrNil
+            ?? work.resolvedExternalCircleName
+        let resolvedVoiceActors = AudioTrack.normalizedVoiceActorNames(voiceActors).nonEmptyOrNil
+            ?? work.resolvedExternalVoiceActors.nonEmptyOrNil
         return AudioTrack(
             id: "\(mount.identityKey)|track|\(ExternalSourceIdentity.keyComponent(trackKey))",
             title: node.title,
             streamUrl: url?.absoluteString,
-            artist: circleName,
+            artist: resolvedCircle,
             album: workTitle,
             artworkUrl: mount.coverURL?.absoluteString,
             duration: node.duration,
@@ -300,4 +305,12 @@ extension AudioTrack {
                    sourceTrackRef: sourceTrackRef, subtitleContext: subtitleContext,
                    voiceActors: voiceActors)
     }
+}
+
+private extension String {
+    var nonEmptyOrNil: String? { isEmpty ? nil : self }
+}
+
+private extension Array {
+    var nonEmptyOrNil: [Element]? { isEmpty ? nil : self }
 }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 轻量横向流式布局，供标签胶囊自动换行用。
+/// 轻量横向流式布局，供标签与紧凑元信息自动换行。
 struct FlowLayout: Layout {
     var spacing: CGFloat = 8
 

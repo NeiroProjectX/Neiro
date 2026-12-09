@@ -65,7 +65,7 @@ final class AppLocalizationTests: XCTestCase {
         XCTAssertEqual(baseKeys, jaKeys, "English and Japanese tables have drifted apart")
     }
 
-    /// 中文偏好解析到简体中文，日文偏好解析到日文；不再把所有偏好都压到中文。
+    /// 验证中文、日文与英文偏好均解析至各自对应的本地化目录。
     func testPreferredLocalizationsFollowTheRequestedLanguage() {
         let available = Bundle.main.localizations
         XCTAssertEqual(Bundle.preferredLocalizations(from: available, forPreferences: ["zh-Hans"]).first,

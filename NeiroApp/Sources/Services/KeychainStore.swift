@@ -16,6 +16,26 @@ final class KeychainStore {
 
     /// 保存非空令牌；更新与新增都设置本机首次解锁后可访问，失败抛 KeychainError。
     func saveToken(_ token: String) throws {
+        try saveToken(token, forSecAccount: account)
+    }
+
+    /// 读取 token。未找到抛 `KeychainError.missing`，调用方可据此区分“无凭据”。
+    func readToken() throws -> String {
+        try readToken(forSecAccount: account)
+    }
+
+    /// 删除 token。条目不存在视为成功（幂等）；其他失败抛错。
+    func deleteToken() throws {
+        try deleteToken(forSecAccount: account)
+    }
+
+    // MARK: - 按账户键隔离读写
+
+    nonisolated private static func secAccount(forAccountKey key: String) -> String {
+        "jwt.\(key)"
+    }
+
+    private func saveToken(_ token: String, forSecAccount secAccount: String) throws {
         guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw KeychainError.unexpectedData
         }
@@ -23,7 +43,7 @@ final class KeychainStore {
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account
+            kSecAttrAccount as String: secAccount
         ]
         // 更新时也重设可访问性，避免旧条目保留不同的保护级别。
         let updateAttrs: [String: Any] = [
@@ -44,14 +64,11 @@ final class KeychainStore {
         }
     }
 
-    // MARK: - 读取
-
-    /// 读取 token。未找到抛 `KeychainError.missing`，调用方可据此区分“无凭据”。
-    func readToken() throws -> String {
+    private func readToken(forSecAccount secAccount: String) throws -> String {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: secAccount,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -66,18 +83,33 @@ final class KeychainStore {
         return token
     }
 
-    // MARK: - 删除
-
-    /// 删除 token。条目不存在视为成功（幂等）；其他失败抛错。
-    func deleteToken() throws {
+    private func deleteToken(forSecAccount secAccount: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account
+            kSecAttrAccount as String: secAccount
         ]
         let status = SecItemDelete(query as CFDictionary)
         if status == errSecSuccess || status == errSecItemNotFound { return }
         throw KeychainError.status(status)
+    }
+}
+
+extension KeychainStore: AccountTokenKeychain {
+    func saveToken(_ token: String, forAccountKey accountKey: String) throws {
+        try saveToken(token, forSecAccount: Self.secAccount(forAccountKey: accountKey))
+    }
+
+    func readToken(forAccountKey accountKey: String) throws -> String {
+        try readToken(forSecAccount: Self.secAccount(forAccountKey: accountKey))
+    }
+
+    func deleteToken(forAccountKey accountKey: String) throws {
+        try deleteToken(forSecAccount: Self.secAccount(forAccountKey: accountKey))
+    }
+
+    func hasLegacyToken() -> Bool {
+        (try? readToken()) != nil
     }
 }
 

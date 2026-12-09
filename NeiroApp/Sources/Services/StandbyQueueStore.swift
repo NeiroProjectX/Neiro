@@ -11,14 +11,16 @@ final class StandbyQueueStore {
     private let directory: URL
     private let legacyCacheDirectory: URL?
     private let defaults: UserDefaults
+    private let enableLegacyFallback: Bool
     private var observerToken: NSObjectProtocol?
     private var fileURL: URL { directory.appendingPathComponent("neiro_standby_queue_v3.json") }
 
     init(directory: URL, defaults: UserDefaults, legacyCacheDirectory: URL? = nil,
-         observeClearNotifications: Bool = false) {
+         observeClearNotifications: Bool = false, enableLegacyFallback: Bool = true) {
         self.directory = directory
         self.defaults = defaults
         self.legacyCacheDirectory = legacyCacheDirectory
+        self.enableLegacyFallback = enableLegacyFallback
         if observeClearNotifications {
             setupNotificationObserver()
         }
@@ -30,10 +32,14 @@ final class StandbyQueueStore {
         }
     }
 
-    static func production() -> StandbyQueueStore {
-        StandbyQueueStore(directory: URL.applicationSupportDirectory,
-                          defaults: .standard, legacyCacheDirectory: URL.cachesDirectory,
-                          observeClearNotifications: true)
+    static func production(directory: URL? = nil, enableLegacyFallback: Bool = true) -> StandbyQueueStore {
+        StandbyQueueStore(
+            directory: directory ?? URL.applicationSupportDirectory,
+            defaults: .standard,
+            legacyCacheDirectory: enableLegacyFallback ? URL.cachesDirectory : nil,
+            observeClearNotifications: true,
+            enableLegacyFallback: enableLegacyFallback
+        )
     }
 
     func load() throws -> StandbyQueueSnapshot? {
@@ -42,6 +48,7 @@ final class StandbyQueueStore {
             try validate(snapshot)
             return snapshot
         }
+        guard enableLegacyFallback else { return nil }
         for source in legacySources {
             let data: Data?
             switch source {
@@ -121,6 +128,7 @@ final class StandbyQueueStore {
     }
 
     private func discardLegacy() throws {
+        guard enableLegacyFallback else { return }
         for url in legacyFiles where FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }

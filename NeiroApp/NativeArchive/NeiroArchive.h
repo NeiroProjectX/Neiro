@@ -54,6 +54,7 @@ typedef int (*NeiroArchiveEvent)(void *context, int kind, const char *relative_p
                                  uint32_t entries_processed, uint64_t decoded_bytes);
 
 NeiroArchiveJob *neiro_archive_job_create(NeiroArchiveLimits limits);
+void neiro_archive_job_set_preserve_on_cancel(NeiroArchiveJob *job, int preserve);
 void neiro_archive_job_cancel(NeiroArchiveJob *job);
 void neiro_archive_job_destroy(NeiroArchiveJob *job);
 

@@ -73,11 +73,11 @@ struct MiniPlayer: View {
                         }
                         .accessibilityLabel(LocalizedStringKey("上一首"))
                         Button { player.togglePlayPause() } label: {
-                            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            Image(systemName: player.showsPauseControl ? "pause.fill" : "play.fill")
                                 .font(.system(size: 18, weight: .semibold))
                                 .frame(width: 44, height: 44)
                         }
-                        .accessibilityLabel(player.isPlaying ? LocalizedStringKey("暂停") : LocalizedStringKey("播放"))
+                        .accessibilityLabel(player.showsPauseControl ? LocalizedStringKey("暂停") : LocalizedStringKey("播放"))
                         Button { player.playNext() } label: {
                             Image(systemName: "forward.fill")
                                 .font(.system(size: 17, weight: .semibold))
@@ -98,7 +98,7 @@ struct MiniPlayer: View {
                     .padding(.bottom, 4)
             }
             .frame(height: Self.visualHeight)
-            .neiroGlassSurface(in: Self.barShape, interactive: true)
+            .neiroGlassSurface(in: Self.barShape, interactive: false)
             .gesture(
                 DragGesture(minimumDistance: 20)
                     .onEnded { value in
@@ -123,9 +123,10 @@ struct MiniPlayer: View {
         Group {
             if let url = artworkURL(for: track) {
                 RemoteImage(url: url, contentMode: .fill,
-                            targetPointSize: CGSize(width: 184, height: 184))
+                            targetPointSize: CGSize(width: 184, height: 184),
+                            fallbackImage: ExternalFallbackArtwork.image(for: track.sourceMount))
                     .environment(\.sourceRequestContext, track.imageRequestContext)
-            } else if let logo = UIImage(named: "NeiroLogo") {
+            } else if let logo = ExternalFallbackArtwork.image(for: track.sourceMount) {
                 Image(uiImage: logo)
                     .resizable()
                     .interpolation(.high)

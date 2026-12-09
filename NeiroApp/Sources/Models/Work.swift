@@ -120,6 +120,66 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.sourceMount = sourceMount
     }
 
+    /// 供跳转详情页使用的即时骨架占位模型，后续由详情并发请求无缝覆写完整字段。
+    static func seedPlaceholder(
+        id: Int,
+        title: String = "",
+        sourceId: String? = nil,
+        circleId: Int? = nil,
+        circleName: String? = nil,
+        vas: [Va]? = nil,
+        tags: [Tag]? = nil
+    ) -> Work {
+        Work(
+            seedID: id,
+            title: title,
+            sourceId: sourceId,
+            circleId: circleId,
+            circleName: circleName,
+            vas: vas,
+            tags: tags
+        )
+    }
+
+    private init(
+        seedID: Int,
+        title: String,
+        sourceId: String?,
+        circleId: Int?,
+        circleName: String?,
+        vas: [Va]?,
+        tags: [Tag]?
+    ) {
+        self.id = seedID
+        self.title = title
+        self.circleId = circleId
+        self.circleName = circleName
+        self.circle = circleId.flatMap { cid in circleName.map { Circle(id: cid, title: $0) } }
+        self.vas = vas
+        self.tags = tags.map { TagContainer(tags: $0) }
+        self.age = nil
+        self.release = nil
+        self.dlCount = nil
+        self.price = nil
+        self.reviewCount = nil
+        self.rateCount = nil
+        self.rateAverage2dp = nil
+        self.hasSubtitle = nil
+        self.duration = nil
+        self.progress = nil
+        self.userRating = nil
+        self.reviewText = nil
+        self.updatedAt = nil
+        self.rateCountDetail = nil
+        self.images = nil
+        self.description = nil
+        self.sourceId = sourceId
+        self.sourceType = nil
+        self.sourceUrl = nil
+        self.otherLanguageEditions = nil
+        self.sourceMount = nil
+    }
+
     /// 与 `APINumericBounds` 相同的接受范围：有限且落在 0...Int.max 内，否则抛错。
     private static func validateDuration(_ raw: Double?) throws -> Double? {
         guard let raw else { return nil }
@@ -136,12 +196,50 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         Work(copying: self, id: localID)
     }
 
+    /// 按选中的外源内容语言视图生成展示副本，不改动本地 ID 与播放挂载身份。
+    func applyingExternalVariant(_ variant: ExternalLocalizedVariant) -> Work {
+        let baseMeta = externalMetadata ?? ExternalWorkMetadata()
+        let nextTitle = variant.title.isEmpty ? title : variant.title
+        let nextCircle = variant.circleName ?? baseMeta.circleName ?? circleName
+        let nextGenres = variant.genres.isEmpty ? baseMeta.genres : variant.genres
+        let nextChapters = variant.audioChapters.isEmpty ? baseMeta.audioChapters : variant.audioChapters
+        let nextVAs = variant.voiceActors.isEmpty ? baseMeta.voiceActors : variant.voiceActors
+        let updatedMeta = ExternalWorkMetadata(
+            price: baseMeta.price,
+            officialPrice: baseMeta.officialPrice,
+            isOnSale: baseMeta.isOnSale,
+            discountRate: baseMeta.discountRate,
+            rating: baseMeta.rating,
+            ratingCount: baseMeta.ratingCount,
+            salesCount: baseMeta.salesCount,
+            releaseDate: baseMeta.releaseDate,
+            publishedDate: baseMeta.publishedDate,
+            updatedDate: baseMeta.updatedDate,
+            sourceModifiedAt: baseMeta.sourceModifiedAt,
+            genres: nextGenres,
+            audioChapters: nextChapters,
+            categories: baseMeta.categories,
+            creators: baseMeta.creators,
+            circleName: nextCircle,
+            voiceActors: nextVAs,
+            ageRating: baseMeta.ageRating,
+            totalDurationSeconds: baseMeta.totalDurationSeconds,
+            hasCatalogEnrichment: baseMeta.hasCatalogEnrichment,
+            localizedVariants: baseMeta.localizedVariants
+        )
+        return Work(copying: self, title: nextTitle, circleName: nextCircle, externalMetadata: updatedMeta)
+    }
+
     /// 逐字段复制的内部构造路径，避免重复书写全部默认值。
-    private init(copying other: Work, id: Int) {
-        self.id = id
-        self.title = other.title
+    private init(copying other: Work,
+                 id: Int? = nil,
+                 title: String? = nil,
+                 circleName: String? = nil,
+                 externalMetadata: ExternalWorkMetadata? = nil) {
+        self.id = id ?? other.id
+        self.title = title ?? other.title
         self.circleId = other.circleId
-        self.circleName = other.circleName
+        self.circleName = circleName ?? other.circleName
         self.circle = other.circle
         self.vas = other.vas
         self.tags = other.tags
@@ -167,7 +265,7 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.otherLanguageEditions = other.otherLanguageEditions
         self.sourceMount = other.sourceMount
         self.isSourceDirectory = other.isSourceDirectory
-        self.externalMetadata = other.externalMetadata
+        self.externalMetadata = externalMetadata ?? other.externalMetadata
     }
 
     init(from decoder: Decoder) throws {
@@ -260,6 +358,36 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
 
     var circleTitle: String { circle?.title ?? circleName ?? "" }
 
+    /// 外源作品优先提取已丰富后的社团名（兼容主字段与 `externalMetadata`），无值返回 nil。
+    var resolvedExternalCircleName: String? {
+        let primary = circleTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !primary.isEmpty { return primary }
+        if let metaCircle = externalMetadata?.circleName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !metaCircle.isEmpty {
+            return metaCircle
+        }
+        let creatorCircle = externalMetadata?.creators
+            .first(where: { $0.taxonomy == .circle })?
+            .name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return creatorCircle?.isEmpty == false ? creatorCircle : nil
+    }
+
+    /// 外源作品优先提取已清洗去重的声优列表（兼容 `vas`、`externalMetadata.voiceActors` 与 `creators`）。
+    var resolvedExternalVoiceActors: [String] {
+        let fromVAs = AudioTrack.normalizedVoiceActorNames(vas?.map(\.name))
+        if !fromVAs.isEmpty {
+            return fromVAs
+        }
+        if let metaVAs = externalMetadata?.voiceActors {
+            let normalized = AudioTrack.normalizedVoiceActorNames(metaVAs)
+            if !normalized.isEmpty { return normalized }
+        }
+        let creatorVAs = externalMetadata?.creators
+            .filter { $0.taxonomy == .cv }
+            .map(\.name)
+        return AudioTrack.normalizedVoiceActorNames(creatorVAs)
+    }
+
     /// 显示用番号：优先 sourceId，否则由 id 格式化 RJ 码。
     /// 外部音源没有真实番号时显示来源短名与清洗后的作品名，不伪造 RJ。
     var displayId: String {
@@ -315,6 +443,13 @@ struct Va: Codable, Equatable, Hashable, Identifiable, Sendable {
     let blockingID: String?
     let name: String
 
+    init(id: String, name: String) {
+        let cleaned = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = id
+        self.blockingID = cleaned.isEmpty ? nil : cleaned
+        self.name = name
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let rawID = (try? c.decode(String.self, forKey: .id))
@@ -350,6 +485,15 @@ struct Tag: Codable, Equatable, Hashable, Identifiable, Sendable {
     let myVote: Int?
     /// 服务端标签状态：1 默认 / 0 用户添加 / 2 被反对。
     let voteStatus: Int?
+
+    init(id: Int, name: String, upvote: Int? = nil, downvote: Int? = nil, myVote: Int? = nil, voteStatus: Int? = nil) {
+        self.id = id
+        self.name = name
+        self.upvote = upvote
+        self.downvote = downvote
+        self.myVote = myVote
+        self.voteStatus = voteStatus
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, upvote, downvote

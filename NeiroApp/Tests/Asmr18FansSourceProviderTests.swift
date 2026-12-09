@@ -283,6 +283,50 @@ final class Asmr18FansSourceProviderTests: XCTestCase {
         XCTAssertTrue(provider.descriptor.capabilities.canNavigateEntities)
         XCTAssertEqual(fixture.requests.filter { $0.url?.absoluteString == Self.pageURL }.count, 1)
         XCTAssertEqual(fixture.requests.filter { $0.url?.path == "/wp-json/wp/v2/posts/33560" }.count, 1)
+        XCTAssertEqual(node.fileExtension, "aac")
+    }
+
+    func testEnrichWorksMergesDLsiteCatalogAndEnrichTracksParsesHLSDuration() async throws {
+        let (provider, fixture, session) = makeProvider()
+        defer { session.invalidateAndCancel(); Asmr18FansFixtureURLProtocol.remove(fixture) }
+        fixture.set("/maniax/product/info/ajax", response: .json("""
+        {"RJ01708868":{"price":880,"rate_average_2dp":4.8,"rate_count":120,"dl_count":500,"regist_date":"2026-10-01 00:00:00"}}
+        """))
+        fixture.set("/maniax/api/=/product.json", response: .json("""
+        [{"workno":"RJ01708868","work_name":"Rich Work","maker_name":"RichCircle",
+          "age_category_string":"general","regist_date":"2026-10-01 00:00:00",
+          "creaters":{"voice_by":[{"name":"RichCV"}]},
+          "genres":[{"name":"ASMR"},{"name":"治愈"}]}]
+        """))
+        fixture.set("/file/RJ01708868/RJ01708868.m3u8", response: Asmr18FansFixtureResponse(body: """
+        #EXTM3U
+        #EXT-X-TARGETDURATION:10
+        #EXTINF:10.5,
+        seg0.ts
+        #EXTINF:20.25,
+        seg1.ts
+        #EXT-X-ENDLIST
+        """, contentType: "application/vnd.apple.mpegurl"))
+
+        let page = try await provider.browse(page: 1, pageSize: 20)
+        let enrichedWorks = await provider.enrichWorks(page.items)
+        let enriched = try XCTUnwrap(enrichedWorks.first)
+        XCTAssertEqual(enriched.title, "Rich Work")
+        XCTAssertEqual(enriched.externalMetadata?.circleName, "RichCircle")
+        XCTAssertEqual(enriched.externalMetadata?.voiceActors, ["RichCV"])
+        XCTAssertEqual(enriched.externalMetadata?.genres, ["ASMR", "治愈"])
+        XCTAssertEqual(enriched.externalMetadata?.rating, 4.8)
+        XCTAssertEqual(enriched.externalMetadata?.ageRating, "general")
+
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "post:33560")
+        let htmlWithoutDuration = Self.detailHTML.replacingOccurrences(of: #"data-duration="5000""#, with: "")
+        fixture.set("/allages/rj01708868/", response: Asmr18FansFixtureResponse(body: htmlWithoutDuration))
+        let initialTracks = try await provider.fetchTracks(ref: ref)
+        XCTAssertEqual(initialTracks.first?.fileExtension, "aac")
+
+        let enrichedTracks = await provider.enrichTracks(initialTracks, ref: ref)
+        let dur = try XCTUnwrap(enrichedTracks.first?.duration)
+        XCTAssertEqual(dur, 30.75, accuracy: 0.01)
     }
 
     func testFailuresAreNotCachedAndRefreshClearsOnlyThisClient() async throws {

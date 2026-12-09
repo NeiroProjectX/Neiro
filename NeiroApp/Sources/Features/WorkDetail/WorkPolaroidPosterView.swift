@@ -19,7 +19,6 @@ enum PosterWaveformGenerator {
 
         return (0..<count).map { i in
             let progress = Double(i) / Double(count - 1)
-            // 组合多频率正弦波与随机扰动生成波形高度
             let wave1 = sin(progress * .pi) * 0.65
             let wave2 = sin(progress * .pi * 2.8 + 0.2) * 0.24
             let wave3 = sin(progress * .pi * 5.2) * 0.12
@@ -369,7 +368,6 @@ struct WorkPolaroidCard: View {
 
     private var bottomBrandingBar: some View {
         HStack(alignment: .center, spacing: 0) {
-            // 声波柱列表
             HStack(alignment: .center, spacing: 2.4) {
                 ForEach(Array(waveformBars.enumerated()), id: \.offset) { index, h in
                     let isAccent = index < Int(Double(waveformBars.count) * 0.45)
@@ -382,7 +380,6 @@ struct WorkPolaroidCard: View {
 
             Spacer()
 
-            // 品牌图标与文本标识
             HStack(spacing: 5) {
                 Image("NeiroLogo")
                     .resizable()
@@ -415,51 +412,41 @@ struct WorkPolaroidExportSheet: View {
     @State private var dynamicSecondary: UIColor = UIColor(red: 80/255, green: 30/255, blue: 120/255, alpha: 1)
 
     var body: some View {
-        NavigationStack {
-            GeometryReader { geometry in
-                let availableHeight = geometry.size.height
-                // 根据剩余可用高度动态计算海报预览尺寸（固定组件总高度为 136 pt）。
-                let previewBudget = availableHeight - 136
-                let previewHeight = max(90, min(300, previewBudget))
-                let previewWidth = previewHeight * (3.0 / 4.0)
+        GeometryReader { geometry in
+            let availableHeight = geometry.size.height
+            // 190 pt 为顶部标题栏、风格选择器与底部操作区预留空间。
+            let previewBudget = availableHeight - 190
+            let previewHeight = max(90, min(280, previewBudget))
+            let previewWidth = previewHeight * (3.0 / 4.0)
 
-                VStack(spacing: 0) {
-                    ScrollView(showsIndicators: false) {
-                        VStack(spacing: 12) {
-                            // 海报等比缩放自适应预览
-                            posterPreview(width: previewWidth, height: previewHeight)
-                                .padding(.top, 6)
+            VStack(spacing: 0) {
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        posterPreview(width: previewWidth, height: previewHeight)
+                            .padding(.top, 6)
 
-                            // 4 种风格圆形色块切换选择器
-                            styleSelectorSection
-                        }
-                        .frame(maxWidth: .infinity)
+                        styleSelectorSection
                     }
-                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollBounceBehavior(.basedOnSize)
 
-                    // 复制与分享操作按钮组，固定在弹层底部。
-                    actionButtonsSection
-                        .padding(.horizontal, 24)
-                        .padding(.top, 6)
-                        .padding(.bottom, 12)
-                }
+                actionButtonsSection
+                    .padding(.horizontal, 24)
+                    .padding(.top, 6)
+                    .padding(.bottom, 12)
             }
-            .background(NeiroTheme.background)
-            .navigationTitle(NeiroLocalization.string("生成海报"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    // 完成操作按钮。
-                    Button(NeiroLocalization.string("完成")) {
-                        dismiss()
-                    }
-                    .buttonStyle(NeiroTextActionStyle())
-                }
-                .neiroToolbarActionBackground()
+        }
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(title: NeiroLocalization.string("生成海报")) {
+            Button(NeiroLocalization.string("完成")) {
+                dismiss()
             }
-            .task {
-                await loadAndRender()
-            }
+            .buttonStyle(NeiroTextActionStyle())
+        }
+        .neiroSheetSurface()
+        .task {
+            await loadAndRender()
         }
         // 固定为 0.55 屏高度展示 3:4 海报预览。
         .presentationDetents([.fraction(0.55)])
@@ -478,12 +465,7 @@ struct WorkPolaroidExportSheet: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .shadow(color: Color.black.opacity(0.35), radius: 14, y: 7)
         } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(NeiroTheme.surface)
-                    .frame(width: width, height: height)
-                ProgressView()
-            }
+            WorkPolaroidPosterSkeleton(width: width, height: height)
         }
     }
 
@@ -570,7 +552,6 @@ struct WorkPolaroidExportSheet: View {
 
         var decodedImage: UIImage?
 
-        // 1. 从 API 下载原始图片数据并解码
         if let api {
             let url = api.coverURL(workId: work.id, type: "main")
             let req = ImageLoader.makeImageRequest(url, sourceContext: .asmrOne)
@@ -579,7 +560,7 @@ struct WorkPolaroidExportSheet: View {
             }
         }
 
-        // 2. 若网络下载不可用，回退至宽度大于等于 1000 像素的预加载图片
+        // 仅当预加载图达到 >=1000px 时作为离线回退，避免导出低清海报。
         if decodedImage == nil, let preloaded = preloadedImage {
             let pixelWidth = preloaded.cgImage?.width ?? Int(preloaded.size.width * preloaded.scale)
             if pixelWidth >= 1000 {
@@ -589,12 +570,10 @@ struct WorkPolaroidExportSheet: View {
 
         self.coverImage = decodedImage
 
-        // 3. 提取动态主色与辅色
         if let decodedImage {
             await extractDynamicColors(from: decodedImage)
         }
 
-        // 4. 执行海报渲染
         renderPoster()
         isRendering = false
     }
@@ -662,6 +641,7 @@ enum ShareSheetPresenter {
             activityItems: [url],
             applicationActivities: nil
         )
+        activityVC.view.tintColor = .systemBlue
 
         if let popover = activityVC.popoverPresentationController {
             popover.sourceView = topVC.view

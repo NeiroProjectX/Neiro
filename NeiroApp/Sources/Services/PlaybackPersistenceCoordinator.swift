@@ -1,7 +1,6 @@
 import Foundation
 
-/// Coordinates playback events with durable history, session, and checkpoint operations.
-/// History, sessions, and periodic tick checkpoints share a transaction; lifecycle checkpoints remain independent.
+/// Coordinates playback events with history, sessions, and checkpoints (tick checkpoints share the transaction; lifecycle ones stay separate).
 /// Listening duration uses monotonic uptime, while wall time determines persisted dates and statistical days.
 actor PlaybackPersistenceCoordinator {
 
@@ -572,6 +571,17 @@ actor PlaybackPersistenceCoordinator {
         return closed
     }
 
+    /// 账号切换后重置协调器会话状态并同步新容器的最大会话修订号，避免沿用旧账号的活跃会话。
+    func resetForAccountSwitch(initialSessionRevision: Int) {
+        state = .idle
+        currentGeneration += 1
+        monotonicBaselineMs = 0
+        lastEventWallDate = nil
+        lastEventUptimeMs = nil
+        sessionRevisionCounter = max(sessionRevisionCounter, initialSessionRevision)
+        revisionAllocator?.advanceFloor(atLeast: initialSessionRevision)
+    }
+
     // MARK: - Helpers
 
     // Count only uncommitted monotonic time from the same, actually playing track.
@@ -765,9 +775,8 @@ actor PlaybackPersistenceCoordinator {
 
     // MARK: - Session deletion
 
-    /// Deletes a session and recomputes its history without removing the playback checkpoint.
-    /// Only the currently active session is blocked; a session tombstone rejects late writes,
-    /// including writes that arrive after the app restarts.
+    /// Deletes an inactive session and recomputes history while keeping checkpoints.
+    /// Persists a session tombstone so late writes stay rejected across app restarts.
     func deleteListeningSession(sessionID: String) async -> SessionDeletionOutcome {
         await deleteListeningSessions(sessionIDs: [sessionID])
     }

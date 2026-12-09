@@ -359,6 +359,115 @@ final class ExternalSourceFilteringTests: XCTestCase {
         XCTAssertNil(vm.error)
     }
 
+    func testJapaneseAsmrCombinesCategorySortAndTimeRangeAndNormalizesInvalidRange() async throws {
+        let source = FilteringFixtureProvider(id: ExternalSourceID.japaneseAsmr)
+        let harness = try makeModel(providers: [source], initial: ExternalSourceID.japaneseAsmr)
+        defer { harness.defaults.removePersistentDomain(forName: harness.suite) }
+        let vm = harness.vm
+        let sfw = try XCTUnwrap(JapaneseAsmrSourceProvider.categoryDefinitions.first { $0.slug == "rating/sfw" })
+        await vm.selectJapaneseAsmrCategory(sfw, keyword: "")
+        await vm.selectSortOrder(.mostCommented, keyword: "")
+        await vm.selectSortTimeRange(.week, keyword: "")
+        let lastCommentCall = await source.lastCall()
+        let commentCall = try XCTUnwrap(lastCommentCall)
+        XCTAssertEqual(commentCall.category?.slug, "rating/sfw")
+        XCTAssertEqual(commentCall.sortOrder, .mostCommented)
+        XCTAssertEqual(commentCall.sortTimeRange, .week)
+
+        await vm.selectSortOrder(.mostViewed, keyword: "")
+        let lastViewedCall = await source.lastCall()
+        let viewedCall = try XCTUnwrap(lastViewedCall)
+        XCTAssertEqual(viewedCall.category?.slug, "rating/sfw")
+        XCTAssertEqual(viewedCall.sortOrder, .mostViewed)
+        XCTAssertEqual(viewedCall.sortTimeRange, .all, "切回不支持本周的观看榜时应自动归零时间范围")
+
+        let year2025 = try XCTUnwrap(ExternalSourceArchiveMonth(year: 2025, month: 11))
+        await vm.selectJapaneseAsmrArchiveMonth(year2025, keyword: "")
+        let lastArchiveCall = await source.lastCall()
+        let archiveCall = try XCTUnwrap(lastArchiveCall)
+        XCTAssertNil(archiveCall.category, "年月归档与分类归档应互斥")
+        XCTAssertEqual(archiveCall.archiveMonth, year2025)
+        XCTAssertEqual(archiveCall.sortOrder, .mostViewed)
+        XCTAssertEqual(archiveCall.sortTimeRange, .all)
+    }
+
+    func testRefreshCurrentProviderKeepsPageAndInvalidatesOnlySelectedProvider() async throws {
+        let primary = FilteringFixtureProvider(id: ExternalSourceID.asmr18Fans)
+        let secondary = FilteringFixtureProvider(id: ExternalSourceID.japaneseAsmr)
+        let harness = try makeModel(providers: [primary, secondary], initial: ExternalSourceID.asmr18Fans)
+        defer { harness.defaults.removePersistentDomain(forName: harness.suite) }
+        let vm = harness.vm
+
+        await vm.load(page: 2)
+        XCTAssertEqual(vm.page, 2)
+        await vm.selectProvider(ExternalSourceID.japaneseAsmr, keyword: "")
+        await vm.selectProvider(ExternalSourceID.asmr18Fans, keyword: "")
+        XCTAssertEqual(vm.page, 2)
+
+        await vm.refreshCurrentProvider()
+        XCTAssertEqual(vm.page, 2, "刷新当前音源应保留当前页码")
+        let primaryInvalidations = await primary.invalidations
+        let secondaryInvalidations = await secondary.invalidations
+        let lastPrimaryCall = await primary.lastCall()
+        XCTAssertEqual(primaryInvalidations, 1)
+        XCTAssertEqual(secondaryInvalidations, 0, "刷新当前站点不得清除其余外部音源缓存")
+        XCTAssertEqual(lastPrimaryCall?.page, 2)
+    }
+
+    func testKeywordFilterAppendsOntoEntityWithDeduplicationAndIndependentRemoval() async throws {
+        let primary = FilteringFixtureProvider(id: ExternalSourceID.asmr18Fans)
+        let secondary = FilteringFixtureProvider(id: ExternalSourceID.japaneseAsmr)
+        let harness = try makeModel(providers: [primary, secondary], initial: ExternalSourceID.asmr18Fans)
+        defer { harness.defaults.removePersistentDomain(forName: harness.suite) }
+        let vm = harness.vm
+        await vm.loadInitialContent()
+
+        let entity = primary.entity(.circle, id: 501)
+        await vm.selectEntity(entity, keyword: "", preserveKeywordFilters: true)
+        XCTAssertEqual(vm.selectedEntity, entity)
+        XCTAssertTrue(vm.selectedKeywordFilters.isEmpty)
+
+        // 在社团筛选下进入作品点击标签 -> 保留社团并追加标签
+        await vm.appendKeywordFilter(ExternalKeywordFilter(term: "  耳舐め  ", kind: .tag),
+                                     keyword: "", preserveEntity: true)
+        XCTAssertEqual(vm.keyword, "")
+        XCTAssertEqual(vm.selectedEntity, entity)
+        XCTAssertEqual(vm.selectedKeywordFilters, [ExternalKeywordFilter(term: "耳舐め", kind: .tag)])
+        XCTAssertFalse(vm.isBrowsing)
+        let lastCombinedCall = await primary.lastCall()
+        let combinedCall = try XCTUnwrap(lastCombinedCall)
+        XCTAssertEqual(combinedCall.entity, entity)
+        XCTAssertEqual(combinedCall.keyword, "耳舐め")
+
+        await vm.appendKeywordFilter(ExternalKeywordFilter(term: "催眠", kind: .tag),
+                                     keyword: "", preserveEntity: true)
+        XCTAssertEqual(vm.selectedKeywordFilters, [
+            ExternalKeywordFilter(term: "耳舐め", kind: .tag),
+            ExternalKeywordFilter(term: "催眠", kind: .tag)
+        ])
+
+        // 重复点击同一标签或同一社团（含实体和纯文本创作者）-> 去重，不重复挂载
+        await vm.appendKeywordFilter(ExternalKeywordFilter(term: "耳舐め", kind: .tag),
+                                     keyword: "", preserveEntity: true)
+        await vm.appendKeywordFilter(ExternalKeywordFilter(term: entity.name, kind: .circle),
+                                     keyword: "", preserveEntity: true)
+        await vm.selectEntity(entity, keyword: "", preserveKeywordFilters: true)
+        XCTAssertEqual(vm.selectedKeywordFilters.count, 2)
+        XCTAssertEqual(vm.selectedEntity, entity)
+
+        await vm.removeKeywordFilter(ExternalKeywordFilter(term: "耳舐め", kind: .tag), keyword: "")
+        XCTAssertEqual(vm.selectedKeywordFilters, [ExternalKeywordFilter(term: "催眠", kind: .tag)])
+        XCTAssertEqual(vm.selectedEntity, entity)
+
+        await vm.selectEntity(nil, keyword: "", preserveKeywordFilters: true)
+        XCTAssertNil(vm.selectedEntity)
+        XCTAssertEqual(vm.selectedKeywordFilters, [ExternalKeywordFilter(term: "催眠", kind: .tag)])
+
+        await vm.selectProvider(ExternalSourceID.japaneseAsmr, keyword: "")
+        XCTAssertTrue(vm.selectedKeywordFilters.isEmpty)
+        XCTAssertNil(vm.selectedEntity)
+    }
+
     private func makeModel(providers: [FilteringFixtureProvider], initial: String = ExternalSourceID.asmr18Fans,
                            initialEntity: SourceEntityRef? = nil) throws
         -> (vm: ExternalSourcesViewModel, defaults: UserDefaults, suite: String) {
@@ -427,7 +536,7 @@ private actor FilteringFixtureProvider: ExternalSourceProvider {
 
     func list(_ request: ExternalSourceListRequest) async throws -> ExternalSourcePage<Work> {
         calls.append(request)
-        if descriptor.identityKey != ExternalSourceID.asmr18Fans,
+        if ![ExternalSourceID.asmr18Fans, ExternalSourceID.japaneseAsmr].contains(descriptor.identityKey),
            request.category != nil || request.entity != nil || request.sortOrder != .latest {
             throw ExternalSourceError.unsupportedFilter
         }

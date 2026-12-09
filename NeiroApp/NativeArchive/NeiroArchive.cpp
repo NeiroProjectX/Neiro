@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
@@ -31,6 +32,7 @@ struct NeiroArchiveJob {
     explicit NeiroArchiveJob(NeiroArchiveLimits value) : limits(value) {}
     NeiroArchiveLimits limits;
     std::atomic<bool> cancelled{false};
+    std::atomic<bool> preserveOnCancel{false};
     bool started = false;
     int allocationFailure = 0;
     uint64_t memoryUsed = 0;
@@ -51,6 +53,7 @@ struct NeiroArchiveJob {
     std::string error;
     std::string errorPath;
     std::vector<std::string> createdNames;
+    std::vector<std::string> committedNames;
     NeiroArchiveEvent event = nullptr;
     void *context = nullptr;
     int directoryFD = -1;
@@ -115,8 +118,8 @@ void requireDiskSpace(NeiroArchiveJob &job, size_t amount) {
         job.checkedDisk = true;
     };
     // Small subtitles consume filesystem blocks too; periodically recheck file-count growth.
-    if (!job.checkedDisk || job.diskBytesSinceCheck >= 1024 * 1024 ||
-        job.createdNames.size() - job.filesAtDiskCheck >= 64) refresh();
+    if (!job.checkedDisk || job.diskBytesSinceCheck >= 2 * 1024 * 1024 ||
+        job.createdNames.size() - job.filesAtDiskCheck >= 256) refresh();
     auto fits = [&] {
         return job.availableDiskBytes >= job.limits.minimum_free_disk_bytes &&
             uint64_t(amount) <= job.availableDiskBytes - job.limits.minimum_free_disk_bytes;
@@ -347,15 +350,17 @@ struct EntrySink {
         if (tooDeep) emit(job, NEIRO_ARCHIVE_EVENT_DIAGNOSTIC, path,
                           "已达到 " + std::to_string(job.limits.maximum_container_depth) + " 层压缩包上限，请单独导入这个内层压缩包。");
         else if (container) pending.push_back({diskPath, path, diskName, bytes});
-        else if (subtitle) emit(job, NEIRO_ARCHIVE_EVENT_ENTRY, path, diskPath, bytes);
-        else emit(job, NEIRO_ARCHIVE_EVENT_DIAGNOSTIC, path, "未导入：此文件不是 LRC、SRT、VTT 或 TXT 字幕。");
+        else if (subtitle) {
+            emit(job, NEIRO_ARCHIVE_EVENT_ENTRY, path, diskPath, bytes);
+            job.committedNames.push_back(diskName);
+        } else emit(job, NEIRO_ARCHIVE_EVENT_DIAGNOSTIC, path, "未导入：此文件不是 LRC、SRT、VTT 或 TXT 字幕。");
     }
 };
 
 struct ArchiveInput {
     NeiroArchiveJob &job;
     FD file;
-    std::array<unsigned char, 65536> buffer{};
+    std::array<unsigned char, 131072> buffer{};
     explicit ArchiveInput(NeiroArchiveJob &value, const std::string &path)
         : job(value), file(::open(path.c_str(), O_RDONLY | O_NOFOLLOW)) {
         struct stat status{};
@@ -728,6 +733,9 @@ extern "C" int neiro_archive_should_stop(void) {
 extern "C" NeiroArchiveJob *neiro_archive_job_create(NeiroArchiveLimits limits) {
     return new (std::nothrow) NeiroArchiveJob(limits);
 }
+extern "C" void neiro_archive_job_set_preserve_on_cancel(NeiroArchiveJob *job, int preserve) {
+    if (job) job->preserveOnCancel.store(preserve != 0, std::memory_order_relaxed);
+}
 extern "C" void neiro_archive_job_cancel(NeiroArchiveJob *job) { if (job) job->cancelled.store(true, std::memory_order_relaxed); }
 extern "C" void neiro_archive_job_destroy(NeiroArchiveJob *job) { delete job; }
 extern "C" const char *neiro_archive_error(const NeiroArchiveJob *job) { return job ? job->error.c_str() : "Archive job is missing"; }
@@ -754,6 +762,7 @@ extern "C" int neiro_archive_extract(NeiroArchiveJob *job, const char *archivePa
         extractLevel(*job, archivePath, "", 1);
         check(*job);
         progress(*job, true);
+        check(*job);
     } catch (const Failure &failure) {
         status = failure.status;
         job->error = failure.what();
@@ -767,9 +776,20 @@ extern "C" int neiro_archive_extract(NeiroArchiveJob *job, const char *archivePa
     allocationJob = nullptr;
     if (status != NEIRO_ARCHIVE_OK) {
         job->errorPath = job->currentPath;
-        for (const auto &name : job->createdNames) {
-            if (::unlinkat(job->directoryFD, name.c_str(), 0) != 0 && errno != ENOENT)
-                job->error += "; could not remove staging member " + name;
+        bool keepCommitted = status == NEIRO_ARCHIVE_CANCELLED &&
+            job->preserveOnCancel.load(std::memory_order_relaxed) && !job->committedNames.empty();
+        if (keepCommitted) {
+            std::unordered_set<std::string> keep(job->committedNames.begin(), job->committedNames.end());
+            for (const auto &name : job->createdNames) {
+                if (keep.find(name) != keep.end()) continue;
+                if (::unlinkat(job->directoryFD, name.c_str(), 0) != 0 && errno != ENOENT)
+                    job->error += "; could not remove staging member " + name;
+            }
+        } else {
+            for (const auto &name : job->createdNames) {
+                if (::unlinkat(job->directoryFD, name.c_str(), 0) != 0 && errno != ENOENT)
+                    job->error += "; could not remove staging member " + name;
+            }
         }
     }
     if (job->directoryFD >= 0) { ::close(job->directoryFD); job->directoryFD = -1; }

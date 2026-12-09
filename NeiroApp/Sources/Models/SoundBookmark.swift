@@ -4,22 +4,22 @@ import Foundation
 
 /// 打点分类（严格双字规范，专属不重复 SF Symbol 图标）。
 enum SoundBookmarkCategory: String, Codable, CaseIterable, Sendable, Identifiable {
-    case custom         // 标记
-    case climax         // 绝顶
-    case breath         // 吐息
-    case heartbeat      // 心跳
-    case healing        // 治愈
-    case masturbation   // 自慰
-    case discipline     // 调教
-    case earLicking     // 舔耳
-    case earCleaning    // 掏耳
-    case whisper        // 耳语
-    case kiss           // 亲吻
-    case panting        // 喘息
-    case hypnosis       // 催眠
-    case sleep          // 哄睡
-    case edging         // 寸止
-    case prelude        // 前戏
+    case custom
+    case climax
+    case breath
+    case heartbeat
+    case healing
+    case masturbation
+    case discipline
+    case earLicking
+    case earCleaning
+    case whisper
+    case kiss
+    case panting
+    case hypnosis
+    case sleep
+    case edging
+    case prelude
 
     var id: String { rawValue }
 
@@ -65,7 +65,6 @@ enum SoundBookmarkCategory: String, Codable, CaseIterable, Sendable, Identifiabl
         }
     }
 
-    // 反序列化未知分类时回退为 .custom
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         let raw = try container.decode(String.self)
@@ -73,13 +72,8 @@ enum SoundBookmarkCategory: String, Codable, CaseIterable, Sendable, Identifiabl
     }
 }
 
-/// 声音打点与拾遗胶囊。
-///
-/// **同表同源设计**：
-/// - 单点时间戳书签（F06）：`endMs == nil`，点击瞬间 Seek 直达；
-/// - 拾遗胶囊区间（F10）：`endMs != nil`，支持 A-B 循环随点随听。
-///
-/// **仅限主站约束**：仅对主站作品（整数 `workID` + `"workId/fileId"` 格式的 `trackHash`）建立书签。
+/// 声音打点（`endMs == nil`，单点 Seek）与拾遗胶囊（`endMs != nil`，支持 A-B 循环）的统一模型。
+/// 仅支持主站作品（整数 `workID` 与 `"workId/fileId"` 格式 `trackHash`）。
 struct SoundBookmark: Codable, Identifiable, Equatable, Hashable, Sendable {
     let id: UUID
     let workID: Int
@@ -127,7 +121,6 @@ struct SoundBookmark: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.createdAt = createdAt
     }
 
-    /// 是否为区间胶囊（F10）。
     var isCapsule: Bool { endMs != nil }
 
     /// 是否为整轨胶囊（当 startMs == 0 且 endMs != nil 且接近 trackDuration 时为 true）。

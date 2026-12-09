@@ -10,6 +10,7 @@ struct SubtitleRowInteractionView: UIViewRepresentable {
     let onTap: () -> Void
     let onSwipeChanged: (CGFloat) -> Void
     let onSwipeEnded: (CGFloat, Bool) -> Void
+    var onTapLocation: ((CGPoint) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(configuration: self) }
 
@@ -124,7 +125,11 @@ struct SubtitleRowInteractionView: UIViewRepresentable {
 
         @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended, configuration.isEnabled, configuration.handlesTap else { return }
-            configuration.onTap()
+            if let onTapLocation = configuration.onTapLocation, let marker {
+                onTapLocation(recognizer.location(in: marker))
+            } else {
+                configuration.onTap()
+            }
         }
 
         @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {

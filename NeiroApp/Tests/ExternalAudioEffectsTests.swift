@@ -28,7 +28,8 @@ final class ExternalAudioEffectsTests: XCTestCase {
                 return ResolvedExternalMedia(url: mediaURL, headers: ["Referer": descriptor.baseURL.absoluteString],
                     userAgent: ExternalSourceRequestFactory.userAgent, kind: .hls,
                     supportsByteRangeCache: false, supportsAudioEffects: false, expiresAt: nil)
-            }, externalAudioEffectsPreparer: preparation.prepare)
+            }, externalAudioEffectsPreparer: preparation.prepare,
+            preparedAudioSourceIDs: [ExternalSourceID.japaneseAsmr])
         defer { service.stopPlayback(); preparation.cancelOutstanding() }
         service.playQueue([track])
         service.pause()
@@ -53,14 +54,15 @@ final class ExternalAudioEffectsTests: XCTestCase {
         XCTAssertNil(service.error)
     }
 
-    func testASMR18EffectsPrepareOnlyWhenEnabledAndKeepRealTapSeekAndPausedIntent() async throws {
+    func testPreparedHLSEffectsPrepareOnlyWhenEnabledAndKeepRealTapSeekAndPausedIntent() async throws {
         let fixture = try makeToneFixture()
-        let track = asmr18Track()
+        let track = japaneseHLSTrack()
         let preparation = ManualExternalAudioPreparation()
         let player = AVQueuePlayer()
         let service = AudioPlayerService(player: player, systemIntegrationEnabled: false,
             itemFactory: { _ in AVPlayerItem(url: fixture) },
-            externalAudioEffectsPreparer: preparation.prepare)
+            externalAudioEffectsPreparer: preparation.prepare,
+            preparedAudioSourceIDs: [ExternalSourceID.japaneseAsmr])
         defer { service.stopPlayback(); preparation.cancelOutstanding() }
         service.playQueue([track])
         service.pause()
@@ -77,9 +79,7 @@ final class ExternalAudioEffectsTests: XCTestCase {
         preparation.requests[0].progress(progress)
         try await waitUntil { service.externalEffectsPreparation == .preparing(progress) }
         XCTAssertEqual(preparation.requests[0].url.absoluteString, track.streamUrl)
-        XCTAssertEqual(preparation.requests[0].context.userAgent, "Neiro/ASMR18Fixture")
-        XCTAssertNil(preparation.requests[0].context.referer)
-        XCTAssertTrue(preparation.requests[0].context.additionalHeaders.isEmpty)
+        XCTAssertEqual(preparation.requests[0].context.userAgent, ExternalSourceRequestFactory.userAgent)
         service.seek(to: 8)
         service.pause()
         let preparedURL = try preparation.complete(0, copying: fixture)
@@ -106,7 +106,7 @@ final class ExternalAudioEffectsTests: XCTestCase {
         XCTAssertNil(service.error)
     }
 
-    func testASMR18CancelsPreparationOnDisableAndTrackChangeAndRejectsLateFiles() async throws {
+    func testASMR18FansPlaysNativeHLSImmediatelyEvenWhenAudioEffectsAreEnabled() async throws {
         let fixture = try makeToneFixture()
         let preparation = ManualExternalAudioPreparation()
         let graph = AudioEffectGraph(settingsStore: AudioEffectsSettingsStore())
@@ -115,9 +115,50 @@ final class ExternalAudioEffectsTests: XCTestCase {
         let service = AudioPlayerService(player: player, systemIntegrationEnabled: false, audioEffects: graph,
             itemFactory: { _ in AVPlayerItem(url: fixture) }, externalAudioEffectsPreparer: preparation.prepare)
         defer { service.stopPlayback(); preparation.cancelOutstanding() }
+        service.playQueue([asmr18Track()])
+        service.pause()
+        let itemPreparation = try XCTUnwrap(service.itemPreparationTask)
+        await itemPreparation.value
+        XCTAssertTrue(preparation.requests.isEmpty, "ASMR18Fans 长音频走原生 HLS 秒开，不得卡在整轨分片预下载")
+        XCTAssertNotNil(player.currentItem)
+        XCTAssertNil(service.externalAudioEffectsPreparationTask)
+        XCTAssertEqual(service.externalEffectsPreparation, .idle)
+        XCTAssertNil(service.error)
+    }
+
+    func testJapaneseHLSPlaysNativeHLSImmediatelyEvenWhenAudioEffectsAreEnabled() async throws {
+        let fixture = try makeToneFixture()
+        let preparation = ManualExternalAudioPreparation()
+        let graph = AudioEffectGraph(settingsStore: AudioEffectsSettingsStore())
+        graph.setEnabled(true)
+        let player = AVQueuePlayer()
+        let service = AudioPlayerService(player: player, systemIntegrationEnabled: false, audioEffects: graph,
+            itemFactory: { _ in AVPlayerItem(url: fixture) }, externalAudioEffectsPreparer: preparation.prepare)
+        defer { service.stopPlayback(); preparation.cancelOutstanding() }
+        service.playQueue([japaneseHLSTrack()])
+        service.pause()
+        let itemPreparation = try XCTUnwrap(service.itemPreparationTask)
+        await itemPreparation.value
+        XCTAssertTrue(preparation.requests.isEmpty, "JapaneseASMR 长音频走原生 HLS 秒开，不得卡在整轨分片预下载")
+        XCTAssertNotNil(player.currentItem)
+        XCTAssertNil(service.externalAudioEffectsPreparationTask)
+        XCTAssertEqual(service.externalEffectsPreparation, .idle)
+        XCTAssertNil(service.error)
+    }
+
+    func testPreparedHLSCancelsPreparationOnDisableAndTrackChangeAndRejectsLateFiles() async throws {
+        let fixture = try makeToneFixture()
+        let preparation = ManualExternalAudioPreparation()
+        let graph = AudioEffectGraph(settingsStore: AudioEffectsSettingsStore())
+        graph.setEnabled(true)
+        let player = AVQueuePlayer()
+        let service = AudioPlayerService(player: player, systemIntegrationEnabled: false, audioEffects: graph,
+            itemFactory: { _ in AVPlayerItem(url: fixture) }, externalAudioEffectsPreparer: preparation.prepare,
+            preparedAudioSourceIDs: [ExternalSourceID.japaneseAsmr])
+        defer { service.stopPlayback(); preparation.cancelOutstanding() }
         let official = AudioTrack(id: "official-after-preparation", title: "official", streamUrl: fixture.absoluteString,
                                   sourcePath: fixture.path, mediaRoute: .asmrOne)
-        service.playQueue([asmr18Track(), official])
+        service.playQueue([japaneseHLSTrack(), official])
         try await waitUntil { preparation.requests.count == 1 }
         let disabledTask = try XCTUnwrap(service.externalAudioEffectsPreparationTask)
         service.seek(to: 5)
@@ -150,16 +191,17 @@ final class ExternalAudioEffectsTests: XCTestCase {
         XCTAssertNil(service.error)
     }
 
-    func testASMR18PreparationFailureIsExplicitAndRetryKeepsTheLatestPausedPosition() async throws {
+    func testPreparedHLSPreparationFailureIsExplicitAndRetryKeepsTheLatestPausedPosition() async throws {
         let fixture = try makeToneFixture()
         let preparation = ManualExternalAudioPreparation()
         let graph = AudioEffectGraph(settingsStore: AudioEffectsSettingsStore())
         graph.setEnabled(true)
         let player = AVQueuePlayer()
         let service = AudioPlayerService(player: player, systemIntegrationEnabled: false, audioEffects: graph,
-            itemFactory: { _ in AVPlayerItem(url: fixture) }, externalAudioEffectsPreparer: preparation.prepare)
+            itemFactory: { _ in AVPlayerItem(url: fixture) }, externalAudioEffectsPreparer: preparation.prepare,
+            preparedAudioSourceIDs: [ExternalSourceID.japaneseAsmr])
         defer { service.stopPlayback(); preparation.cancelOutstanding() }
-        let track = asmr18Track()
+        let track = japaneseHLSTrack()
         service.playQueue([track])
         try await waitUntil { preparation.requests.count == 1 }
         let failedTask = try XCTUnwrap(service.externalAudioEffectsPreparationTask)
@@ -274,6 +316,21 @@ final class ExternalAudioEffectsTests: XCTestCase {
     }
 
     private static let captureCapacity: UInt32 = 960_000
+
+    private func japaneseHLSTrack() -> AudioTrack {
+        let descriptor = JapaneseAsmrSourceProvider().descriptor
+        let key = "post:123/audio:main"
+        let reference = SourceTrackRef(work: SourceWorkRef(descriptor: descriptor, rawWorkKey: "post:123"), rawTrackKey: key)
+        let mount = SourceMountIdentity(providerID: descriptor.providerID, instanceID: descriptor.instanceID,
+            rawWorkKey: "post:123", catalogRJ: nil, sourcePageURL: nil, coverURL: nil)
+        return AudioTrack(id: reference.identityKey, title: "Japanese fixture",
+            streamUrl: "https://v.weeab0o.xyz/RJ01726738.m3u8", duration: 24,
+            hash: key, sourceMount: mount,
+            mediaRoute: .external(ExternalMediaRoute(headers: ["Referer": descriptor.baseURL.absoluteString],
+                userAgent: ExternalSourceRequestFactory.userAgent,
+                supportsByteRangeCache: false, supportsAudioEffects: false, requiresPerPlaybackResolution: false, kind: .hls)),
+            sourceTrackRef: reference)
+    }
 
     private func asmr18Track() -> AudioTrack {
         let descriptor = Asmr18FansSourceProvider().descriptor

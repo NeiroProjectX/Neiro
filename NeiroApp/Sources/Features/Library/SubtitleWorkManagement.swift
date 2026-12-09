@@ -33,15 +33,15 @@ enum SubtitleWorkFilter: Equatable {
 }
 
 enum SubtitleWorkAssociationFilter: String, CaseIterable, Identifiable {
-    case all, associated, unassociated
+    case all, unassociated, associated
 
     var id: String { rawValue }
     /// 界面文案：`Text` 只有拿到 `LocalizedStringKey` 才会查 `Localizable.strings`。
     var title: LocalizedStringKey {
         switch self {
         case .all: return "全部"
+        case .unassociated: return "待关联"
         case .associated: return "已关联"
-        case .unassociated: return "未关联"
         }
     }
 

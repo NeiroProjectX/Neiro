@@ -1,5 +1,12 @@
 import Foundation
 
+struct JapaneseAsmrParsedTrack: Sendable, Equatable {
+    let title: String
+    let url: URL
+    let formatHint: String
+    let isHLS: Bool
+}
+
 struct JapaneseAsmrParsedWork: Sendable, Equatable {
     let postID: Int
     let title: String
@@ -11,7 +18,43 @@ struct JapaneseAsmrParsedWork: Sendable, Equatable {
     let modifiedAt: Date?
     let tags: [String]
     let mediaURL: URL?
+    let tracks: [JapaneseAsmrParsedTrack]
     let chapters: [ExternalAudioChapter]
+
+    init(postID: Int,
+         title: String,
+         pageURL: URL,
+         coverURL: URL?,
+         catalogRJ: String?,
+         publishedDate: String?,
+         updatedDate: String?,
+         modifiedAt: Date?,
+         tags: [String],
+         mediaURL: URL?,
+         tracks: [JapaneseAsmrParsedTrack] = [],
+         chapters: [ExternalAudioChapter]) {
+        self.postID = postID
+        self.title = title
+        self.pageURL = pageURL
+        self.coverURL = coverURL
+        self.catalogRJ = catalogRJ
+        self.publishedDate = publishedDate
+        self.updatedDate = updatedDate
+        self.modifiedAt = modifiedAt
+        self.tags = tags
+        self.mediaURL = mediaURL
+        if tracks.isEmpty, let mediaURL {
+            self.tracks = [JapaneseAsmrParsedTrack(
+                title: "本編",
+                url: mediaURL,
+                formatHint: mediaURL.pathExtension.lowercased() == "m3u8" ? "aac" : mediaURL.pathExtension.lowercased(),
+                isHLS: mediaURL.pathExtension.lowercased() == "m3u8"
+            )]
+        } else {
+            self.tracks = tracks
+        }
+        self.chapters = chapters
+    }
 }
 
 struct JapaneseAsmrParsedPage: Sendable, Equatable {
@@ -19,11 +62,14 @@ struct JapaneseAsmrParsedPage: Sendable, Equatable {
     let totalPages: Int
 }
 
-/// 只解析本站明确的作品卡片和本篇播放器，不把广告、推荐区或章节当成作品文件。
+/// 只解析本站明确的作品卡片和本篇播放器（兼容 HLS 主播放器与 `Select Source` 分轨播放器）。
 enum JapaneseAsmrPageParser {
     static let pageSize = 14
     private static let siteHost = "japaneseasmr.com"
     private static let mediaHost = "v.weeab0o.xyz"
+    private static let allowedMediaExtensions: Set<String> = [
+        "m3u8", "mp3", "m4a", "wav", "flac", "ogg", "opus", "aac"
+    ]
 
     static func parseListing(html: String, requestedPage: Int) throws -> JapaneseAsmrParsedPage {
         let document = try cleaned(html)
@@ -60,13 +106,40 @@ enum JapaneseAsmrPageParser {
         for link in pageLinks {
             guard let rawURL = link.attributes["href"],
                   let url = try httpsURL(rawURL, host: siteHost) else { throw malformed("pagination URL") }
+            if let pagedRaw = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "paged" })?.value,
+               let pagedNumber = positiveInteger(pagedRaw) {
+                pageNumbers.append(pagedNumber)
+                continue
+            }
             let path = url.path.split(separator: "/")
-            if path.isEmpty { pageNumbers.append(1) }
-            else if path.count == 2, path[0] == "page", let number = positiveInteger(String(path[1])) {
+            if path.count >= 2, path[path.count - 2] == "page" {
+                guard let number = positiveInteger(String(path.last!)) else { throw malformed("pagination path") }
                 pageNumbers.append(number)
-            } else { throw malformed("pagination path") }
+            } else if !path.contains("page"),
+                      path.isEmpty || path[0] == "category" || path[0] == "tag" || path[0] == "date" {
+                pageNumbers.append(1)
+            } else {
+                throw malformed("pagination path")
+            }
         }
         return JapaneseAsmrParsedPage(works: works, totalPages: pageNumbers.max() ?? requestedPage)
+    }
+
+    static func parseHLSDuration(from data: Data) -> Double? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var total = 0.0
+        var hasSegment = false
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("#EXTINF:"),
+                  let rawValue = line.dropFirst(8).split(separator: ",", omittingEmptySubsequences: false).first,
+                  let seconds = Double(rawValue),
+                  seconds.isFinite, seconds > 0 else { continue }
+            total += seconds
+            hasSegment = true
+        }
+        return (hasSegment && total.isFinite && total > 0) ? total : nil
     }
 
     static func parseDetail(html: String, pageURL: URL) throws -> JapaneseAsmrParsedWork {
@@ -78,20 +151,103 @@ enum JapaneseAsmrPageParser {
         }
         let title = try plainText(heading.body)
         guard !title.isEmpty else { throw malformed("detail title") }
-        let videos = try elements("video", in: content.body)
-            .filter { $0.attributes["descr"] == "本編" }
-        let audio = try tags("audio", in: content.body).filter { $0["id"] == "audio" }
-        var rawMedia = audio.compactMap { $0["src"] }
-        for video in videos { rawMedia += try tags("source", in: video.body).compactMap { $0["src"] } }
-        var mediaURLs = Set<URL>()
-        for raw in rawMedia {
-            guard let url = try httpsURL(raw, host: mediaHost), url.pathExtension.lowercased() == "m3u8" else {
-                throw malformed("main audio URL")
+        let allVideos = try elements("video", in: content.body)
+        let canonicalMainVideos = allVideos.filter { $0.attributes["descr"] == "本編" }
+        let isCanonicalSingleMain = !canonicalMainVideos.isEmpty
+        let selectedVideos = isCanonicalSingleMain ? canonicalMainVideos : allVideos
+        let allAudioElements = try elements("audio", in: content.body)
+        let targetAudioElements = isCanonicalSingleMain
+            ? allAudioElements.filter { $0.attributes["id"] == "audio" }
+            : allAudioElements
+
+        var parsedTracks: [JapaneseAsmrParsedTrack] = []
+        var seenURLs = Set<URL>()
+        var seenStems = Set<String>()
+
+        for (index, video) in selectedVideos.enumerated() {
+            var candidates: [URL] = []
+            if let direct = video.attributes["src"] {
+                candidates.append(try validatedMediaURL(direct))
             }
-            mediaURLs.insert(url)
+            for sourceTag in try tags("source", in: video.body) {
+                if let src = sourceTag["src"] {
+                    candidates.append(try validatedMediaURL(src))
+                }
+            }
+            guard let chosen = candidates.min(by: {
+                formatPriority($0.pathExtension) < formatPriority($1.pathExtension)
+            }) else {
+                continue
+            }
+            let stem = mediaStemKey(chosen)
+            if isCanonicalSingleMain {
+                if !seenURLs.insert(chosen).inserted { continue }
+            } else {
+                guard seenURLs.insert(chosen).inserted, seenStems.insert(stem).inserted else { continue }
+            }
+            let trackTitle = resolvedTrackTitle(
+                attributes: video.attributes,
+                isCanonicalMain: isCanonicalSingleMain,
+                fallbackIndex: parsedTracks.count + 1,
+                totalVideoCount: selectedVideos.count,
+                originalIndex: index
+            )
+            let ext = chosen.pathExtension.lowercased()
+            let isHLS = ext == "m3u8"
+            parsedTracks.append(JapaneseAsmrParsedTrack(
+                title: trackTitle,
+                url: chosen,
+                formatHint: isHLS ? "aac" : ext,
+                isHLS: isHLS
+            ))
         }
-        guard mediaURLs.count <= 1 else { throw malformed("ambiguous main audio") }
-        let cover = try httpsURL(videos.first?.attributes["poster"])
+
+        for audio in targetAudioElements {
+            var candidates: [URL] = []
+            if let direct = audio.attributes["src"] {
+                candidates.append(try validatedMediaURL(direct))
+            }
+            for sourceTag in try tags("source", in: audio.body) {
+                if let src = sourceTag["src"] {
+                    candidates.append(try validatedMediaURL(src))
+                }
+            }
+            guard let chosen = candidates.min(by: {
+                formatPriority($0.pathExtension) < formatPriority($1.pathExtension)
+            }) else {
+                continue
+            }
+            let stem = mediaStemKey(chosen)
+            if isCanonicalSingleMain {
+                // 单本篇双播放器应指向同一主清单地址；若出现不同直链则视为异常页面。
+                if let existing = parsedTracks.first?.url {
+                    guard existing == chosen else { throw malformed("ambiguous main audio") }
+                    continue
+                }
+            } else if seenURLs.contains(chosen) || seenStems.contains(stem) {
+                // `#audioplayer` 常作为 `<video>` 的镜像源，只补充未覆盖的独立音轨。
+                continue
+            }
+            seenURLs.insert(chosen)
+            seenStems.insert(stem)
+            let fallbackTitle = parsedTracks.isEmpty && targetAudioElements.count == 1
+                ? (isCanonicalSingleMain ? "本編" : "Track 1")
+                : "Track \(parsedTracks.count + 1)"
+            let ext = chosen.pathExtension.lowercased()
+            let isHLS = ext == "m3u8"
+            parsedTracks.append(JapaneseAsmrParsedTrack(
+                title: isCanonicalSingleMain ? "本編" : fallbackTitle,
+                url: chosen,
+                formatHint: isHLS ? "aac" : ext,
+                isHLS: isHLS
+            ))
+        }
+
+        if isCanonicalSingleMain && parsedTracks.count > 1 {
+            throw malformed("ambiguous main audio")
+        }
+
+        let cover = try httpsURL(allVideos.first?.attributes["poster"])
             ?? imageURL(try tags("img", in: content.body).first)
         let prefix = String(document[..<heading.range.lowerBound])
         let meta = try elements("p", in: prefix, className: "entry-tagline").last?.body ?? ""
@@ -104,8 +260,8 @@ enum JapaneseAsmrPageParser {
         } else { genres = try linkTexts(in: tagSection) }
         let modified = try tags("meta", in: document)
             .first { $0["property"] == "article:modified_time" }?["content"]
-        let mediaURL = mediaURLs.first
-        let rj = try videos.compactMap { $0.attributes["title"].flatMap(ExternalRJPattern.normalized) }.first
+        let mediaURL = parsedTracks.first?.url
+        let rj = try allVideos.compactMap { $0.attributes["title"].flatMap(ExternalRJPattern.normalized) }.first
             ?? mediaURL.flatMap { ExternalRJPattern.normalized($0.deletingPathExtension().lastPathComponent) }
             ?? catalogRJ(coverURL: cover, text: content.body)
         let updated = try capture(#"\bLast\s+update:\s*([0-9]{4}/[0-9]{2}/[0-9]{2})\b"#,
@@ -116,7 +272,56 @@ enum JapaneseAsmrPageParser {
             publishedDate: try publicationDate(in: meta), updatedDate: updated,
             modifiedAt: modified.flatMap(isoDate),
             tags: genres.filter { seenTags.insert($0).inserted }, mediaURL: mediaURL,
+            tracks: parsedTracks,
             chapters: try audioChapters(in: content.body))
+    }
+
+    private static func validatedMediaURL(_ raw: String) throws -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "%20")
+        guard let url = try httpsURL(trimmed, host: mediaHost),
+              allowedMediaExtensions.contains(url.pathExtension.lowercased()) else {
+            throw malformed("main audio URL")
+        }
+        return url
+    }
+
+    private static func mediaStemKey(_ url: URL) -> String {
+        url.deletingPathExtension().absoluteString.lowercased()
+    }
+
+    private static func formatPriority(_ ext: String) -> Int {
+        switch ext.lowercased() {
+        case "m3u8": return 0
+        case "flac": return 1
+        case "wav": return 2
+        case "mp3": return 3
+        case "m4a": return 4
+        case "aac": return 5
+        case "ogg": return 6
+        case "opus": return 7
+        default: return 99
+        }
+    }
+
+    private static func resolvedTrackTitle(attributes: [String: String],
+                                           isCanonicalMain: Bool,
+                                           fallbackIndex: Int,
+                                           totalVideoCount: Int,
+                                           originalIndex: Int) -> String {
+        if isCanonicalMain || attributes["descr"] == "本編" {
+            return "本編"
+        }
+        if let rawTitle = attributes["title"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTitle.isEmpty,
+           ExternalRJPattern.normalized(rawTitle) == nil {
+            return rawTitle
+        }
+        if let rawDescr = attributes["descr"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawDescr.isEmpty {
+            return rawDescr
+        }
+        return totalVideoCount > 1 || originalIndex > 0 ? "Track \(fallbackIndex)" : "本編"
     }
 
     private static func audioChapters(in html: String) throws -> [ExternalAudioChapter] {

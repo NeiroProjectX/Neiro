@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 管理续播提示、音频类型、关联作品显示及数据源与存储设置。
+/// 应用偏好设置主页面，管理界面外观、语言、播放控制、浏览内容、关联推荐与网络安全选项。
 struct PreferencesView: View {
     @Environment(ResumePromptSettings.self) private var resumeSettings
     @AppStorage("blurContentInAppSwitcher") private var blurContentInAppSwitcher = true
@@ -8,6 +8,7 @@ struct PreferencesView: View {
     @AppStorage("showBlindBoxEntryOnHome") private var showBlindBoxEntryOnHome = true
     @AppStorage("mergeWorkMultiEditions") private var mergeWorkMultiEditions = false
     @AppStorage(ClipboardWorkCoordinator.settingsKey) private var clipboardDetectionEnabled = true
+    @AppStorage(FileBrowserPreferencesKeys.hideSubtitles) private var hideWorkSubtitles = false
     @Environment(EndpointSettingsStore.self) private var endpointSettings
     @Environment(RelatedWorksDisplaySettings.self) private var relatedDisplay
     @Environment(LanguagePreference.self) private var languagePreference
@@ -21,6 +22,7 @@ struct PreferencesView: View {
     @State private var showBlocklist = false
     @State private var showColorMode = false
     @State private var showDisguiseSettings = false
+    @State private var updateService = NeiroUpdateService.shared
 
     var body: some View {
         // 在滚动内容内预留导航高度，避免重复顶部内边距。
@@ -37,9 +39,12 @@ struct PreferencesView: View {
                 recommendationSection
                 Color.clear.frame(height: 16)
                 networkSecuritySection
+                Color.clear.frame(height: 16)
+                applicationUpdateSection
             }
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
         .id(languagePreference.resolvedIdentifier)
         .transparentHeader(.secondary, NeiroLocalization.string("偏好设定")) { dismiss() }
@@ -171,7 +176,6 @@ struct PreferencesView: View {
                 .foregroundStyle(NeiroTheme.textSecondary)
                 .padding(.horizontal, 4)
             VStack(spacing: 0) {
-                // 播放偏好设置项列表
                 audioTypePreferencesRow
                 Divider().padding(.leading, 54)
                 resumePromptRow
@@ -285,6 +289,14 @@ struct PreferencesView: View {
                     isOn: clipboardDetectionEnabled,
                     set: { clipboardDetectionEnabled = $0 },
                     hint: "切回应用时自动识别剪贴板中的作品编号"
+                )
+                Divider().padding(.leading, 54)
+                relatedToggleRow(
+                    icon: SettingsSymbol.hideWorkSubtitles.systemName,
+                    label: SettingsSymbol.hideWorkSubtitles.title,
+                    isOn: hideWorkSubtitles,
+                    set: { hideWorkSubtitles = $0 },
+                    hint: "隐藏作品文件列表中的字幕文件"
                 )
             }
             .neiroCardSurface(cornerRadius: 12)
@@ -494,6 +506,116 @@ struct PreferencesView: View {
         .accessibilityLabel(SettingsSymbol.backgroundPrivacy.localizedTitle)
         .accessibilityValue(NeiroLocalization.string(blurContentInAppSwitcher ? "开启" : "关闭"))
         .accessibilityHint(NeiroLocalization.string("在多任务切换器中模糊遮挡内容，防止封面外露"))
+    }
+
+    // MARK: - 应用更新
+
+    private var applicationUpdateSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("应用更新")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .padding(.horizontal, 4)
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        Image(systemName: SettingsSymbol.checkUpdates.systemName)
+                            .symbolVariant(.none)
+                            .font(.system(size: 20))
+                            .foregroundStyle(NeiroTheme.accentText)
+                            .frame(width: 28)
+
+                        if updateService.isAutoCheckEnabled {
+                            Text(SettingsSymbol.checkUpdates.title)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(NeiroTheme.textPrimary)
+                        } else {
+                            HStack(spacing: 8) {
+                                Text(SettingsSymbol.checkUpdates.title)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(NeiroTheme.textPrimary)
+                                Text(verbatim: "·")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(NeiroTheme.textTertiary)
+                                checkNowButton
+                            }
+                        }
+
+                        Spacer(minLength: 0)
+                        Toggle("", isOn: $updateService.isAutoCheckEnabled)
+                            .labelsHidden()
+                            .tint(NeiroTheme.accentCrimson)
+                            .accessibilityLabel(SettingsSymbol.checkUpdates.localizedTitle)
+                            .accessibilityValue(NeiroLocalization.string(updateService.isAutoCheckEnabled ? "开启" : "关闭"))
+                    }
+
+                    if updateService.isAutoCheckEnabled {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(UpdateCheckCycle.allCases) { option in
+                                    let isSelected = updateService.cycle == option
+                                    Button {
+                                        guard !isSelected else { return }
+                                        updateService.cycle = option
+                                    } label: {
+                                        Text(option.title)
+                                            .font(.footnote.weight(isSelected ? .semibold : .medium))
+                                            .lineLimit(1)
+                                            .foregroundStyle(isSelected ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 26)
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 7,
+                                                                 style: .continuous)
+                                                    .strokeBorder(NeiroTheme.accentText, lineWidth: isSelected ? 1.25 : 0)
+                                            }
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                                }
+
+                                checkNowButton
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .padding(.leading, 40)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(minHeight: 44)
+            }
+            .neiroCardSurface(cornerRadius: 12)
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private var checkNowButton: some View {
+        Button {
+            Task { await updateService.checkNowFromPreferences() }
+        } label: {
+            Group {
+                if updateService.isCheckingManually {
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 28, height: 12)
+                } else {
+                    Text("立即")
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(NeiroTheme.accentText)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(NeiroTheme.accentText, lineWidth: 1.25)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(updateService.isCheckingManually)
     }
 
     // MARK: - 通用切换行

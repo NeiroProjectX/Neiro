@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 编辑睡眠计划；关闭保留原计划，确认后才应用草稿。
 struct SleepTimerView: View {
@@ -95,137 +96,137 @@ struct SleepTimerView: View {
     ]
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    currentPlanRow
+        ScrollView {
+            VStack(spacing: 16) {
+                currentPlanRow
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("定时关闭")
-                            .font(.headline)
-                            .foregroundStyle(NeiroTheme.textPrimary)
-                        LazyVGrid(columns: columns, spacing: 10) {
-                            ForEach(presets, id: \.self) { min in
-                                presetButton(min)
-                            }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("定时关闭")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(presets, id: \.self) { min in
+                            presetButton(min)
                         }
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            draft.toggleEndOfTrack()
-                        } label: {
-                            stopOptionRow("本曲播完即停", isSelected: draft.selectsEndOfTrack)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityValue(draft.selectsEndOfTrack ? "已选中" : "未选中")
-                        .accessibilityAddTraits(draft.selectsEndOfTrack ? .isSelected : [])
-                        .accessibilityHint("不按定时时间，当前曲目结束后停止；再次点按恢复之前的时间选择")
-
-                        Button {
-                            draft.toggleFinishCurrentTrack()
-                        } label: {
-                            stopOptionRow("到时播完再停", isSelected: draft.selectsFinishCurrentTrack)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityValue(draft.selectsFinishCurrentTrack ? "已选中" : "未选中")
-                        .accessibilityAddTraits(draft.selectsFinishCurrentTrack ? .isSelected : [])
-                        .accessibilityHint("配合所选时间，到时等待正在播放的曲目结束再停止；取消选择则严格到时停止")
-                    }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("选择时间")
-                                .font(.headline)
-                                .foregroundStyle(NeiroTheme.textPrimary)
-                            Spacer()
-                            Text(clockPreview)
-                                .font(.subheadline.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(!draft.selectsEndOfTrack && draft.timedDraft.mode != .none
-                                                 ? NeiroTheme.accentText : NeiroTheme.textSecondary)
-                        }
-                        .frame(minHeight: 32)
-                        DatePicker("时间", selection: Binding(
-                            get: { draftDate },
-                            set: {
-                                draftDate = $0
-                                draft.selectTime(.clock)
-                            }), displayedComponents: .hourAndMinute)
-                            .labelsHidden()
-                            .datePickerStyle(.wheel)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
-                            .neiroCardSurface(cornerRadius: 12)
-
-                        Button {
-                            let now = Date()
-                            draftError = nil
-                            let timed = draft.timedDraft
-                            if draft.selectsEndOfTrack {
-                                if initialPlan != player.sleepTimerState || !retainsIndependentTrackEnd {
-                                    player.setStopAfterCurrentTrack()
-                                }
-                                dismiss()
-                                return
-                            }
-                            switch timed.mode {
-                            case .none:
-                                player.cancelSleepTimer()
-                            case .existing:
-                                if timed.finishCurrentTrack != initialPlan?.finishCurrentTrack {
-                                    player.setSleepTimerFinishCurrentTrack(timed.finishCurrentTrack)
-                                }
-                            case .minutes(let min):
-                                player.setSleepTimer(minutes: min, finishCurrentTrack: timed.finishCurrentTrack)
-                            case .clock:
-                                guard let target = normalizedDraftTarget(now: now) else {
-                                    draftError = "无法计算所选时间，请重新选择"
-                                    return
-                                }
-                                player.setSleepTimer(date: target, finishCurrentTrack: timed.finishCurrentTrack)
-                            }
-                            dismiss()
-                        } label: {
-                            Text("确认定时")
-                                .frame(width: 160)
-                        }
-                        .buttonStyle(CompactPrimaryActionStyle())
-                        .disabled(!canConfirmDraft)
-                        .accessibilityLabel("确认定时 \(confirmAccessibilityHint)")
-                        .frame(maxWidth: .infinity)
-                        if !canConfirmDraft {
-                            Text(draft.selectsEndOfTrack && player.currentTrack == nil ? "请先播放曲目" : "请先选择定时时间")
-                                .font(.caption)
-                                .foregroundStyle(NeiroTheme.textSecondary)
-                        }
-                    }
-
-                    if let draftError {
-                        Text(draftError.neiroLocalized).font(.caption).foregroundStyle(NeiroTheme.dangerText)
                     }
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 20)
-                .padding(.bottom, NeiroLayout.pageBottomSpacing)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .background(NeiroTheme.background)
-            .navigationTitle("睡眠定时")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .tint(NeiroTheme.accentCrimson)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .buttonStyle(NeiroTextActionStyle())
+
+                HStack(spacing: 8) {
+                    Button {
+                        draft.toggleEndOfTrack()
+                    } label: {
+                        stopOptionRow("本曲播完即停", isSelected: draft.selectsEndOfTrack)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(draft.selectsEndOfTrack ? "已选中" : "未选中")
+                    .accessibilityAddTraits(draft.selectsEndOfTrack ? .isSelected : [])
+                    .accessibilityHint("不按定时时间，当前曲目结束后停止；再次点按恢复之前的时间选择")
+
+                    Button {
+                        draft.toggleFinishCurrentTrack()
+                    } label: {
+                        stopOptionRow("到时播完再停", isSelected: draft.selectsFinishCurrentTrack)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(draft.selectsFinishCurrentTrack ? "已选中" : "未选中")
+                    .accessibilityAddTraits(draft.selectsFinishCurrentTrack ? .isSelected : [])
+                    .accessibilityHint("配合所选时间，到时等待正在播放的曲目结束再停止；取消选择则严格到时停止")
                 }
-                .neiroToolbarActionBackground()
+
+                clockSection
+
+                if !canConfirmDraft {
+                    Text(draft.selectsEndOfTrack && player.currentTrack == nil ? "请先播放曲目" : "请先选择定时时间")
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                }
+
+                if let draftError {
+                    Text(draftError.neiroLocalized).font(.caption).foregroundStyle(NeiroTheme.dangerText)
+                }
             }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, NeiroLayout.pageBottomSpacing)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(
+            title: NeiroLocalization.string("睡眠定时"),
+            trailing: {
+                Button("确认", action: applyDraftAndDismiss)
+                    .buttonStyle(NeiroTextActionStyle())
+                    .disabled(!canConfirmDraft)
+                    .accessibilityLabel("确认定时 \(confirmAccessibilityHint)")
+            }
+        )
+        .tint(NeiroTheme.accentCrimson)
         .neiroSheetSurface()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .onAppear(perform: loadCurrentPlan)
+    }
+
+    private var clockSection: some View {
+        let isClockSelected = !draft.selectsEndOfTrack && draft.timedDraft.mode == .clock
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("选择时间")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                Spacer()
+                if previewTarget != nil {
+                    Text(clockPreview)
+                        .font(.footnote.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(isClockSelected ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                }
+            }
+
+            SleepTimeWheelPicker(selection: Binding(
+                get: { draftDate },
+                set: {
+                    draftDate = $0
+                    draft.selectTime(.clock)
+                }
+            ))
+            .frame(height: 118)
+            .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.6)
+            }
+        }
+    }
+
+    private func applyDraftAndDismiss() {
+        let now = Date()
+        draftError = nil
+        let timed = draft.timedDraft
+        if draft.selectsEndOfTrack {
+            if initialPlan != player.sleepTimerState || !retainsIndependentTrackEnd {
+                player.setStopAfterCurrentTrack()
+            }
+            dismiss()
+            return
+        }
+        switch timed.mode {
+        case .none:
+            player.cancelSleepTimer()
+        case .existing:
+            if timed.finishCurrentTrack != initialPlan?.finishCurrentTrack {
+                player.setSleepTimerFinishCurrentTrack(timed.finishCurrentTrack)
+            }
+        case .minutes(let min):
+            player.setSleepTimer(minutes: min, finishCurrentTrack: timed.finishCurrentTrack)
+        case .clock:
+            guard let target = normalizedDraftTarget(now: now) else {
+                draftError = "无法计算所选时间，请重新选择"
+                return
+            }
+            player.setSleepTimer(date: target, finishCurrentTrack: timed.finishCurrentTrack)
+        }
+        dismiss()
     }
 
     private var retainsCountdown: Bool {
@@ -265,41 +266,49 @@ struct SleepTimerView: View {
 
     /// `title` 用 `LocalizedStringKey`：`Text(String)` 是原样显示的重载，不会查语言表。
     private func stopOptionRow(_ title: LocalizedStringKey, isSelected: Bool) -> some View {
-        HStack(spacing: 4) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .fixedSize(horizontal: false, vertical: true)
-            Image(systemName: "checkmark")
-                .font(.caption.weight(.bold))
-                .opacity(isSelected ? 1 : 0)
-                .accessibilityHidden(true)
-        }
-        .foregroundStyle(NeiroTheme.selectionForeground(isSelected))
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, minHeight: 40)
-        .background(NeiroTheme.selectionFill(isSelected), in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(.white.opacity(isSelected ? 0.85 : 0), lineWidth: 1)
-        }
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
+        Text(title)
+            .font(.subheadline.weight(isSelected ? .bold : .semibold))
+            .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .background(
+                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                    .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                    .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 1)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
     }
 
     private func presetButton(_ minutes: Int) -> some View {
         let selected = !draft.selectsEndOfTrack && draft.timedDraft.mode == .minutes(minutes)
         return Button {
             draft.selectTime(.minutes(minutes))
+            draftDate = Date().addingTimeInterval(TimeInterval(minutes) * 60)
         } label: {
-            VStack(spacing: 4) {
+            VStack(spacing: 2) {
                 Text("\(minutes)")
-                    .font(.system(size: 20, weight: .bold).monospacedDigit())
+                    .font(.system(size: 19, weight: .bold).monospacedDigit())
+                    .foregroundStyle(selected ? Color.white : NeiroTheme.textPrimary)
                 Text("分钟")
                     .font(.caption)
+                    .foregroundStyle(selected ? Color.white.opacity(0.88) : NeiroTheme.textTertiary)
             }
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .neiroSelection(isSelected: selected)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(
+                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                    .fill(selected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                    .strokeBorder(selected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 1)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -446,17 +455,192 @@ struct SleepTimerView: View {
 
 /// 取消为次要动作，缩小色块并保留独立的标准触摸区域。
 private struct SleepTimerCancelButtonStyle: ButtonStyle {
-    @ScaledMetric(relativeTo: .footnote) private var fontSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .footnote) private var fontSize: CGFloat = 13
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: fontSize, weight: .semibold))
+            .font(.system(size: min(fontSize, 17), weight: .semibold))
             .foregroundStyle(.white)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(NeiroTheme.destructiveAccent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(NeiroTheme.destructiveAccent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .opacity(configuration.isPressed ? 0.8 : 1)
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
+    }
+}
+
+/// 24 小时制双列时间滚轮：底层复用 UIPickerView 消除懒加载居中偏差，选中框采用 8pt 连续倒角替代系统大胶囊。
+private struct SleepTimeWheelPicker: View {
+    @Binding var selection: Date
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                .fill(NeiroTheme.controlFill)
+                .overlay {
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .strokeBorder(NeiroTheme.hairline, lineWidth: 0.6)
+                }
+                .frame(height: 34)
+                .padding(.horizontal, 14)
+
+            HStack(spacing: 14) {
+                WheelPickerColumnRepresentable(
+                    selection: $selection,
+                    componentCount: 1,
+                    modulus: 24,
+                    isHour: true
+                )
+                .frame(width: 72, height: 114)
+                .clipped()
+                .contentShape(Rectangle())
+
+                Text(":")
+                    .font(.system(size: 19, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
+
+                WheelPickerColumnRepresentable(
+                    selection: $selection,
+                    componentCount: 1,
+                    modulus: 60,
+                    isHour: false
+                )
+                .frame(width: 72, height: 114)
+                .clipped()
+                .contentShape(Rectangle())
+            }
+            .frame(height: 114)
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 22)
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 22)
+                }
+            }
+        }
+        .frame(height: 114)
+        .frame(maxWidth: .infinity)
+    }
+}
+
+private struct WheelPickerColumnRepresentable: UIViewRepresentable {
+    @Binding var selection: Date
+    let componentCount: Int
+    let modulus: Int
+    let isHour: Bool
+
+    private static let loopCycles = 100
+    private static let middleCycleOffset = 50
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> NoIndicatorPickerView {
+        let picker = NoIndicatorPickerView()
+        picker.clipsToBounds = true
+        picker.dataSource = context.coordinator
+        picker.delegate = context.coordinator
+        picker.backgroundColor = .clear
+        let current = currentValue(from: selection)
+        picker.selectRow(Self.middleCycleOffset * modulus + current, inComponent: 0, animated: false)
+        picker.accessibilityLabel = NeiroLocalization.string(isHour ? "小时" : "分钟")
+        return picker
+    }
+
+    func updateUIView(_ uiView: NoIndicatorPickerView, context: Context) {
+        context.coordinator.parent = self
+        let target = currentValue(from: selection)
+        let selectedRow = uiView.selectedRow(inComponent: 0)
+        let displayed = (selectedRow % modulus + modulus) % modulus
+        if displayed != target {
+            uiView.selectRow(Self.middleCycleOffset * modulus + target, inComponent: 0, animated: true)
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: NoIndicatorPickerView, context: Context) -> CGSize {
+        CGSize(width: proposal.width ?? 72, height: proposal.height ?? 114)
+    }
+
+    private func currentValue(from date: Date) -> Int {
+        let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+        return isHour ? (parts.hour ?? 0) : (parts.minute ?? 0)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIPickerViewDataSource, UIPickerViewDelegate {
+        var parent: WheelPickerColumnRepresentable
+
+        init(parent: WheelPickerColumnRepresentable) {
+            self.parent = parent
+        }
+
+        func numberOfComponents(in pickerView: UIPickerView) -> Int {
+            parent.componentCount
+        }
+
+        func pickerView(_ pickerView: UIPickerView, numberOfRowsInComponent component: Int) -> Int {
+            parent.modulus * WheelPickerColumnRepresentable.loopCycles
+        }
+
+        func pickerView(_ pickerView: UIPickerView, rowHeightForComponent component: Int) -> CGFloat {
+            32
+        }
+
+        func pickerView(_ pickerView: UIPickerView, widthForComponent component: Int) -> CGFloat {
+            72
+        }
+
+        func pickerView(_ pickerView: UIPickerView, viewForRow row: Int, forComponent component: Int, reusing view: UIView?) -> UIView {
+            let label = (view as? UILabel) ?? UILabel()
+            let val = (row % parent.modulus + parent.modulus) % parent.modulus
+            label.text = String(format: "%02d", val)
+            label.textAlignment = .center
+            label.font = .monospacedDigitSystemFont(ofSize: 19, weight: .semibold)
+            label.textColor = UIColor(NeiroTheme.textPrimary)
+            return label
+        }
+
+        func pickerView(_ pickerView: UIPickerView, didSelectRow row: Int, inComponent component: Int) {
+            let newVal = (row % parent.modulus + parent.modulus) % parent.modulus
+            let cal = Calendar.current
+            let parts = cal.dateComponents([.hour, .minute], from: parent.selection)
+            let h = parent.isHour ? newVal : (parts.hour ?? 0)
+            let m = parent.isHour ? (parts.minute ?? 0) : newVal
+            if let updated = cal.date(bySettingHour: h, minute: m, second: 0, of: parent.selection) {
+                parent.selection = updated
+            }
+        }
+    }
+}
+
+private final class NoIndicatorPickerView: UIPickerView {
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: 72, height: 114)
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.contains(point)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        clipsToBounds = true
+        // 隐藏 UIKit 默认水平大胶囊选中条，改由 SwiftUI 底层提供 8pt 方形连续倒角高亮框。
+        for subview in subviews {
+            if !(subview is UITableView),
+               abs(subview.center.y - bounds.midY) < 8,
+               subview.bounds.height > 20,
+               subview.bounds.height <= 46,
+               subview.bounds.width > bounds.width * 0.45 {
+                subview.isHidden = true
+                subview.alpha = 0
+            }
+        }
     }
 }

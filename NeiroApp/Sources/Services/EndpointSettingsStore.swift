@@ -140,15 +140,8 @@ final class EndpointSettingsStore {
         await measurementTask?.value
     }
 
-    /// 路由专用：**不等待**探测结果，只保证最终会探测一次。
-    ///
-    /// 冷启动时首个业务请求不应卡在 4 端点探测后面（最多 8 次往返，单端点最坏 8s+10s，
-    /// 且 probeAll 要等全部端点）。探测结果从不持久化，所以旧实现等于每次冷启动都重罚一次。
-    ///
-    /// 这里只触发后台探测就返回：候选端点此时为空，
-    /// `EndpointRoutingPolicy.resolveCandidates` 按规范顺序返回全部端点（主站首位，镜像作灾备），
-    /// 首请求因此立刻发出；探测结果在下一次请求或页面刷新时自然生效。
-    /// 手动指定端点时本方法同样不探测（与 await 版本一致）。
+    /// 异步触发一次后台探测并立即返回，避免冷启动或快照过期时阻塞首个可回退请求。
+    /// 探测完成前由 `EndpointRoutingPolicy` 按规范顺序提供全部候选端点（主站首位、镜像灾备）；手动模式或 30s 冷却期内跳过。
     func startRoutingMeasurementIfNeeded() {
         guard !isPureOfflineMode() else { return }
         guard selectionMode.pinnedEndpointID == nil else { return }

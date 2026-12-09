@@ -63,6 +63,8 @@ final class UserReviewService {
     private var sessionGeneration = 0
     private var listGeneration = 0
     private var statusGeneration: [Int: Int] = [:]
+    /// 当前会话已完整扫完过 `/api/review` 且未触及分页上限时，未命中记录可直接视为已确认空状态。
+    private var hasExhaustedFullIndex = false
 
     init(api: AsmrAPI, auth: AuthSession) {
         self.api = api
@@ -109,6 +111,7 @@ final class UserReviewService {
         myFilter = nil
         listGeneration += 1
         statusGeneration.removeAll()
+        hasExhaustedFullIndex = false
     }
 
     private func isCurrentSession(_ token: Int) -> Bool {
@@ -132,8 +135,9 @@ final class UserReviewService {
     /// 详情可能缺少评分或评语，写入前须先通过 `ensureCompleteReview` 确认完整字段。
     func hydrate(from work: Work) {
         guard auth.state == .authenticated else { return }
-        // 完整草稿不能被详情中的不完整字段覆盖。
+        // 完整草稿不能被详情中的不完整字段覆盖；已有错误提示时不抹掉重试状态。
         if let existing = snapshots[work.id], existing.completeness == .complete { return }
+        guard errors[work.id] == nil else { return }
         let p: ReviewProgress? = (work.progress.flatMap { ReviewProgress(rawValue: $0) })
         snapshots[work.id] = ReviewSnapshot(
             progress: p,
@@ -141,14 +145,30 @@ final class UserReviewService {
             reviewText: work.reviewText,
             completeness: .partial
         )
-        errors[work.id] = nil
     }
 
-    /// 分页确认完整草稿；只有遍历耗尽才可断定不存在，达到上限或请求失败仍保持未确认。
-    func ensureCompleteReview(for workID: Int) async {
+    /// 分页确认完整草稿；先查第 1 页并按总页数有限并发补齐余页，全量扫完后本会话内未命中作品可直接判空。
+    func ensureCompleteReview(for workID: Int, forceRefresh: Bool = false) async {
         guard auth.state == .authenticated else { return }
-        if let s = snapshots[workID], s.completeness == .complete { return }
+        await ensureSynced()
+        guard auth.state == .authenticated else { return }
+        if !forceRefresh, let s = snapshots[workID], s.completeness == .complete { return }
+        if !forceRefresh, hasExhaustedFullIndex, !writingWorks.contains(workID) {
+            let hasPartialData = snapshots[workID].map {
+                $0.progress != nil || $0.rating != nil || !($0.reviewText ?? "").isEmpty
+            } ?? false
+            if !hasPartialData {
+                snapshots[workID] = ReviewSnapshot(
+                    progress: nil, rating: nil, reviewText: nil, completeness: .complete
+                )
+                errors[workID] = nil
+                return
+            }
+        }
         guard !loadingWorks.contains(workID) else { return }
+        if forceRefresh {
+            hasExhaustedFullIndex = false
+        }
         let token = sessionGeneration
         let tokenAccountKey = accountKey
         statusGeneration[workID, default: 0] += 1
@@ -162,58 +182,109 @@ final class UserReviewService {
 
         let pageSize = 100
         let maxPages = 10  // 超出上限时不假设草稿为空。
-        var page = 1
+        let batchConcurrency = 3
         var exhausted = false
 
-        while page <= maxPages && !exhausted {
-            guard isCurrentSession(token), tokenAccountKey == accountKey,
-                  gen == (statusGeneration[workID] ?? 0) else { return }
+        func isStillValid() -> Bool {
+            isCurrentSession(token) && tokenAccountKey == accountKey && gen == (statusGeneration[workID] ?? 0)
+        }
 
-            do {
-                let resp = try await api.getUserReviews(
-                    filter: nil, page: page, pageSize: pageSize
+        func recordWorks(_ works: [Work]) {
+            for w in works where (forceRefresh || snapshots[w.id]?.completeness != .complete) && !writingWorks.contains(w.id) {
+                snapshots[w.id] = ReviewSnapshot(
+                    progress: w.progress.flatMap { ReviewProgress(rawValue: $0) },
+                    rating: w.userRating,
+                    reviewText: w.reviewText,
+                    completeness: .complete
                 )
-                guard isCurrentSession(token), tokenAccountKey == accountKey,
-                      gen == (statusGeneration[workID] ?? 0) else { return }
-
-                for w in resp.works where snapshots[w.id]?.completeness != .complete && !writingWorks.contains(w.id) {
-                    snapshots[w.id] = ReviewSnapshot(
-                        progress: w.progress.flatMap { ReviewProgress(rawValue: $0) },
-                        rating: w.userRating,
-                        reviewText: w.reviewText,
-                        completeness: .complete
-                    )
-                }
-
-                if resp.works.contains(where: { $0.id == workID }) {
-                    errors[workID] = nil
-                    return
-                }
-
-                if !resp.pagination.hasNextPage || resp.works.isEmpty {
-                    exhausted = true
-                } else {
-                    page += 1
-                }
-            } catch {
-                guard isCurrentSession(token), tokenAccountKey == accountKey,
-                      gen == (statusGeneration[workID] ?? 0) else { return }
-                if snapshots[workID] == nil {
-                    snapshots[workID] = ReviewSnapshot(
-                        progress: nil, rating: nil, reviewText: nil, completeness: .partial
-                    )
-                }
-                errors[workID] = friendlyError(error)
-                return
             }
         }
 
-        guard isCurrentSession(token), tokenAccountKey == accountKey,
-              gen == (statusGeneration[workID] ?? 0) else { return }
+        do {
+            let firstResp = try await api.getUserReviews(
+                filter: nil, page: 1, pageSize: pageSize
+            )
+            guard isStillValid() else { return }
+            recordWorks(firstResp.works)
 
-        // 列表可能已补全此草稿，甚至已有后续写入；迟到的穷尽结果不能覆盖它。
-        guard snapshots[workID]?.completeness != .complete, !writingWorks.contains(workID) else { return }
+            if !firstResp.pagination.hasNextPage || firstResp.works.isEmpty {
+                exhausted = true
+            }
+
+            if firstResp.works.contains(where: { $0.id == workID }) {
+                if exhausted { hasExhaustedFullIndex = true }
+                errors[workID] = nil
+                return
+            }
+
+            if !exhausted {
+                let targetEndPage = min(maxPages, max(2, firstResp.pagination.totalPages))
+                var nextPage = 2
+                while nextPage <= targetEndPage && !exhausted {
+                    guard isStillValid() else { return }
+                    let batchEnd = min(targetEndPage, nextPage + batchConcurrency - 1)
+                    let batchPages = Array(nextPage...batchEnd)
+                    let apiClient = self.api
+
+                    var foundTarget = false
+                    var batchExhausted = false
+                    try await withThrowingTaskGroup(of: WorksResponse.self) { group in
+                        for page in batchPages {
+                            group.addTask {
+                                try await apiClient.getUserReviews(
+                                    filter: nil, page: page, pageSize: pageSize
+                                )
+                            }
+                        }
+                        for try await resp in group {
+                            guard isStillValid() else {
+                                group.cancelAll()
+                                return
+                            }
+                            recordWorks(resp.works)
+                            if resp.works.contains(where: { $0.id == workID }) {
+                                foundTarget = true
+                            }
+                            if !resp.pagination.hasNextPage || resp.works.isEmpty {
+                                batchExhausted = true
+                            }
+                            if foundTarget {
+                                group.cancelAll()
+                                break
+                            }
+                        }
+                    }
+
+                    if !isStillValid() { return }
+                    if foundTarget {
+                        if batchExhausted { hasExhaustedFullIndex = true }
+                        errors[workID] = nil
+                        return
+                    }
+                    if batchExhausted {
+                        exhausted = true
+                    } else {
+                        nextPage = batchEnd + 1
+                    }
+                }
+            }
+        } catch {
+            guard isStillValid() else { return }
+            if snapshots[workID] == nil {
+                snapshots[workID] = ReviewSnapshot(
+                    progress: nil, rating: nil, reviewText: nil, completeness: .partial
+                )
+            }
+            errors[workID] = friendlyError(error)
+            return
+        }
+
+        guard isStillValid() else { return }
+
+        // 列表可能已补全此草稿，甚至已有后续写入；非强制刷新时迟到的穷尽结果不能覆盖它。
+        guard (forceRefresh || snapshots[workID]?.completeness != .complete), !writingWorks.contains(workID) else { return }
         if exhausted {
+            hasExhaustedFullIndex = true
             snapshots[workID] = ReviewSnapshot(
                 progress: nil, rating: nil, reviewText: nil, completeness: .complete
             )
@@ -230,7 +301,7 @@ final class UserReviewService {
 
     func retryCompleteReview(for workID: Int) async {
         errors[workID] = nil
-        await ensureCompleteReview(for: workID)
+        await ensureCompleteReview(for: workID, forceRefresh: true)
     }
 
     // MARK: - 写入

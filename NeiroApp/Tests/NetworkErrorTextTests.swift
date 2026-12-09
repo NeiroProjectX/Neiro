@@ -228,6 +228,9 @@ final class NetworkErrorTextTests: XCTestCase {
 
         let remoteChinese = ExternalSourceError.remoteApplicationError(code: 500, message: "会员权限字段格式错误")
         XCTAssertEqual(NetworkErrorText.message(for: remoteChinese), "会员权限字段格式错误")
+
+        let regionBlocked = ExternalSourceError.remoteApplicationError(code: 451, message: "")
+        XCTAssertEqual(NetworkErrorText.message(for: regionBlocked), "当前地区受限（451）")
     }
 
     func testUnderlyingErrorTraversalGuardsCyclesAndMaxDepth() {

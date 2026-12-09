@@ -115,7 +115,7 @@ final class WorkPlaylistMembershipService {
         var nonSystem: Set<String> = []
         let pageSize = 100
         var page = 1
-        let maxPages = 10  // 100*10=1000 列表上限
+        let maxPages = 10  // 限制单次归属查询页数，避免列表过多时无限分页
         var complete = false
         while page <= maxPages {
             do {

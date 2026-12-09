@@ -1,7 +1,7 @@
 import SwiftUI
 import AVKit
 
-/// AVKit owns playback controls, fullscreen presentation, and normal device rotation.
+/// 由 AVKit 接管播放控制、全屏转场与设备旋转。
 struct NativeVideoPreview: UIViewControllerRepresentable {
     let player: AVPlayer
 

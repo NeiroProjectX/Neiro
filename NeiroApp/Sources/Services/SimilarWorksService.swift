@@ -134,7 +134,7 @@ final class SimilarWorksService {
         }
         switch apiError {
         case .transport:
-            return "网络连接失败，请检查网络后重试"
+            return "网络未连接"
         default:
             return "相似作品加载失败，请稍后重试"
         }

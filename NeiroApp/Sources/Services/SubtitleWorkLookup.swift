@@ -42,7 +42,7 @@ enum SubtitleWorkLookup {
 
         init(policy: Policy) {
             self.policy = policy
-            self.interval = 1.0
+            self.interval = policy.initialRequestInterval ?? policy.minimumRequestInterval
         }
 
         /// 申请一次全局发令；返回需要等待的秒数（0 = 立即放行并占位）。
@@ -78,7 +78,7 @@ enum SubtitleWorkLookup {
 
     struct Policy: Sendable {
         var minimumRequestInterval: TimeInterval = 0.5
-        // A supplied start interval enables gradual acceleration; nil preserves fixed pacing.
+        // 按可调速策略逐步放行；nil 表示固定请求间隔。
         var initialRequestInterval: TimeInterval? = nil
         var maximumConcurrentRequests = 4
         var maximumRateLimitRetries = 3
@@ -174,8 +174,30 @@ enum SubtitleWorkLookup {
 
     @MainActor
     static func resolvePending(in library: SubtitleLibraryStore, api: AsmrAPI,
-                               policy: Policy = Policy(minimumRequestInterval: 0.1, initialRequestInterval: 0.5),
+                               policy: Policy = Policy(minimumRequestInterval: 0.25,
+                                                       initialRequestInterval: 0.35,
+                                                       maximumConcurrentRequests: 2,
+                                                       maximumRateLimitRetries: 2,
+                                                       checkpointSize: 25),
+                               localWorks: [SubtitleWorkReference]? = nil,
                                progress: Progress? = nil) async -> [String] {
+        // 先利用本机已缓存作品做零耗时离线匹配，显著减少远端请求次数。
+        let cachedCandidates = localWorks ?? CachedWorkMetadataStore.shared.snapshots.values.map {
+            SubtitleWorkReference(workID: $0.workID, sourceID: $0.sourceID, title: $0.title)
+        }
+        if !cachedCandidates.isEmpty {
+            let pendingIDs = Set(library.snapshot.groups.filter(canResolve).compactMap(\.detectedSourceID))
+            if !pendingIDs.isEmpty {
+                let matchedLocally = cachedCandidates.filter {
+                    if let rj = SubtitleRJ.normalized($0.sourceID) { return pendingIDs.contains(rj) }
+                    return false
+                }
+                if !matchedLocally.isEmpty {
+                    try? await library.registerVerifiedWorks(matchedLocally)
+                }
+            }
+        }
+
         let endpoints = api.lookupEndpoints
         let channels = Channels(
             direct: { digits, endpoint in
@@ -207,7 +229,7 @@ enum SubtitleWorkLookup {
     static func searchExpression(for input: String) -> String {
         guard let normalized = SubtitleRJ.normalized(input) else { return input }
         let digits = normalized.dropFirst(2)
-        // The durable identity pads every RJ to eight digits; the catalogue searches old works by six digits.
+        // 库内恒定保存 8 位规范 RJ，旧作检索接口需剥去前导双零。
         return digits.hasPrefix("00") ? "RJ" + String(digits.dropFirst(2)) : normalized
     }
 
@@ -255,7 +277,7 @@ enum SubtitleWorkLookup {
         @MainActor func persistConfirmed() async -> Bool {
             guard !verified.isEmpty else { return true }
             let batch = verified
-            // A user cancellation stops network work, but does not discard already confirmed metadata.
+            // 用户取消仅中止网络请求，已核验结果仍落库保留。
             let commit = Task { @MainActor in try await library.registerVerifiedWorks(batch) }
             do {
                 try await commit.value
@@ -419,17 +441,13 @@ enum SubtitleWorkLookup {
                         if SubtitleRJ.normalized(work.sourceId) == identifier {
                             return .verified(reference(for: work))
                         }
-                        // 番号与目录数字 ID 不一致的边缘作品直接归入手动关联：
-                        // 搜索兜底再命中同一作品的概率极低，省一次请求也不掩盖需人工确认的事实。
-                        return .unresolved(identifier)
+                        // 作品数字 ID 与 RJ 不一致时改走 RJ 搜索复核。
+                        try await lane.waitForPermit()
                     case .notFound:
                         try Task.checkCancellation()
                         lane.succeeded()
-                        if let authoritative = channels.authoritativeEndpoint {
-                            return lane.endpoint == authoritative
-                                ? .confirmedMiss(identifier) : .tentativeMiss(identifier)
-                        }
-                        return .unresolved(identifier)
+                        // 数字 ID 返回 404 时改走 RJ 搜索，避免仅在搜索索引下可见的作品漏匹配。
+                        try await lane.waitForPermit()
                     case .unsupported:
                         try await lane.waitForPermit()
                     }
@@ -523,7 +541,7 @@ enum SubtitleWorkLookup {
                     let message = "服务限流，等待 \(String(format: "%.0f", ceil(cooldownUntil.timeIntervalSince(now)))) 秒后继续匹配…"
                     if message != lastWaitMessage { progress?(message); lastWaitMessage = message }
                 }
-                // Recheck the shared deadline after waking; another request may have extended it.
+                // 唤醒后重新核对共享截止时间，防止并发限流已将其延后。
                 try await policy.sleep(min(remaining, 30))
             }
         }
@@ -544,7 +562,7 @@ enum SubtitleWorkLookup {
 
         func rateLimited(retryAfter: Date?, attempt: Int) {
             if let initialInterval = policy.initialRequestInterval {
-                // A throttling response ends acceleration for this run, including successes already in flight.
+                // 一旦出现限流响应即结束本轮加速，涵盖在途请求。
                 hasBeenRateLimited = true
                 requestInterval = min(30, max(initialInterval, requestInterval * 2))
                 nextRequestAt = max(nextRequestAt, lastRequestAt.addingTimeInterval(requestInterval))

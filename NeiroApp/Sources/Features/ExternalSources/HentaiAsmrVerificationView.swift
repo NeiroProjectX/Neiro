@@ -7,88 +7,48 @@ struct HentaiAsmrVerificationView: View {
     let url: URL
     let onRetry: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @State private var message: String?
     @State private var isLoading = true
     @State private var reloadID = UUID()
+    @State private var overlayPhase: ExternalVerificationOverlayPhase = .browsing
+    @State private var hasCompleted = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Text("完成验证并重试")
-                .font(.footnote)
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .frame(maxWidth: .infinity)
-                .padding(.bottom, 10)
-            if let message {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
-                    .accessibilityIdentifier("hentaiasmr-verification-status")
-            }
-            ZStack(alignment: .top) {
-                HentaiAsmrVerificationWebView(url: url, message: $message, isLoading: $isLoading)
-                    .id(reloadID)
-                if isLoading { ProgressView().padding(12) }
-            }
-            VStack(spacing: 0) {
-                HStack {
-                    Button("重新加载") {
-                        message = nil
-                        isLoading = true
-                        reloadID = UUID()
-                    }
-                    Spacer()
-                    Button("在浏览器中打开") {
-                        openURL(url) { accepted in
-                            if !accepted { message = NeiroLocalization.string("无法打开浏览器，请稍后重试。") }
-                        }
-                    }
-                }
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.accentText)
-                .buttonStyle(.plain)
-                .frame(minHeight: 44)
-                Text("浏览器中的验证不会自动恢复 App 内访问。")
-                    .font(.caption)
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 8)
+        ExternalVerificationSheetContainer(
+            title: "验证 HentaiASMR",
+            message: message,
+            statusAccessibilityIdentifier: "hentaiasmr-verification-status",
+            isLoading: isLoading,
+            overlayPhase: overlayPhase,
+            onReload: {
+                message = nil
+                overlayPhase = .browsing
+                isLoading = true
+                reloadID = UUID()
+            },
+            onComplete: completeVerification
+        ) {
+            HentaiAsmrVerificationWebView(
+                url: url,
+                message: $message,
+                isLoading: $isLoading,
+                overlayPhase: $overlayPhase
+            )
+            .id(reloadID)
         }
-        .background(NeiroTheme.background)
-        .presentationDetents([.large])
+        .task(id: overlayPhase) {
+            guard overlayPhase == .verified else { return }
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard !Task.isCancelled else { return }
+            completeVerification()
+        }
     }
 
-    private var header: some View {
-        ZStack {
-            Text("验证 HentaiASMR")
-                .font(.headline)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.horizontal, 60)
-            HStack {
-                Button("完成") { dismiss() }
-                    .frame(minWidth: 44, minHeight: 44)
-                Spacer()
-                Button("重试") {
-                    onRetry()
-                    dismiss()
-                }
-                .frame(minWidth: 44, minHeight: 44)
-                .accessibilityHint("完成网页验证后，重新请求原页面")
-            }
-            .font(.body.weight(.medium))
-            .foregroundStyle(NeiroTheme.accentText)
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
+    private func completeVerification() {
+        guard !hasCompleted else { return }
+        hasCompleted = true
+        onRetry()
+        dismiss()
     }
 }
 
@@ -114,8 +74,11 @@ private struct HentaiAsmrVerificationWebView: UIViewRepresentable {
     let url: URL
     @Binding var message: String?
     @Binding var isLoading: Bool
+    @Binding var overlayPhase: ExternalVerificationOverlayPhase
 
-    func makeCoordinator() -> Coordinator { Coordinator(message: $message, isLoading: $isLoading) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(message: $message, isLoading: $isLoading, overlayPhase: $overlayPhase)
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
@@ -125,6 +88,9 @@ private struct HentaiAsmrVerificationWebView: UIViewRepresentable {
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsLinkPreview = false
@@ -145,11 +111,16 @@ private struct HentaiAsmrVerificationWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private var message: Binding<String?>
         private var isLoading: Binding<Bool>
+        private var overlayPhase: Binding<ExternalVerificationOverlayPhase>
+        private let inspector = ExternalVerificationNavigationInspector()
         var isActive = true
 
-        init(message: Binding<String?>, isLoading: Binding<Bool>) {
+        init(message: Binding<String?>,
+             isLoading: Binding<Bool>,
+             overlayPhase: Binding<ExternalVerificationOverlayPhase>) {
             self.message = message
             self.isLoading = isLoading
+            self.overlayPhase = overlayPhase
         }
 
         func load(_ url: URL, in webView: WKWebView) {
@@ -204,6 +175,18 @@ private struct HentaiAsmrVerificationWebView: UIViewRepresentable {
                 if navigationResponse.isForMainFrame { report("验证页面跳转到了不支持的地址或内容。") }
                 return
             }
+            if navigationResponse.isForMainFrame {
+                inspector.inspectMainFrameResponse(
+                    navigationResponse.response as? HTTPURLResponse,
+                    hasClearanceCookie: {
+                        await HentaiAsmrVerificationSession.shared.hasValidClearanceCookie(for: url)
+                    },
+                    isStillActive: { [weak self] in self?.isActive == true },
+                    onPhaseChange: { [weak self] phase, onlyIfBrowsing in
+                        self?.setOverlayPhase(phase, onlyIfBrowsing: onlyIfBrowsing)
+                    }
+                )
+            }
             decisionHandler(.allow)
         }
 
@@ -219,17 +202,28 @@ private struct HentaiAsmrVerificationWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading.wrappedValue = false
+            inspector.inspectFinishedNavigation(
+                in: webView,
+                isSourceURL: { HentaiAsmrVerificationSession.isSourceURL($0) },
+                isStillActive: { [weak self] in self?.isActive == true },
+                onPhaseChange: { [weak self] phase, onlyIfBrowsing in
+                    self?.setOverlayPhase(phase, onlyIfBrowsing: onlyIfBrowsing)
+                }
+            )
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard overlayPhase.wrappedValue != .verified else { return }
             report(error)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            guard overlayPhase.wrappedValue != .verified else { return }
             report(error)
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard overlayPhase.wrappedValue != .verified else { return }
             report("验证页面已停止，请关闭后重新打开验证页。")
         }
 
@@ -238,6 +232,12 @@ private struct HentaiAsmrVerificationWebView: UIViewRepresentable {
             guard failure.domain != NSURLErrorDomain || failure.code != NSURLErrorCancelled else { return }
             report(String(format: NeiroLocalization.string("验证页加载失败：%@"),
                           NetworkErrorText.message(for: error, fallback: "网页加载失败，请重试")))
+        }
+
+        private func setOverlayPhase(_ phase: ExternalVerificationOverlayPhase, onlyIfBrowsing: Bool = false) {
+            guard isActive else { return }
+            if onlyIfBrowsing, overlayPhase.wrappedValue != .browsing { return }
+            overlayPhase.wrappedValue = phase
         }
 
         private func report(_ text: String) {

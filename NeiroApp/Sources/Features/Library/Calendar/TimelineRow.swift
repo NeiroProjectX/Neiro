@@ -4,10 +4,11 @@ import SwiftUI
 /// 活动会话保持独立，整行提供合并的无障碍描述。
 struct TimelineRow: View {
     let session: MergedListeningSession
+    @Environment(\.asmrAPI) private var api
 
     var body: some View {
         HStack(spacing: 12) {
-            coverPlaceholder
+            coverView
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
@@ -62,15 +63,18 @@ struct TimelineRow: View {
 
     // MARK: - 子视图
 
-    private var coverPlaceholder: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(NeiroTheme.cardBackground)
-            Image(systemName: "music.note")
-                .font(.system(size: 18))
-                .foregroundStyle(NeiroTheme.textTertiary)
-        }
+    private var coverView: some View {
+        RemoteImage(
+            url: api?.coverURL(workId: session.workID, type: "240x240"),
+            contentMode: .fill,
+            targetPointSize: CGSize(width: 88, height: 88)
+        )
         .frame(width: 44, height: 44)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(NeiroTheme.hairline, lineWidth: 0.5)
+        }
     }
 
     private var activeBadge: some View {

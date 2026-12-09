@@ -81,14 +81,16 @@ private struct BlockContextMenuModifier: ViewModifier {
                 copyButton
                 BlockActionMenu(target: target) { errorMessage = $0 }
             }
-            .alert("无法修改屏蔽规则", isPresented: Binding(
-                get: { errorMessage != nil },
-                set: { if !$0 { errorMessage = nil } }
-            )) {
-                Button("好", role: .cancel) { errorMessage = nil }
-            } message: {
-                Text(errorMessage ?? "")
-            }
+            .floatingConfirmation(
+                "无法修改屏蔽规则",
+                isPresented: Binding(
+                    get: { errorMessage != nil },
+                    set: { if !$0 { errorMessage = nil } }
+                ),
+                message: errorMessage ?? "",
+                confirmTitle: "好",
+                cancelTitle: ""
+            ) {}
     }
 }
 

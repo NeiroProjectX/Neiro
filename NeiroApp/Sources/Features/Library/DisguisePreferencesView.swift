@@ -28,9 +28,9 @@ enum DisguiseCoverStore {
     }
 }
 
-// MARK: - 锁屏绅士伪装子设置界面
+// MARK: - 锁屏伪装设置界面
 
-/// 锁屏与灵动岛绅士伪装子设置：支持开启/关闭、自定义曲名/作者/专辑，以及自定义上传与裁切封面。
+/// 锁屏与灵动岛伪装设置：支持开启/关闭、自定义曲名/作者/专辑，以及上传与 1:1 裁切封面。
 struct DisguisePreferencesView: View {
     @Environment(\.dismiss) private var dismiss
     private let player = AudioPlayerService.shared
@@ -58,13 +58,10 @@ struct DisguisePreferencesView: View {
                 Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
                 Color.clear.frame(height: 8)
 
-                // 1. 锁屏效果拟真预览卡片
                 lockScreenPreviewCard
 
-                // 2. 总开关
                 toggleSection
 
-                // 3. 自定义信息表单
                 if isDisguiseEnabled {
                     metadataFormSection
                     coverPickerSection
@@ -116,7 +113,6 @@ struct DisguisePreferencesView: View {
     private var lockScreenPreviewCard: some View {
         VStack(spacing: 12) {
             HStack(spacing: 12) {
-                // 封面预览
                 Group {
                     if let coverImage {
                         Image(uiImage: coverImage)
@@ -297,6 +293,7 @@ struct DisguisePreferencesView: View {
                                 .fixedSize()
                         }
                         .buttonStyle(.plain)
+                        .tint(.blue)
                     } else {
                         PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                             Text(NeiroLocalization.string("选择照片"))
@@ -308,6 +305,7 @@ struct DisguisePreferencesView: View {
                                 .fixedSize()
                         }
                         .buttonStyle(.plain)
+                        .tint(.blue)
                     }
                 }
             }
@@ -347,52 +345,48 @@ private struct DisguiseCropSheet: View {
     @State private var selectedDetent: PresentationDetent = .height(430)
 
     var body: some View {
-        NavigationStack {
-            GeometryReader { geometry in
-                // 与头像裁切同一套尺寸策略：固定紧凑预览、大字体/横屏时可整体滚动。
-                let side = AvatarCropGeometry.previewDiameter(
-                    in: CGSize(width: max(0, geometry.size.width - 40), height: 300)
-                )
-                ScrollView {
-                    VStack(spacing: 12) {
-                        cropPreview(side: side)
-                            .frame(maxWidth: .infinity)
-                        cropControls
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
+        GeometryReader { geometry in
+            // 与头像裁切同一套尺寸策略：固定紧凑预览、大字体/横屏时可整体滚动。
+            let side = AvatarCropGeometry.previewDiameter(
+                in: CGSize(width: max(0, geometry.size.width - 40), height: 280)
+            )
+            ScrollView {
+                VStack(spacing: 12) {
+                    cropPreview(side: side)
+                        .frame(maxWidth: .infinity)
+                    cropControls
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
             }
-            .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
-            .navigationTitle(NeiroLocalization.string("裁剪伪装封面"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(NeiroLocalization.string("取消")) {
-                        onCancel()
-                        dismiss()
-                    }
-                    .buttonStyle(NeiroTextActionStyle())
-                }
-                .neiroToolbarActionBackground()
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(NeiroLocalization.string("完成")) {
-                        if let cropped = exportCropped() {
-                            onCrop(cropped)
-                            dismiss()
-                        } else {
-                            exportError = NeiroLocalization.string("裁剪失败，请重试")
-                        }
-                    }
-                    .buttonStyle(NeiroTextActionStyle())
-                }
-                .neiroToolbarActionBackground()
-            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(.hidden)
         }
+        .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+        .neiroSheetHeader(
+            title: NeiroLocalization.string("裁剪伪装封面"),
+            leading: {
+                Button(NeiroLocalization.string("取消")) {
+                    onCancel()
+                    dismiss()
+                }
+                .buttonStyle(NeiroTextActionStyle())
+            },
+            trailing: {
+                Button(NeiroLocalization.string("完成")) {
+                    if let cropped = exportCropped() {
+                        onCrop(cropped)
+                        dismiss()
+                    } else {
+                        exportError = NeiroLocalization.string("裁剪失败，请重试")
+                    }
+                }
+                .buttonStyle(NeiroTextActionStyle())
+            }
+        )
         .neiroSheetSurface()
         .presentationDetents([.height(430), .large], selection: $selectedDetent)
-        .presentationCornerRadius(NeiroLayout.sheetCornerRadius)
         .presentationDragIndicator(.visible)
     }
 

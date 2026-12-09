@@ -108,38 +108,39 @@ struct SourceAudioChaptersSheet: View {
     let request: SourceAudioChaptersRequest
     @Environment(\.dismiss) private var dismiss
     @State private var selectionFailed = false
+    @State private var floatingPanel = FloatingPanelCoordinator()
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text(request.work.title)
-                        .font(.subheadline)
-                        .foregroundStyle(NeiroTheme.textSecondary)
-                    SourceAudioChaptersView(work: request.work, tracks: [request.targetTrack],
-                                            isLoading: false, currentTrackOnly: true) { chapter in
-                        selectionFailed = !SourceAudioChapterPlayback.select(
-                            chapter, work: request.work, tracks: [request.targetTrack],
-                            player: AudioPlayerService.shared)
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(request.work.title)
+                    .font(.subheadline)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                SourceAudioChaptersView(work: request.work, tracks: [request.targetTrack],
+                                        isLoading: false, currentTrackOnly: true) { chapter in
+                    selectionFailed = !SourceAudioChapterPlayback.select(
+                        chapter, work: request.work, tracks: [request.targetTrack],
+                        player: AudioPlayerService.shared)
                 }
-                .padding(20)
             }
-            .navigationTitle("音频章节")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .buttonStyle(NeiroTextActionStyle())
-                }
-                .neiroToolbarActionBackground()
-            }
-            .alert("章节音频暂不可用", isPresented: $selectionFailed) {
-                Button("好", role: .cancel) {}
-            } message: {
-                Text("请重新加载作品后重试。")
-            }
+            .padding(20)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(title: NeiroLocalization.string("音频章节")) {
+            Button("完成") { dismiss() }
+                .buttonStyle(NeiroTextActionStyle())
+        }
+        .floatingConfirmation(
+            "章节音频暂不可用",
+            isPresented: $selectionFailed,
+            message: "请重新加载作品后重试。",
+            confirmTitle: "好",
+            cancelTitle: ""
+        ) {}
+        .overlay { FloatingPanelHost() }
+        .environment(floatingPanel)
         .neiroSheetSurface()
     }
 }
@@ -168,15 +169,28 @@ struct SourceAudioChaptersView: View {
     var body: some View {
         let selectedIndex = activeIndex
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("章节")
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(NeiroTheme.accentCrimson)
+                    .frame(width: 3, height: 14)
+
+                Text(String(format: NeiroLocalization.string("章节 · %lld"), Int64(visibleIndices.count)))
                     .font(.headline)
                     .foregroundStyle(NeiroTheme.textPrimary)
+
                 Spacer()
+
                 if let mount = work.sourceMount {
                     Text(mount.presentedBadge)
-                        .font(.caption)
-                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.infoText)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(NeiroTheme.infoText.opacity(0.6), lineWidth: 0.9)
+                        )
                 }
             }
             if tracks.isEmpty || isLoading {

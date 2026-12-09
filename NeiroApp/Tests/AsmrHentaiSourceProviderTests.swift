@@ -46,10 +46,10 @@ final class AsmrHentaiSourceProviderTests: XCTestCase {
                        "https://img.dlsite.jp/modpub/images2/work/doujin/RJ246000/RJ245020_img_main.jpg")
         XCTAssertEqual(fixture.sourceRequests.filter { $0.url?.path == "/Core/Info" }.count, 5,
                        "仅准备实际展示的作品，不为底层整页或计数额外读取的作品补资料")
-        let productRequest = try XCTUnwrap(fixture.catalogRequests.first)
+        let productRequest = try XCTUnwrap(fixture.ajaxRequests.first)
         let query = try XCTUnwrap(URLComponents(url: XCTUnwrap(productRequest.url), resolvingAgainstBaseURL: false))
         XCTAssertEqual(query.queryItems?.first(where: { $0.name == "product_id" })?.value, requestedKeys.joined(separator: ","))
-        XCTAssertEqual(fixture.catalogRequests.count, 1, "同一页官方资料只发一个批量请求")
+        XCTAssertEqual(fixture.ajaxRequests.count, 1, "同一页官方资料只发一个批量请求")
         let request = try XCTUnwrap(fixture.sourceRequests.first)
         let body = try requestBody(request)
         XCTAssertEqual(body["a"] as? String, "ja")
@@ -62,7 +62,8 @@ final class AsmrHentaiSourceProviderTests: XCTestCase {
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
         XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
         _ = try await provider.browse(page: 2, pageSize: 20)
-        XCTAssertEqual(fixture.catalogRequests.count, 1)
+        XCTAssertEqual(fixture.ajaxRequests.count, 1)
+        XCTAssertEqual(fixture.catalogRequests.filter { $0.url?.path == "/maniax/api/=/product.json" }.count, 5, "重复浏览复用 product.json 缓存")
         XCTAssertEqual(fixture.sourceRequests.count, 7, "重复浏览复用源页、详情与商品资料缓存")
     }
 
@@ -280,7 +281,7 @@ final class AsmrHentaiSourceProviderTests: XCTestCase {
         XCTAssertEqual(complete.sourceMount?.rawWorkKey, "RJ245055")
         XCTAssertEqual(complete.sourceMount?.sourcePageURL?.host, "asmrhentai.net")
         XCTAssertEqual(fixture.sourceRequests.count, 1)
-        XCTAssertEqual(fixture.catalogRequests.count, 2)
+        XCTAssertEqual(fixture.ajaxRequests.count, 2)
     }
 
     func testFailedOptionalListInfoDoesNotDiscardTheSourceSummary() async throws {
@@ -317,9 +318,247 @@ final class AsmrHentaiSourceProviderTests: XCTestCase {
         XCTAssertEqual(fixture.catalogRequests.count, 1)
     }
 
+    func testDLsite429CooldownShortCircuitsSubsequentRequestsAcrossInvalidate() async throws {
+        let (_, fixture, session) = makeProvider(responses: [
+            "/maniax/product/info/ajax": .init(
+                status: 429,
+                headers: ["Content-Type": "text/plain", "Retry-After": "30"],
+                body: Data()
+            )
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let catalog = ExternalDLsiteMetadataClient(session: session, policy: .production)
+        do {
+            _ = try await catalog.products(for: ["RJ236312"])
+            XCTFail("首次遇到 429 应抛出 rateLimited 错误并激活冷却窗口")
+        } catch let error as ExternalSourceError {
+            guard case .rateLimited(let retryAfter) = error else {
+                return XCTFail("预期 rateLimited 错误，实际为: \(error)")
+            }
+            XCTAssertNotNil(retryAfter)
+        }
+
+        let throttledAjax = try await catalog.products(for: ["RJ236246"])
+        XCTAssertTrue(throttledAjax.isEmpty)
+        let throttledRich = try await catalog.richProduct(for: "RJ236312")
+        XCTAssertNil(throttledRich)
+
+        await catalog.invalidateCache()
+        let throttledAfterInvalidate = try await catalog.products(for: ["RJ236312"])
+        XCTAssertTrue(throttledAfterInvalidate.isEmpty)
+        XCTAssertEqual(fixture.catalogRequests.count, 1, "冷却窗口内（含刷新缓存后）不得重复撞击 DLsite 接口")
+    }
+
+    func testDLsiteDiskCachePersistsAcrossClientInstances() async throws {
+        let cacheURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("neiro_dlsite_cache_test_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: cacheURL) }
+
+        let (_, fixture1, session1) = makeProvider(responses: [
+            "/maniax/product/info/ajax": .json(#"{"RJ236312":{"work_name":"磁盘缓存标题","price":550}}"#),
+            "/maniax/api/=/product.json": .json(#"[{"workno":"RJ236312","work_name":"磁盘缓存完整标题","genres":[{"name":"治愈"}]}]"#)
+        ])
+        defer { session1.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture1) }
+
+        let client1 = ExternalDLsiteMetadataClient(session: session1, policy: .isolatedTest, diskCacheURL: cacheURL)
+        let ajax1 = try await client1.products(for: ["RJ236312"])
+        let rich1 = try await client1.richProduct(for: "RJ236312", locale: "zh_CN")
+        XCTAssertEqual(ajax1["RJ236312"]?.price, 550)
+        XCTAssertEqual(rich1?.genreNames, ["治愈"])
+        for _ in 0..<60 where !FileManager.default.fileExists(atPath: cacheURL.path) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+
+        let (_, fixture2, session2) = makeProvider(responses: [:])
+        defer { session2.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture2) }
+        let client2 = ExternalDLsiteMetadataClient(session: session2, policy: .isolatedTest, diskCacheURL: cacheURL)
+        let ajax2 = try await client2.products(for: ["RJ236312"])
+        let rich2 = try await client2.richProduct(for: "RJ236312", locale: "zh_CN")
+        XCTAssertEqual(ajax2["RJ236312"]?.price, 550)
+        XCTAssertEqual(rich2?.normalizedTitle, "磁盘缓存完整标题")
+        XCTAssertEqual(rich2?.genreNames, ["治愈"])
+        XCTAssertTrue(fixture2.catalogRequests.isEmpty, "命中磁盘持久化缓存后不得重复请求 DLsite")
+    }
+
+    func testDLsiteCancelledWaiterDoesNotIssueNetworkRequest() async throws {
+        let (_, fixture, session) = makeProvider(responses: [
+            "/maniax/api/=/product.json": .json(#"[{"workno":"RJ236312","work_name":"First Work"}]"#)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let policy = ExternalDLsiteMetadataClient.RateLimitPolicy(
+            maximumConcurrentRequests: 1,
+            minimumRequestIntervalNanoseconds: 1_500_000_000,
+            failureCooldownSeconds: 0
+        )
+        let client = ExternalDLsiteMetadataClient(session: session, policy: policy)
+
+        let first = Task { try await client.richProduct(for: "RJ236312", locale: "zh_CN") }
+        let second = Task { try await client.richProduct(for: "RJ236246", locale: "zh_CN") }
+        try await Task.sleep(for: .milliseconds(40))
+        second.cancel()
+
+        let firstResult = try await first.value
+        XCTAssertEqual(firstResult?.normalizedTitle, "First Work")
+        do {
+            _ = try await second.value
+            XCTFail("取消的排队请求不得再发出网络请求")
+        } catch is CancellationError { }
+        XCTAssertEqual(fixture.catalogRequests.count, 1)
+    }
+
+    func testDLsiteScopedInvalidationPreservesOtherKeys() async throws {
+        let (_, fixture, session) = makeProvider(responses: [
+            "/maniax/product/info/ajax": .json(#"{"RJ236312":{"work_name":"Initial A","price":500},"RJ236246":{"work_name":"Initial B","price":600}}"#),
+            "/maniax/api/=/product.json": .json(#"[{"workno":"RJ236312","work_name":"Rich A","genres":[{"name":"治愈"}]}]"#)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let client = ExternalDLsiteMetadataClient(session: session, policy: .isolatedTest)
+
+        let firstAjax = try await client.products(for: ["RJ236312", "RJ236246"])
+        let firstRich = try await client.richProduct(for: "RJ236312", locale: "zh_CN")
+        XCTAssertEqual(firstAjax["RJ236312"]?.price, 500)
+        XCTAssertEqual(firstRich?.normalizedTitle, "Rich A")
+        let countAfterWarmup = fixture.catalogRequests.count
+
+        await client.invalidateCache(forKeys: ["RJ236312"])
+        let keptAjax = try await client.products(for: ["RJ236246"])
+        XCTAssertEqual(keptAjax["RJ236246"]?.price, 600)
+        XCTAssertEqual(fixture.catalogRequests.count, countAfterWarmup,
+                       "定向失效不应清掉未指定的同池 RJ 缓存")
+
+        fixture.set(.json(#"{"RJ236312":{"work_name":"Refreshed A","price":420}}"#), path: "/maniax/product/info/ajax")
+        fixture.set(.json(#"[{"workno":"RJ236312","work_name":"Refreshed Rich A","genres":[{"name":"掏耳"}]}]"#), path: "/maniax/api/=/product.json")
+        let refreshedAjax = try await client.products(for: ["RJ236312"])
+        let refreshedRich = try await client.richProduct(for: "RJ236312", locale: "zh_CN")
+        XCTAssertEqual(refreshedAjax["RJ236312"]?.price, 420)
+        XCTAssertEqual(refreshedRich?.normalizedTitle, "Refreshed Rich A")
+        XCTAssertEqual(refreshedRich?.genreNames, ["掏耳"])
+        XCTAssertEqual(fixture.catalogRequests.count, countAfterWarmup + 2)
+    }
+
+    func testListRoutesLatestReleaseAndLatestUploadAndSupportsAscendingDirection() async throws {
+        var responses: [String: AsmrHentaiFixture.Response] = [
+            "/Core/Discover:0": .encoded(Self.discoverJSON(start: 245000, count: 24, pages: 2)),
+            "/Core/Discover:1": .encoded(Self.discoverJSON(start: 245024, count: 1, pages: 2))
+        ]
+        for number in 245000...245024 {
+            let key = "RJ\(number)"
+            responses["/Core/Info:\(key)"] = .encoded(Self.infoJSON.replacingOccurrences(of: "RJ245055", with: key))
+        }
+        let (provider, fixture, session) = makeProvider(responses: responses)
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+
+        let releasePage = try await provider.list(ExternalSourceListRequest(
+            sortOrder: .latestRelease, sortDirection: .desc, page: 1, pageSize: 20
+        ))
+        XCTAssertEqual(releasePage.items.count, 20)
+        let releaseDiscover = try XCTUnwrap(fixture.sourceRequests.first { $0.url?.path == "/Core/Discover" })
+        XCTAssertEqual(try requestBody(releaseDiscover)["c"] as? Int, 1)
+
+        let uploadAsc = try await provider.list(ExternalSourceListRequest(
+            sortOrder: .latestUpload, sortDirection: .asc, page: 1, pageSize: 20
+        ))
+        XCTAssertEqual(uploadAsc.items.compactMap { $0.sourceMount?.catalogRJ },
+                       (245005...245024).reversed().map { "RJ\($0)" })
+        let uploadDiscover = try XCTUnwrap(fixture.sourceRequests.last { $0.url?.path == "/Core/Discover" })
+        XCTAssertEqual(try requestBody(uploadDiscover)["c"] as? Int, 0)
+    }
+
+    func testRichDLsiteEnrichmentAndFallbackAgeAndDuration() async throws {
+        let infoWithAge = Self.infoJSON.replacingOccurrences(
+            of: #""c":"サークル""#,
+            with: #""c":"サークル","d":"Safe""#
+        )
+        let (provider, fixture, session) = makeProvider(responses: [
+            "/Core/Info": .encoded(infoWithAge),
+            "/maniax/api/=/product.json": .json("""
+            [{"workno":"RJ245055","work_name":"Rich Title","maker_name":"RichCircle",
+              "age_category_string":"general","regist_date":"2019-02-05 00:00:00",
+              "creaters":{"voice_by":[{"name":"CV测试"}]},
+              "genres":[{"name":"ASMR"},{"name":"治愈"},{"name":"掏耳"}]}]
+            """)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let work = try await provider.fetchWork(ref: SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "RJ245055"))
+        XCTAssertEqual(work.title, "Rich Title")
+        XCTAssertEqual(work.externalMetadata?.circleName, "RichCircle")
+        XCTAssertEqual(work.externalMetadata?.voiceActors, ["CV测试"])
+        XCTAssertEqual(work.externalMetadata?.genres, ["ASMR", "治愈", "掏耳"])
+        XCTAssertEqual(work.externalMetadata?.ageRating, "general")
+        XCTAssertEqual(work.externalMetadata?.totalDurationSeconds, 178)
+    }
+
+    func testEnrichTracksPopulatesByteSizesFromRangeAndInfersOpusExtension() async throws {
+        let (provider, fixture, session) = makeProvider(responses: [
+            "/Core/Info": .encoded(Self.infoJSON),
+            "/storage/RJ245055/a_one.opus": .init(
+                status: 206,
+                headers: ["Content-Type": "audio/ogg", "Content-Range": "bytes 0-0/5312458"],
+                body: Data([0x4F])
+            ),
+            "/storage/RJ245055/a_two.opus": .init(status: 404, headers: [:], body: Data())
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "RJ245055")
+        let initial = try await provider.fetchTracks(ref: ref)
+        XCTAssertEqual(initial.flatMap { $0.flattenAudio() }.map(\.fileExtension), ["opus", "opus"])
+
+        let enriched = await provider.enrichTracks(initial, ref: ref)
+        let audio = enriched.flatMap { $0.flattenAudio() }
+        XCTAssertEqual(audio.map(\.size), [5_312_458, nil])
+        XCTAssertEqual(audio.map(\.title), ["01 テスト", "01 テスト"])
+    }
+
+    func testAscendingShortUpstreamPageDoesNotTrapOutOfBounds() async throws {
+        var responses: [String: AsmrHentaiFixture.Response] = [
+            "/Core/Discover:0": .encoded(Self.discoverJSON(start: 245000, count: 24, pages: 2)),
+            "/Core/Discover:1": .encoded(Self.discoverJSON(start: 245024, count: 1, pages: 2)),
+            "/Core/Search:0": .encoded(#"{"a":[{"a":"RJ245055","b":"ShortPageWork"}],"b":1}"#)
+        ]
+        for number in 245000...245024 {
+            let key = "RJ\(number)"
+            responses["/Core/Info:\(key)"] = .encoded(Self.infoJSON.replacingOccurrences(of: "RJ245055", with: key))
+        }
+        responses["/Core/Info:RJ245055"] = .encoded(Self.infoJSON)
+        let (provider, fixture, session) = makeProvider(responses: responses)
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+
+        let discoverFirst = try await provider.list(ExternalSourceListRequest(
+            sortOrder: .latest,
+            sortDirection: .asc,
+            page: 1,
+            pageSize: 20
+        ))
+        XCTAssertEqual(discoverFirst.totalCount, 25)
+        XCTAssertEqual(discoverFirst.items.count, 20)
+
+        let discoverTail = try await provider.list(ExternalSourceListRequest(
+            sortOrder: .latest,
+            sortDirection: .asc,
+            page: 2,
+            pageSize: 24
+        ))
+        XCTAssertEqual(discoverTail.totalCount, 25)
+        XCTAssertEqual(discoverTail.items.compactMap { $0.sourceMount?.catalogRJ }, ["RJ245000"])
+
+        let shortSearch = try await provider.list(ExternalSourceListRequest(
+            keyword: "shortpage",
+            sortOrder: .latest,
+            sortDirection: .asc,
+            page: 1,
+            pageSize: 20
+        ))
+        XCTAssertEqual(shortSearch.totalCount, 1)
+        XCTAssertEqual(shortSearch.items.compactMap { $0.sourceMount?.catalogRJ }, ["RJ245055"])
+    }
+
     private func makeProvider(responses: [String: AsmrHentaiFixture.Response])
         -> (AsmrHentaiSourceProvider, AsmrHentaiFixture, URLSession) {
-        let defaults: [String: AsmrHentaiFixture.Response] = ["/maniax/product/info/ajax": .json("[]")]
+        let defaults: [String: AsmrHentaiFixture.Response] = [
+            "/maniax/product/info/ajax": .json("[]"),
+            "/maniax/api/=/product.json": .json("[]")
+        ]
         let fixture = AsmrHentaiFixture(responses: defaults.merging(responses) { _, provided in provided })
         AsmrHentaiFixtureProtocol.register(fixture)
         let config = URLSessionConfiguration.ephemeral
@@ -378,6 +617,7 @@ private final class AsmrHentaiFixture: @unchecked Sendable {
     }
     var sourceRequests: [URLRequest] { requests.filter { $0.url?.host == "newapi.asmrhentai.net" } }
     var catalogRequests: [URLRequest] { requests.filter { $0.url?.host == "www.dlsite.com" } }
+    var ajaxRequests: [URLRequest] { catalogRequests.filter { $0.url?.path == "/maniax/product/info/ajax" } }
     func set(_ response: Response, path: String) {
         lock.lock(); defer { lock.unlock() }
         responses[path] = response

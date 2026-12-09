@@ -93,10 +93,10 @@ actor Asmr18FansClient {
         if let cached = rankingCache[sortOrder] { return cached }
         let path: String
         switch sortOrder {
-        case .latest: throw malformed("ranking", "sort order")
         case .trending: path = "trend"
         case .popular: path = "popularity"
         case .topRated: path = "rated"
+        default: throw malformed("ranking", "sort order")
         }
         let revision = generation
         let url = Self.baseURL.appendingPathComponent(path, isDirectory: true)

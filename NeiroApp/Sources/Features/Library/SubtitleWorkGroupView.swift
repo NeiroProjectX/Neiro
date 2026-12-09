@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 只负责作品关联；文件查看和删除统一留在作品内文件页。
+/// 原生半屏关联弹窗：顶栏与音效调节/睡眠定时一致，多个匹配结果以独立圆角卡片分隔且去除冗余右箭头。
 struct SubtitleWorkGroupView: View {
     let groupIDs: Set<String>
     var initialQuery: String? = nil
@@ -12,7 +12,6 @@ struct SubtitleWorkGroupView: View {
     @State private var isSearching = false
     @State private var errorMessage: String?
     @State private var statusMessage: String?
-    @State private var searchTask: Task<Void, Never>?
     @State private var searchGeneration: UInt64 = 0
     private let player = AudioPlayerService.shared
 
@@ -27,74 +26,131 @@ struct SubtitleWorkGroupView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
-                if let currentWork {
-                    VStack(spacing: 8) {
-                        Text("当前关联 · \(workIdentifier(currentWork))")
-                            .font(.caption).foregroundStyle(NeiroTheme.textSecondary)
-                            .frame(maxWidth: .infinity)
-                            .multilineTextAlignment(.center)
-                        workLabel(currentWork, showsIdentifier: false, centered: true)
-                    }.padding(16).neiroCardSurface(cornerRadius: 14)
+            LazyVStack(alignment: .leading, spacing: 14) {
+                searchField
+
+                if let errorMessage {
+                    Text(errorMessage.neiroLocalized)
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.dangerText)
+                        .padding(.horizontal, 4)
                 }
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("查找作品").font(.headline)
-                    HStack(spacing: 10) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "magnifyingglass").foregroundStyle(NeiroTheme.textSecondary)
-                            TextField("RJ 编号或作品名称", text: $query)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                                .submitLabel(.search).onSubmit(search)
+
+                if let playingWork, playingWork.identityKey != currentWork?.identityKey, matchesFilter(playingWork) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("正在播放")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .padding(.horizontal, 2)
+                        Button { associate(playingWork) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "play.circle")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(NeiroTheme.accentText)
+                                workLabel(playingWork)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .neiroCardSurface(cornerRadius: 14)
                         }
-                        .padding(12)
-                        .background(NeiroTheme.controlFill,
-                                    in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius))
-                        if isSearching { ProgressView() }
-                        Button("搜索", action: search)
-                            .buttonStyle(SubtitleCompactActionStyle(font: .caption.weight(.semibold))).fixedSize()
-                            .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSearching || api == nil)
+                        .buttonStyle(.plain)
                     }
-                    if let statusMessage {
-                        // 状态文案经 `String` 通道渲染，`Text` 的 `String` 重载按原样显示。
-                        Text(statusMessage.neiroLocalized)
-                            .font(.caption).foregroundStyle(NeiroTheme.textSecondary)
-                            .multilineTextAlignment(.center).frame(maxWidth: .infinity)
-                    }
-                    if let errorMessage {
-                        Text(errorMessage.neiroLocalized)
-                            .font(.caption).foregroundStyle(NeiroTheme.dangerText)
-                    }
-                }.padding(16).neiroCardSurface(cornerRadius: 14)
-                if let playingWork, playingWork.identityKey != currentWork?.identityKey {
-                    Button { associate(playingWork) } label: {
+                }
+
+                if isSearching {
+                    DirectoryRowsSkeleton(count: 3, horizontalPadding: 0)
+                } else {
+                    let filtered = matches.filter { SubtitleWorkLookup.reference(for: $0).identityKey != currentWork?.identityKey }
+                    if !filtered.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label("使用当前播放作品 · \(workIdentifier(playingWork))", systemImage: "play.circle")
-                                .font(.caption.weight(.semibold)).foregroundStyle(NeiroTheme.accentText)
-                            workLabel(playingWork, showsIdentifier: false)
+                            Text("匹配结果")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NeiroTheme.textSecondary)
+                                .padding(.horizontal, 2)
+                            ForEach(filtered) { work in
+                                let ref = SubtitleWorkLookup.reference(for: work)
+                                Button { associate(ref) } label: {
+                                    HStack(spacing: 12) {
+                                        SubtitleListIcon(role: .work)
+                                        workLabel(ref)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                                    .neiroCardSurface(cornerRadius: 14)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16).neiroCardSurface(cornerRadius: 14)
-                    }.buttonStyle(.plain)
-                }
-                ForEach(matches.filter { SubtitleWorkLookup.reference(for: $0).identityKey != currentWork?.identityKey }) { work in
-                    Button { associate(SubtitleWorkLookup.reference(for: work)) } label: {
-                        workLabel(SubtitleWorkLookup.reference(for: work))
-                            .padding(16).neiroCardSurface(cornerRadius: 14)
-                    }.buttonStyle(.plain)
+                    } else if let statusMessage {
+                        InlineEmptyState(title: LocalizedStringKey(statusMessage), systemImage: "magnifyingglass")
+                    }
                 }
             }
-            .foregroundStyle(NeiroTheme.textPrimary)
             .padding(.horizontal, 20)
-            .padding(.top, TransparentHeaderStyle.secondary.slotHeight)
+            .padding(.top, 12)
             .padding(.bottom, 24)
         }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
+        .foregroundStyle(NeiroTheme.textPrimary)
         .background(NeiroTheme.background)
-        .transparentHeader(.secondary, NeiroLocalization.string("关联作品")) { dismiss() }
-        .onAppear {
-            query = initialQuery ?? groups.compactMap(\.detectedSourceID).first ?? titleHint ?? ""
-            if initialQuery != nil { search() }
+        .neiroSheetHeader(title: NeiroLocalization.string("关联作品")) {
+            Button("完成") { dismiss() }
+                .buttonStyle(NeiroTextActionStyle())
+                .accessibilityLabel("完成关联作品")
         }
-        .onDisappear { searchTask?.cancel() }
+        .onAppear {
+            if query.isEmpty {
+                query = initialQuery ?? groups.compactMap(\.detectedSourceID).first ?? titleHint ?? ""
+            }
+        }
+        .task(id: query) {
+            await performDebouncedSearch(for: query)
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14))
+                .foregroundStyle(NeiroTheme.textTertiary)
+            TextField(NeiroLocalization.string("搜索 RJ 或作品名称"), text: $query)
+                .font(.subheadline)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .onSubmit {
+                    Task { await executeSearch(query) }
+                }
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    matches = []
+                    statusMessage = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 38)
+        .background(NeiroTheme.controlFill,
+                    in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                .strokeBorder(NeiroTheme.hairline, lineWidth: 0.5)
+        }
+    }
+
+    private func matchesFilter(_ work: SubtitleWorkReference) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return work.title.localizedCaseInsensitiveContains(trimmed)
+            || (work.sourceID?.localizedCaseInsensitiveContains(trimmed) == true)
     }
 
     /// 无 RJ 组的检索提示：取条目路径里最深的非包装、非格式目录名作为作品名候选。
@@ -111,19 +167,18 @@ struct SubtitleWorkGroupView: View {
         return hint
     }
 
-    private func workLabel(_ work: SubtitleWorkReference, showsIdentifier: Bool = true, centered: Bool = false) -> some View {
-        VStack(alignment: centered ? .center : .leading, spacing: 6) {
-            Text(work.title).font(.title3.weight(.semibold)).lineLimit(1).truncationMode(.tail)
-                .multilineTextAlignment(centered ? .center : .leading)
-                .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
-            if showsIdentifier {
-                Text(workIdentifier(work)).font(.caption).foregroundStyle(NeiroTheme.textSecondary)
-            }
-        }.frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
-    }
-
-    private func workIdentifier(_ work: SubtitleWorkReference) -> String {
-        work.sourceID ?? "API \(work.workID)"
+    private func workLabel(_ work: SubtitleWorkReference) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(work.title)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Text(work.sourceID ?? "API \(work.workID)")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(NeiroTheme.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func associate(_ work: SubtitleWorkReference) {
@@ -136,38 +191,52 @@ struct SubtitleWorkGroupView: View {
         }
     }
 
-    private func search() {
+    private func performDebouncedSearch(for text: String) async {
+        let expression = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expression.isEmpty else {
+            matches = []
+            statusMessage = nil
+            return
+        }
+        if expression != initialQuery {
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled else { return }
+        }
+        await executeSearch(expression)
+    }
+
+    private func executeSearch(_ raw: String) async {
         guard let api else { return }
-        let expression = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expression = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expression.isEmpty else { return }
-        searchTask?.cancel()
         searchGeneration &+= 1
         let generation = searchGeneration
-        searchTask = Task {
-            isSearching = true
-            errorMessage = nil
-            statusMessage = nil
-            defer { if generation == searchGeneration { isSearching = false } }
-            do {
-                let result = try await api.search(expression: SubtitleWorkLookup.searchExpression(for: expression), pageSize: 50)
-                guard !Task.isCancelled, generation == searchGeneration else { return }
-                matches = result.works
-                if matches.isEmpty { statusMessage = "没有找到作品 请检查编号或名称" }
-                else if matches.allSatisfy({ SubtitleWorkLookup.reference(for: $0).identityKey == currentWork?.identityKey }) {
-                    statusMessage = "已关联此作品"
-                } else if result.pagination.hasNextPage { statusMessage = "显示前 50 个结果 请缩小搜索范围" }
-            } catch is CancellationError { }
-            catch {
-                guard !Task.isCancelled, generation == searchGeneration else { return }
-                errorMessage = NetworkErrorText.message(for: error, fallback: "操作失败，请稍后重试")
+        isSearching = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { if generation == searchGeneration { isSearching = false } }
+        do {
+            let result = try await api.search(expression: SubtitleWorkLookup.searchExpression(for: expression), pageSize: 50)
+            guard !Task.isCancelled, generation == searchGeneration else { return }
+            matches = result.works
+            if matches.isEmpty { statusMessage = "无匹配作品" }
+            else if matches.allSatisfy({ SubtitleWorkLookup.reference(for: $0).identityKey == currentWork?.identityKey }) {
+                statusMessage = "已关联此作品"
             }
+        } catch is CancellationError { }
+        catch {
+            guard !Task.isCancelled, generation == searchGeneration else { return }
+            errorMessage = NetworkErrorText.message(for: error, fallback: "操作失败，请稍后重试")
         }
     }
 }
 
+/// 字幕正文阅读视图：从作品列表以半屏模态弹出时使用对齐主站的顶栏，同时保留导航推入的兼容性。
 struct SubtitleAssetView: View {
     let assetID: String
     let title: String
+    var showsSheetHeader: Bool = false
+
     @Environment(SubtitleLibraryStore.self) private var library
     @Environment(LyricsStore.self) private var lyrics
     @Environment(\.dismiss) private var dismiss
@@ -175,40 +244,24 @@ struct SubtitleAssetView: View {
     @State private var source: SubtitleSource?
     @State private var errorMessage: String?
     @State private var showRaw = false
+    @State private var isEncodingExpanded = false
     @State private var changingEncoding = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(title).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity).lineLimit(3).textSelection(.enabled)
-                    .accessibilityIdentifier("subtitles.file.title")
-                SubtitleModePicker(showRaw: $showRaw)
-                SubtitleEncodingPicker(encoding: source?.encoding ?? .automatic, onSelect: changeEncoding)
-                    .disabled(changingEncoding || source == nil)
-                if let errorMessage {
-                    Text(errorMessage.neiroLocalized).foregroundStyle(NeiroTheme.dangerText)
+        Group {
+            if showsSheetHeader {
+                VStack(spacing: 0) {
+                    sheetTopBar
+                    Divider().opacity(0.3)
+                    readingScrollBody
                 }
-                switch source == nil ? LyricsStore.State.idle : lyrics.state(for: key) {
-                case .idle, .loading:
-                    if source != nil { ProgressView("加载字幕…") }
-                case .failed(let message):
-                    Text(message.neiroLocalized).foregroundStyle(NeiroTheme.dangerText)
-                case .loaded(let document):
-                    SubtitleDiagnosticsView(diagnostics: document.diagnostics)
-                    Text(showRaw || !document.isSynchronized
-                         ? document.rawText : document.entries.map(\.text).joined(separator: "\n\n"))
-                        .font(.body).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+            } else {
+                readingScrollBody
+                    .transparentHeader(.secondary, NeiroLocalization.string("字幕文件")) { dismiss() }
             }
-            .foregroundStyle(NeiroTheme.textPrimary)
-            .padding(.horizontal, 20)
-            .padding(.top, TransparentHeaderStyle.secondary.slotHeight)
-            .miniPlayerContentPadding()
         }
+        .foregroundStyle(NeiroTheme.textPrimary)
         .background(NeiroTheme.background)
-        .transparentHeader(.secondary, NeiroLocalization.string("字幕文件")) { dismiss() }
         .task(id: "\(assetID)|\(library.revision)") {
             errorMessage = nil
             do {
@@ -222,6 +275,101 @@ struct SubtitleAssetView: View {
                 errorMessage = NetworkErrorText.message(for: error, fallback: "本地文件操作失败，请重试")
             }
         }
+    }
+
+    private var sheetTopBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "captions.bubble")
+                .font(.system(size: 18))
+                .foregroundStyle(NeiroTheme.warningText)
+                .frame(width: 26)
+                .accessibilityHidden(true)
+
+            Text(title)
+                .font(.system(size: 16.5, weight: .semibold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("subtitles.file.title")
+
+            NeiroPanelCloseButton(action: { dismiss() })
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 20)
+        .padding(.top, 20)
+        .padding(.bottom, 12)
+    }
+
+    private var readingScrollBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if !showsSheetHeader {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("subtitles.file.title")
+                }
+
+                if let errorMessage {
+                    Text(errorMessage.neiroLocalized)
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.dangerText)
+                }
+
+                // 单张一体化阅读卡片：控制条、展开后的 3+2 编码选项与正文同卡呈现，避免多层框套框。
+                VStack(alignment: .leading, spacing: 12) {
+                    SubtitleInlineModeEncodingBar(
+                        showRaw: $showRaw,
+                        encoding: source?.encoding ?? .automatic,
+                        isEncodingExpanded: $isEncodingExpanded,
+                        isEncodingDisabled: changingEncoding || source == nil
+                    )
+
+                    if isEncodingExpanded {
+                        Divider()
+                        SubtitleEncodingMatrix(encoding: source?.encoding ?? .automatic) { selected in
+                            changeEncoding(selected)
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                isEncodingExpanded = false
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    switch source == nil ? LyricsStore.State.idle : lyrics.state(for: key) {
+                    case .idle, .loading:
+                        if source != nil {
+                            FilePreviewSkeleton(kind: .text, showsModeBar: false, showsEncodingBar: false)
+                        }
+                    case .failed(let message):
+                        Text(message.neiroLocalized)
+                            .font(.subheadline)
+                            .foregroundStyle(NeiroTheme.dangerText)
+                    case .loaded(let document):
+                        SubtitleDiagnosticsView(diagnostics: document.diagnostics)
+                        Text(showRaw || !document.isSynchronized
+                             ? document.rawText : document.entries.map(\.text).joined(separator: "\n\n"))
+                            .font(showRaw ? .system(size: 13.5).monospacedDigit() : .system(size: 14.5))
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 14)
+                .neiroCardSurface(cornerRadius: 12)
+            }
+            .padding(.horizontal, showsSheetHeader ? 16 : 20)
+            .padding(.top, showsSheetHeader ? 12 : TransparentHeaderStyle.secondary.slotHeight)
+            .padding(.bottom, 24)
+            .miniPlayerContentPadding()
+        }
+        .scrollIndicators(.hidden)
     }
 
     private func changeEncoding(_ encoding: SubtitleTextEncoding) {

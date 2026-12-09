@@ -28,6 +28,9 @@ enum SettingsSymbol: CaseIterable {
     case seriesTimeline
     case multiEditionMerging
     case clipboardDetection
+    case hideWorkSubtitles
+    case checkUpdates
+    case runtimeLogs
 
     /// 保持向前兼容的别名
     static var playerSection: SettingsSymbol { .playerSettings }
@@ -58,6 +61,9 @@ enum SettingsSymbol: CaseIterable {
         case .seriesTimeline: "系列作品"
         case .multiEditionMerging: "版本合流"
         case .clipboardDetection: "剪贴板识别"
+        case .hideWorkSubtitles: "隐藏详情字幕"
+        case .checkUpdates: "检查更新"
+        case .runtimeLogs: "运行日志"
         }
     }
 
@@ -80,20 +86,21 @@ enum SettingsSymbol: CaseIterable {
         case .externalSources: "antenna.radiowaves.left.and.right"
         case .language: "character.bubble"
         case .playerSettings: "play.square"
-        // 音频拾忆设置图标
         case .playerPaging: "sparkles.rectangle.stack"
-        // 代理模式设置图标
         case .networkMirror: "arrow.triangle.swap"
         case .storage: "internaldrive"
         case .disguise: "lock.shield"
         case .audioType: "dial.medium"
-        // 相似作品是作品集合；sparkles 归声海拾遗，两个设置项图标必须唯一
+        // 相似作品使用集合图标；`sparkles` 已归随心漫游使用，同组图标保持唯一。
         case .similarWorks: "rectangle.stack"
         case .circleWorks: "person.2"
         case .voiceActorWorks: "mic"
         case .seriesTimeline: "film.stack"
         case .multiEditionMerging: "arrow.triangle.merge"
-        case .clipboardDetection: "doc.on.clipboard"
+        case .clipboardDetection: "doc.text.viewfinder"
+        case .hideWorkSubtitles: "text.badge.minus"
+        case .checkUpdates: "arrow.down.circle"
+        case .runtimeLogs: "list.bullet.rectangle"
         }
     }
 }

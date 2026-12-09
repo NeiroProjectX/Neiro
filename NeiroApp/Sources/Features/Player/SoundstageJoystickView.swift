@@ -10,7 +10,7 @@ struct SoundstageJoystickView: View {
     @State private var lastThrottleTime: TimeInterval = 0
     @State private var lastTapTime: TimeInterval = 0
 
-    private let padHeight: CGFloat = 180
+    private let padHeight: CGFloat = 144
     private let cornerRadius: CGFloat = 12
     private let thumbDiameter: CGFloat = 16
     private var thumbRadius: CGFloat { thumbDiameter / 2 }

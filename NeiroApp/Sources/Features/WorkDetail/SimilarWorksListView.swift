@@ -44,7 +44,7 @@ struct SimilarWorksListView: View {
 
     var body: some View {
         NavigationStack {
-            PagedScrollView(page: [page, pageSize]) {
+            PagedScrollView(page: [page, pageSize], showsQuickScrollButtons: true, topOverscrollPolicy: .bounded(maxDistance: 28)) {
                 VStack(spacing: 0) {
                     contentView
                     paginationFooter
@@ -64,6 +64,7 @@ struct SimilarWorksListView: View {
         // 在 overlay 之后注入本地协调器，使悬浮宿主与弹窗子视图共享同一环境。
         .environment(localFloatingPanel)
         .neiroSheetSurface()
+        .presentationDragIndicator(.visible)
         .environment(\.miniPlayerContentInset, 0)
         .sheet(isPresented: $showLogin) {
             LoginView()
@@ -91,12 +92,9 @@ struct SimilarWorksListView: View {
         let s = st
         switch s.state {
         case .idle, .loading:
-            if s.works.isEmpty {
-                LoadingView(text: "加载相似作品…")
-                    .frame(minHeight: 260)
-            } else {
-                worksContent(works: s.works, coverURLs: s.coverURLs, topLoading: true, errorBanner: nil)
-            }
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
         case .error(let msg):
             if s.works.isEmpty {
                 EmptyStateView(
@@ -108,30 +106,27 @@ struct SimilarWorksListView: View {
                 )
                 .frame(minHeight: 260)
             } else {
-                worksContent(works: s.works, coverURLs: s.coverURLs, topLoading: false, errorBanner: msg)
+                worksContent(works: s.works, coverURLs: s.coverURLs, errorBanner: msg)
             }
         case .loaded:
             if s.works.isEmpty {
                 EmptyStateView(title: "暂无相似作品", systemImage: "sparkles")
                     .frame(minHeight: 260)
             } else {
-                worksContent(works: s.works, coverURLs: s.coverURLs, topLoading: false, errorBanner: nil)
+                worksContent(works: s.works, coverURLs: s.coverURLs, errorBanner: nil)
             }
         }
     }
 
-    /// 展示分页作品，加载或失败时保留已有列表。
+    /// 展示分页作品；请求失败时在已有列表上方显示提示条。
     @ViewBuilder
-    private func worksContent(works: [Work], coverURLs: [Int: URL],
-                              topLoading: Bool, errorBanner: String?) -> some View {
-        let visibleWorks = blocklist.filter(works)
+    private func worksContent(works: [Work], coverURLs: [Int: URL], errorBanner: String?) -> some View {
+        let unblockedCount = blocklist.filter(works).count
+        let hiddenCount = works.count - unblockedCount
+        let visibleWorks = blocklist.visibleWorks(in: works)
         VStack(spacing: 0) {
-            BlockedWorksNotice(hiddenCount: works.count - visibleWorks.count, allHidden: visibleWorks.isEmpty)
+            BlockedWorksNotice(hiddenCount: hiddenCount, allHidden: unblockedCount == 0)
                 .padding(.horizontal, 14)
-            if topLoading {
-                ProgressView()
-                    .padding(.vertical, 8)
-            }
             if let banner = errorBanner {
                 errorBannerView(banner)
             }
@@ -150,7 +145,8 @@ struct SimilarWorksListView: View {
                         density: .detail,
                         onTap: { selectedWork = work },
                         onContextAction: contextRouter.handle,
-                        favouriteLabel: favouriteLabel
+                        favouriteLabel: favouriteLabel,
+                        appliesBlocklistBadge: true
                     )
                     .frame(maxWidth: .infinity)
                     .gridCellAnchor(.top)

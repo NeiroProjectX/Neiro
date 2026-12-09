@@ -154,7 +154,7 @@ struct PanelPlacement {
 /// 按宿主可用宽度约束面板，避免窄屏或分屏越界。
 enum PanelSizing {
     static func compactWidth(h: UserInterfaceSizeClass?, v: UserInterfaceSizeClass?, available: CGFloat) -> CGFloat {
-        let target: CGFloat = (v == .compact || (h == .regular && v == .regular)) ? 420 : 330
+        let target: CGFloat = (v == .compact || (h == .regular && v == .regular)) ? 420 : 320
         return min(target, max(0, available - 32))
     }
     static func searchWidth(h: UserInterfaceSizeClass?, v: UserInterfaceSizeClass?, available: CGFloat) -> CGFloat {

@@ -54,9 +54,12 @@ private struct WorkCardContextMenuModifier: ViewModifier {
     let coverURL: URL?
     let callback: ((Work, WorkContextAction) -> Void)?
     var favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil
+    var onRefreshMetadata: ((Work) -> Void)? = nil
+    var onRefreshMainSiteWork: (() -> Void)? = nil
     var artworkBottomLeading: AnyView? = nil
     var artworkTopLeading: AnyView? = nil
     var coverImage: RemoteImageSeed? = nil
+    var coverReloadToken: Int = 0
     @Environment(BlocklistStore.self) private var blocklist
     @State private var blockError: String?
     @State private var isPresented = false
@@ -69,28 +72,35 @@ private struct WorkCardContextMenuModifier: ViewModifier {
                 menuButtons
             }
             .accessibilityAction(named: Text("更多操作")) { isPresented = true }
-            .alert("屏蔽失败", isPresented: Binding(
-                get: { blockError != nil },
-                set: { if !$0 { blockError = nil } }
-            )) {
-                Button("好", role: .cancel) { blockError = nil }
-            } message: {
-                Text(blockError ?? "")
-            }
+            .floatingConfirmation(
+                "屏蔽失败",
+                isPresented: Binding(
+                    get: { blockError != nil },
+                    set: { if !$0 { blockError = nil } }
+                ),
+                message: blockError ?? "",
+                confirmTitle: "好",
+                cancelTitle: ""
+            ) {}
     }
 
     private var menuPreview: some View {
         WorkCardContent(work: work, coverURL: coverURL, density: .detail,
                         artworkBottomLeading: artworkBottomLeading, artworkTopLeading: artworkTopLeading,
-                        showsFullTitle: true, initialCoverImage: coverImage, isMenuPreview: true)
+                        showsFullTitle: true, initialCoverImage: coverImage,
+                        coverReloadToken: coverReloadToken, isMenuPreview: true)
             .padding(10)
             .frame(maxWidth: 320, alignment: .leading)
+    }
+
+    private var availableActions: [WorkContextAction] {
+        work.sourceMount != nil ? [.copyTitle, .copyRJ] : WorkContextAction.allCases
     }
 
     @ViewBuilder
     private var menuButtons: some View {
         if let callback {
-            ForEach(WorkContextAction.allCases, id: \.self) { action in
+            ForEach(availableActions, id: \.self) { action in
                 let favourite = action == .favourite ? favouriteLabel?(work) : nil
                 NeiroMenuButton(LocalizedStringKey(favourite?.title ?? action.title),
                                 systemImage: favourite?.image ?? action.systemImage, trailingImage: true) {
@@ -99,6 +109,19 @@ private struct WorkCardContextMenuModifier: ViewModifier {
                 .disabled((favourite?.disabled ?? false) || (action == .copyRJ && !hasRealRJ))
                 Divider()
             }
+        }
+        if work.sourceMount != nil {
+            if let onRefreshMetadata {
+                NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath", trailingImage: true) {
+                    onRefreshMetadata(work)
+                }
+                Divider()
+            }
+        } else if let onRefreshMainSiteWork {
+            NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath", trailingImage: true) {
+                onRefreshMainSiteWork()
+            }
+            Divider()
         }
         NeiroMenuButton("屏蔽作品", systemImage: "eye.slash", trailingImage: true) {
             do {
@@ -195,12 +218,29 @@ struct WorkCardContent: View {
     var artworkTopLeading: AnyView? = nil
     var showsFullTitle = false
     var initialCoverImage: RemoteImageSeed? = nil
+    var coverReloadToken: Int = 0
     var onLoadedCoverImage: (@MainActor (URL, UIImage) -> Void)? = nil
     var isMenuPreview = false
+    var suppressesRawExternalTags = false
+    var hidesLegacyUpdatedDate = false
+    var appliesBlocklistBadge = false
     /// 标记状态优先来自共享服务；独立预览未注入服务时使用作品快照。
     @Environment(UserReviewService.self) private var review: UserReviewService?
+    @Environment(BlocklistStore.self) private var blocklist: BlocklistStore?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.workMenuArtworkTransition) private var artworkTransition
+
+    private var usesRichCatalogProvider: Bool {
+        guard let providerID = work.sourceMount?.providerID else { return false }
+        return ExternalSourceID.usesRichCatalogPresentation(providerID: providerID)
+    }
+
+    private var isRichExternalWork: Bool {
+        guard let metadata = work.externalMetadata, usesRichCatalogProvider else {
+            return false
+        }
+        return metadata.hasRichCatalogFields || metadata.updatedDate == nil || hidesLegacyUpdatedDate
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: NeiroLayout.informationSpacing) {
@@ -209,23 +249,34 @@ struct WorkCardContent: View {
             Text(work.title)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textPrimary)
-                .lineLimit(showsFullTitle ? nil : (work.sourceMount == nil ? 2 : 1))
+                .lineLimit(showsFullTitle ? nil : (work.sourceMount == nil || isRichExternalWork ? 2 : 1))
                 .truncationMode(.tail)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if work.sourceMount != nil {
+            if work.sourceMount != nil && usesRichCatalogProvider && suppressesRawExternalTags {
+                ExternalWorkRichSkeletonRows()
+            } else if work.sourceMount != nil && !isRichExternalWork {
                 if let metadata = work.externalMetadata, metadata.hasContent {
-                    ExternalWorkCardMetadata(metadata: metadata, presentation: isMenuPreview ? .full : .compact)
+                    ExternalWorkCardMetadata(
+                        metadata: metadata,
+                        presentation: isMenuPreview ? .full : .compact,
+                        suppressesRawTags: suppressesRawExternalTags
+                    )
+                } else if suppressesRawExternalTags {
+                    ExternalWorkTagSkeletonRow()
                 }
             } else {
                 metaLineView
-                tagFlow
+                if suppressesRawExternalTags {
+                    ExternalWorkTagSkeletonRow()
+                } else {
+                    tagFlow
+                }
                 footer
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        // 仅裁切封面圆角，避免截断标题、标签与底部信息。
     }
 
 
@@ -233,6 +284,8 @@ struct WorkCardContent: View {
         Color(.secondarySystemBackground)
             .overlay {
                 RemoteImage(url: coverURL, contentMode: .fill, initialImage: initialCoverImage,
+                            reloadToken: coverReloadToken,
+                            fallbackImage: work.sourceMount.flatMap { ExternalFallbackArtwork.image(for: $0) },
                             onLoadedImage: onLoadedCoverImage)
             }
     }
@@ -242,7 +295,9 @@ struct WorkCardContent: View {
             if let coverFrame {
                 coverBase.frame(width: coverFrame.width, height: coverFrame.height)
             } else {
-                coverBase.aspectRatio(4.0 / 3.0, contentMode: .fit)
+                coverBase
+                    .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .background {
@@ -271,8 +326,28 @@ struct WorkCardContent: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            if let artworkBottomLeading {
-                artworkBottomLeading.allowsHitTesting(false)
+            let isRevealedBlocked = appliesBlocklistBadge
+                && (blocklist?.temporarilyRevealsBlocked ?? false)
+                && (blocklist?.isBlocked(work) ?? false)
+            if artworkBottomLeading != nil || isRevealedBlocked {
+                HStack(spacing: 4) {
+                    if let artworkBottomLeading {
+                        artworkBottomLeading
+                    }
+                    if isRevealedBlocked {
+                        Text("已屏蔽")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(NeiroTheme.mediaPrimary)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(NeiroTheme.mediaScrim, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .padding(.leading, artworkBottomLeading == nil ? 8 : -2)
+                            .padding(.vertical, 8)
+                    }
+                }
+                .allowsHitTesting(false)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -283,25 +358,26 @@ struct WorkCardContent: View {
     /// 完整显示社团与声优，超出单行时允许横向滚动。
     @ViewBuilder
     private var metaLineView: some View {
-        let vas = work.vas ?? []
-        let circleText = work.circleTitle
-        if !circleText.isEmpty || !vas.isEmpty {
+        let modelVAs = (work.vas ?? []).map(\.name)
+        let effectiveVAs = modelVAs.isEmpty ? (isRichExternalWork ? (work.externalMetadata?.voiceActors ?? []) : []) : modelVAs
+        let circleText = work.circleTitle.isEmpty ? (isRichExternalWork ? (work.externalMetadata?.circleName ?? "") : "") : work.circleTitle
+        if !circleText.isEmpty || !effectiveVAs.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 0) {
                     if !circleText.isEmpty {
                         Text(circleText)
                             .foregroundStyle(NeiroTheme.infoText)
-                        if !vas.isEmpty {
+                        if !effectiveVAs.isEmpty {
                             Text(" ｜ ")
                                 .foregroundStyle(NeiroTheme.textTertiary)
                         }
                     }
-                    ForEach(Array(vas.enumerated()), id: \.element.id) { idx, va in
+                    ForEach(Array(effectiveVAs.enumerated()), id: \.offset) { idx, vaName in
                         if idx > 0 {
                             Text(" ∙ ")
                                 .foregroundStyle(NeiroTheme.textTertiary)
                         }
-                        Text(va.name)
+                        Text(vaName)
                             .foregroundStyle(NeiroTheme.accentText)
                     }
                 }
@@ -313,7 +389,8 @@ struct WorkCardContent: View {
 
 
     @ViewBuilder private var footerItems: some View {
-        if let rate = work.rateAverage2dp, rate > 0 {
+        let effectiveRate = work.rateAverage2dp ?? (isRichExternalWork ? work.externalMetadata?.rating : nil)
+        if let rate = effectiveRate, rate > 0 {
             HStack(spacing: 2) {
                 Image(systemName: "star.fill")
                     .font(.system(size: 9))
@@ -324,7 +401,8 @@ struct WorkCardContent: View {
             }
         }
 
-        if let dur = work.duration, dur > 0 {
+        let effectiveDuration = work.duration ?? (isRichExternalWork ? work.externalMetadata?.totalDurationSeconds : nil)
+        if let dur = effectiveDuration, dur > 0 {
             HStack(spacing: 2) {
                 Image(systemName: "clock")
                     .font(.system(size: 9))
@@ -345,7 +423,7 @@ struct WorkCardContent: View {
         }
 
         if let ageText = cardAgeLabel, let ageColor = cardAgeColor {
-            Text(ageText)
+            Text(ageText.neiroLocalized)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(ageColor)
         }
@@ -377,21 +455,29 @@ struct WorkCardContent: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var effectiveAgeString: String? {
+        work.age ?? (isRichExternalWork ? work.externalMetadata?.ageRating : nil)
+    }
+
     private var cardAgeLabel: String? {
-        guard let age = work.age, !age.isEmpty else { return nil }
+        guard let age = effectiveAgeString, !age.isEmpty else { return nil }
         let lower = age.lowercased()
-        if lower.contains("adult") || lower.contains("r18") { return "R18" }
-        if lower.contains("r15") { return "R15" }
-        if lower.contains("general") || lower.contains("all") { return "全年龄" }
+        if lower.contains("adult") || lower.contains("r18") || lower.contains("extreme") || age.contains("18") || age.contains("成年") { return "R18" }
+        if lower.contains("r15") || lower.contains("r-15") || age.contains("15") { return "R15" }
+        if lower.contains("general") || lower.contains("all") || age.contains("全") { return "全年龄" }
         return nil
     }
 
     private var cardAgeColor: Color? {
-        guard let age = work.age, !age.isEmpty else { return nil }
+        guard let age = effectiveAgeString, !age.isEmpty else { return nil }
         let lower = age.lowercased()
-        if lower.contains("adult") || lower.contains("r18") { return NeiroTheme.dangerText }
-        if lower.contains("r15") { return NeiroTheme.warningText }
-        if lower.contains("general") || lower.contains("all") { return NeiroTheme.successText }
+        if lower.contains("adult") || lower.contains("r18") || lower.contains("extreme") || age.contains("18") || age.contains("成年") {
+            return NeiroTheme.dangerText
+        }
+        if lower.contains("r15") || lower.contains("r-15") || age.contains("15") { return NeiroTheme.warningText }
+        if lower.contains("general") || lower.contains("all") || age.contains("全") {
+            return NeiroTheme.successText
+        }
         return nil
     }
 
@@ -403,13 +489,24 @@ struct WorkCardContent: View {
     }
 
     private var extraTagCount: Int {
-        max(0, visibleTags.count - density.maxTags)
+        if isRichExternalWork {
+            let count = work.externalMetadata?.genres.count ?? 0
+            return max(0, count - density.maxTags)
+        }
+        return max(0, visibleTags.count - density.maxTags)
     }
 
     private var tagFlow: some View {
         FlowLayout(spacing: 6) {
-            ForEach(displayTags, id: \.id) { tag in
-                tagBadge(tag)
+            if isRichExternalWork {
+                let genres = work.externalMetadata?.genres ?? []
+                ForEach(Array(genres.prefix(density.maxTags).enumerated()), id: \.offset) { _, name in
+                    tagTextBadge(name, isWeak: false)
+                }
+            } else {
+                ForEach(displayTags, id: \.id) { tag in
+                    tagBadge(tag)
+                }
             }
             if extraTagCount > 0 {
                 Text("+\(extraTagCount)")
@@ -426,9 +523,14 @@ struct WorkCardContent: View {
 
     @ViewBuilder
     private func tagBadge(_ tag: Tag) -> some View {
-        Text(tag.name)
+        tagTextBadge(tag.name, isWeak: tag.visibility == .weak)
+    }
+
+    @ViewBuilder
+    private func tagTextBadge(_ name: String, isWeak: Bool) -> some View {
+        Text(name)
             .lineLimit(1)
-            .foregroundStyle(tag.visibility == .weak ? NeiroTheme.textTertiary : NeiroTheme.textSecondary)
+            .foregroundStyle(isWeak ? NeiroTheme.textTertiary : NeiroTheme.textSecondary)
             .truncationMode(.tail)
             .frame(maxWidth: 90)
             .font(.system(size: 9))
@@ -436,17 +538,19 @@ struct WorkCardContent: View {
             .padding(.vertical, 1.5)
             .background(NeiroTheme.controlFill, in: RoundedRectangle(cornerRadius: 6))
             .weakDottedUnderline(
-                isActive: tag.visibility == .weak,
+                isActive: isWeak,
                 color: NeiroTheme.textTertiary,
                 horizontalPadding: 3
             )
     }
 
     /// 将日期转换为带年份的紧凑格式，容忍带时间的 ISO 日期。
-    /// 无法解析时保留日期部分，避免时间内容挤占胶囊。
+    /// 无法解析时保留日期部分，避免时间内容挤占角标。
     private var releaseShort: String? {
-        guard let r = work.release, !r.isEmpty else { return nil }
-        let datePart = r.prefix { $0 != "T" && $0 != "t" }
+        let raw = work.release ?? (isRichExternalWork ? (work.externalMetadata?.releaseDate ?? work.externalMetadata?.publishedDate) : nil)
+        guard let r = raw, !r.isEmpty else { return nil }
+        let datePart = r.prefix { $0 != "T" && $0 != "t" && $0 != " " }
+            .replacingOccurrences(of: "/", with: "-")
         let parts = datePart.split(separator: "-")
         guard parts.count >= 3 else {
             let trimmed = datePart.trimmingCharacters(in: .whitespaces)
@@ -522,14 +626,52 @@ struct ExternalWorkTags: View {
     }
 }
 
+/// 列表补全尚未落盘前隐藏原生站点标签，避免标签闪烁与卡片高度跳变。
+struct ExternalWorkTagSkeletonRow: View {
+    var body: some View {
+        HStack(spacing: 4) {
+            NeiroSkeletonBlock(cornerRadius: 6)
+                .frame(width: 44, height: 18)
+            NeiroSkeletonBlock(cornerRadius: 6)
+                .frame(width: 56, height: 18)
+            NeiroSkeletonBlock(cornerRadius: 6)
+                .frame(width: 40, height: 18)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityHidden(true)
+    }
+}
+
+/// 外源富卡片待懒加载期间与主站卡片等高的三层扫光骨架（社团声优行 + 标签行 + 底部指标行）。
+struct ExternalWorkRichSkeletonRows: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: NeiroLayout.informationSpacing) {
+            NeiroSkeletonBlock(cornerRadius: 4)
+                .padding(.trailing, 38)
+                .frame(height: 11)
+
+            ExternalWorkTagSkeletonRow()
+
+            NeiroSkeletonBlock(cornerRadius: 4)
+                .padding(.trailing, 62)
+                .frame(height: 11)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityHidden(true)
+    }
+}
+
 /// 标签保留外源语义，不参与站内标签导航或屏蔽。
 struct ExternalWorkCardMetadata: View {
     let metadata: ExternalWorkMetadata
     var presentation: ExternalWorkTags.Presentation = .compact
+    var suppressesRawTags = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if !metadata.genres.isEmpty {
+            if suppressesRawTags {
+                ExternalWorkTagSkeletonRow()
+            } else if !metadata.genres.isEmpty {
                 ExternalWorkTags(genres: metadata.genres, presentation: presentation)
             }
 
@@ -546,8 +688,10 @@ struct ExternalWorkCardMetadata: View {
                         }
                     }
                     if let price = metadata.price, price >= 0 {
-                        Text(price == 0 ? "免费" : "\(price) JPY")
-                            .foregroundStyle(NeiroTheme.accentText)
+                        Group {
+                            if price == 0 { Text("免费") } else { Text("\(price) JPY") }
+                        }
+                        .foregroundStyle(NeiroTheme.accentText)
                         if metadata.strikethroughPrice != nil,
                            let discount = metadata.discountRate, discount > 0 {
                             Text("-\(discount)%")
@@ -591,32 +735,110 @@ struct WorkCard: View {
     var onContextAction: ((Work, WorkContextAction) -> Void)? = nil
     /// 收藏状态由持有库服务的宿主提供；缺省时使用静态动作描述。
     var favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil
+    var onRefreshMetadata: ((Work) -> Void)? = nil
     var artworkBottomLeading: AnyView? = nil
     var artworkTopLeading: AnyView? = nil
+    var suppressesRawExternalTags = false
+    var hidesLegacyUpdatedDate = false
+    var appliesBlocklistBadge = false
+    @Environment(\.asmrAPI) private var api
+    @Environment(UserLibraryService.self) private var library: UserLibraryService?
+    @Environment(UserReviewService.self) private var review: UserReviewService?
+    @Environment(AuthSession.self) private var auth: AuthSession?
     @State private var coverImage: RemoteImageSeed?
     @State private var artworkTransition = WorkMenuArtworkTransition()
+    @State private var refreshedWork: Work?
+    @State private var imageReloadToken: Int = 0
+    @State private var isRefreshingMainSite = false
+    @State private var refreshGeneration: UInt64 = 0
+    @State private var refreshTask: Task<Void, Never>?
+
+    private var displayedWork: Work {
+        refreshedWork?.id == work.id ? refreshedWork! : work
+    }
 
     var body: some View {
         Button(action: { onTap?() }) {
-            WorkCardContent(work: work, coverURL: coverURL, density: density,
+            WorkCardContent(work: displayedWork, coverURL: coverURL, density: density,
                             artworkBottomLeading: artworkBottomLeading, artworkTopLeading: artworkTopLeading,
                             initialCoverImage: coverImage,
+                            coverReloadToken: imageReloadToken,
                             onLoadedCoverImage: { url, image in
                                 coverImage = RemoteImageSeed(url: url, image: image)
-                            })
+                            },
+                            suppressesRawExternalTags: suppressesRawExternalTags || isRefreshingMainSite,
+                            hidesLegacyUpdatedDate: hidesLegacyUpdatedDate,
+                            appliesBlocklistBadge: appliesBlocklistBadge)
                 .contentShape(Rectangle())
         }
         .frame(maxWidth: .infinity)
         .accessibilityIdentifier("work-card-\(work.id)")
         .modifier(WorkCardContextMenuModifier(
-            work: work,
+            work: displayedWork,
             coverURL: coverURL,
             callback: onContextAction,
             favouriteLabel: favouriteLabel,
+            onRefreshMetadata: onRefreshMetadata,
+            onRefreshMainSiteWork: work.sourceMount == nil ? { refreshMainSiteWork() } : nil,
             artworkBottomLeading: artworkBottomLeading,
             artworkTopLeading: artworkTopLeading,
-            coverImage: coverImage
+            coverImage: coverImage,
+            coverReloadToken: imageReloadToken
         ))
         .environment(\.workMenuArtworkTransition, artworkTransition)
+        .onChange(of: work.id) { _, _ in
+            refreshTask?.cancel()
+            refreshTask = nil
+            refreshGeneration &+= 1
+            refreshedWork = nil
+            imageReloadToken = 0
+            isRefreshingMainSite = false
+            coverImage = nil
+        }
+        .onDisappear {
+            refreshTask?.cancel()
+            refreshTask = nil
+            refreshGeneration &+= 1
+        }
+    }
+
+    /// 长按主站卡片「刷新作品」：仅清理并重拉当前作品封面与主站最新详情信息，不触发 DLsite 请求。
+    private func refreshMainSiteWork() {
+        guard work.sourceMount == nil, !isRefreshingMainSite else { return }
+        let targetID = work.id
+        refreshTask?.cancel()
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
+        coverImage = nil
+        guard let api else {
+            imageReloadToken &+= 1
+            return
+        }
+        isRefreshingMainSite = true
+        refreshTask = Task { @MainActor in
+            defer {
+                if refreshGeneration == gen {
+                    isRefreshingMainSite = false
+                }
+            }
+            if let coverURL {
+                await ImageDiskCache.shared.remove(coverURL, sourceContext: .asmrOne)
+            }
+            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "main"), sourceContext: .asmrOne)
+            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: .asmrOne)
+            guard !Task.isCancelled, refreshGeneration == gen else { return }
+            imageReloadToken &+= 1
+            if let fresh = try? await api.getWork(id: targetID),
+               !Task.isCancelled, refreshGeneration == gen {
+                refreshedWork = fresh
+                WorkMetadataSnapshotStore.shared.record(mainSiteWork: fresh)
+                review?.hydrate(from: fresh)
+            }
+            if auth?.state == .authenticated,
+               !Task.isCancelled, refreshGeneration == gen {
+                await library?.loadFavouriteStatus(workID: targetID)
+                await review?.ensureCompleteReview(for: targetID, forceRefresh: true)
+            }
+        }
     }
 }

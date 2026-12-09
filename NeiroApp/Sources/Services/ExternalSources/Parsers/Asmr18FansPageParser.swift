@@ -13,7 +13,7 @@ struct Asmr18FansParsedDetail: Sendable {
     let chapters: [ExternalAudioChapter]
 }
 
-/// 只读取本作品的播放器声明；公开 packer 采用有界字符串替换，绝不执行远端脚本。
+/// 只读取本作品的播放器声明；公开 packer 采用有界字符串替换，不执行远端脚本。
 enum Asmr18FansPageParser {
     static let siteHost = "asmr18.fans"
     private static let mediaHost = "cdn3.cloudintech.net"

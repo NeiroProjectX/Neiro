@@ -29,6 +29,8 @@ struct BlindBoxFloatingCard: View {
     @State private var timeRemaining = previewSeconds
     @State private var isBuffering = true
     @State private var isSeekSettled = false
+    @State private var playbackGeneration: UInt64 = 0
+    @State private var hasTriggeredDismiss = false
     @State private var wasAudioPlayingBefore = false
     @State private var tempPlaybackURL: URL?
     @State private var isPulseAnimating = false
@@ -61,7 +63,7 @@ struct BlindBoxFloatingCard: View {
                         }
                         stopPreview()
                         onRevealAndPlay(work)
-                        onDismiss()
+                        dismissOnce()
                     },
                     onClose: {
                         withAnimation(.easeInOut(duration: 0.22)) {
@@ -102,33 +104,39 @@ struct BlindBoxFloatingCard: View {
 
     private func cancelAndDismiss() {
         cancelAndDestroyPlayer()
+        dismissOnce()
+    }
+
+    private func dismissOnce() {
+        guard !hasTriggeredDismiss else { return }
+        hasTriggeredDismiss = true
         onDismiss()
     }
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(NeiroTheme.accentCrimson)
+        ZStack {
             Text(NeiroLocalization.string("随心漫游"))
-                .font(.headline.weight(.semibold))
+                .font(.system(size: 17, weight: .bold))
                 .foregroundStyle(NeiroTheme.textPrimary)
-            Spacer()
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    isShowingDrawer = true
+            HStack {
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        isShowingDrawer = true
+                    }
+                } label: {
+                    Text(NeiroLocalization.string("历史"))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
                 }
-            } label: {
-                Text(NeiroLocalization.string("历史"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(NeiroTheme.accentText)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
+                .buttonStyle(.plain)
+                .accessibilityLabel(NeiroLocalization.string("试听历史"))
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(NeiroLocalization.string("试听历史"))
         }
+        .frame(minHeight: 30)
     }
 
     /// 加载态：通透暗黑底板与流光微波动画。
@@ -324,7 +332,7 @@ struct BlindBoxFloatingCard: View {
                         }
                         stopPreview()
                         onRevealAndPlay(work)
-                        onDismiss()
+                        dismissOnce()
                     }
                 }
             }
@@ -339,21 +347,27 @@ struct BlindBoxFloatingCard: View {
     private func actionButton(title: String, isPrimary: Bool, disabled: Bool = false,
                               action: @escaping () -> Void) -> some View {
         let fill = disabled
-            ? NeiroTheme.controlFill
-            : (isPrimary ? NeiroTheme.accentCrimson : NeiroTheme.controlFill)
+            ? NeiroTheme.surface.opacity(0.65)
+            : (isPrimary ? NeiroTheme.accentCrimson : FloatingPanelTheme.secondaryActionFill)
         let foreground: Color = disabled
             ? NeiroTheme.textTertiary
             : (isPrimary ? .white : NeiroTheme.textPrimary)
         return Button(action: action) {
             Text(title)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.subheadline.weight(isPrimary ? .bold : .semibold))
                 .foregroundStyle(foreground)
                 .frame(maxWidth: .infinity)
-                .frame(height: 44)
+                .frame(height: 40)
                 .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
                         .fill(fill)
                 )
+                .overlay {
+                    if !isPrimary || disabled {
+                        RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                            .strokeBorder(FloatingPanelTheme.separator, lineWidth: 0.6)
+                    }
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -376,7 +390,7 @@ struct BlindBoxFloatingCard: View {
         .frame(height: 200)
     }
 
-    // MARK: - 盲盒抽选逻辑与严格安全屏蔽防线
+    // MARK: - 盲盒抽选与屏蔽过滤
 
     private func startCandidateLoading() {
         cancelAndDestroyPlayer()
@@ -386,11 +400,13 @@ struct BlindBoxFloatingCard: View {
     }
 
     private func cancelAndDestroyPlayer() {
+        playbackGeneration &+= 1
         candidateTask?.cancel()
         candidateTask = nil
         timerTask?.cancel()
         timerTask = nil
         if let p = previewPlayer {
+            p.currentItem?.cancelPendingSeeks()
             p.pause()
             previewPlayer = nil
         }
@@ -512,7 +528,7 @@ struct BlindBoxFloatingCard: View {
             guard !Task.isCancelled else { return nil }
         }
 
-        // 安全防线：用完整元数据严格复核屏蔽词、屏蔽标签、社团与声优。
+        // 推荐条目可能缺少完整元数据，此处用详情复核屏蔽词、屏蔽标签、社团与声优。
         if BlocklistStore.shared.isBlocked(fullWork) { return nil }
 
         // 契合度与收听记录画像联动
@@ -575,26 +591,24 @@ struct BlindBoxFloatingCard: View {
         }.first
     }
 
-    /// 计算试听截取起点：跳过片头 1~2 分钟，同时严格保证片段两端均有足够缓冲。
+    /// 计算试听截取起点：跳过片头，同时保证片段两端保留缓冲余量。
     private static func calculatePreviewStart(duration: Double) -> Double {
-        let previewDur = Double(previewSeconds) // 45s
+        let previewDur = Double(previewSeconds)
         guard duration > previewDur else { return 0 }
 
-        let minHeadBuffer = 15.0  // 头部最小保留缓冲
-        let minTailBuffer = 20.0  // 尾部最小保留缓冲
-        let preferredSkip = 75.0  // 期望跳过片头 1 分 15 秒（75s）
+        let minHeadBuffer = 15.0
+        let minTailBuffer = 20.0
+        let preferredSkip = 75.0
 
-        // 若从 75s 起播，尾部仍有至少 20s 缓冲，则直接采用
         if preferredSkip + previewDur + minTailBuffer <= duration {
             return preferredSkip
         }
 
-        // 音轨长度中等（例如 90s），不够跳过 75s：往前拉回，确保尾部保留 minTailBuffer
+        // 中等时长不足以跳过 75s 时前移起点，优先保住尾部缓冲；过短则居中截取。
         let availableHeadroom = duration - previewDur
         if availableHeadroom >= (minHeadBuffer + minTailBuffer) {
             return max(minHeadBuffer, duration - previewDur - minTailBuffer)
         } else {
-            // 极限短音轨：居中截取，保证首尾均分缓冲
             return max(0, (availableHeadroom / 2).rounded())
         }
     }
@@ -645,7 +659,7 @@ struct BlindBoxFloatingCard: View {
             return
         }
 
-        // 跳过片头预留间隔，并保证两端缓冲
+        let generation = playbackGeneration
         let duration = trackNode.duration ?? 0
         let startSeconds = Self.calculatePreviewStart(duration: duration)
         if startSeconds > 0 {
@@ -654,6 +668,7 @@ struct BlindBoxFloatingCard: View {
                       toleranceBefore: CMTime(seconds: 2, preferredTimescale: 600),
                       toleranceAfter: CMTime(seconds: 2, preferredTimescale: 600)) { [weak preview] finished in
                 Task { @MainActor in
+                    guard self.playbackGeneration == generation, self.previewPlayer === preview else { return }
                     self.isSeekSettled = finished
                     preview?.play()
                 }

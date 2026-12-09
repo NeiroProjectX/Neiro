@@ -122,7 +122,7 @@ final class UserLibraryService {
         while page <= maxPages {
             do {
                 let resp = try await api.getUserPlaylists(page: page, pageSize: pageSize, filterBy: "all")
-                guard gen == discoverGeneration, isCurrentSession(token) else { return }  // 旧任务/切账户丢弃
+                guard gen == discoverGeneration, isCurrentSession(token) else { return }
                 if let liked = resp.playlists.first(where: { $0.name == Self.likedPlaylistName }) {
                     likedPlaylistId = liked.id
                     discoverState = .discovered
@@ -216,7 +216,6 @@ final class UserLibraryService {
 
     // MARK: - 收藏列表分页
 
-    /// 加载指定页的收藏列表。
     func loadFavourites(page: Int, pageSize: Int) async {
         guard auth.state == .authenticated else {
             favouritesState = .idle
@@ -246,7 +245,6 @@ final class UserLibraryService {
         }
     }
 
-    /// 刷新收藏列表（回到第 1 页）。
     func refreshFavourites() async {
         await loadFavourites(page: 1, pageSize: favouritesPageSize)
     }

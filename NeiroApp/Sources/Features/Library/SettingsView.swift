@@ -43,11 +43,13 @@ struct SettingsView: View {
         NavigationStack(path: $session.path) {
             LibraryView(isPresentedInSheet: true)
         }
+        .tint(NeiroTheme.accentText)
         .modalMiniPlayer()
         .overlay { FloatingPanelHost() }
         .environment(session.floatingPanel)
         .environment(\.transparentHeaderContext, .sheet)
         .presentationBackground(NeiroTheme.background)
+        .neiroSheetScrollStabilizer()
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }

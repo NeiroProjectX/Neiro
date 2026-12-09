@@ -99,8 +99,21 @@ final class HomeViewModel {
         await loadPage(1, seed: randomSeed)
     }
 
-    func changeFeed(_ newFeed: HomeFeed) async {
+    /// 同步切换频道并在请求落盘前清空旧频道列表，让界面零延迟切入扫光骨架屏。
+    func beginFeedSwitch(_ newFeed: HomeFeed) {
+        guard feed != newFeed else { return }
+        requestGeneration += 1
         feed = newFeed
+        works = []
+        coverURLs = [:]
+        currentPage = 1
+        totalCount = 0
+        error = nil
+        isLoading = newFeed != .personalized
+    }
+
+    func changeFeed(_ newFeed: HomeFeed) async {
+        beginFeedSwitch(newFeed)
         await loadFirst()
     }
 

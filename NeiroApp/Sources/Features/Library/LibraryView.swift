@@ -1,20 +1,33 @@
 import SwiftUI
+import Observation
 import PhotosUI
+
+/// 隔离设置页半屏与子弹窗呈现状态，避免关闭弹窗松手帧触发整个设置页树重算。
+@MainActor
+@Observable
+private final class LibrarySheetPresentation {
+    var showSleepTimer = false
+    var showAudioEffects = false
+    var showLogin = false
+    var showAccountSwitcher = false
+    var showCrop = false
+    var cropCandidate: LibraryView.CropCandidate?
+}
 
 /// 展示账户资料与个人收藏、播放偏好及数据管理入口。
 /// 支持导航栈页面与独立弹窗容器，子页面导航保持在所属容器内。
 struct LibraryView: View {
     var isPresentedInSheet: Bool = false
     @Environment(AuthSession.self) private var auth
+    @Environment(AccountRegistryStore.self) private var accountRegistry
     @Environment(UserLibraryService.self) private var library
+    @Environment(PlaylistService.self) private var playlists
     @Environment(AvatarStore.self) private var avatarStore
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+    @Environment(\.playbackPersistenceStore) private var persistenceStore
     @Environment(\.dismiss) private var dismiss
-    @State private var showSleepTimer = false
-    @State private var showAudioEffects = false
+    @State private var sheetPresentation = LibrarySheetPresentation()
 
-    @State private var showLogin = false
-    @State private var showLogoutConfirm = false
     @State private var showFavourites = false
     @State private var showMyProgress = false
     @State private var showPlaylists = false
@@ -23,12 +36,12 @@ struct LibraryView: View {
     @State private var showPreferences = false
     @State private var showExternalSources = false
     @State private var showSubtitles = false
+    @State private var showRuntimeLogs = false
     @State private var showAbout = false
+    @State private var logCenter = NeiroLogCenter.shared
     @State private var photosItem: PhotosPickerItem?
     @State private var showPhotosPicker = false
     @State private var photoPickerDidDismiss = true
-    @State private var cropCandidate: CropCandidate?
-    @State private var showCrop = false
     @State private var avatarError: String?
     /// 每次选图递增，使旧任务无法建立或保存裁切候选。
     @State private var selectionGeneration: Int = 0
@@ -80,6 +93,10 @@ struct LibraryView: View {
                         .foregroundStyle(NeiroTheme.textSecondary)
                         .padding(.horizontal, 4)
                     VStack(spacing: 0) {
+                        if logCenter.isEntryVisible {
+                            runtimeLogsRow
+                            Divider().padding(.leading, 54)
+                        }
                         aboutRow
                     }
                     .neiroCardSurface(cornerRadius: 12)
@@ -89,40 +106,33 @@ struct LibraryView: View {
             .padding(.top, TransparentHeaderStyle.primary.slotHeight)
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
         .transparentHeader(.primary, NeiroLocalization.string("设置"), onBack: isPresentedInSheet ? nil : { dismiss() })
         .accessibilityAction(.escape) { dismiss() }
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
-        .sheet(isPresented: $showLogin) {
-            LoginView()
+        .modifier(LibrarySheetsModifier(
+            presentation: sheetPresentation,
+            onCropped: handleCropped,
+            onClearCrop: clearCropCandidate
+        ))
+        .task(id: accountIdentity) {
+            await refreshActiveAccountHeaderMetrics()
         }
-        .sheet(isPresented: $showSleepTimer) {
-            SleepTimerView()
-                .presentationBackground(NeiroTheme.background)
+        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
+            Task { await refreshActiveAccountHeaderMetrics() }
         }
-        .sheet(isPresented: $showAudioEffects) {
-            AudioEffectsView()
-                .presentationBackground(NeiroTheme.background)
+        .onReceive(NotificationCenter.default.publisher(for: .playbackDataCleared)) { _ in
+            Task { await refreshActiveAccountHeaderMetrics() }
         }
-        .sheet(isPresented: $showCrop, onDismiss: clearCropCandidate) {
-            if let candidate = cropCandidate {
-                AvatarCropView(
-                    image: candidate.image,
-                    onCrop: { cropped in
-                        handleCropped(cropped, generation: candidate.generation, token: candidate.token)
-                    },
-                    onCancel: {
-                        clearCropCandidate()
-                    }
-                )
+        .photosPicker(isPresented: $showPhotosPicker, selection: $photosItem, matching: .images)
+        .onChange(of: showPhotosPicker) { wasPresented, isPresented in
+            if wasPresented && !isPresented {
+                photoSelectionDidDismiss()
             }
-        }
-        .sheet(isPresented: $showPhotosPicker, onDismiss: photoSelectionDidDismiss) {
-            AvatarPhotoPickerView(selection: $photosItem)
         }
         .onChange(of: photosItem) { _, item in
             if let item {
-                selectionGeneration += 1
                 let gen = selectionGeneration
                 showPhotosPicker = false
                 Task { await handlePickedItem(item, generation: gen) }
@@ -131,8 +141,8 @@ struct LibraryView: View {
         .onChange(of: accountIdentity) { _, _ in
             selectionGeneration += 1
             photosItem = nil
-            cropCandidate = nil
-            showCrop = false
+            sheetPresentation.cropCandidate = nil
+            sheetPresentation.showCrop = false
             showPhotosPicker = false
             avatarError = nil
         }
@@ -147,6 +157,9 @@ struct LibraryView: View {
         }
         .navigationDestination(isPresented: $showAbout) {
             AboutView()
+        }
+        .navigationDestination(isPresented: $showRuntimeLogs) {
+            RuntimeLogView()
         }
         .navigationDestination(isPresented: $showStatistics) {
             ListeningStatisticsView()
@@ -164,10 +177,6 @@ struct LibraryView: View {
         .navigationDestination(isPresented: $showCachedWorks) {
             CachedWorksView()
         }
-        .floatingConfirmation(NeiroLocalization.string("退出登录"), isPresented: $showLogoutConfirm,
-            message: "确认退出当前 ASMR.ONE 账户？", confirmTitle: "退出登录",
-            onConfirm: { auth.logout() }
-        )
     }
 
 
@@ -187,26 +196,57 @@ struct LibraryView: View {
 
     private var restoringHeader: some View {
         HStack(spacing: 14) {
-            ZStack {
-                Circle().fill(NeiroTheme.surface)
-                ProgressView()
+            if auth.isOffline {
+                ZStack {
+                    Circle().fill(NeiroTheme.surface)
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 22, weight: .regular))
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                }
+                .frame(width: 56, height: 56)
+            } else {
+                NeiroSkeletonBlock(cornerRadius: 28)
+                    .frame(width: 56, height: 56)
             }
-            .frame(width: 56, height: 56)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("正在验证账户…")
+                Text(NeiroLocalization.string(auth.isOffline ? "无法连接账户" : "正在验证账户…"))
                     .font(.headline)
                     .foregroundStyle(NeiroTheme.textPrimary)
-                Text(auth.isOffline ? "暂时无法验证，Token 已保留" : "正在连接 ASMR.ONE…")
+                Text(NeiroLocalization.string(auth.isOffline ? "暂时无法验证，Token 已保留" : "正在连接 ASMR.ONE…"))
                     .font(.caption)
                     .foregroundStyle(NeiroTheme.textSecondary)
+                    .lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 8)
             if auth.isOffline {
-                Button("重试") {
-                    Task { await auth.restoreSession() }
+                HStack(spacing: 4) {
+                    Button {
+                        Task { await auth.restoreSession() }
+                    } label: {
+                        Image(systemName: "arrow.2.circlepath")
+                            .font(.system(size: 20, weight: .regular))
+                            .foregroundStyle(NeiroTheme.accentText)
+                            .frame(width: 32, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("重试")
+
+                    if accountRegistry.hasSavedAccounts {
+                        Button {
+                            sheetPresentation.showAccountSwitcher = true
+                        } label: {
+                            WeightedHexClusterShape()
+                                .fill(NeiroTheme.accentText)
+                                .frame(width: 20, height: 20)
+                                .frame(width: 32, height: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换账户")
+                    }
                 }
-                .buttonStyle(NeiroTextActionStyle())
             }
         }
         .padding(16)
@@ -215,25 +255,27 @@ struct LibraryView: View {
 
     private var loggedOutHeader: some View {
         HStack(spacing: 14) {
-            ZStack {
-                Circle().fill(NeiroTheme.surface)
-                Image(systemName: "person.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(NeiroTheme.textSecondary)
-            }
-            .frame(width: 56, height: 56)
+            Image(systemName: "person")
+                .symbolVariant(.none)
+                .font(.system(size: 34, weight: .regular))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .frame(width: 52, height: 52)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("未登录")
                     .font(.headline)
                     .foregroundStyle(NeiroTheme.textPrimary)
-                Text(auth.state == .expired ? "登录已过期，请重新登录" : "登录后可同步收藏与作品状态")
+                Text(NeiroLocalization.string(auth.state == .expired ? "登录已过期，请重新登录" : "登录后可同步收藏与作品状态"))
                     .font(.caption)
                     .foregroundStyle(auth.state == .expired ? NeiroTheme.dangerText : NeiroTheme.textSecondary)
             }
             Spacer()
             Button {
-                showLogin = true
+                if accountRegistry.hasSavedAccounts {
+                    sheetPresentation.showAccountSwitcher = true
+                } else {
+                    sheetPresentation.showLogin = true
+                }
             } label: {
                 Text("登录")
                     .font(.subheadline.weight(.semibold))
@@ -251,11 +293,8 @@ struct LibraryView: View {
 
     private var authenticatingHeader: some View {
         HStack(spacing: 14) {
-            ZStack {
-                Circle().fill(NeiroTheme.surface)
-                ProgressView()
-            }
-            .frame(width: 56, height: 56)
+            NeiroSkeletonBlock(cornerRadius: 28)
+                .frame(width: 56, height: 56)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("登录中…")
@@ -278,43 +317,61 @@ struct LibraryView: View {
                 Button {
                     presentAvatarMenu()
                 } label: {
-                    AvatarView(
-                        image: avatarStore.currentAvatar,
-                        size: 52,
-                        strokeWidth: 0.5,
-                        strokeColor: NeiroTheme.hairline,
-                        shadowColor: .clear,
-                        shadowRadius: 0,
-                        shadowY: 0,
-                        defaultBackground: NeiroTheme.accentCrimson,
-                        defaultIconColor: .white
-                    )
+                    if let avatar = avatarStore.currentAvatar {
+                        AvatarView(
+                            image: avatar,
+                            size: 52,
+                            strokeWidth: 0.5,
+                            strokeColor: NeiroTheme.hairline,
+                            shadowColor: .clear,
+                            shadowRadius: 0,
+                            shadowY: 0,
+                            defaultBackground: NeiroTheme.accentCrimson,
+                            defaultIconColor: .white
+                        )
+                    } else {
+                        Image(systemName: "person")
+                            .symbolVariant(.none)
+                            .font(.system(size: 36, weight: .regular))
+                            .foregroundStyle(NeiroTheme.accentText)
+                            .frame(width: 52, height: 52)
+                            .contentShape(Rectangle())
+                    }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(avatarStore.currentAvatar != nil ? "头像，已自定义" : "头像，默认")
+                .accessibilityLabel(NeiroLocalization.string(avatarStore.currentAvatar != nil ? "头像，已自定义" : "头像，默认"))
                 .accessibilityHint("点按管理头像")
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text(user?.name ?? NeiroLocalization.string("已登录"))
                         .font(.headline)
                         .foregroundStyle(NeiroTheme.textPrimary)
-                    Text("已连接 ASMR.ONE 账户")
-                        .font(.caption)
-                        .foregroundStyle(NeiroTheme.textTertiary)
+                    let activeKey = auth.storageAccountKey ?? accountRegistry.activeAccountKey
+                    let activeProfile = activeKey.flatMap { key in
+                        accountRegistry.accounts.first(where: { $0.accountKey == key })
+                    }
+                    let ownedPart = playlists.partition(for: .owned)
+                    let ownedCount = ownedPart.state == .loaded ? ownedPart.totalCount : activeProfile?.ownedPlaylistCount
+                    Text(AccountSummaryFormatter.compactSubtitle(
+                        seconds: activeProfile?.totalListeningSeconds,
+                        ownedPlaylistCount: ownedCount
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(NeiroTheme.textTertiary)
+                    .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 Button {
-                    showLogoutConfirm = true
+                    sheetPresentation.showAccountSwitcher = true
                 } label: {
-                    Image(systemName: "rectangle.portrait.and.arrow.right")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(NeiroTheme.accentText)
-                        .frame(width: 32, height: 32)
-                        .frame(width: 44, height: 44)
+                    WeightedHexClusterShape()
+                        .fill(NeiroTheme.accentText)
+                        .frame(width: 20, height: 20)
+                        .frame(width: 32, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("退出登录")
+                .accessibilityLabel("切换账户")
             }
 
             if let err = avatarError {
@@ -329,6 +386,23 @@ struct LibraryView: View {
         .neiroCardSurface(cornerRadius: 16)
     }
 
+    private func refreshActiveAccountHeaderMetrics() async {
+        guard auth.state == .authenticated,
+              let key = auth.storageAccountKey else { return }
+        let seconds = await persistenceStore?.totalListeningSeconds()
+        if playlists.partition(for: .owned).state == .idle {
+            await playlists.loadList(filter: .owned, page: 1, pageSize: 20)
+        }
+        guard key == auth.storageAccountKey else { return }
+        let ownedPart = playlists.partition(for: .owned)
+        let count = ownedPart.state == .loaded ? ownedPart.totalCount : nil
+        accountRegistry.updateStats(
+            forAccountKey: key,
+            listeningSeconds: seconds,
+            ownedPlaylistCount: count
+        )
+    }
+
     /// 用于失效账户相关临时状态，区分同为已登录状态的不同账户；不删除磁盘头像。
     private var accountIdentity: String {
         let name = auth.user?.name ?? ""
@@ -340,7 +414,7 @@ struct LibraryView: View {
     private func startPhotoSelection() {
         guard auth.state == .authenticated else { return }
         selectionGeneration += 1
-        cropCandidate = nil
+        sheetPresentation.cropCandidate = nil
         photosItem = nil
         avatarError = nil
         photoPickerDidDismiss = false
@@ -351,17 +425,7 @@ struct LibraryView: View {
         let identity = accountIdentity
         floatingPanel.present(
             CompactFormPanel(title: NeiroLocalization.string("头像"), onClose: { floatingPanel.dismiss() }) {
-                HStack(spacing: 12) {
-                    Button {
-                        floatingPanel.dismiss(onDismiss: {
-                            guard accountIdentity == identity else { return }
-                            startPhotoSelection()
-                        })
-                    } label: {
-                        Text("上传头像").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(CompactPrimaryActionStyle())
-                    .frame(maxWidth: .infinity)
+                HStack(spacing: 10) {
                     if avatarStore.currentAvatar != nil {
                         Button {
                             floatingPanel.dismiss(onDismiss: {
@@ -369,23 +433,43 @@ struct LibraryView: View {
                                 removeAvatarWithFeedback()
                             })
                         } label: {
-                            Text("恢复默认").frame(maxWidth: .infinity)
+                            Text("恢复默认")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(CompactSecondaryActionStyle())
-                        .frame(maxWidth: .infinity)
                     }
+                    Button {
+                        floatingPanel.dismiss(onDismiss: {
+                            guard accountIdentity == identity else { return }
+                            startPhotoSelection()
+                        })
+                    } label: {
+                        Text("上传头像")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(CompactPrimaryActionStyle())
                 }
+                .frame(maxWidth: .infinity)
             },
             dismissOnOutsideTap: true
         )
     }
 
-    /// 明确等待选图 Sheet 的消失完成，再呈现裁剪，避免两个模态同时过渡。
+    /// 明确等待原生 PhotosPicker 退场动画完成后再呈现半屏裁切，避免两个模态冲突。
     private func photoSelectionDidDismiss() {
-        photoPickerDidDismiss = true
-        if let candidate = cropCandidate,
-           candidate.generation == selectionGeneration {
-            showCrop = true
+        let expectedGeneration = selectionGeneration
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard expectedGeneration == selectionGeneration, !showPhotosPicker else { return }
+            photoPickerDidDismiss = true
+            if let candidate = sheetPresentation.cropCandidate,
+               candidate.generation == expectedGeneration {
+                sheetPresentation.showCrop = true
+            }
         }
     }
 
@@ -407,8 +491,8 @@ struct LibraryView: View {
             }
             // await 后校验 generation：旧任务不建立裁切候选。
             guard generation == selectionGeneration else { return }
-            cropCandidate = CropCandidate(image: image, token: token, generation: generation)
-            if photoPickerDidDismiss { showCrop = true }
+            sheetPresentation.cropCandidate = CropCandidate(image: image, token: token, generation: generation)
+            if photoPickerDidDismiss { sheetPresentation.showCrop = true }
         } catch {
             guard generation == selectionGeneration else { return }
             avatarError = "选择图片失败，请重试"
@@ -433,12 +517,13 @@ struct LibraryView: View {
         clearCropCandidate()
     }
 
+    @MainActor
     private func clearCropCandidate() {
-        cropCandidate = nil
-        showCrop = false
+        sheetPresentation.cropCandidate = nil
+        sheetPresentation.showCrop = false
     }
 
-    /// 仅当当前 photosItem 仍是本次处理的 item 且 generation 最新时才清空。
+    /// 避免旧解码任务结束后误清用户新选择的图片。
     private func clearPhotosItem(matching item: PhotosPickerItem, generation: Int) {
         guard generation == selectionGeneration else { return }
         if photosItem == item {
@@ -450,7 +535,7 @@ struct LibraryView: View {
     @MainActor
     private func removeAvatarWithFeedback() {
         selectionGeneration += 1
-        cropCandidate = nil
+        sheetPresentation.cropCandidate = nil
         let result = avatarStore.removeAvatar()
         switch result {
         case .success, .noAccount:
@@ -541,7 +626,7 @@ struct LibraryView: View {
 
     private var sleepTimerRow: some View {
         Button {
-            showSleepTimer = true
+            sheetPresentation.showSleepTimer = true
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "moon.zzz")
@@ -567,7 +652,7 @@ struct LibraryView: View {
 
     private var audioEffectsRow: some View {
         Button {
-            showAudioEffects = true
+            sheetPresentation.showAudioEffects = true
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "waveform")
@@ -589,6 +674,32 @@ struct LibraryView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("音效调节")
+    }
+
+    private var runtimeLogsRow: some View {
+        Button {
+            showRuntimeLogs = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: SettingsSymbol.runtimeLogs.systemName)
+                    .font(.system(size: 20))
+                    .foregroundStyle(NeiroTheme.accentText)
+                    .frame(width: 28)
+                Text(SettingsSymbol.runtimeLogs.title)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12))
+                    .foregroundStyle(NeiroTheme.textTertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(SettingsSymbol.runtimeLogs.localizedTitle)
     }
 
     private var aboutRow: some View {
@@ -654,7 +765,7 @@ struct LibraryView: View {
                     showFavourites = true
                 }
             } else {
-                showLogin = true
+                sheetPresentation.showLogin = true
             }
         } label: {
             HStack(spacing: 12) {
@@ -662,20 +773,9 @@ struct LibraryView: View {
                     .font(.system(size: 20))
                     .foregroundStyle(enabled ? NeiroTheme.accentText : NeiroTheme.textSecondary)
                     .frame(width: 28)
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("我的收藏")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(NeiroTheme.textPrimary)
-                    if auth.state == .authenticated, case .notFound = library.discoverState {
-                        Text("系统收藏列表不可用")
-                            .font(.caption)
-                            .foregroundStyle(NeiroTheme.textTertiary)
-                    } else if auth.state == .authenticated, case .error = library.discoverState {
-                        Text("点击重试")
-                            .font(.caption)
-                            .foregroundStyle(NeiroTheme.accentText)
-                    }
-                }
+                Text("我的收藏")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
                 Spacer()
                 if enabled {
                     Image(systemName: "chevron.right")
@@ -689,7 +789,7 @@ struct LibraryView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("我的收藏")
-        .accessibilityValue(enabled ? "可进入" : "暂不可用")
+        .accessibilityValue(NeiroLocalization.string(enabled ? "可进入" : "暂不可用"))
     }
 
     /// 评价进度由云端同步，独立于本地播放位置。
@@ -699,7 +799,7 @@ struct LibraryView: View {
             if enabled {
                 showMyProgress = true
             } else {
-                showLogin = true
+                sheetPresentation.showLogin = true
             }
         } label: {
             HStack(spacing: 12) {
@@ -733,7 +833,7 @@ struct LibraryView: View {
             if enabled {
                 showPlaylists = true
             } else {
-                showLogin = true
+                sheetPresentation.showLogin = true
             }
         } label: {
             HStack(spacing: 12) {
@@ -757,7 +857,7 @@ struct LibraryView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("播放列表")
-        .accessibilityValue(enabled ? "可进入" : "暂不可用")
+        .accessibilityValue(NeiroLocalization.string(enabled ? "可进入" : "暂不可用"))
     }
 
     /// 离线缓存为本地数据，与账户状态无关，因此不设登录门槛。
@@ -787,9 +887,73 @@ struct LibraryView: View {
     }
 
     /// 裁切候选（待裁切确认才保存）。decode 完成后建立，裁切确认时校验 generation+token。
-    private struct CropCandidate {
+    fileprivate struct CropCandidate {
         let image: UIImage
         let token: String?
         let generation: Int
+    }
+}
+
+@MainActor
+private struct LibrarySheetsModifier: ViewModifier {
+    @Bindable var presentation: LibrarySheetPresentation
+    let onCropped: @MainActor (UIImage, Int, String?) -> Void
+    let onClearCrop: @MainActor () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $presentation.showLogin) {
+                LoginView()
+            }
+            .sheet(isPresented: $presentation.showAccountSwitcher) {
+                AccountSwitcherSheet()
+            }
+            .sheet(isPresented: $presentation.showSleepTimer) {
+                SleepTimerView()
+            }
+            .sheet(isPresented: $presentation.showAudioEffects) {
+                AudioEffectsView(openedFromSettings: true)
+            }
+            .sheet(isPresented: $presentation.showCrop, onDismiss: onClearCrop) {
+                if let candidate = presentation.cropCandidate {
+                    AvatarCropView(
+                        image: candidate.image,
+                        onCrop: { cropped in
+                            onCropped(cropped, candidate.generation, candidate.token)
+                        },
+                        onCancel: onClearCrop
+                    )
+                }
+            }
+    }
+}
+
+/// 中心加权六边点阵（7 点几何），与设置行图标等比 20pt，替代占宽的箭头符号。
+private struct WeightedHexClusterShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let scale = min(rect.width, rect.height) / 20.0
+        let centerRadius = 2.6 * scale
+        path.addEllipse(in: CGRect(
+            x: center.x - centerRadius,
+            y: center.y - centerRadius,
+            width: centerRadius * 2,
+            height: centerRadius * 2
+        ))
+        let outerRadius = 1.65 * scale
+        let orbit = 6.7 * scale
+        for index in 0..<6 {
+            let angle = (Double(index) * .pi / 3.0) - (.pi / 2.0)
+            let px = center.x + CGFloat(cos(angle)) * orbit
+            let py = center.y + CGFloat(sin(angle)) * orbit
+            path.addEllipse(in: CGRect(
+                x: px - outerRadius,
+                y: py - outerRadius,
+                width: outerRadius * 2,
+                height: outerRadius * 2
+            ))
+        }
+        return path
     }
 }

@@ -31,9 +31,7 @@ enum NeiroPlaybackMigrationPlan: SchemaMigrationPlan {
     }
 }
 
-/// 播放数据容器的构建结果：区分「成功」与「打开失败」，不再把失败静默成 nil。
-///
-/// 调用方必须能在界面或诊断里表达「本地历史暂时不可用」，而不是让用户以为数据被删了。
+/// 播放数据容器的构建结果，显式区分打开成功与失败诊断，避免调用方将异常误判为空历史。
 struct PlaybackContainerBootstrap {
     let container: ModelContainer?
     /// 打开失败时的诊断文本；成功时为 nil。

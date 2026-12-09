@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 标签胶囊。用于作品标签、分类筛选条。
+/// 圆角标签按钮，用于作品标签与分类筛选条。
 struct TagChip: View {
     let text: String
     var systemImage: String? = nil

@@ -16,6 +16,7 @@ struct SubtitleDiagnosticsView: View {
                         }
                     }
                 }
+                .scrollIndicators(.hidden)
                 .frame(height: min(CGFloat(diagnostics.count) * 44, 220))
             }
             .font(.caption)

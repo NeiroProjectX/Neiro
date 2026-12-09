@@ -43,9 +43,8 @@ struct PlaybackHistoryView: View {
                 Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
                 switch status {
                 case .loading:
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 60)
+                    ListeningTimelineSkeleton(count: 6, horizontalPadding: 20)
+                        .padding(.top, 12)
                 case .empty:
                     emptyState
                 case .error:
@@ -67,13 +66,27 @@ struct PlaybackHistoryView: View {
         .transparentHeader(.secondary, NeiroLocalization.string("播放历史")) { dismiss() }
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         .navigationDestination(item: $selectedWorkID) { workID in
-            PlaybackHistoryWorkDestination(workID: workID)
+            let rec = records.first(where: { $0.workID == workID })
+            PlaybackHistoryWorkDestination(
+                workID: workID,
+                snapshot: rec.map {
+                    PlaybackWorkSnapshot(
+                        workID: $0.workID,
+                        title: $0.workTitle,
+                        circle: $0.circleName.isEmpty ? nil : $0.circleName,
+                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                    )
+                }
+            )
         }
         .task {
             guard !hasLoadedInitialPage else { return }
             await loadFirst()
         }
         .onReceive(NotificationCenter.default.publisher(for: .playbackDataCleared)) { _ in
+            Task { await loadFirst() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
             Task { await loadFirst() }
         }
         .floatingConfirmation(NeiroLocalization.string("删除本作品数据？"),
@@ -240,12 +253,13 @@ struct PlaybackHistoryView: View {
             }
     }
 
-    /// 菜单动作加载中/失败就近反馈徽章（allowsHitTesting(false)，不拦截手势与导航）。
+    /// 菜单异步动作加载中或失败的局部提示，不拦截行手势与导航。
     @ViewBuilder
     private func menuFeedbackBadge(for workID: Int) -> some View {
         if menuLoader.isLoading(workID) {
-            HStack(spacing: 4) {
-                ProgressView().scaleEffect(0.6)
+            HStack(spacing: 5) {
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(width: 10, height: 10)
                 Text("加载中…")
                     .font(.caption2)
                     .foregroundStyle(NeiroTheme.textTertiary)
@@ -277,14 +291,17 @@ struct PlaybackHistoryView: View {
 
     private func historyRow(_ record: WorkPlaybackHistoryRecord) -> some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(NeiroTheme.cardBackground)
-                Image(systemName: "music.note")
-                    .font(.system(size: 18))
-                    .foregroundStyle(NeiroTheme.textTertiary)
-            }
+            RemoteImage(
+                url: api?.coverURL(workId: record.workID, type: "240x240"),
+                contentMode: .fill,
+                targetPointSize: CGSize(width: 88, height: 88)
+            )
             .frame(width: 44, height: 44)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.5)
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {

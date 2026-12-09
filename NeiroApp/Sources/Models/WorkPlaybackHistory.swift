@@ -1,10 +1,8 @@
 import Foundation
 import SwiftData
 
-/// 按作品汇总的本地收听历史，保存累计时长与最近播放快照。
-///
-/// 时长增量与事件时间由上层提供；Store 独立维护增量、快照和删除门禁。
-/// Store 按唯一 workID 更新记录；展示元数据支持离线读取。
+/// 按唯一 `workID` 汇总的本地收听历史（含累计时长、最近快照与离线展示元数据）。
+/// 时长增量与事件时间由上层提供，增量、快照与删除门禁由 Store 独立维护。
 @Model
 final class WorkPlaybackHistory {
     @Attribute(.unique) var workID: Int

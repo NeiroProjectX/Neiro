@@ -1,9 +1,8 @@
 import Foundation
 import Observation
 
-/// 在应用生命周期内抑制同一断点的重复续播询问。
-/// 按作品与音轨记录已处理的精确位置，真实差值达到三十秒才再次询问，避免分桶边界误触发。
-/// 仅在实际展示后标记处理；播放中、设置关闭或任务取消时不消耗指纹。
+/// 在应用生命周期内抑制同一断点的重复续播询问，真实位置变化达到 30 秒才再次提示（避免分桶边界抖动误触发）。
+/// 仅在弹窗实际展示并完成处理后记录位置，播放中、设置关闭或异步取消均不消耗记录。
 @MainActor
 @Observable
 final class ResumePromptCoordinator {
@@ -15,10 +14,7 @@ final class ResumePromptCoordinator {
         "\(workID)|\(trackHash)"
     }
 
-    /// 是否应就该断点弹窗。
-    /// - 未记录 → true（首次或音轨变化）。
-    /// - 已记录 → 只有 `abs(position - lastPosition) >= 30` 才 true（实质位置变化）。
-    /// - position 非有限 → false（防御）。
+    /// 判断是否应对指定断点弹窗：仅当 `position` 为有限值，且尚无记录或与上次处理位置差值至少 30 秒时返回 `true`。
     func shouldPrompt(workID: Int, trackHash: String, position: Double) -> Bool {
         guard position.isFinite else { return false }
         let k = key(workID: workID, trackHash: trackHash)

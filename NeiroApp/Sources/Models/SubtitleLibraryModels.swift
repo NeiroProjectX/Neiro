@@ -7,7 +7,7 @@ enum SubtitleLibraryPaths {
     }
 }
 
-/// The catalogue identity is independent of a mirror's current hostname.
+/// 目录服务标识与镜像域名解耦。
 struct SubtitleWorkReference: Codable, Hashable, Sendable {
     var catalogueID: String = "asmr.one"
     let workID: Int
@@ -27,7 +27,7 @@ struct SubtitleTrackContext: Codable, Hashable, Sendable {
     var scopeDisambiguator: String?
 
     var stableKey: String {
-        // Length-prefixed components preserve boundaries without using a signed URL or tree index.
+        // 带长度前缀拼接各组件，无需依赖签名 URL 或目录树下标即可保持路径边界。
         var components = [catalogueID, String(workID)] + relativePath.map(\.precomposedStringWithCanonicalMapping)
         if let scopeDisambiguator { components += ["\u{0}scope", scopeDisambiguator] }
         let identity = components.map { "\($0.utf8.count):\($0)" }.joined()
@@ -97,7 +97,7 @@ struct SubtitleLibraryEntry: Codable, Identifiable, Hashable, Sendable {
     var fileName: String { (originalPath as NSString).lastPathComponent }
 
     static func stableID(packageID: String, originalPath: String, occurrence: UInt32 = 0) -> String {
-        // The first occurrence keeps the existing ID, including the path's original UTF-8 spelling.
+        // 首条重复记录保持既有标识算法与原始 UTF-8 拼写。
         var components = [packageID, originalPath]
         if occurrence > 0 { components += ["\u{0}occurrence", String(occurrence)] }
         return SubtitleContentHash.identity(components)
@@ -119,7 +119,7 @@ struct SubtitleTrackBinding: Codable, Identifiable, Hashable, Sendable {
     var remoteEncoding: SubtitleTextEncoding = .automatic
 }
 
-/// One durable index owns imports, provenance and explicit selections.
+/// 统一记录压缩包来源、作品分组与用户显式选择。
 struct SubtitleLibrarySnapshot: Codable, Sendable {
     var schemaVersion = 1
     var revision: UInt64 = 0
@@ -148,6 +148,7 @@ struct SubtitleImportReport: Sendable {
     let wasAlreadyImported: Bool
     let diagnostics: [SubtitleImportDiagnostic]
     var repairedAssets: Int = 0
+    var wasPartial: Bool = false
 }
 
 struct SubtitleEntryGrouping: Hashable, Sendable {
@@ -222,7 +223,7 @@ enum SubtitleLibraryError: LocalizedError {
     }
 }
 
-// New optional settings decode old snapshots without changing provenance or existing choices.
+// 兼容未写入新增可选设置的旧版快照。
 extension SubtitleTrackContext {
     private enum CodingKeys: String, CodingKey {
         case catalogueID, workID, sourceID, relativePath, trackHash, duration, scopeDisambiguator
@@ -306,7 +307,7 @@ extension SubtitleLibraryEntry {
         try values.encode(assetID, forKey: .assetID)
         try values.encode(originalPath, forKey: .originalPath)
         try values.encode(relativeTrackPath, forKey: .relativeTrackPath)
-        // Most entries are unique; keep their index footprint and old representation unchanged.
+        // 默认不写入 occurrence=0，控制单条目索引体积并兼容旧版结构。
         if occurrence != 0 { try values.encode(occurrence, forKey: .occurrence) }
     }
 }

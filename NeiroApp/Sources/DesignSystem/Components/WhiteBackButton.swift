@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// 自适应返回按钮；保留原接口供现有页面调用。
-/// 颜色仅作用于局部工具栏，避免覆盖表单强调色。
+/// 工具栏自适应返回按钮；颜色仅作用于局部工具栏，避免覆盖表单强调色。
 struct WhiteBackButtonModifier: ViewModifier {
     let action: () -> Void
 

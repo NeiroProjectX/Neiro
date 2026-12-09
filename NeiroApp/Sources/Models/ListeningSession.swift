@@ -1,10 +1,8 @@
 import Foundation
 import SwiftData
 
-/// 设备本地的单次收听会话，按单调时钟增量累计时长。
-///
-/// Store 仅接受递增 revision，且不向已关闭会话写入。约束由写入层执行。
-/// 事件时间与统计日由上层传入，模型仅持久化。
+/// 设备本地的单次收听会话，按单调时钟增量累计时长；事件时间与统计日由上层传入。
+/// 递增 revision 与禁止向已关闭会话写入的约束由 Store 写入层执行。
 @Model
 final class ListeningSession {
     /// 会话唯一 ID（UUID 字符串）。

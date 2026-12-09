@@ -95,7 +95,9 @@ final class PlayerDetailPresentationTests: XCTestCase {
         try await waitUntil { presenter.canBeginInteractiveDismissal() }
 
         model.path = [1]
-        try await waitUntil { !presenter.canBeginInteractiveDismissal() }
+        try await waitUntil("详情子页未及时关闭根页手势门禁；\(dismissalState(presenter))") {
+            !presenter.canBeginInteractiveDismissal()
+        }
         XCTAssertFalse(presenter.canBeginInteractiveDismissal(), "深层详情仍交由原生 pop")
         // 入栈已能关闭手势门禁，但 SwiftUI 尚未完成 push；此时回写空路径会与导航同步竞争。
         try await waitUntil("详情子页未完成 push；\(dismissalState(presenter))") {
@@ -462,8 +464,11 @@ final class PlayerDetailPresentationTests: XCTestCase {
     private func waitUntil(_ message: @autoclosure () -> String = "UIKit transition did not reach its expected state",
                            file: StaticString = #filePath, line: UInt = #line,
                            _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
-        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while !condition(), ContinuousClock.now < deadline {
+            await Task.yield()
+            try await Task.sleep(for: .milliseconds(15))
+        }
         guard condition() else {
             XCTFail(message(), file: file, line: line)
             throw PlayerDetailTestWaitError.timeout

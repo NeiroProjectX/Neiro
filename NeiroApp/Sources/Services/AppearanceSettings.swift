@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Observation
 import CoreFoundation
 
@@ -147,11 +148,31 @@ final class AppearanceSettings {
     static let modeKey = "neiro.appearance.mode"
     static let accentKey = "neiro.appearance.accent"
     static let customRGBKey = "neiro.appearance.customRGB"
+    static let pipFollowsAppearanceKey = "neiro.appearance.pipFollowsAppearance"
+    static let pipBackgroundRGBKey = "neiro.appearance.pipBackgroundRGB"
+    static let pipTextRGBKey = "neiro.appearance.pipTextRGB"
+    static let savedColorSwatchesKey = "neiro.appearance.savedColorSwatches"
+
+    static let defaultPiPDarkBackgroundRGB: UInt32 = 0x000000
+    static let defaultPiPDarkTextRGB: UInt32 = 0xFFFFFF
+    static let defaultPiPLightBackgroundRGB: UInt32 = 0xFFFFFF
+    static let defaultPiPLightTextRGB: UInt32 = 0x000000
+    static let maxSavedColorSwatches = 11
+    static let defaultSavedColorSwatches: [UInt32] = [
+        0x000000, 0x161D29, 0x26181E, 0xF6F4EF,
+        0xFFFFFF, 0xF2DFB4, 0xA8D8D2, 0x39C5BB
+    ]
 
     private(set) var mode: AppColorMode
     private(set) var accent: AppAccent
     private(set) var customRGB: UInt32
+    private(set) var pipFollowsAppearance: Bool
+    private(set) var pipBackgroundRGB: UInt32
+    private(set) var pipTextRGB: UInt32
+    private(set) var savedColorSwatches: [UInt32]
     private let defaults: UserDefaults
+    /// 缓存前台活跃期探测到的系统深浅色，避免多任务切换快照引发界面瞬时反色。
+    @ObservationIgnored private var lastActiveSystemIsDark: Bool?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -159,6 +180,11 @@ final class AppearanceSettings {
         let storedAccent = defaults.string(forKey: Self.accentKey)
         accent = storedAccent.flatMap(AppAccent.restored(from:)) ?? .crimson
         customRGB = Self.storedRGB(defaults.object(forKey: Self.customRGBKey)) ?? AppAccent.defaultRGB
+        pipFollowsAppearance = Self.storedBool(defaults.object(forKey: Self.pipFollowsAppearanceKey)) ?? true
+        pipBackgroundRGB = Self.storedRGB(defaults.object(forKey: Self.pipBackgroundRGBKey)) ?? Self.defaultPiPDarkBackgroundRGB
+        pipTextRGB = Self.storedRGB(defaults.object(forKey: Self.pipTextRGBKey)) ?? Self.defaultPiPDarkTextRGB
+        savedColorSwatches = Self.storedSwatches(defaults.string(forKey: Self.savedColorSwatchesKey))
+            ?? Self.defaultSavedColorSwatches
         if let storedAccent, AppAccent.restored(from: storedAccent) != nil, storedAccent != accent.rawValue {
             defaults.set(accent.rawValue, forKey: Self.accentKey)
         }
@@ -175,13 +201,89 @@ final class AppearanceSettings {
     }
 
     var effectiveAccentUIColor: UIColor {
-        let rgb = effectiveAccentRGB
-        return UIColor(red: CGFloat((rgb >> 16) & 0xFF) / 255,
-                       green: CGFloat((rgb >> 8) & 0xFF) / 255,
-                       blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+        Self.uiColor(from: effectiveAccentRGB)
     }
 
     var effectiveAccentColor: Color { Color(uiColor: effectiveAccentUIColor) }
+
+    /// 按当前设置解析悬浮歌词实际背景与文字颜色；默认跟随应用深浅色，浅色白底黑字、深色黑底白字。
+    func resolvedPiPColors(isDarkSystemStyle: Bool? = nil) -> (background: UInt32, text: UInt32) {
+        guard pipFollowsAppearance else {
+            return (pipBackgroundRGB, pipTextRGB)
+        }
+        let isDark: Bool
+        switch mode {
+        case .dark: isDark = true
+        case .light: isDark = false
+        case .system:
+            let resolved: Bool
+            if let isDarkSystemStyle {
+                resolved = isDarkSystemStyle
+            } else if UIApplication.shared.applicationState == .active {
+                let current = Self.currentSystemIsDark()
+                lastActiveSystemIsDark = current
+                resolved = current
+            } else {
+                resolved = Self.currentScreenIsDark() ?? lastActiveSystemIsDark ?? Self.currentSystemIsDark()
+            }
+            isDark = resolved
+        }
+        return isDark
+            ? (Self.defaultPiPDarkBackgroundRGB, Self.defaultPiPDarkTextRGB)
+            : (Self.defaultPiPLightBackgroundRGB, Self.defaultPiPLightTextRGB)
+    }
+
+    nonisolated static func uiColor(from rgb: UInt32) -> UIColor {
+        UIColor(red: CGFloat((rgb >> 16) & 0xFF) / 255,
+                green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+    }
+
+    nonisolated static func swiftUIColor(from rgb: UInt32) -> Color {
+        Color(.sRGB, red: Double((rgb >> 16) & 0xFF) / 255,
+              green: Double((rgb >> 8) & 0xFF) / 255,
+              blue: Double(rgb & 0xFF) / 255, opacity: 1)
+    }
+
+    /// 统一将 24 位 RGB 整数格式化为 `#RRGGBB` 大写十六进制字符串。
+    nonisolated static func hexString(from rgb: UInt32) -> String {
+        String(format: "#%06X", rgb & 0xFFFFFF)
+    }
+
+    /// 返回当前最优先的前台窗口场景（活跃优先，其次非活跃，再回落首个已连接场景）。
+    static func activeWindowScene() -> UIWindowScene? {
+        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return windowScenes.first { $0.activationState == .foregroundActive }
+            ?? windowScenes.first { $0.activationState == .foregroundInactive }
+            ?? windowScenes.first
+    }
+
+    /// 返回当前优先窗口场景中的主窗口。
+    static func activeKeyWindow() -> UIWindow? {
+        guard let scene = activeWindowScene() else { return nil }
+        return scene.windows.first { $0.isKeyWindow } ?? scene.windows.first
+    }
+
+    /// 读取屏幕级系统明暗状态，避免多任务快照阶段单窗口的临时覆写。
+    static func currentScreenIsDark() -> Bool? {
+        if let style = activeWindowScene()?.screen.traitCollection.userInterfaceStyle,
+           style != .unspecified {
+            return style == .dark
+        }
+        return nil
+    }
+
+    static func currentSystemIsDark() -> Bool {
+        if let screenDark = currentScreenIsDark() {
+            return screenDark
+        }
+        if UIApplication.shared.applicationState == .active,
+           let style = activeKeyWindow()?.traitCollection.userInterfaceStyle,
+           style != .unspecified {
+            return style == .dark
+        }
+        return UITraitCollection.current.userInterfaceStyle == .dark
+    }
 
     private static func storedRGB(_ value: Any?) -> UInt32? {
         guard let number = value as? NSNumber,
@@ -190,6 +292,32 @@ final class AppearanceSettings {
         guard value.isFinite, value >= 0, value <= 0xFFFFFF,
               value.rounded(.towardZero) == value else { return nil }
         return UInt32(value)
+    }
+
+    private static func storedBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
+    private static func storedSwatches(_ raw: String?) -> [UInt32]? {
+        guard let raw else { return nil }
+        if raw.isEmpty { return [] }
+        var seen: Set<UInt32> = []
+        var parsed: [UInt32] = []
+        for token in raw.split(separator: ",") {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count == 6, let value = UInt32(trimmed, radix: 16), value <= 0xFFFFFF else { continue }
+            if seen.insert(value).inserted {
+                parsed.append(value)
+                if parsed.count >= maxSavedColorSwatches { break }
+            }
+        }
+        return parsed.isEmpty ? nil : parsed
+    }
+
+    private static func serializedSwatches(_ swatches: [UInt32]) -> String {
+        swatches.map { String(format: "%06X", $0 & 0xFFFFFF) }.joined(separator: ",")
     }
 
     func setMode(_ mode: AppColorMode) {
@@ -210,5 +338,81 @@ final class AppearanceSettings {
         customRGB = rgb
         defaults.set(Int(rgb), forKey: Self.customRGBKey)
         setAccent(.custom)
+    }
+
+    func setPiPBackgroundRGB(_ rgb: UInt32, isDarkSystemStyle: Bool? = nil) {
+        precondition(rgb <= 0xFFFFFF, "PiP background RGB must be a 24-bit color")
+        if pipFollowsAppearance {
+            // 首次切为自定义配色时锁定另一通道当前色，避免文字或底色突变。
+            pipTextRGB = resolvedPiPColors(isDarkSystemStyle: isDarkSystemStyle).text
+            defaults.set(Int(pipTextRGB), forKey: Self.pipTextRGBKey)
+            pipFollowsAppearance = false
+            defaults.set(false, forKey: Self.pipFollowsAppearanceKey)
+        } else if pipBackgroundRGB == rgb {
+            return
+        }
+        pipBackgroundRGB = rgb
+        defaults.set(Int(rgb), forKey: Self.pipBackgroundRGBKey)
+    }
+
+    func setPiPTextRGB(_ rgb: UInt32, isDarkSystemStyle: Bool? = nil) {
+        precondition(rgb <= 0xFFFFFF, "PiP text RGB must be a 24-bit color")
+        if pipFollowsAppearance {
+            pipBackgroundRGB = resolvedPiPColors(isDarkSystemStyle: isDarkSystemStyle).background
+            defaults.set(Int(pipBackgroundRGB), forKey: Self.pipBackgroundRGBKey)
+            pipFollowsAppearance = false
+            defaults.set(false, forKey: Self.pipFollowsAppearanceKey)
+        } else if pipTextRGB == rgb {
+            return
+        }
+        pipTextRGB = rgb
+        defaults.set(Int(rgb), forKey: Self.pipTextRGBKey)
+    }
+
+    func resetPiPColors() {
+        pipFollowsAppearance = true
+        pipBackgroundRGB = Self.defaultPiPDarkBackgroundRGB
+        pipTextRGB = Self.defaultPiPDarkTextRGB
+        defaults.set(true, forKey: Self.pipFollowsAppearanceKey)
+        defaults.set(Int(pipBackgroundRGB), forKey: Self.pipBackgroundRGBKey)
+        defaults.set(Int(pipTextRGB), forKey: Self.pipTextRGBKey)
+    }
+
+    func addSavedColorSwatch(_ rgb: UInt32) {
+        precondition(rgb <= 0xFFFFFF, "Swatch RGB must be a 24-bit color")
+        guard !savedColorSwatches.contains(rgb) else { return }
+        var next = savedColorSwatches
+        if next.count >= Self.maxSavedColorSwatches {
+            next.removeFirst()
+        }
+        next.append(rgb)
+        savedColorSwatches = next
+        defaults.set(Self.serializedSwatches(next), forKey: Self.savedColorSwatchesKey)
+    }
+
+    func removeSavedColorSwatch(_ rgb: UInt32) {
+        let next = savedColorSwatches.filter { $0 != rgb }
+        guard next.count != savedColorSwatches.count else { return }
+        savedColorSwatches = next
+        defaults.set(Self.serializedSwatches(next), forKey: Self.savedColorSwatchesKey)
+    }
+
+    /// 供备份还原后一次性同步内存中的全部外观状态。
+    func reloadFromDefaults(_ source: UserDefaults = .standard) {
+        let restoredMode = source.string(forKey: Self.modeKey).flatMap(AppColorMode.init(rawValue:)) ?? .system
+        let restoredAccent = source.string(forKey: Self.accentKey).flatMap(AppAccent.restored(from:)) ?? .crimson
+        let restoredCustom = Self.storedRGB(source.object(forKey: Self.customRGBKey)) ?? AppAccent.defaultRGB
+        let restoredFollows = Self.storedBool(source.object(forKey: Self.pipFollowsAppearanceKey)) ?? true
+        let restoredPiPBg = Self.storedRGB(source.object(forKey: Self.pipBackgroundRGBKey)) ?? Self.defaultPiPDarkBackgroundRGB
+        let restoredPiPText = Self.storedRGB(source.object(forKey: Self.pipTextRGBKey)) ?? Self.defaultPiPDarkTextRGB
+        let restoredSwatches = Self.storedSwatches(source.string(forKey: Self.savedColorSwatchesKey))
+            ?? Self.defaultSavedColorSwatches
+        mode = restoredMode
+        accent = restoredAccent
+        customRGB = restoredCustom
+        pipFollowsAppearance = restoredFollows
+        pipBackgroundRGB = restoredPiPBg
+        pipTextRGB = restoredPiPText
+        savedColorSwatches = restoredSwatches
     }
 }

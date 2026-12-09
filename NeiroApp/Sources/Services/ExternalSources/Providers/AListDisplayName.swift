@@ -50,7 +50,7 @@ enum AListDisplayName {
         "中文音声": "中文", "日韩音声": "日韩", "英语音声": "英语"
     ]
 
-    /// 识别 `asmr`、`asmr1`…`asmr9` 形式的分片目录。
+    /// 识别 `asmr` 及带 1–2 位数字序号（如 `asmr1`、`asmr-3`）的分片目录。
     private static func shard(in lowered: String) -> ShardMatch {
         if lowered == "asmr" { return .unnumbered }
         guard lowered.hasPrefix("asmr") else { return .notAShard }

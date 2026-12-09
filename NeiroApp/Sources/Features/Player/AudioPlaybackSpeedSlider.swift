@@ -28,6 +28,7 @@ struct AudioPlaybackSpeedScale {
 struct AudioPlaybackSpeedSlider: View {
     @Binding var speed: Float
     let speeds: [Float]
+    var showsValueHeader = true
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var scale: AudioPlaybackSpeedScale { AudioPlaybackSpeedScale(speeds: speeds) }
@@ -44,11 +45,13 @@ struct AudioPlaybackSpeedSlider: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(label(for: speed))
-                .font(.title2.weight(.semibold).monospacedDigit())
-                .foregroundStyle(NeiroTheme.accentText)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .accessibilityHidden(true)
+            if showsValueHeader {
+                Text(label(for: speed))
+                    .font(.title2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(NeiroTheme.accentText)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .accessibilityHidden(true)
+            }
             Slider(value: position, in: scale.range, step: 1)
                 .tint(NeiroTheme.accentCrimson)
                 .frame(minHeight: 44)

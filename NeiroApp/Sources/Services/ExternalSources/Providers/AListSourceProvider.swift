@@ -186,11 +186,13 @@ final class AListSourceProvider: ExternalSourceProvider {
     let descriptor: ExternalSourceDescriptor
 
     private let session: URLSession
+    private let dlsiteClient: ExternalDLsiteMetadataClient?
     /// 同一目录的浏览、详情与文件树共用列表，显式刷新时统一失效。
     private let directoryCache = AListDirectoryCache()
 
     init(profile: AListInstanceProfile, session: URLSession? = nil) {
         self.profile = profile
+        self.dlsiteClient = session == nil ? ExternalDLsiteMetadataClient.shared : nil
         self.descriptor = ExternalSourceDescriptor(
             providerID: profile.providerID,
             instanceID: profile.instanceID,
@@ -218,9 +220,9 @@ final class AListSourceProvider: ExternalSourceProvider {
         self.session = session ?? ExternalSourceRequestFactory.makeSession()
     }
 
-    // MARK: 浏览
+    // MARK: - 浏览
 
-    /// 默认列表即根目录：AList 无法全局检索作品，只能从目录逐层进入。
+    /// 无关键字时展示根目录，按目录层级下钻进入。
     func browse(page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
         try await browse(inDirectory: "", page: page, pageSize: pageSize)
     }
@@ -235,7 +237,7 @@ final class AListSourceProvider: ExternalSourceProvider {
         let directories = childDirectories(in: entries)
         let currentDirectoryWork: Work?
         if entries.contains(where: { !$0.isDirectory }) {
-            currentDirectoryWork = try makeWork(rawWorkKey: key)
+            currentDirectoryWork = await enrichWorkMetadataIfAvailable(try makeWork(rawWorkKey: key))
         } else {
             currentDirectoryWork = nil
         }
@@ -268,7 +270,7 @@ final class AListSourceProvider: ExternalSourceProvider {
         await directoryCache.invalidate()
     }
 
-    // MARK: 搜索
+    // MARK: - 搜索
 
     /// 关键字搜索目录名与文件名；AList 索引不解析番号，因此不承诺按番号精确命中。
     /// 命中文件时其所在目录即作品，与目录浏览的身份保持一致。
@@ -309,16 +311,16 @@ final class AListSourceProvider: ExternalSourceProvider {
                                   allowsPageSizeSelection: true)
     }
 
-    // MARK: 详情
+    // MARK: - 详情
 
     /// 目录 API 成功即为有效容器；空目录和只有附件的目录也能显示真实内容。
     func fetchWork(ref: SourceWorkRef) async throws -> Work {
         let key = try workKey(for: ref)
         _ = try await directoryEntries(for: key)
-        return try makeWork(rawWorkKey: key)
+        return await enrichWorkMetadataIfAvailable(try makeWork(rawWorkKey: key))
     }
 
-    // MARK: 文件树
+    // MARK: - 文件树
 
     /// 所有文件按自然序映射，保留原始文件名、类型与路径。
     func fetchTracks(ref: SourceWorkRef) async throws -> [TrackNode] {
@@ -375,7 +377,7 @@ final class AListSourceProvider: ExternalSourceProvider {
         )
     }
 
-    // MARK: 媒体解析
+    // MARK: - 媒体解析
 
     /// 播放或预览时解析该文件的直链，不在浏览目录时逐个访问媒体。
     func resolveMedia(track: SourceTrackRef) async throws -> ResolvedExternalMedia {
@@ -395,7 +397,7 @@ final class AListSourceProvider: ExternalSourceProvider {
         }
         guard url.scheme?.lowercased() == "https", url.host?.isEmpty == false,
               url.user == nil, url.password == nil else {
-            // 明文媒体需要 ATS 例外，首期不引入。
+            // 仅接受 HTTPS 媒体地址，不引入明文 HTTP 例外。
             throw ExternalSourceError.unsupportedMedia
         }
         let kind = Self.mediaKind(for: filePath, resolvedURL: url, type: payload.type)
@@ -439,7 +441,7 @@ final class AListSourceProvider: ExternalSourceProvider {
         }
     }
 
-    // MARK: 内部
+    // MARK: - 内部
 
     private func workKey(for ref: SourceWorkRef) throws -> String {
         guard ref.descriptor.identityKey == descriptor.identityKey else {
@@ -584,6 +586,67 @@ final class AListSourceProvider: ExternalSourceProvider {
                 sourceBadge: descriptor.badgeName
             )
         )
+    }
+
+    private func enrichWorkMetadataIfAvailable(_ work: Work) async -> Work {
+        guard let dlsiteClient,
+              let rj = work.sourceMount?.catalogRJ,
+              let rich = try? await dlsiteClient.richProduct(for: rj) else {
+            return work
+        }
+        let existing = work.externalMetadata
+        let resolvedTitle = rich.normalizedTitle ?? work.title
+        let resolvedCircle = rich.normalizedCircleName ?? existing?.circleName
+        let resolvedVAs = rich.voiceActorNames.isEmpty ? (existing?.voiceActors ?? []) : rich.voiceActorNames
+        let resolvedGenres = rich.genreNames.isEmpty ? (existing?.genres ?? []) : rich.genreNames
+        let merged = ExternalWorkMetadata(
+            price: rich.price ?? existing?.price,
+            officialPrice: rich.officialPrice ?? existing?.officialPrice,
+            isOnSale: rich.isSale ?? existing?.isOnSale ?? false,
+            discountRate: rich.discountRate ?? existing?.discountRate,
+            releaseDate: rich.registDate ?? existing?.releaseDate,
+            publishedDate: existing?.publishedDate,
+            updatedDate: existing?.updatedDate,
+            sourceModifiedAt: existing?.sourceModifiedAt,
+            genres: resolvedGenres,
+            audioChapters: existing?.audioChapters ?? [],
+            categories: existing?.categories ?? [],
+            creators: existing?.creators ?? [],
+            circleName: resolvedCircle,
+            voiceActors: resolvedVAs,
+            ageRating: rich.normalizedAgeRating ?? existing?.ageRating,
+            totalDurationSeconds: existing?.totalDurationSeconds,
+            hasCatalogEnrichment: true
+        )
+        let mount = work.sourceMount.map {
+            SourceMountIdentity(
+                providerID: $0.providerID,
+                instanceID: $0.instanceID,
+                rawWorkKey: $0.rawWorkKey,
+                catalogRJ: $0.catalogRJ,
+                sourcePageURL: $0.sourcePageURL,
+                coverURL: $0.coverURL,
+                displayTitle: resolvedTitle.isEmpty ? $0.displayTitle : resolvedTitle,
+                sourceBadge: $0.sourceBadge
+            )
+        }
+        guard var updated = try? Work(
+            id: work.id,
+            title: resolvedTitle,
+            sourceId: work.sourceId,
+            sourceType: work.sourceType,
+            sourceUrl: work.sourceUrl,
+            duration: work.duration.map(Double.init),
+            otherLanguageEditions: work.otherLanguageEditions,
+            circleName: resolvedCircle ?? work.circleName,
+            sourceMount: mount
+        ) else {
+            var copy = work
+            copy.externalMetadata = merged.hasContent ? merged : nil
+            return copy
+        }
+        updated.externalMetadata = merged.hasContent ? merged : nil
+        return updated
     }
 
     private func makeDirectoryWork(rawWorkKey: String, sourceModifiedAt: Date? = nil) throws -> Work {

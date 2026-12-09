@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 圆形图标按钮。GlassSurface 风格，主要用作播放器浮层与详情页操作区。
+/// 圆形图标按钮，提供浅透底与强调色圆底样式。
 struct IconButton: View {
     enum Surface { case glass, plain, accent }
 

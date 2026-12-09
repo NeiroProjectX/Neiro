@@ -6,14 +6,9 @@ struct ResumeEligibilityPolicy: Sendable {
     static let minPosition: Double = 5
     static let minRemaining: Double = 10
 
-    /// 判定继续收听资格。
-    ///
-    /// - Parameters:
-    ///   - position: 当前播放位置（秒）。
-    ///   - duration: 音轨总时长（秒）；<=0 视为未知，跳过 nearEnd 判定。
-    ///   - trackHash: 音轨 hash；nil 或空视为缺失。
-    ///   - isCompleted: 是否已完成（接近结尾清除断点后的标记）。
-    /// - Returns: `.eligible` 或 `.ineligible(reason)`。
+    /// 按固定优先级判定当前播放是否具备续播资格，返回 `.eligible` 或首个命中的 `.ineligible(reason)`。
+    /// 判定顺序：已完成 > 缺失 `trackHash` > 位置不足 5 秒（`minPosition`） > 距结尾不足 10 秒（`minRemaining`）。
+    /// `duration <= 0` 视为未知总长，跳过末尾余量判定。
     func evaluate(position: Double,
                   duration: Double,
                   trackHash: String?,

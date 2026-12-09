@@ -15,10 +15,14 @@ struct RemoteImage: View {
     var contentMode: ContentMode = .fill
     /// 降采样目标尺寸（pt），降低内存占用。
     var targetPointSize: CGSize? = nil
-    /// 加载指示器的几何偏移，用于不对称视觉区域居中对齐。
-    var loadingIndicatorOffset: CGSize = .zero
     /// 来源已显示的同一张图片，在目标尺寸解码完成前保持连续显示。
     var initialImage: RemoteImageSeed? = nil
+    /// 递增时强制跳过内存与磁盘旧缓存重新拉取远端图片。
+    var reloadToken: Int = 0
+    /// 无远端地址或加载失败时使用的站内兜底封面。
+    var fallbackImage: UIImage? = nil
+    /// 失败态是否展示默认图标；渐变氛围封面背景设为 false 以免裁切图标干扰前景排版。
+    var showsFailureSymbol: Bool = true
     var onLoadedImage: (@MainActor (URL, UIImage) -> Void)? = nil
 
     @StateObject private var loader = ImageLoader()
@@ -26,7 +30,7 @@ struct RemoteImage: View {
     /// 图片所属来源的请求上下文；外源子树不携带 asmr.one 的 Referer。
     @Environment(\.sourceRequestContext) private var sourceRequestContext
 
-    /// 区分无 URL 的静态占位与实际加载失败。
+    /// 区分无 URL 占位（未传入兜底图时以骨架加载呈现）与实际加载失败。
     var presentationState: RemoteImagePresentationState {
         .resolve(hasURL: url != nil, hasImage: displayedImage != nil, failed: loader.failed)
     }
@@ -53,9 +57,11 @@ struct RemoteImage: View {
                 .frame(width: contentMode == .fill ? geometry.size.width : nil,
                        height: contentMode == .fill ? geometry.size.height : nil)
                 .task(id: ImageDecodeRequest(url: url, pointSize: pointSize, scale: displayScale,
-                                            mode: contentMode, sourceContext: sourceRequestContext)) {
+                                            mode: contentMode, sourceContext: sourceRequestContext,
+                                            reloadToken: reloadToken)) {
                     loader.load(url, targetPointSize: pointSize, displayScale: displayScale,
-                                contentMode: contentMode, sourceContext: sourceRequestContext)
+                                contentMode: contentMode, sourceContext: sourceRequestContext,
+                                reloadToken: reloadToken)
                 }
         }
         .clipped()
@@ -80,15 +86,37 @@ struct RemoteImage: View {
                         .aspectRatio(contentMode: contentMode)
                 }
             case .failed:
-                placeholder(icon: "photo", tint: NeiroTheme.textTertiary)
+                fallbackOrPlaceholder(icon: showsFailureSymbol ? "photo" : nil, tint: NeiroTheme.textTertiary)
             case .staticPlaceholder:
-                placeholder(icon: "music.note", tint: NeiroTheme.textTertiary)
+                if let fallbackImage {
+                    Image(uiImage: fallbackImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .antialiased(true)
+                        .aspectRatio(contentMode: contentMode)
+                } else {
+                    NeiroSkeletonBlock(cornerRadius: 0)
+                        .accessibilityHidden(true)
+                }
             case .loading:
-                placeholder(icon: nil, tint: NeiroTheme.textSecondary)
-                    .overlay { ProgressView().tint(NeiroTheme.accent).offset(loadingIndicatorOffset) }
+                NeiroSkeletonBlock(cornerRadius: 0)
+                    .accessibilityHidden(true)
             }
         }
 
+    }
+
+    @ViewBuilder
+    private func fallbackOrPlaceholder(icon: String?, tint: Color) -> some View {
+        if let fallbackImage {
+            Image(uiImage: fallbackImage)
+                .resizable()
+                .interpolation(.high)
+                .antialiased(true)
+                .aspectRatio(contentMode: contentMode)
+        } else {
+            placeholder(icon: icon, tint: tint)
+        }
     }
 
     private func placeholder(icon: String?, tint: Color) -> some View {
@@ -109,9 +137,68 @@ struct RemoteImage: View {
     }
 }
 
+/// 内缩渐隐封面底图层：四周保留安全空隙并按接近 4:3 原图比例展示主体，仅在右半收尾区做单段柔和渐隐。
+struct NeiroInsetGradientArtworkLayer: View {
+    var url: URL? = nil
+    var targetPointSize: CGSize = CGSize(width: 240, height: 180)
+    var inset: CGFloat = 7
+    var cornerRadius: CGFloat = 6
+    var maxArtworkWidth: CGFloat = 96
+    var widthRatio: CGFloat = 0.44
+    var aspectLimitRatio: CGFloat = 1.44
+    var isSkeleton: Bool = false
+    var reloadToken: Int = 0
+
+    var body: some View {
+        GeometryReader { proxy in
+            let height = max(0, proxy.size.height - inset * 2)
+            let width = min(proxy.size.width * widthRatio, max(1, height) * aspectLimitRatio, maxArtworkWidth)
+            ZStack(alignment: .leading) {
+                if isSkeleton || url != nil {
+                    Group {
+                        if isSkeleton {
+                            NeiroSkeletonBlock(cornerRadius: 0)
+                        } else {
+                            RemoteImage(
+                                url: url,
+                                contentMode: .fill,
+                                targetPointSize: targetPointSize,
+                                reloadToken: reloadToken,
+                                showsFailureSymbol: false
+                            )
+                        }
+                    }
+                    .frame(width: width, height: height)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black.opacity(0.98), location: 0.44),
+                            .init(color: .black.opacity(0.72), location: 0.64),
+                            .init(color: .black.opacity(0.28), location: 0.82),
+                            .init(color: .black.opacity(0.06), location: 0.93),
+                            .init(color: .clear, location: 1.0)
+                        ], startPoint: .leading, endPoint: .trailing)
+                    }
+                    .padding(.vertical, inset)
+                    .padding(.leading, inset)
+                }
+
+                LinearGradient(stops: [
+                    .init(color: NeiroTheme.surface.opacity(0.0), location: 0.0),
+                    .init(color: NeiroTheme.surface.opacity(0.0), location: 0.22),
+                    .init(color: NeiroTheme.surface.opacity(0.55), location: 0.36),
+                    .init(color: NeiroTheme.surface, location: 0.56)
+                ], startPoint: .leading, endPoint: .trailing)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 // MARK: - 展示状态决策
 
-/// 图片展示状态；无 URL 且无已加载图片时使用静态占位。
+/// 图片展示状态；无 URL 且无已加载图片时进入 `staticPlaceholder`（未传兜底图则渲染骨架占位）。
 enum RemoteImagePresentationState: Equatable, Sendable {
     case staticPlaceholder
     case loading
@@ -139,6 +226,8 @@ final class ImageLoader: ObservableObject {
 
     private var task: Task<Void, Never>?
     private var currentRequestKey: NSString?
+    private var lastReloadToken: Int = 0
+    private var hasLoadedOnce: Bool = false
     private let session: URLSession
 
     /// 独立限制图片请求并发，避免列表同时加载过多封面。
@@ -197,20 +286,27 @@ final class ImageLoader: ObservableObject {
 
     func load(_ url: URL?, targetPointSize: CGSize?, displayScale: CGFloat = 1,
               contentMode: ContentMode = .fill,
-              sourceContext: SourceRequestContext = .asmrOne) {
+              sourceContext: SourceRequestContext = .asmrOne,
+              reloadToken: Int = 0) {
         let request = ImageDecodeRequest(url: url, pointSize: targetPointSize ?? .zero,
-                                        scale: displayScale, mode: contentMode, sourceContext: sourceContext)
+                                        scale: displayScale, mode: contentMode, sourceContext: sourceContext,
+                                        reloadToken: reloadToken)
         let key = request.cacheKey
-        guard key != currentRequestKey else { return }
+        let forceReload = hasLoadedOnce && reloadToken > 0 && reloadToken != lastReloadToken
+        guard key != currentRequestKey || forceReload else { return }
         task?.cancel()
         currentRequestKey = key
+        lastReloadToken = reloadToken
+        hasLoadedOnce = true
         imageRequest = nil
         image = nil
         failed = false
 
         guard let url, request.isValid else { return }
 
-        if let cached = ImageMemoryCache.shared.object(forKey: key) {
+        if forceReload {
+            ImageMemoryCache.shared.removeObject(forKey: key)
+        } else if let cached = ImageMemoryCache.shared.object(forKey: key) {
             imageRequest = SourceImageRequest(url: url, context: sourceContext)
             image = cached
             return
@@ -218,7 +314,9 @@ final class ImageLoader: ObservableObject {
 
         task = Task { [weak self] in
             guard let self else { return }
-            if let data = await ImageDiskCache.shared.read(url, sourceContext: sourceContext),
+            if forceReload {
+                await ImageDiskCache.shared.remove(url, sourceContext: sourceContext)
+            } else if let data = await ImageDiskCache.shared.read(url, sourceContext: sourceContext),
                let img = await ImageDecoder.shared.decode(data, request: request) {
                 if Task.isCancelled { return }
                 ImageMemoryCache.shared.setObject(img, forKey: key,
@@ -275,11 +373,14 @@ struct ImageDecodeRequest: Equatable {
     let pixelHeight: CGFloat
     let fillsBounds: Bool
     let sourceContext: SourceRequestContext
+    var reloadToken: Int = 0
 
     init(url: URL?, pointSize: CGSize, scale: CGFloat, mode: ContentMode,
-         sourceContext: SourceRequestContext = .asmrOne) {
+         sourceContext: SourceRequestContext = .asmrOne,
+         reloadToken: Int = 0) {
         self.url = url
         self.sourceContext = sourceContext
+        self.reloadToken = reloadToken
         pixelWidth = (pointSize.width * scale).rounded(.up)
         pixelHeight = (pointSize.height * scale).rounded(.up)
         fillsBounds = mode == .fill
@@ -362,6 +463,9 @@ actor ImageDiskCache {
     private let maxBytes: Int64 = 256 * 1024 * 1024
     /// 协调清理时递增，使清理前发起的下载无法重新写入缓存。
     private var writeEpoch: UInt64 = 0
+    /// 增量估算已占字节与全扫间隔计数，避免每次写图都在 actor 内枚举全目录。
+    private var trackedBytes: Int64?
+    private var writesSinceLastScan = 0
     /// 当前缓存版本（与 init 版本检查一致；清理后须保留，防下次启动误清空）。
     private static let currentVersion = "v6_main_cover_for_lists"
 
@@ -403,6 +507,7 @@ actor ImageDiskCache {
                sourceContext: SourceRequestContext = .asmrOne) {
         guard expectedEpoch == writeEpoch else { return }
         let path = filePath(for: url, sourceContext: sourceContext)
+        let previousSize = (try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
         do {
             try fm.createDirectory(at: path.deletingLastPathComponent(),
                                    withIntermediateDirectories: true)
@@ -410,12 +515,31 @@ actor ImageDiskCache {
         } catch {
             return
         }
-        evictIfNeeded()
+        let delta = Int64(data.count) - previousSize
+        if let current = trackedBytes {
+            trackedBytes = max(0, current + delta)
+        }
+        writesSinceLastScan += 1
+        if trackedBytes == nil || (trackedBytes ?? 0) > maxBytes || writesSinceLastScan >= 32 {
+            evictIfNeeded()
+        }
+    }
+
+    /// 清除单张远端图片的本地磁盘缓存，用于单卡「刷新作品」重新拉取封面。
+    func remove(_ url: URL, sourceContext: SourceRequestContext = .asmrOne) {
+        let path = filePath(for: url, sourceContext: sourceContext)
+        let existingSize = (try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        try? fm.removeItem(at: path)
+        if let current = trackedBytes, existingSize > 0 {
+            trackedBytes = max(0, current - existingSize)
+        }
     }
 
     func clearAll() {
         try? fm.removeItem(at: directory)
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        trackedBytes = 0
+        writesSinceLastScan = 0
     }
 
     /// 获取下载写入所需的清理代次。
@@ -431,6 +555,8 @@ actor ImageDiskCache {
         try Self.currentVersion.write(to: versionFile, atomically: true, encoding: .utf8)
         writeEpoch &+= 1
         let cleared = try recursiveClearImageFiles()
+        trackedBytes = 0
+        writesSinceLastScan = 0
         return cleared
     }
 
@@ -514,13 +640,18 @@ actor ImageDiskCache {
                             r.contentModificationDate ?? .distantPast))
         }
         var total = entries.reduce(into: Int64(0)) { $0 += $1.size }
-        guard total > cap else { return }
+        writesSinceLastScan = 0
+        guard total > cap else {
+            trackedBytes = total
+            return
+        }
         entries.sort { $0.mtime < $1.mtime }
         for entry in entries {
             if total <= cap { break }
             try? fm.removeItem(at: entry.url)
             total -= entry.size
         }
+        trackedBytes = total
     }
 }
 

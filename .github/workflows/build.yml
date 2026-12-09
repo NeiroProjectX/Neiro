@@ -1,4 +1,5 @@
 name: Build IPA
+run-name: Neiro · ${{ github.event_name == 'push' && format('Release {0}', github.ref_name) || (inputs.publish_release && 'Manual Release' || 'CI Check') }}
 
 on:
   push:
@@ -26,23 +27,35 @@ on:
 permissions:
   contents: read
 
-env:
-  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+concurrency:
+  group: neiro-ci-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+    # 私有源仓库通过外部独立构建器按需调度，不在自身触发需要 macOS 配额的自动工作流。
+    if: ${{ !github.event.repository.private && (github.event_name != 'workflow_dispatch' || inputs.run_tests) }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          if [ -d "/Applications/Xcode_26.3.app/Contents/Developer" ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+
       - name: Install XcodeGen
         run: brew install xcodegen cmake
+
       - name: Check bundled licence copies are identical
         run: bash tools/check_license_sync.sh
+
       - name: Verify Audio DSP C Core with Clang Sanitizers
         run: |
           NEIRO_DSP_SANITIZER=address bash tools/test_audio_dsp.sh
           NEIRO_DSP_SANITIZER=undefined bash tools/test_audio_dsp.sh
+
       - name: Compile and run XCTest
         env:
           TEST_SCOPE: ${{ inputs.test_scope || 'full' }}
@@ -54,6 +67,7 @@ jobs:
               ;;
             *) echo "Unknown test scope: $TEST_SCOPE" >&2; exit 2 ;;
           esac
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -63,7 +77,7 @@ jobs:
           if-no-files-found: warn
 
   build:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_artifact }}
+    if: ${{ !github.event.repository.private && (github.event_name != 'workflow_dispatch' || inputs.build_artifact) }}
     runs-on: macos-15
     outputs:
       marketing_version: ${{ steps.meta.outputs.marketing_version }}
@@ -72,6 +86,12 @@ jobs:
       ipa_name: ${{ steps.meta.outputs.ipa_name }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          if [ -d "/Applications/Xcode_26.3.app/Contents/Developer" ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
 
       # test 任务在 workflow_dispatch 关闭测试时会被跳过，而本任务仍会产出 IPA，
       # 因此许可文本一致性必须在这里也校验一次。
@@ -85,6 +105,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          PUBLISH_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
         run: |
           python3 - <<'PY'
           import json, os, re, urllib.request
@@ -94,39 +115,87 @@ jobs:
           m = re.search(r'^\s*MARKETING_VERSION:\s*"?([^"\s]+)"?', yml, re.M)
           assert m, "MARKETING_VERSION not found in project.yml"
           version = m.group(1)
+          assert re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}(?:-[A-Za-z0-9.]+)?", version), (
+              f"Invalid MARKETING_VERSION: {version}"
+          )
 
           ref_type = os.environ.get("REF_TYPE", "")
           ref_name = os.environ.get("REF_NAME", "")
           repo = os.environ["GITHUB_REPOSITORY"]
+          publish_release = os.environ.get("PUBLISH_RELEASE", "").lower() == "true"
           token = os.environ.get("GH_TOKEN", "")
 
-          # 仅统计本仓库已成功发布的同版本 Release 编号，失败或取消的构建绝不占号。
-          max_published = 0
           headers = {"Accept": "application/vnd.github+json", "User-Agent": "neiro-ci"}
           if token:
               headers["Authorization"] = f"Bearer {token}"
-          url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
-          try:
-              with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as resp:
-                  releases = json.loads(resp.read().decode("utf-8"))
-              pat = re.compile(rf"^v{re.escape(version)}(?:-(\d+))?$")
-              for rel in releases:
-                  if rel.get("draft"):
-                      continue
-                  tm = pat.match(rel.get("tag_name") or "")
-                  if tm:
-                      n = int(tm.group(1)) if tm.group(1) else 1
-                      max_published = max(max_published, n)
-          except Exception as exc:
-              print(f"Warning: failed to query existing releases ({exc}); defaulting max_published=0")
 
-          tag_num_match = re.match(rf"^v{re.escape(version)}-(\d+)$", ref_name) if ref_type == "tag" else None
-          if tag_num_match:
-              build_number = int(tag_num_match.group(1))
-              release_tag = ref_name
+          def api_get(endpoint):
+              url = f"https://api.github.com/repos/{repo}/{endpoint}"
+              with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def list_releases():
+              items = []
+              page = 1
+              while True:
+                  batch = api_get(f"releases?per_page=100&page={page}")
+                  items.extend(batch)
+                  if len(batch) < 100:
+                      return items
+                  page += 1
+
+          # 仅统计完整上传了 IPA 的正式非草稿 Release，失败、取消或残缺上传不占号。
+          releases = list_releases()
+          pat = re.compile(rf"^v{re.escape(version)}(?:-([1-9][0-9]*))?$")
+          max_published = 0
+          for rel in releases:
+              if rel.get("draft"):
+                  continue
+              tag = rel.get("tag_name") or ""
+              tm = pat.fullmatch(tag)
+              if not tm:
+                  continue
+              n = int(tm.group(1)) if tm.group(1) else 1
+              expected_assets = {f"Neiro-v{version}-{n}.ipa", f"Neiro-{tag}.ipa"}
+              has_ipa = any(
+                  asset.get("name") in expected_assets
+                  and asset.get("state") == "uploaded"
+                  and (asset.get("size") or 0) > 0
+                  for asset in rel.get("assets", [])
+              )
+              if has_ipa:
+                  max_published = max(max_published, n)
+
+          if ref_type == "tag":
+              exact_tag = (ref_name == f"v{version}")
+              tag_num_match = re.fullmatch(rf"v{re.escape(version)}-([1-9][0-9]*)", ref_name)
+              if exact_tag:
+                  build_number = 1
+                  release_tag = ref_name
+              elif tag_num_match:
+                  build_number = int(tag_num_match.group(1))
+                  release_tag = ref_name
+              else:
+                  raise SystemExit(
+                      f"Tag '{ref_name}' does not match project.yml MARKETING_VERSION '{version}'"
+                  )
+              if any((not item.get("draft")) and item.get("tag_name") == release_tag for item in releases):
+                  raise SystemExit(
+                      f"Published Release '{release_tag}' already exists"
+                  )
           else:
               build_number = max_published + 1
-              release_tag = f"v{version}-{build_number}"
+              release_tag = f"v{version}" if build_number == 1 else f"v{version}-{build_number}"
+              if publish_release:
+                  if any((item.get("tag_name") == release_tag) for item in releases):
+                      raise SystemExit(
+                          f"Release '{release_tag}' already exists without a complete published IPA; inspect it first"
+                      )
+                  refs = api_get(f"git/matching-refs/tags/{release_tag}")
+                  if any(r.get("ref") == f"refs/tags/{release_tag}" for r in refs):
+                      raise SystemExit(
+                          f"Tag '{release_tag}' already exists without a complete published IPA"
+                      )
 
           ipa_name = f"Neiro-v{version}-{build_number}.ipa"
           print(f"Resolved: version={version}, build_number={build_number}, release_tag={release_tag}, ipa_name={ipa_name}")
@@ -159,6 +228,7 @@ jobs:
             -configuration Release \
             -destination generic/platform=iOS \
             -archivePath build/Neiro.xcarchive \
+            -skipMacroValidation \
             CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -170,6 +240,10 @@ jobs:
         env:
           IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
         run: |
+          if [ ! -d "build/Neiro.xcarchive/Products/Applications/Neiro.app" ]; then
+            echo "ERROR: missing Neiro.app inside archive" >&2
+            exit 1
+          fi
           mkdir -p build/Payload
           cp -R build/Neiro.xcarchive/Products/Applications/Neiro.app build/Payload/
           cd build
@@ -188,7 +262,7 @@ jobs:
 
   release:
     needs: [test, build]
-    if: ${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-S')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
+    if: ${{ !github.event.repository.private && ((startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-S')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release)) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -209,34 +283,95 @@ jobs:
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
           IPA_NAME: ${{ needs.build.outputs.ipa_name }}
           TARGET_COMMIT: ${{ github.sha }}
+          REPO_SLUG: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           if [ -f ".github/release-notes/${RELEASE_TAG}.md" ]; then
             cat ".github/release-notes/${RELEASE_TAG}.md" > "$NOTES_FILE"
-          elif [ -f ".github/release-notes/v${MARKETING_VERSION}.md" ]; then
+          elif [ "$BUILD_NUMBER" = "1" ] && [ -f ".github/release-notes/v${MARKETING_VERSION}.md" ]; then
             cat ".github/release-notes/v${MARKETING_VERSION}.md" > "$NOTES_FILE"
           else
-            printf 'Neiro v%s（构建号 %s），支持 iOS 17.0+。\n' "$MARKETING_VERSION" "$BUILD_NUMBER" > "$NOTES_FILE"
+            printf '### 更新内容\n\n- 修复了已知问题，提升应用整体稳定性\n- 改善了部分界面视觉细节与 UI 交互体验\n- 优化了部分场景下的响应流畅度\n' > "$NOTES_FILE"
           fi
 
+          if ! grep -q '^### 安装' "$NOTES_FILE"; then
+            {
+              printf '\n### 安装与许可\n\n'
+              printf -- '- 本安装包为无签名 IPA，请通过 SideStore、AltStore 或 TrollStore 等自签工具安装；应用不托管任何音视频与字幕内容，请认准唯一官方仓库 `%s` 下载并核对下方校验值\n' "$REPO_SLUG"
+              printf -- '- 源代码以 **GNU GPL v3** 发布（第三方声明见 `NOTICE`），`Neiro` 名称、应用图标及视觉品牌资产保留版权\n'
+            } >> "$NOTES_FILE"
+          fi
+
+          SHA256_VALUE="$(awk 'NR==1 {print $1}' dist/SHA256SUMS.txt)"
           {
             printf '\n### 构建与校验信息\n\n'
             printf -- '- **版本**：`v%s`（构建号 `%s`）\n' "$MARKETING_VERSION" "$BUILD_NUMBER"
             printf -- '- **产物**：`%s`\n' "$IPA_NAME"
-            printf -- '- **系统要求**：iOS 17.0 及以上\n\n'
-            printf '```text\n'
-            cat dist/SHA256SUMS.txt
-            printf '```\n'
+            printf -- '- **系统要求**：iOS 17.0 及以上\n'
+            if [ -n "$SHA256_VALUE" ]; then
+              printf -- '- **SHA-256**：`%s`\n' "$SHA256_VALUE"
+            fi
           } >> "$NOTES_FILE"
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release edit "$RELEASE_TAG" \
-              --title "Neiro ${RELEASE_TAG}" \
-              --notes-file "$NOTES_FILE"
-            gh release upload "$RELEASE_TAG" "dist/${IPA_NAME}" dist/SHA256SUMS.txt --clobber
-          else
-            gh release create "$RELEASE_TAG" "dist/${IPA_NAME}" dist/SHA256SUMS.txt \
-              --target "$TARGET_COMMIT" \
-              --title "Neiro ${RELEASE_TAG}" \
-              --notes-file "$NOTES_FILE"
-          fi
+          # 先建草稿上传并校验产物字节大小，全部通过后再正式公开；异常时只清理草稿，不占用版本号。
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+
+          repo = os.environ["REPO_SLUG"]
+          release_tag = os.environ["RELEASE_TAG"]
+          target_commit = os.environ["TARGET_COMMIT"]
+          ref_type = os.environ["REF_TYPE"]
+          ipa_name = os.environ["IPA_NAME"]
+          ipa_path = Path("dist") / ipa_name
+          sums_path = Path("dist") / "SHA256SUMS.txt"
+          notes_text = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+
+          ipa_size = ipa_path.stat().st_size
+          assert ipa_size > 0, f"Invalid IPA size for {ipa_path}"
+
+          def api(endpoint, method="GET", payload=None):
+              cmd = ["gh", "api", f"repos/{repo}/{endpoint}", "--method", method]
+              if payload is not None:
+                  cmd += ["--input", "-"]
+              res = subprocess.run(cmd, input=json.dumps(payload) if payload is not None else None,
+                                   encoding="utf-8", capture_output=True, check=True)
+              return json.loads(res.stdout) if res.stdout.strip() else None
+
+          def is_complete(rel):
+              return (not rel.get("draft") and rel.get("tag_name") == release_tag
+                      and any(a.get("name") == ipa_name and a.get("state") == "uploaded"
+                              and a.get("size") == ipa_size for a in rel.get("assets", [])))
+
+          draft_tag = f"pending-build-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+          draft = api("releases", "POST", {
+              "tag_name": draft_tag,
+              "target_commitish": target_commit,
+              "name": f"Neiro {release_tag}",
+              "body": notes_text.read_text(encoding="utf-8"),
+              "draft": True,
+          })
+          endpoint = f"releases/{draft['id']}"
+          try:
+              subprocess.run(["gh", "release", "upload", draft_tag, str(ipa_path), str(sums_path),
+                              "--repo", repo, "--clobber"], check=True)
+              uploaded = api(endpoint)
+              if not any(a.get("name") == ipa_name and a.get("state") == "uploaded"
+                         and a.get("size") == ipa_size for a in uploaded.get("assets", [])):
+                  raise RuntimeError("Uploaded IPA verification failed")
+              published = api(endpoint, "PATCH", {
+                  "tag_name": release_tag,
+                  "target_commitish": target_commit,
+                  "draft": False,
+              })
+              if not is_complete(published):
+                  raise RuntimeError("Published release verification failed")
+          except Exception:
+              current = api(endpoint)
+              if is_complete(current):
+                  sys.exit(0)
+              if current.get("draft"):
+                  api(endpoint, "DELETE")
+              raise
+          PY

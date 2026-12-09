@@ -16,7 +16,11 @@ struct FavouritesView: View {
     @State private var selectedWork: Work?
 
     var body: some View {
-        PagedScrollView(page: [page, pageSize]) {
+        PagedScrollView(
+            page: [page, pageSize],
+            showsQuickScrollButtons: true,
+            topOverscrollPolicy: .bounded(maxDistance: 52)
+        ) {
             VStack(spacing: 0) {
                 Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
                 contentBody
@@ -24,12 +28,6 @@ struct FavouritesView: View {
             .miniPlayerContentPadding()
         }
         .scrollIndicators(.hidden)
-        .neiroRefreshable {
-            if auth.state == .authenticated, library.likedPlaylistId != nil {
-                page = 1
-                await library.refreshFavourites()
-            }
-        }
         .transparentHeader(.secondary, NeiroLocalization.string("我的收藏")) { dismiss() }
         .background(NeiroTheme.background)
         .navigationDestination(item: $selectedWork) { work in
@@ -86,26 +84,15 @@ struct FavouritesView: View {
             discoverUnavailableView(message: "未找到系统收藏列表")
         } else if case .error(let msg) = library.discoverState {
             discoverUnavailableView(message: msg, retryable: true)
-        } else if library.likedPlaylistId == nil {
-            ProgressView("正在准备收藏列表…")
-                .frame(maxWidth: .infinity, minHeight: 200)
-        } else if isEmpty, case .loading = s {
-            LoadingView(text: "加载收藏列表…", fillsSpace: true)
-                .frame(minHeight: 300)
-        } else if isEmpty, case .idle = s {
-            LoadingView(text: "加载收藏列表…", fillsSpace: true)
-                .frame(minHeight: 300)
+        } else if library.likedPlaylistId == nil || s == .loading || (isEmpty && s == .idle) {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 300, alignment: .top)
         } else if isEmpty, case .error(let msg) = s {
             errorRetryView(message: msg)
         } else if isEmpty, case .loaded = s {
             emptyStateView
         } else {
-            // old data + loading：保留列表 + 顶部小 spinner 行。
-            if case .loading = s, !isEmpty {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-            }
             PaginatedWorkListContent(
                 works: library.favouritesWorks,
                 coverURLs: coverURLs,
@@ -127,7 +114,6 @@ struct FavouritesView: View {
         "\(library.likedPlaylistId ?? "")|\(auth.state)|\(auth.sessionRevision)"
     }
 
-    /// 由当前列表作品构造封面 URL 映射（同 HomeViewModel 模式）。
     private func buildCoverURLs() -> [Int: URL] {
         guard let api else { return [:] }
         var urls: [Int: URL] = [:]
@@ -177,38 +163,22 @@ struct FavouritesView: View {
     }
 
     private func errorRetryView(message: String) -> some View {
-        VStack(spacing: 14) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 44))
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Text(LocalizedStringKey(message))
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .multilineTextAlignment(.center)
-            Button("重试") {
-                Task { await library.loadFavourites(page: page, pageSize: pageSize) }
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 22)
-            .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(NeiroTheme.accentCrimson))
-        }
-        .frame(maxWidth: .infinity, minHeight: 240)
+        EmptyStateView(
+            title: "加载失败",
+            systemImage: "wifi.exclamationmark",
+            message: LocalizedStringKey(message),
+            actionTitle: "重试",
+            action: { Task { await library.loadFavourites(page: page, pageSize: pageSize) } }
+        )
+        .frame(minHeight: 280)
     }
 
     private var emptyStateView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "bookmark")
-                .font(.system(size: 44))
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Text("收藏列表为空")
-                .font(.headline)
-                .foregroundStyle(NeiroTheme.textPrimary)
-            Text("在作品详情页点击收藏即可加入")
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
-        }
-        .frame(maxWidth: .infinity, minHeight: 260)
+        EmptyStateView(
+            title: "暂无收藏作品",
+            systemImage: "bookmark",
+            message: "收藏的作品将汇总在这里"
+        )
+        .frame(minHeight: 320)
     }
 }

@@ -20,6 +20,17 @@ enum SubtitleTextEncoding: String, Codable, CaseIterable, Hashable, Sendable {
         }
     }
 
+    var shortDisplayName: String {
+        switch self {
+        case .automatic: return "自动"
+        case .utf8: return "UTF-8"
+        case .utf16LittleEndian: return "UTF-16 LE"
+        case .utf16BigEndian: return "UTF-16 BE"
+        case .gb18030: return "GB18030"
+        case .shiftJIS: return "Shift-JIS"
+        }
+    }
+
     fileprivate var stringEncoding: String.Encoding {
         switch self {
         case .automatic, .utf8: return .utf8
@@ -152,8 +163,8 @@ enum SubtitleTextDecoder {
     /// 因 GB18030 和 Shift-JIS 存在合法的非一一映射字符。
     private static func strictDecode(_ data: Data, encoding: String.Encoding) -> String? {
         guard let text = String(data: data, encoding: encoding) else { return nil }
-        // 少量 NUL 视为文本容错；超过阈值仍按二进制内容拒绝。
-        let nullCount = text.reduce(into: 0) { if $1 == "\0" { $0 += 1 } }
+        // 先做 O(bytes) UTF-8 NUL 扫描，仅确含 NUL 时才做字符级剔除与统计。
+        let nullCount = text.utf8.contains(0) ? text.utf8.reduce(into: 0) { if $1 == 0 { $0 += 1 } } : 0
         guard nullCount == 0 || (nullCount <= 8 && Double(nullCount) / Double(max(1, text.count)) < 0.01) else {
             return nil
         }

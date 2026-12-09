@@ -68,25 +68,32 @@ struct AddToPlaylistSheet: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("返回列表")
-                ),
-                onClose: { floatingPanel.dismiss() }
+                )
             )
         } else {
-            ScrollablePickerPanel(
-                title: isBatch ? "加入播放列表（\(workIDs.count) 个作品）" : "加入播放列表",
-                onClose: { floatingPanel.dismiss() }
-            ) {
-                EmptyView()
-            } content: {
-                if auth.state != .authenticated {
-                    notAuthenticatedView
-                } else if let presentationAccountKey, presentationAccountKey != accountKey {
-                    Text("账户已变化，请重新打开播放列表选择器")
-                        .foregroundStyle(FloatingPanelTheme.secondaryText).padding()
-                } else {
-                    listContent
+            ScrollView {
+                Group {
+                    if auth.state != .authenticated {
+                        notAuthenticatedView
+                    } else if let presentationAccountKey, presentationAccountKey != accountKey {
+                        Text("账户已变化，请重新打开播放列表选择器")
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .padding()
+                    } else {
+                        listContent
+                    }
                 }
+                .padding(.top, 10)
+                .padding(.bottom, 24)
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(.hidden)
+            .background(NeiroTheme.background)
+            .neiroSheetHeader(
+                title: isBatch
+                    ? String(format: NeiroLocalization.string("加入播放列表（%lld 个作品）"), workIDs.count)
+                    : NeiroLocalization.string("加入播放列表")
+            )
         }
         }
         .task(id: taskKey) {
@@ -124,31 +131,35 @@ struct AddToPlaylistSheet: View {
     private var listContent: some View {
         let partition = playlists.partition(for: .owned)
         let manageablePlaylists = partition.playlists.filter { $0.canManageWorks(by: auth.user?.name ?? "") }
-        return VStack(spacing: 0) {
+        return VStack(spacing: 12) {
             createRow
 
             if case .loading = partition.state, partition.playlists.isEmpty {
-                LoadingView(text: "加载播放列表…", fillsSpace: false)
-                    .frame(minHeight: 140)
+                PlaylistListSkeleton(count: 3, horizontalPadding: 0)
+                    .frame(minHeight: 140, alignment: .top)
             } else if case .error(let msg) = partition.state, manageablePlaylists.isEmpty {
                 listErrorEmptyView(msg)
             } else if manageablePlaylists.isEmpty {
                 emptyView
             } else {
-                if case .loading = partition.state {
-                    refreshBanner
-                }
                 if case .error(let msg) = partition.state {
                     listErrorBanner(msg)
                 }
-                if !membershipReady && membershipError == nil {
-                    membershipLoadingBanner
-                } else if let mErr = membershipError {
+                if let mErr = membershipError {
                     membershipErrorBanner(mErr)
                 }
-                ForEach(manageablePlaylists) { playlist in
-                    row(playlist)
-                    Divider().padding(.leading, 56)
+                VStack(spacing: 0) {
+                    ForEach(Array(manageablePlaylists.enumerated()), id: \.element.id) { index, playlist in
+                        row(playlist)
+                        if index < manageablePlaylists.count - 1 {
+                            Divider().padding(.leading, 64)
+                        }
+                    }
+                }
+                .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(NeiroTheme.hairline, lineWidth: 0.6)
                 }
             }
             if partition.totalPages > 1 {
@@ -162,25 +173,10 @@ struct AddToPlaylistSheet: View {
                         .disabled(partition.page >= partition.totalPages || partition.state == .loading)
                 }
                 .buttonStyle(NeiroTextActionStyle())
-                .padding(.vertical, 12)
+                .padding(.vertical, 6)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 4)
-    }
-
-    private var refreshBanner: some View {
-        HStack(spacing: 8) {
-            ProgressView().scaleEffect(0.8)
-            Text("刷新播放列表…")
-                .font(.caption)
-                .foregroundStyle(FloatingPanelTheme.secondaryText)
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(FloatingPanelTheme.secondaryButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .padding(.bottom, 8)
+        .padding(.horizontal, 16)
     }
 
     private func listErrorBanner(_ message: String) -> some View {
@@ -234,23 +230,30 @@ struct AddToPlaylistSheet: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(NeiroTheme.accentCrimson)
                     Image(systemName: "plus")
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
                 }
-                .frame(width: 40, height: 40)
+                .frame(width: 38, height: 38)
                 Text("新建播放列表")
                     .font(.body.weight(.semibold))
-                    .foregroundStyle(FloatingPanelTheme.accent)
+                    .foregroundStyle(NeiroTheme.accentText)
                 Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textTertiary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 14)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(minHeight: 56)
+            .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.6)
+            }
             .contentShape(Rectangle())
-            .frame(minHeight: 66)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("新建播放列表")
-        Divider().padding(.leading, 56)
     }
 
     /// 同一列表的加入与移除操作互斥，成员关系未加载时禁止添加以防重复。
@@ -276,64 +279,74 @@ struct AddToPlaylistSheet: View {
             HStack(spacing: 12) {
                 PlaylistCover(playlist: playlist, cornerRadius: 8)
                     .frame(width: 40, height: 40)
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(playlist.displayName.neiroLocalized)
                         .font(.body.weight(.semibold))
-                        .foregroundStyle(FloatingPanelTheme.primaryText)
+                        .foregroundStyle(NeiroTheme.textPrimary)
                         .lineLimit(1)
                     if isMember, let err = removeError {
                         Text(err)
                             .font(.caption)
-                            .foregroundStyle(FloatingPanelTheme.accent)
+                            .foregroundStyle(NeiroTheme.dangerText)
                             .lineLimit(1)
                     } else if !isMember, let err = addError {
                         Text(err)
                             .font(.caption)
-                            .foregroundStyle(FloatingPanelTheme.accent)
+                            .foregroundStyle(NeiroTheme.dangerText)
                             .lineLimit(1)
                     } else if let warning = playlists.errors["\(playlist.id)|metadata"] {
-                        Text(warning).font(.caption).foregroundStyle(FloatingPanelTheme.accent)
+                        Text(warning).font(.caption).foregroundStyle(NeiroTheme.dangerText)
                     } else if let count = playlist.worksCount {
                         Text("\(count) 个作品")
                             .font(.caption)
-                            .foregroundStyle(FloatingPanelTheme.secondaryText)
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .monospacedDigit()
                     }
                 }
-                Spacer()
-                if isMember {
-                    if isRemoving {
-                        ProgressView()
-                    } else if removeError != nil {
+                Spacer(minLength: 8)
+                Group {
+                    if isMember {
+                        if isRemoving {
+                            Text("已加入")
+                                .modifier(PlaylistMembershipChipModifier(isActive: true, isBusy: true))
+                        } else if removeError != nil {
+                            Image(systemName: "arrow.clockwise.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundStyle(NeiroTheme.accentText)
+                        } else {
+                            Text("已加入")
+                                .modifier(PlaylistMembershipChipModifier(isActive: true))
+                        }
+                    } else if isAdding {
+                        Text("加入")
+                            .modifier(PlaylistMembershipChipModifier(isActive: false, isBusy: true))
+                    } else if addError != nil {
                         Image(systemName: "arrow.clockwise.circle.fill")
                             .font(.system(size: 20))
-                            .foregroundStyle(FloatingPanelTheme.accent)
+                            .foregroundStyle(NeiroTheme.accentText)
+                    } else if !membershipReady {
+                        if membershipError != nil {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.system(size: 18))
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                        } else {
+                            NeiroSkeletonBlock(cornerRadius: NeiroLayout.controlCornerRadius)
+                                .frame(width: 52, height: 28)
+                        }
                     } else {
-                        Label("已加入", systemImage: "checkmark")
-                            .neiroSelection(isSelected: true, compact: true)
+                        Text("加入")
+                            .modifier(PlaylistMembershipChipModifier(isActive: false))
                     }
-                } else if isAdding {
-                    ProgressView()
-                } else if addError != nil {
-                    Image(systemName: "arrow.clockwise.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundStyle(FloatingPanelTheme.accent)
-                } else if !membershipReady {
-                    Image(systemName: membershipError != nil ? "exclamationmark.circle" : "hourglass")
-                        .font(.system(size: 20))
-                        .foregroundStyle(FloatingPanelTheme.tertiaryText)
-                } else {
-                    Image(systemName: "plus.circle")
-                        .font(.system(size: 20))
-                        .foregroundStyle(FloatingPanelTheme.accent)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 14)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
             .contentShape(Rectangle())
-            .frame(minHeight: 66)
+            .frame(minHeight: 58)
         }
         .buttonStyle(.plain)
-        .disabled(isAdding || isRemoving || workIDs.isEmpty)
+        .disabled(workIDs.isEmpty)
+        .allowsHitTesting(!(isAdding || isRemoving || workIDs.isEmpty))
         .accessibilityLabel(String(format: NeiroLocalization.string(isMember
             ? (isBatch ? "已全部加入%@" : "从%@移除")
             : "加入%@"),
@@ -402,20 +415,6 @@ struct AddToPlaylistSheet: View {
 
     // MARK: - 成员关系状态
 
-    private var membershipLoadingBanner: some View {
-        HStack(spacing: 8) {
-            ProgressView().scaleEffect(0.8)
-            Text("正在查询列表状态…")
-                .font(.caption)
-                .foregroundStyle(FloatingPanelTheme.secondaryText)
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(FloatingPanelTheme.secondaryButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .padding(.bottom, 8)
-    }
-
     private func membershipErrorBanner(_ message: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -476,5 +475,32 @@ struct AddToPlaylistSheet: View {
     private func loadPickerPage(_ page: Int) {
         let size = playlists.partition(for: .owned).pageSize
         Task { await playlists.loadList(filter: .owned, page: page, pageSize: size) }
+    }
+}
+
+/// 播放列表行尾“加入 / 已加入”紧凑操作标签样式，与声海拾遗等次要/激活态按钮保持同构。
+private struct PlaylistMembershipChipModifier: ViewModifier {
+    let isActive: Bool
+    var isBusy: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 12, weight: isActive ? .bold : .semibold))
+            .foregroundStyle(isActive ? Color.white : FloatingPanelTheme.primaryText)
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(
+                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                    .fill(isActive ? NeiroTheme.accentCrimson : FloatingPanelTheme.secondaryActionFill)
+            )
+            .overlay {
+                if isBusy {
+                    NeiroSkeletonBlock(cornerRadius: NeiroLayout.controlCornerRadius, opacity: 0.35)
+                } else if !isActive {
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .strokeBorder(FloatingPanelTheme.separator, lineWidth: 0.6)
+                }
+            }
     }
 }

@@ -82,6 +82,43 @@ enum PlaybackPitchMode: String, CaseIterable, Identifiable {
 struct SystemPlaybackSnapshot: Sendable, Equatable {
     let duration: Double
     let isPlaying: Bool
+    /// 是否处于播放或起播缓冲会话中（含 `wantsToPlay`），避免起播瞬间把 PiP 代理误判为暂停。
+    let isSessionActive: Bool
+    let position: Double
+    let hostTime: Double
+    let speed: Float
+
+    init(
+        duration: Double,
+        isPlaying: Bool,
+        isSessionActive: Bool? = nil,
+        position: Double = 0,
+        hostTime: Double = 0,
+        speed: Float = 1.0
+    ) {
+        self.duration = duration
+        self.isPlaying = isPlaying
+        self.isSessionActive = isSessionActive ?? isPlaying
+        self.position = position
+        self.hostTime = hostTime
+        self.speed = speed
+    }
+
+    /// 推算当前音轨内的实时播放进度（秒），供 PiP 播放代理对齐主控时间线。
+    var interpolatedPosition: Double {
+        let base = position.isFinite ? max(0, position) : 0
+        let raw: Double
+        if isPlaying, hostTime > 0 {
+            let elapsed = CMClockGetTime(CMClockGetHostTimeClock()).seconds - hostTime
+            raw = (elapsed > 0 && elapsed < 60) ? base + elapsed * Double(speed) : base
+        } else {
+            raw = base
+        }
+        if duration.isFinite, duration > 0 {
+            return min(max(raw, 0), duration)
+        }
+        return max(raw, 0)
+    }
 }
 
 enum SystemRemotePlaybackCommand: Sendable {
@@ -89,7 +126,7 @@ enum SystemRemotePlaybackCommand: Sendable {
     case changePosition(Double)
 }
 
-/// 仅持有两个 Sendable 标量，全部读写使用同一把锁。
+/// 仅持有 Sendable 标量，全部读写使用同一把锁。
 private final class SystemPlaybackSnapshotStore: @unchecked Sendable {
     private let lock = NSLock()
     private var value = SystemPlaybackSnapshot(duration: 0, isPlaying: false)
@@ -100,10 +137,24 @@ private final class SystemPlaybackSnapshotStore: @unchecked Sendable {
         return value
     }
 
-    func update(duration: Double, isPlaying: Bool) {
+    func update(
+        duration: Double,
+        isPlaying: Bool,
+        isSessionActive: Bool,
+        position: Double,
+        hostTime: Double,
+        speed: Float
+    ) {
         lock.lock()
         defer { lock.unlock() }
-        value = SystemPlaybackSnapshot(duration: duration, isPlaying: isPlaying)
+        value = SystemPlaybackSnapshot(
+            duration: duration,
+            isPlaying: isPlaying,
+            isSessionActive: isSessionActive,
+            position: position,
+            hostTime: hostTime,
+            speed: speed
+        )
     }
 }
 
@@ -124,7 +175,7 @@ final class AudioPlayerService {
     /// 配置和 DSP 生命周期只有一个控制对象，弹窗不保存第二份音效状态。
     let audioEffects: AudioEffectGraph
     private(set) var externalEffectsPreparation: ExternalAudioEffectsPreparationState = .idle
-    private static let preparedAudioSourceIDs: Set<String> = [ExternalSourceID.asmr18Fans, ExternalSourceID.japaneseAsmr]
+    private let preparedAudioSourceIDs: Set<String>
 
     var canPrepareExternalAudioEffects: Bool {
         currentTrack.map(canPrepareExternalAudioEffects(for:)) ?? false
@@ -133,7 +184,7 @@ final class AudioPlayerService {
     private func canPrepareExternalAudioEffects(for track: AudioTrack) -> Bool {
         guard case .external(let route) = track.mediaRoute,
               let sourceID = track.validatedSourceTrackRef?.work.descriptor.identityKey else { return false }
-        return Self.preparedAudioSourceIDs.contains(sourceID)
+        return preparedAudioSourceIDs.contains(sourceID)
             && (route.kind == .hls || (route.kind == .progressiveAudio && track.pendingSourceTrackRef != nil))
     }
 
@@ -156,18 +207,32 @@ final class AudioPlayerService {
     nonisolated var systemPlaybackSnapshot: SystemPlaybackSnapshot { systemPlaybackState.read() }
 
     private func updateSystemPlaybackSnapshot() {
-        systemPlaybackState.update(duration: duration, isPlaying: isPlaying)
+        systemPlaybackState.update(
+            duration: duration,
+            isPlaying: isPlaying,
+            isSessionActive: isPlaybackSessionActive,
+            position: position,
+            hostTime: lastPositionHostTime,
+            speed: speed
+        )
     }
     /// 播放意图独立于实际播放状态；缓冲时仍为 true，使用户可以暂停尚未出声的播放。
-    /// 这里有意不再标注 `@ObservationIgnored`：`isPlaybackSessionActive` 同时依赖
-    /// `isPlaying` 与 `wantsToPlay`，只有两者都可观察，SwiftUI 才能在"缓冲结束、意图
-    /// 被清除"（`isPlaying` 早已是 false，只有 `wantsToPlay` 变化）时重新求值。
-    private(set) var wantsToPlay: Bool = false
+    /// 不可标注 `@ObservationIgnored`：`isPlaybackSessionActive` 同时依赖 `isPlaying` 与 `wantsToPlay`，
+    /// 只有两者都可观察，SwiftUI 才能在"缓冲结束、意图被清除"（`isPlaying` 已为 false、仅 `wantsToPlay` 变化）时重新求值。
+    private(set) var wantsToPlay: Bool = false {
+        didSet { updateSystemPlaybackSnapshot() }
+    }
 
     /// 是否处于播放会话中：包含缓冲等尚未出声但已保留播放意图的阶段。
     /// 详情页据此决定是否展示续播询问；只看 `isPlaying` 会把缓冲中的会话误判成空闲。
     /// 计算属性读取的两个存储属性都可观察，因此本属性可被 `onChange` 观察。
     var isPlaybackSessionActive: Bool { isPlaying || wantsToPlay }
+
+    /// 播放/暂停按钮统一真相源：常规起播与缓冲随 `wantsToPlay` 即时切换，
+    /// 若音频准备已失败且未出声则显示“播放”以便单次点击重试。
+    var showsPauseControl: Bool {
+        isPlaying || (wantsToPlay && itemEffectsState != .failed && error == nil)
+    }
     /// 当前播放位置（秒）。
     private(set) var position: Double = 0
     /// 已缓冲可播放到的比例（0…1），供进度条画缓冲层；未知时为 0。
@@ -218,6 +283,7 @@ final class AudioPlayerService {
     func updatePositionTracking(_ newPosition: Double) {
         position = newPosition
         lastPositionHostTime = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        updateSystemPlaybackSnapshot()
     }
 
     /// 由 `loadedTimeRanges` 取最后一段的终点，换算成进度比例供进度条画缓冲层。
@@ -341,7 +407,7 @@ final class AudioPlayerService {
     @ObservationIgnored private(set) var abLoopUserScrubbing = false
     @ObservationIgnored private var abLoopEngine = SliceLoopEngine()
     @ObservationIgnored private var abLoopMediaId: String = ""
-    /// 待就绪后激活的 A-B 循环区间（供 F10 声音拾遗胶囊冷启动点播）。
+    /// 待就绪后激活的 A-B 循环区间（用于声音拾遗胶囊冷启动点播）。
     @ObservationIgnored private(set) var pendingABLoopSlice: Slice?
 
     /// 当前 item 就绪且具有有效时长和可 seek 范围时，才允许设置 A-B 区间。
@@ -521,7 +587,9 @@ final class AudioPlayerService {
     private(set) var duration: Double = 0 {
         didSet { updateSystemPlaybackSnapshot() }
     }
-    private(set) var speed: Float = 1.0
+    private(set) var speed: Float = 1.0 {
+        didSet { updateSystemPlaybackSnapshot() }
+    }
     private(set) var playbackPitchMode: PlaybackPitchMode = .preserve
     private(set) var volume: Float = 1.0
     private(set) var queue: [AudioTrack] = []
@@ -542,7 +610,7 @@ final class AudioPlayerService {
 
     private let player: AVQueuePlayer
     @ObservationIgnored private let systemIntegrationEnabled: Bool
-    @ObservationIgnored private let standbyStore: StandbyQueueStore?
+    @ObservationIgnored private var standbyStore: StandbyQueueStore?
     @ObservationIgnored private var standbyQueueNeedsHydration = false
     @ObservationIgnored private var standbyPrivacyClearRequests = 0
     @ObservationIgnored private var standbySuppressedWorks = Set<Int>()
@@ -558,7 +626,7 @@ final class AudioPlayerService {
     @ObservationIgnored private var preparedExternalAudio: HLSAudioPreparation.PreparedAudio?
     @ObservationIgnored private var effectDiagnosticsTask: Task<Void, Never>?
     @ObservationIgnored private var itemPreparationRevision: UInt64 = 0
-    @ObservationIgnored private var itemEffectsState: ItemEffectsState = .idle
+    private var itemEffectsState: ItemEffectsState = .idle
     /// 正在等待 completion 的定位修订号，也是"定位完成前不出声"的门禁。
     @ObservationIgnored private var pendingPlaybackSeekRevision: UInt64?
     /// seek completion 的看门狗；防止系统漏回调时播放门禁永久无法解除。
@@ -591,8 +659,7 @@ final class AudioPlayerService {
         guard awaitsReleasedSeekConfirmation else {
             return live.isFinite && live >= 0 ? live : nil
         }
-        // 读不出有限时间时也要让窗口到期：标记若在"永远读不到有限值"的状态下留着，
-        // 上面那句"窗口有界、会自愈"就不成立（位置会被永久冻结）。
+        // 非有限时间也须按宽限期到期清除标记，避免冻结窗口永久不自愈。
         guard live.isFinite, live >= 0 else {
             if elapsed >= Self.releasedSeekGraceSeconds { clearReleasedSeekMarker() }
             return nil
@@ -776,6 +843,7 @@ final class AudioPlayerService {
          externalMediaNow: @escaping () -> Date = Date.init,
          effectTrackLoader: AudioEffectTrackLoader? = nil,
          externalAudioEffectsPreparer: ExternalAudioEffectsPreparer? = nil,
+         preparedAudioSourceIDs: Set<String> = [],
          recoverySleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
          sleepNow: @escaping () -> Date = Date.init) {
         self.player = player
@@ -790,6 +858,7 @@ final class AudioPlayerService {
         self.externalAudioEffectsPreparer = externalAudioEffectsPreparer ?? { url, context, identity, progress in
             try await HLSAudioPreparation.prepare(url: url, context: context, sourceIdentity: identity, onProgress: progress)
         }
+        self.preparedAudioSourceIDs = preparedAudioSourceIDs
         self.recoverySleep = recoverySleep
         self.sleepNow = sleepNow
         self.systemNowPlayingSession = systemIntegrationEnabled ? AudioNowPlayingSession(player: player) : nil
@@ -935,6 +1004,7 @@ final class AudioPlayerService {
     func play(track: AudioTrack) {
         standbyQueueNeedsHydration = false
         queue = [track]
+        NeiroLogger(category: "Player").info("开始播放音轨: \(track.title)")
         loadAndPlay(at: 0)
     }
     /// 恢复当前曲目；暂停恢复重置持久化基准，stop 后重播则创建新 session。
@@ -978,6 +1048,7 @@ final class AudioPlayerService {
             if systemIntegrationEnabled { try AVAudioSession.sharedInstance().setActive(true) }
         } catch {
             self.error = "恢复音频会话失败：\(NetworkErrorText.message(for: error, fallback: "音频会话配置失败，请重试"))"
+            NeiroLogger(category: "Player").error("恢复音频会话失败", detail: error.localizedDescription)
             wantsToPlay = false
             updateNowPlayingInfoProgress()
             return false
@@ -991,6 +1062,7 @@ final class AudioPlayerService {
         case .noOp:
             return true
         case .resume:
+            self.error = nil
             break
         }
         // 先设播放意图，再 play。timeControl KVO 只据此收敛 isPlaying，不改意图。
@@ -1037,8 +1109,12 @@ final class AudioPlayerService {
         }
     }
 
-    /// 根据播放意图切换播放或暂停，缓冲时也可取消尚未出声的播放。
+    /// 根据播放意图切换播放或暂停，缓冲时也可取消尚未出声的播放；失败停播时单次点击即重试。
     func togglePlayPause() {
+        if (itemEffectsState == .failed || error != nil) && !isPlaying {
+            _ = play()
+            return
+        }
         switch TogglePlayPauseDecision.resolve(wantsToPlay: wantsToPlay) {
         case .shouldPause: pause()
         case .shouldPlay: play()
@@ -1119,12 +1195,8 @@ final class AudioPlayerService {
         }
     }
 
-    /// 定位看门狗的预算。
-    ///
-    /// 零容差 seek 在 HLS 上要重新取目标分片（必要时先刷新播放列表）再等解码器就位；
-    /// 长音轨叠加弱网时，健康定位超过 8 秒并不罕见，而看门狗超时会解除播放门禁，
-    /// 因此 8 秒容易在"系统只是慢"时误判。15 秒在常见的最慢健康定位之上留出余量，
-    /// 又仍然足以在一次用户交互内释放真正卡死的门禁。
+    /// 定位看门狗预算（15 秒）：为弱网下 HLS 零容差定位重取分片与解码就位留出余量，
+    /// 避免慢速健康定位误触发门禁解除，同时保证真卡死时能在单次交互内释放。
     private static let seekWatchdogBudgetNanoseconds: UInt64 = 15_000_000_000
 
     /// 取消待执行的定位看门狗。
@@ -1577,18 +1649,9 @@ final class AudioPlayerService {
         }
     }
 
-    /// 睡眠定时到点：结算当前这一段收听并暂停，但**不清空**队列、当前曲目、时长与位置。
-    ///
-    /// 定时睡眠的语义是"停在这里"，不是"关闭播放"，因此不共用 `stopPlayback()`：
-    /// 清空队列、当前曲目与位置会让迷你播放器一起消失，位置归零后用户想接着听只能从头再找。
-    ///
-    /// 记账必须与整场停止一致：这一段收听要在到点这一刻结算，会话关闭
-    /// （`SleepTimerIntegrationTests.testOrdinaryTimerExpiryRemainsIncompleteAndPreservesCheckpoint`
-    /// 断言的正是 `terminalEvents == ["stopped"]` 与 `isClosed == true`），断点也要留下。
-    ///
-    /// `persistenceNeedsRestartAfterStop` 必须置位：会话已被 `.stopped` 关闭，
-    /// 下一次播放要重新发 `.started` 开一段新会话（见 `play()` 里的
-    /// `PersistenceResumeAction.resolve`），否则新的收听不会被记账。
+    /// 睡眠定时到点：结算当前收听并暂停，保留队列、曲目、位置与断点（不共用会清空状态的 `stopPlayback()`）。
+    /// 发送 `.stopped` 关闭本次会话并置位 `persistenceNeedsRestartAfterStop`，确保下次恢复时
+    /// 通过 `PersistenceResumeAction.resolve`（位于 `resumePlayback(fromInterruption:)`）重新发送 `.started`。
     private func pauseForSleepTimerExpiry() {
         saveCurrentCheckpointIfAny()
         let wasPlaying = isPlaying
@@ -2709,8 +2772,8 @@ final class AudioPlayerService {
         audioEffects.markPreparing()
         player.removeAllItems()
         preparedExternalAudio = nil
-        // 缓冲进度属于上一首的 loadedTimeRanges：不在这里归零，换歌后到首次周期观察器
-        // 落地之前，进度条会显示上一首的缓冲量（观察器还可能被 isPreparingExternalAudioEffects 跳过）。
+        // 缓冲进度来自上一首的 loadedTimeRanges：若不在此归零，换歌后到首次周期观察器
+        // 落地前（或准备外源音效跳过周期观察时），进度条会残留上一首的缓冲量。
         bufferedProgress = 0
     }
 
@@ -2921,9 +2984,12 @@ final class AudioPlayerService {
     private func makeNativePlayerItem(for url: URL,
                                       headers: [String: String],
                                       userAgent: String) -> AVPlayerItem {
-        var requestHeaders = headers.filter { $0.key.caseInsensitiveCompare("User-Agent") != .orderedSame }
-        requestHeaders["User-Agent"] = userAgent
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": requestHeaders])
+        let customHeaders = headers.filter { $0.key.caseInsensitiveCompare("User-Agent") != .orderedSame }
+        var options: [String: Any] = [AVURLAssetHTTPUserAgentKey: userAgent]
+        if !customHeaders.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = customHeaders
+        }
+        let asset = AVURLAsset(url: url, options: options)
         return AVPlayerItem(asset: asset)
     }
 
@@ -3269,9 +3335,7 @@ final class AudioPlayerService {
         return .success
     }
 
-    // MARK: - NowPlayingInfo
-
-    // MARK: - 锁屏绅士伪装（F01）
+    // MARK: - NowPlayingInfo 与锁屏伪装
     static let lockScreenDisguiseStorageKey = "neiro.privacy.disguiseLockScreen"
     private(set) var isLockScreenDisguised: Bool = UserDefaults.standard.bool(forKey: "neiro.privacy.disguiseLockScreen")
     @ObservationIgnored private var currentDecodedArtworkImage: (trackID: String, image: UIImage)?
@@ -3315,9 +3379,20 @@ final class AudioPlayerService {
         updateNowPlayingInfo()
         if shouldDisguiseNowPlaying(for: track) {
             NowPlayingCoordinator.shared.publishArtwork(image: effectiveDisguiseArtwork, session: systemNowPlayingSession)
-        } else if let cached = currentDecodedArtworkImage, cached.trackID == track.id {
-            NowPlayingCoordinator.shared.publishArtwork(image: cached.image, session: systemNowPlayingSession)
+        } else if let fallback = nonDisguisedTrackArtwork(for: track) {
+            NowPlayingCoordinator.shared.publishArtwork(image: fallback, session: systemNowPlayingSession)
         }
+    }
+
+    private func nonDisguisedTrackArtwork(for track: AudioTrack) -> UIImage? {
+        if let cached = currentDecodedArtworkImage, cached.trackID == track.id {
+            return cached.image
+        }
+        guard (track.artworkUrl?.isEmpty ?? true),
+              track.mediaRoute.isExternal || track.sourceMount != nil else {
+            return nil
+        }
+        return ExternalFallbackArtwork.image(for: track.sourceMount)
     }
 
     /// 更新锁屏播放信息；合并现有封面，避免 item 就绪时丢失 artwork。
@@ -3339,7 +3414,7 @@ final class AudioPlayerService {
         let isDisguised = shouldDisguiseNowPlaying(for: track)
         let artwork: UIImage? = isDisguised
             ? effectiveDisguiseArtwork
-            : (currentDecodedArtworkImage?.trackID == track.id ? currentDecodedArtworkImage?.image : nil)
+            : nonDisguisedTrackArtwork(for: track)
 
         NowPlayingCoordinator.shared.publish(
             track: track,
@@ -3387,10 +3462,22 @@ final class AudioPlayerService {
         artworkTask?.cancel()
         artworkTask = Task { [weak self] in
             do {
-                let req = ImageLoader.makeImageRequest(url, sourceContext: track.imageRequestContext)
-                let data = try await ImageLoader.imageData(for: req, session: ImageLoader.imageSession)
+                let context = track.imageRequestContext
+                let data: Data
+                if let cached = await ImageDiskCache.shared.read(url, sourceContext: context) {
+                    data = cached
+                } else {
+                    let writeEpoch = await ImageDiskCache.shared.currentWriteEpoch()
+                    let req = ImageLoader.makeImageRequest(url, sourceContext: context)
+                    let fetched = try await ImageLoader.imageData(for: req, session: ImageLoader.imageSession)
+                    try Task.checkCancellation()
+                    await ImageDiskCache.shared.write(url, data: fetched, expectedEpoch: writeEpoch,
+                                                      sourceContext: context)
+                    data = fetched
+                }
                 try Task.checkCancellation()
-                let decodeRequest = ImageDecodeRequest(url: url, pointSize: CGSize(width: 600, height: 600), scale: 2, mode: .fit)
+                let decodeRequest = ImageDecodeRequest(url: url, pointSize: CGSize(width: 600, height: 600),
+                                                       scale: 2, mode: .fit, sourceContext: context)
                 guard let image = await ImageDecoder.shared.decode(data, request: decodeRequest) else { return }
                 try Task.checkCancellation()
                 await MainActor.run { [weak self] in
@@ -3422,9 +3509,8 @@ final class AudioPlayerService {
 
     /// 用已解码封面刷新已播放段花色；取色在 actor 上执行，主线程只接收结果。
     ///
-    /// 结果落地前重新核对曲目与加载代次：慢速取色可能在新曲已经开始播放后才返回，
-    /// 直接写入会让进度条显示上一首封面的花色。`decodeRequest.cacheKey` 已包含 URL
-    /// 与来源上下文，actor 侧按它缓存，因此切回上一首不会重新扫像素。
+    /// 结果落地前核对 `currentTrack?.id`，防止慢速取色在切曲后覆盖新曲花色；
+    /// `decodeRequest.cacheKey` 已包含 URL 与来源上下文，actor 侧按它缓存避免重复扫像素。
     private func loadPlayedPalette(from image: UIImage, request: ImageDecodeRequest, trackID: String) {
         let key = request.cacheKey as String
         Task { [weak self] in
@@ -3609,7 +3695,7 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
             currentIndex = snapshot.currentIndex
             currentTrack = tracks[currentIndex]
             duration = currentTrack?.duration ?? 0
-            position = snapshot.position
+            updatePositionTracking(snapshot.position)
             pendingSeek = snapshot.position > 0 ? snapshot.position : nil
             standbyQueueNeedsHydration = snapshot.queueIsComplete == false
             itemEffectsState = .idle
@@ -3676,6 +3762,59 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
             workMetadataCache.removeAll()
             workMetadataCacheOrder.removeAll()
         }
+    }
+
+    // MARK: - 多账号存储隔离切换
+
+    /// 启动初始化阶段绑定首屏隔离目录，仅在未开播时重读对应账号的待命快照。
+    func configureInitialStandbyDirectory(_ directory: URL?) {
+        guard systemIntegrationEnabled else { return }
+        standbyStore = directory.map {
+            StandbyQueueStore.production(directory: $0, enableLegacyFallback: false)
+        } ?? StandbyQueueStore.production()
+        guard !isPlaying else { return }
+        let hadTrack = currentTrack != nil
+        queue = []
+        currentIndex = 0
+        currentTrack = nil
+        duration = 0
+        updatePositionTracking(0)
+        pendingSeek = nil
+        standbyQueueNeedsHydration = false
+        if hadTrack {
+            NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
+        }
+        restoreStandbyTrackIfNeeded()
+    }
+
+    /// 账号切换前结算当前播放：保存旧账号断点与待命队列、暂停并清出内存队列，等待所有挂起持久化写盘。
+    func prepareForAccountSwitch() async {
+        if currentTrack != nil {
+            saveStandbySnapshot()
+            stopPlayback(sentTerminalPersistenceEvent: false)
+        } else {
+            cancelSleepTimer()
+            isPlaying = false
+            wantsToPlay = false
+        }
+        await waitForPendingPersistence()
+        workMetadataCache.removeAll()
+        workMetadataCacheOrder.removeAll()
+        standbySuppressed = false
+        standbySuppressedWorks.removeAll()
+        standbyPrivacyClearRequests = 0
+        checkpointRevision = 0
+        standbyQueueNeedsHydration = false
+    }
+
+    /// 在新账号 SwiftData 容器与各隔离存储就绪后，挂载新账号待命目录并载入其暂停队列。
+    func finishAccountSwitchAndRestoreStandby(toDirectory directory: URL?) {
+        guard systemIntegrationEnabled else { return }
+        standbyStore = directory.map {
+            StandbyQueueStore.production(directory: $0, enableLegacyFallback: false)
+        } ?? StandbyQueueStore.production()
+        standbyQueueNeedsHydration = false
+        restoreStandbyTrackIfNeeded()
     }
 
 }

@@ -9,43 +9,79 @@ struct WorksFilterBar: View {
     @Binding var sort: WorkSort
     @Binding var subtitle: Bool
     var totalCount: Int? = nil
+    var hiddenCount: Int = 0
+    var allHidden: Bool = false
+    var showsCounts: Bool = true
     var orderEnabled: Bool = true
     var orderLockedLabel: String? = nil
+    var fadeTracker: NeiroScrollOffsetTracker? = nil
+    var fadeStart: CGFloat = 0
+    var fadeEnd: CGFloat = 1
     var onApply: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: 10) {
-            if let totalCount {
+        VStack(alignment: .leading, spacing: 0) {
+            filterControlsRow
+                .modifier(OptionalScrollFadeOutModifier(
+                    tracker: fadeTracker,
+                    fadeStart: fadeStart,
+                    fadeEnd: fadeEnd
+                ))
+
+            if showsCounts, hiddenCount > 0 {
+                BlockedWorksNotice(
+                    totalCount: totalCount,
+                    hiddenCount: hiddenCount,
+                    allHidden: allHidden
+                )
+            }
+        }
+        .padding(.horizontal, showsCounts ? 16 : 0)
+    }
+
+    private var filterControlsRow: some View {
+        let rowHeight: CGFloat = showsCounts ? 44 : 28
+        return HStack(spacing: 10) {
+            if showsCounts, hiddenCount == 0, let totalCount {
                 Text("\(totalCount) 部")
-                    .font(.caption.monospacedDigit())
+                    .font(.system(size: 12.5).monospacedDigit())
                     .foregroundStyle(NeiroTheme.textSecondary)
                     .lineLimit(1)
                     .fixedSize()
             }
 
             if orderEnabled {
-                sortMenu
+                sortMenu(height: rowHeight)
+                    .fixedSize()
+                    .layoutPriority(2)
             } else if let orderLockedLabel {
                 Text(orderLockedLabel.neiroLocalized)
-                    .neiroMetadataStyle()
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .lineLimit(1)
             }
 
             Spacer(minLength: 0)
+                .layoutPriority(-1)
 
             HStack(spacing: 0) {
                 if orderEnabled && order.supportsDirection {
-                    sortDirectionButton
+                    sortDirectionButton(height: rowHeight)
                 }
-                subtitleChip
+                subtitleChip(height: rowHeight)
             }
+            .fixedSize()
+            .layoutPriority(2)
         }
-        .frame(minHeight: 44)
-        .padding(.horizontal, 16)
+        .frame(minHeight: rowHeight)
     }
 
 
-    private var sortMenu: some View {
-        NeiroCompactMenu {
+    private func sortMenu(height: CGFloat) -> some View {
+        NeiroCompactMenu(
+            minHitWidth: showsCounts ? 44 : 0,
+            minHitHeight: height
+        ) {
             ForEach(Self.supportedOrders) { o in
                 NeiroMenuButton(LocalizedStringKey(o.menuLabel), isSelected: order == o) {
                     if order != o {
@@ -61,27 +97,29 @@ struct WorksFilterBar: View {
         } label: {
             HStack(spacing: 4) {
                 Text(LocalizedStringKey(order.displayLabel(sort: sort)))
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize()
                 Image(systemName: "chevron.down")
-                    .font(.caption2)
+                    .font(.system(size: 9, weight: .semibold))
             }
             .foregroundStyle(NeiroTheme.textSecondary)
-            .frame(minHeight: 44)
+            .frame(minHeight: height)
         }
         .accessibilityLabel(String(format: NeiroLocalization.string("排序字段：%@"),
                                    NeiroLocalization.string(order.displayLabel(sort: sort))))
     }
 
 
-    private var sortDirectionButton: some View {
+    private func sortDirectionButton(height: CGFloat) -> some View {
         Button {
             sort = (sort == .desc ? .asc : .desc)
             onApply?()
         } label: {
             Image(systemName: "arrow.up.arrow.down")
-                .font(.system(size: 14))
+                .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(sort == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
-                .frame(width: NeiroLayout.filterControlWidth, height: 44)
+                .frame(width: NeiroLayout.filterControlWidth, height: height)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -90,18 +128,65 @@ struct WorksFilterBar: View {
     }
 
 
-    private var subtitleChip: some View {
+    private func subtitleChip(height: CGFloat) -> some View {
         Button {
             subtitle.toggle()
             onApply?()
         } label: {
             Image(systemName: subtitle ? "captions.bubble.fill" : "captions.bubble")
-                .font(.subheadline)
+                .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(subtitle ? NeiroTheme.accentText : NeiroTheme.textSecondary)
-                .frame(width: NeiroLayout.filterControlWidth, height: 44)
+                .frame(width: NeiroLayout.filterControlWidth, height: height)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(subtitle ? "仅看带字幕（已开启）" : "仅看带字幕（已关闭）")
+    }
+}
+
+/// 停靠在顶栏下方的吸顶筛选副栏；与顶栏共用同一层渐隐底幕，保证文字与控件浮在渐变上方。
+struct WorksStickyFilterSubbar: View {
+    let isVisible: Bool
+    let isSheetPresentation: Bool
+    @Binding var order: WorkOrder
+    @Binding var sort: WorkSort
+    @Binding var subtitle: Bool
+    let totalCount: Int?
+    var hiddenCount: Int = 0
+    let onApply: () -> Void
+
+    var body: some View {
+        if isVisible {
+            WorksFilterBar(
+                order: $order,
+                sort: $sort,
+                subtitle: $subtitle,
+                totalCount: totalCount,
+                hiddenCount: hiddenCount,
+                showsCounts: false,
+                onApply: onApply
+            )
+            .padding(.top, isSheetPresentation ? -4 : -14)
+            .padding(.bottom, 4)
+        }
+    }
+}
+
+private struct OptionalScrollFadeOutModifier: ViewModifier {
+    let tracker: NeiroScrollOffsetTracker?
+    let fadeStart: CGFloat
+    let fadeEnd: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let tracker {
+            content.modifier(NeiroScrollFadeOutModifier(
+                tracker: tracker,
+                fadeStart: fadeStart,
+                fadeEnd: fadeEnd
+            ))
+        } else {
+            content
+        }
     }
 }

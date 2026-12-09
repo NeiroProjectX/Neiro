@@ -20,10 +20,9 @@ extern "C" {
 #endif
 
 #define NEIRO_DSP_EQ_BANDS 10
-/* 一个 vDSP_biquadm 矩阵的 section 数：10 段用户 EQ + 低切 + 消齿音 + 2 个预留。
- * 预留而不立刻启用，是为了让后续阶段只改系数、不再改矩阵形状（改形状要重建 setup）。 */
+/* vDSP_biquadm 矩阵固定 14 个 section：0–9 为用户 EQ，10 为低切，11–13 为预留单位槽（消齿音当前在矩阵外以独立双精度 biquad 实现）。 */
 #define NEIRO_DSP_EQ_SECTIONS 14
-/* 各 section 在系数数组里的槽位，每个占 b0,b1,b2,a1,a2 五个 double。 */
+/* 各 section 在系数数组里的槽位，每个占 b0,b1,b2,a1,a2 五个 double；11 号消齿音槽位当前保持单位直通。 */
 #define NEIRO_DSP_SECTION_LOW_CUT 10
 #define NEIRO_DSP_SECTION_DE_ESSER 11
 #define NEIRO_DSP_COEFFICIENT_COUNT (NEIRO_DSP_EQ_SECTIONS * 5)
@@ -117,15 +116,12 @@ void NeiroDSPFinalize(NeiroDSPContext * NEIRO_DSP_NULLABLE context);
 
 /* Canonical coefficient formula: NEIRO_DSP_EQ_SECTIONS sections, b0,b1,b2,a1,a2 per section.
  * Feedback coefficients keep their cookbook signs; y subtracts a1/a2 terms.
- * The first NEIRO_DSP_EQ_BANDS sections are the user EQ; the remaining slots carry
- * fixed filters (low cut, de-esser, reserved) and stay identity until they are written. */
+ * The first NEIRO_DSP_EQ_BANDS sections are the user EQ; remaining slots hold
+ * fixed/reserved filters (slot 10 low cut; slots 11–13 reserved identity). */
 bool NeiroDSPComputeEQ(const float * NEIRO_DSP_NULLABLE gains, double sampleRate,
                        double * NEIRO_DSP_NULLABLE coefficients, uint32_t * NEIRO_DSP_NULLABLE unsupportedMask);
 
-/* 六段时代的增益映射到十段频点。旧 6 段是 [60, 250, 1k, 4k, 8k, 16k]，
- * 它们是十段表 [31, 60, 125, 250, 500, 1k, 2k, 4k, 8k, 16k] 的偶/奇下标；
- * 直接搬过去不会改变原有曲线的形状与音色，其余新频点补零。
- * 放在 C 侧是为了让迁移表和 `kEQFrequencies` 只有一个事实来源。 */
+/* 将旧 6 段 [60, 250, 1k, 4k, 8k, 16k] 映射到十段下标 [1, 3, 5, 7, 8, 9]（新频点补零），与 `kEQFrequencies` 同源。 */
 void NeiroDSPMigrateEQGains(const float * NEIRO_DSP_NULLABLE legacyGains,
                             float * NEIRO_DSP_NULLABLE migratedGains);
 

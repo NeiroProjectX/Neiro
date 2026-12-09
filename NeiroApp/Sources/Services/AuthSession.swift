@@ -1,6 +1,14 @@
 import Foundation
 import Observation
 
+/// 多账号 Keychain 存储接口，按账户摘要键隔离 JWT。
+protocol AccountTokenKeychain: AnyObject {
+    func saveToken(_ token: String, forAccountKey accountKey: String) throws
+    func readToken(forAccountKey accountKey: String) throws -> String
+    func deleteToken(forAccountKey accountKey: String) throws
+    func hasLegacyToken() -> Bool
+}
+
 /// 会话的凭据存储接口，由主 actor 访问，无需跨 actor 传递。
 protocol AuthKeychain: AnyObject {
     func saveToken(_ token: String) throws
@@ -42,6 +50,20 @@ final class AuthSession {
         guard state == .authenticated, user != nil else { return nil }
         return String(sessionRevision)
     }
+
+    /// 本地隔离存储使用的规范化账户键；访客 / 未登录 / 已过期返回 nil。
+    var storageAccountKey: String? {
+        if state == .loggedOut || state == .expired {
+            return nil
+        }
+        if let user, let key = AccountStorageScope.accountKey(for: user) {
+            return key
+        }
+        if state == .restoring {
+            return registry?.activeAccountKey
+        }
+        return nil
+    }
     /// 网络或其他验证失败的提示状态，不代表账户已认证。
     private(set) var isOffline: Bool = false
     private(set) var errorMessage: String?
@@ -66,16 +88,32 @@ final class AuthSession {
 
     private let api: AuthSessionAPI
     private let keychain: AuthKeychain
+    private let registry: AccountRegistryStore?
+    private let accountKeychain: AccountTokenKeychain?
+    private let legacyBaseDirectory: URL?
+    private let legacyDefaults: UserDefaults
 
     private var restoreGeneration = 0
     private var loginGeneration = 0
     private var isRestoring = false
+    private var isAddingAccount = false
     /// 启动恢复是否已经出结论（成功或失败）。
     private var hasCompletedInitialRestore = false
 
-    init(api: AuthSessionAPI, keychain: AuthKeychain = KeychainStore()) {
+    init(
+        api: AuthSessionAPI,
+        keychain: AuthKeychain = KeychainStore(),
+        registry: AccountRegistryStore? = nil,
+        accountKeychain: AccountTokenKeychain? = nil,
+        legacyBaseDirectory: URL? = nil,
+        legacyDefaults: UserDefaults = .standard
+    ) {
         self.api = api
         self.keychain = keychain
+        self.registry = registry
+        self.accountKeychain = accountKeychain ?? (keychain as? AccountTokenKeychain)
+        self.legacyBaseDirectory = legacyBaseDirectory
+        self.legacyDefaults = legacyDefaults
         wireAuthHandlers()
     }
 
@@ -123,8 +161,13 @@ final class AuthSession {
                 return  // 无效响应不提交新端点，保留现有绑定。
             }
             // 先持久化令牌；写入失败时不发布已认证状态或更改端点绑定。
+            let accountKey = AccountStorageScope.accountKey(for: bound.value.user)
             do {
-                try keychain.saveToken(bound.value.token)
+                if let accountKey, let accountKeychain, registry != nil {
+                    try accountKeychain.saveToken(bound.value.token, forAccountKey: accountKey)
+                } else {
+                    try keychain.saveToken(bound.value.token)
+                }
             } catch {
                 errorMessage = "无法保存登录凭据，请稍后重试"
                 state = .loggedOut
@@ -133,8 +176,10 @@ final class AuthSession {
             wireAuthHandlers(authority: bound.endpoint)
             jwt = bound.value.token
             user = bound.value.user
+            registry?.upsertAndActivate(user: bound.value.user)
             state = .authenticated
             errorMessage = nil
+            NeiroLogger(category: "Auth").info("登录成功，已切换账户作用域: \(accountKey ?? "default")")
         } catch let error as AsmrAPIError {
             guard gen == loginGeneration else { return }
             switch error {
@@ -154,6 +199,127 @@ final class AuthSession {
             guard gen == loginGeneration else { return }
             errorMessage = "登录失败，请稍后重试"
             state = .loggedOut
+        }
+    }
+
+    /// 在已有账号登录的情况下添加新账号；凭据校验通过并落盘后直接切换至新账号。
+    /// 若输入错误、网络失败或请求期间账号会话已变动，保留当前会话不受影响。
+    func loginAddingAccount(name: String, password: String) async -> (success: Bool, errorMessage: String?) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !password.isEmpty else {
+            return (false, "用户名和密码不能为空")
+        }
+        guard state != .authenticating, !isAddingAccount else {
+            return (false, NeiroLocalization.string("正在验证登录，请稍候"))
+        }
+        let startRevision = sessionRevision
+        let startLoginGeneration = loginGeneration
+        isAddingAccount = true
+        defer { isAddingAccount = false }
+        do {
+            let bound = try await api.loginWithEndpoint(name: trimmedName, password: password)
+            guard sessionRevision == startRevision, loginGeneration == startLoginGeneration else {
+                return (false, "登录失败，请稍后重试")
+            }
+            guard bound.value.isValid else {
+                return (false, "登录响应无效")
+            }
+            let accountKey = AccountStorageScope.accountKey(for: bound.value.user)
+            do {
+                if let accountKey, let accountKeychain, registry != nil {
+                    try accountKeychain.saveToken(bound.value.token, forAccountKey: accountKey)
+                } else {
+                    try keychain.saveToken(bound.value.token)
+                }
+            } catch {
+                return (false, "无法保存登录凭据，请稍后重试")
+            }
+            sessionRevision &+= 1
+            loginGeneration += 1
+            restoreGeneration += 1
+            isRestoring = false
+            wireAuthHandlers(authority: bound.endpoint)
+            jwt = bound.value.token
+            user = bound.value.user
+            isOffline = false
+            errorMessage = nil
+            registry?.upsertAndActivate(user: bound.value.user)
+            state = .authenticated
+            return (true, nil)
+        } catch let error as AsmrAPIError {
+            switch error {
+            case .unauthorized:
+                return (false, "用户名或密码错误")
+            case .transport:
+                return (false, "网络连接失败，请检查网络后重试")
+            default:
+                return (false, "登录失败，请稍后重试")
+            }
+        } catch {
+            return (false, "登录失败，请稍后重试")
+        }
+    }
+
+    /// 本地已有令牌且切换目标合法时，立即切换到目标账号并在后台核验服务端端点与资料。
+    /// 返回 false 表示本地令牌缺失或已失效，需要调用方引导用户重新输入密码登录。
+    @discardableResult
+    func switchAccount(to targetKey: String) -> Bool {
+        guard let registry,
+              let profile = registry.accounts.first(where: { $0.accountKey == targetKey }) else {
+            return false
+        }
+        if state == .authenticated,
+           let currentUser = user,
+           AccountStorageScope.accountKey(for: currentUser) == targetKey,
+           registry.activeAccountKey == targetKey {
+            return true
+        }
+        let loadedToken: String?
+        if let accountKeychain {
+            loadedToken = try? accountKeychain.readToken(forAccountKey: targetKey)
+        } else {
+            loadedToken = try? keychain.readToken()
+        }
+        guard let token = loadedToken, !token.isEmpty else {
+            return false
+        }
+        sessionRevision &+= 1
+        let expectedRevision = sessionRevision
+        restoreGeneration += 1
+        loginGeneration += 1
+        isRestoring = false
+        jwt = token
+        user = profile.user
+        isOffline = false
+        errorMessage = nil
+        registry.setActiveAccount(targetKey)
+        wireAuthHandlers()
+        state = .authenticated
+        NeiroLogger(category: "Auth").info("切换至已保存账户: \(targetKey)")
+        Task { [weak self] in
+            await self?.verifySwitchedSession(expectedRevision: expectedRevision, targetKey: targetKey)
+        }
+        return true
+    }
+
+    private func verifySwitchedSession(expectedRevision: UInt64, targetKey: String) async {
+        guard expectedRevision == sessionRevision, state == .authenticated else { return }
+        do {
+            let bound = try await api.getCurrentUserWithEndpoint()
+            guard expectedRevision == sessionRevision, state == .authenticated else { return }
+            guard bound.value.isValid else {
+                await handleUnauthorized(expectedRevision: expectedRevision)
+                return
+            }
+            wireAuthHandlers(authority: bound.endpoint)
+            user = bound.value.user
+            registry?.refreshUser(bound.value.user, forAccountKey: targetKey)
+        } catch let error as AsmrAPIError {
+            if case .unauthorized = error {
+                await handleUnauthorized(expectedRevision: expectedRevision)
+            }
+        } catch {
+            // 暂态网络错误保留本地切换结果，待后续请求再校验。
         }
     }
 
@@ -180,10 +346,30 @@ final class AuthSession {
         isOffline = false
 
         let storedToken: String?
+        var restoredFromLegacyToken = false
         do {
-            storedToken = try keychain.readToken()
+            if let registry {
+                if let activeKey = registry.activeAccountKey, let accountKeychain {
+                    storedToken = try accountKeychain.readToken(forAccountKey: activeKey)
+                } else if accountKeychain?.hasLegacyToken() == true,
+                          !AccountStorageScope.isLegacyStorageMigrated(defaults: legacyDefaults) {
+                    restoredFromLegacyToken = true
+                    storedToken = try keychain.readToken()
+                } else {
+                    if gen == restoreGeneration {
+                        api.client.clearAuth()
+                        jwt = nil
+                        user = nil
+                        state = .loggedOut
+                    }
+                    return
+                }
+            } else {
+                storedToken = try keychain.readToken()
+            }
         } catch KeychainError.missing {
             if gen == restoreGeneration {
+                registry?.setActiveAccount(nil)
                 api.client.clearAuth()
                 jwt = nil
                 user = nil
@@ -198,6 +384,7 @@ final class AuthSession {
                     state = .restoring
                     errorMessage = "设备处于锁定状态，暂时无法读取登录凭据"
                 } else {
+                    registry?.setActiveAccount(nil)
                     api.client.clearAuth()
                     jwt = nil
                     user = nil
@@ -210,6 +397,7 @@ final class AuthSession {
 
         guard let token = storedToken, !token.isEmpty else {
             if gen == restoreGeneration {
+                registry?.setActiveAccount(nil)
                 api.client.clearAuth()
                 jwt = nil
                 user = nil
@@ -226,7 +414,8 @@ final class AuthSession {
             let bound = try await api.getCurrentUserWithEndpoint()
             guard gen == restoreGeneration else { return }
             guard bound.value.isValid else {
-                try? keychain.deleteToken()
+                deleteStoredTokenForCurrentScope()
+                registry?.setActiveAccount(nil)
                 api.client.clearAuth()
                 jwt = nil
                 user = nil
@@ -234,6 +423,25 @@ final class AuthSession {
                 state = .expired
                 errorMessage = "登录已过期，请重新登录"
                 return
+            }
+            if let registry,
+               let resolvedKey = AccountStorageScope.accountKey(for: bound.value.user) {
+                if restoredFromLegacyToken {
+                    if let accountKeychain {
+                        do {
+                            try accountKeychain.saveToken(token, forAccountKey: resolvedKey)
+                            try? keychain.deleteToken()
+                        } catch {
+                            NeiroLogger(category: "Auth").warning("迁移旧版凭据失败，保留旧凭据: \(error.localizedDescription)")
+                        }
+                    }
+                    AccountStorageScope.migrateLegacyStorageIfNeeded(
+                        toAccountKey: resolvedKey,
+                        base: legacyBaseDirectory ?? AccountStorageScope.defaultApplicationSupportDirectory(),
+                        defaults: legacyDefaults
+                    )
+                }
+                registry.upsertAndActivate(user: bound.value.user)
             }
             wireAuthHandlers(authority: bound.endpoint)
             user = bound.value.user
@@ -244,7 +452,7 @@ final class AuthSession {
             switch error {
             case .unauthorized:
                 // 401 回调通常已使本次恢复失效；保留此处清理以覆盖回调未接入的场景。
-                try? keychain.deleteToken()
+                deleteStoredTokenForCurrentScope()
                 api.client.clearAuth()
                 jwt = nil
                 user = nil
@@ -280,10 +488,18 @@ final class AuthSession {
     func logout() {
         sessionRevision &+= 1
         var cleanupError: String?
+        let activeKey = registry?.activeAccountKey
         do {
-            try keychain.deleteToken()
+            if let activeKey, let accountKeychain {
+                try accountKeychain.deleteToken(forAccountKey: activeKey)
+            } else {
+                try keychain.deleteToken()
+            }
         } catch {
             cleanupError = "退出登录时清理凭据失败"
+        }
+        if let activeKey {
+            registry?.removeAccount(accountKey: activeKey)
         }
         api.client.clearAuth()
         jwt = nil
@@ -296,6 +512,50 @@ final class AuthSession {
         isRestoring = false
     }
 
+    /// 退出当前活跃账号并切回访客未登录状态，但保留该账号及所有本地统计于多账号列表中，下次可免密直接切回。
+    func logoutToGuest() {
+        sessionRevision &+= 1
+        registry?.setActiveAccount(nil)
+        api.client.clearAuth()
+        jwt = nil
+        user = nil
+        isOffline = false
+        state = .loggedOut
+        errorMessage = nil
+        restoreGeneration += 1
+        loginGeneration += 1
+        isRestoring = false
+        NeiroLogger(category: "Auth").info("退出当前账号并切回访客存储")
+    }
+
+    /// 从多账号列表移除指定账号：仅删除该账号的登录凭据，保留本地收听统计、打点与头像文件。
+    func removeSavedAccount(_ targetKey: String) {
+        try? accountKeychain?.deleteToken(forAccountKey: targetKey)
+        let currentKey = user.flatMap { AccountStorageScope.accountKey(for: $0) }
+        let wasActive = (registry?.activeAccountKey == targetKey) || (currentKey == targetKey)
+        registry?.removeAccount(accountKey: targetKey)
+        if wasActive {
+            sessionRevision &+= 1
+            api.client.clearAuth()
+            jwt = nil
+            user = nil
+            isOffline = false
+            state = .loggedOut
+            errorMessage = nil
+            restoreGeneration += 1
+            loginGeneration += 1
+            isRestoring = false
+        }
+    }
+
+    private func deleteStoredTokenForCurrentScope() {
+        if let activeKey = registry?.activeAccountKey, let accountKeychain {
+            try? accountKeychain.deleteToken(forAccountKey: activeKey)
+        } else {
+            try? keychain.deleteToken()
+        }
+    }
+
     // MARK: - APIClient 401 handler
 
     /// 仅使匹配修订号的会话过期，避免迟到的 401 清除后来建立的会话。
@@ -304,13 +564,23 @@ final class AuthSession {
               state != .expired, state != .loggedOut else { return }
         sessionRevision &+= 1
         var cleanupFailed = false
-        do { try keychain.deleteToken() } catch { cleanupFailed = true }
+        do {
+            if let activeKey = registry?.activeAccountKey, let accountKeychain {
+                try accountKeychain.deleteToken(forAccountKey: activeKey)
+            } else {
+                try keychain.deleteToken()
+            }
+        } catch { cleanupFailed = true }
+        if registry?.activeAccountKey != nil {
+            registry?.setActiveAccount(nil)
+        }
         // 幂等清除 APIClient 的令牌提供器与端点绑定，避免 Keychain 删除失败时残留可用会话。
         api.client.clearAuth()
         jwt = nil
         user = nil
         isOffline = false
         state = .expired
+        NeiroLogger(category: "Auth").warning("会话鉴权失效 (401)，已切换至过期重登态")
         errorMessage = cleanupFailed ? "登录已过期，清理本地凭据失败，请重新登录" : "登录已过期，请重新登录"
         restoreGeneration += 1
         loginGeneration += 1

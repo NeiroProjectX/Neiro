@@ -1380,4 +1380,208 @@ final class SubtitleLibraryStoreTests: XCTestCase {
         XCTAssertEqual(env.store.snapshot.entries.count, 2)
         XCTAssertTrue(env.store.snapshot.entries.allSatisfy { SubtitleImportService.isSafeRelativePath($0.originalPath) })
     }
+
+    // MARK: - 分片增量入库与取消保留
+
+    func testStreamingPrepareRetainsCommittedSliceAndMarksPartialOnCancel() async throws {
+        var files: [String: Data] = [:]
+        for index in 0..<1_550 {
+            let folder = index < 1_500 ? "RJ00000101" : "RJ00000102"
+            files["\(folder)/\(String(format: "%04d", index)).lrc"] = Data("[00:01.00]line \(index)".utf8)
+        }
+        let env = try environment(packages: ["pack": files])
+        let archive = try archive("large-pack.zip", token: "pack", in: env.root)
+        defer { try? FileManager.default.removeItem(at: env.root) }
+
+        let tracker = PartialBatchTracker()
+        let task = Task {
+            try await env.service.prepare(archiveURL: archive, libraryDirectory: env.library,
+                                          importID: UUID().uuidString, existingAssets: [],
+                                          preservePartialOnCancel: true,
+                                          onBatch: { slice in
+                let count = tracker.recordBatch()
+                if count == 1 {
+                    XCTAssertEqual(slice.entries.count, 1_500)
+                    tracker.cancel()
+                }
+            })
+        }
+        tracker.install(task)
+        let prepared = try await task.value
+        XCTAssertEqual(tracker.batchCount, 1, "取消发生在首片提交后、次片解码前")
+        XCTAssertTrue(prepared.wasPartial, "取消应保留已完成切片并标记 wasPartial")
+        XCTAssertEqual(prepared.entries.count, 1_500)
+    }
+
+    func testUnresolvedRJManualSelectionAutoAssociatesAndClearTrackBindingsUnbindsCleanly() async throws {
+        let env = try environment(packages: ["one": ["01.lrc": verse, "02.lrc": otherVerse]])
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        _ = try await env.store.importArchive(url: archive("RJ00910003.zip", token: "one", in: env.root))
+        let groupID = try XCTUnwrap(env.store.snapshot.groups.first?.id)
+        XCTAssertNil(env.store.snapshot.groups.first?.resolvedWork)
+
+        let track = SubtitleTrackContext(workID: 910003, sourceID: "RJ910003",
+                                         relativePath: ["01_フリートーク.wav"], trackHash: "910003/1", duration: nil)
+        // 未关联状态下也可实时匹配候选，并允许直接手动指定或清除。
+        let initial = env.store.resolution(for: track, remoteURL: nil)
+        XCTAssertEqual(initial.candidates.count, 2)
+        XCTAssertNil(initial.source)
+
+        let secondID = SubtitleContentHash.string(otherVerse)
+        try env.store.setSelection(.asset(secondID), for: track)
+        XCTAssertEqual(env.store.resolution(for: track, remoteURL: nil).selection, .asset(secondID))
+        let bound = env.store.browseProjection.boundTracks(in: [groupID], assetID: secondID)
+        XCTAssertEqual(bound.map(\.id), [track.stableKey])
+
+        try env.store.clearTrackBindings(ids: [track.stableKey])
+        XCTAssertEqual(env.store.resolution(for: track, remoteURL: nil).selection, .automatic)
+        XCTAssertTrue(env.store.browseProjection.boundTracks(in: [groupID], assetID: secondID).isEmpty)
+        XCTAssertFalse(env.store.snapshot.bindings.contains { $0.id == track.stableKey })
+    }
+
+    @MainActor
+    func testCoordinatorCancellationMarksCancelledPausedAndCanBeResumedInSameSession() async throws {
+        let env = try environment(packages: ["one": ["01.lrc": verse]])
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        let input = try archive("RJ00910003.zip", token: "one", in: env.root)
+        let coordinator = env.store.importCoordinator
+        let (stream, signal) = AsyncStream<Int>.makeStream()
+        let firstTask = coordinator.startImport(url: input) { _, _ in
+            signal.yield(1)
+            signal.finish()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            return []
+        }
+        for await _ in stream { break }
+        coordinator.cancel()
+        await firstTask?.value
+        XCTAssertTrue(coordinator.isCancelledPaused)
+        XCTAssertFalse(coordinator.isRunning)
+        XCTAssertGreaterThan(env.store.browseProjection.pendingLookupGroupCount, 0)
+
+        let resumeTask = coordinator.startImport(url: input) { _, _ in [] }
+        await resumeTask?.value
+        XCTAssertFalse(coordinator.isCancelledPaused)
+        XCTAssertFalse(coordinator.isRunning)
+    }
+
+    func testCompressedIndexPersistsAndReadsLegacyJSONSeamlessly() async throws {
+        var files: [String: Data] = [:]
+        for index in 0..<24 {
+            files[String(format: "RJ00910001/Disc 1/%02d_长文件名用于检验索引压缩率.lrc", index)] = Data(
+                "[00:01.00]第 \(index) 轨字幕内容校验 \(String(repeating: "あ", count: 40))".utf8
+            )
+        }
+        let env = try environment(packages: ["pack": files])
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        _ = try await env.store.importArchive(url: archive("RJ00910001.zip", token: "pack", in: env.root))
+        let indexURL = env.library.appendingPathComponent("Index/library.json")
+        let storedBytes = try Data(contentsOf: indexURL)
+        let rawJSON = try JSONEncoder().encode(env.store.snapshot)
+        XCTAssertTrue(storedBytes.starts(with: Data("NEIRO_SUB_IDX_LZFSE_1\n".utf8)))
+        XCTAssertLessThan(storedBytes.count, rawJSON.count)
+
+        let reopenedCompressed = SubtitleLibraryStore(directory: env.library)
+        XCTAssertNil(reopenedCompressed.error)
+        XCTAssertEqual(reopenedCompressed.snapshot.entries.count, 24)
+        XCTAssertEqual(reopenedCompressed.snapshot.assets.count, 24)
+
+        // 模拟升级前未压缩的旧版 library.json，确认可无缝读取并在下一次提交后升级为压缩格式。
+        try rawJSON.write(to: indexURL, options: .atomic)
+        let reopenedLegacy = SubtitleLibraryStore(directory: env.library)
+        XCTAssertNil(reopenedLegacy.error)
+        XCTAssertEqual(reopenedLegacy.snapshot.entries.count, 24)
+        try reopenedLegacy.registerVerifiedWork(reference(910001, "RJ910001"))
+        let migratedBytes = try Data(contentsOf: indexURL)
+        XCTAssertTrue(migratedBytes.starts(with: Data("NEIRO_SUB_IDX_LZFSE_1\n".utf8)))
+
+        // 损坏的压缩负载必须进入只读恢复路径，不可覆盖或丢弃 Assets。
+        var corruptCompressed = Data("NEIRO_SUB_IDX_LZFSE_1\n".utf8)
+        corruptCompressed.append(Data("not-valid-lzfse".utf8))
+        try corruptCompressed.write(to: indexURL, options: .atomic)
+        let broken = SubtitleLibraryStore(directory: env.library)
+        XCTAssertTrue(broken.isStorageUnavailable)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: env.library.appendingPathComponent("Assets").path).count, 24)
+    }
+
+    @MainActor
+    func testDeferredInitialLoadHydratesIndexOffMainAndGuardsConcurrentMutations() async throws {
+        let env = try environment(packages: ["one": ["01.lrc": verse, "02.lrc": otherVerse]])
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        let work = reference(1910002, "RJ01910002")
+        try env.store.registerVerifiedWork(work)
+        _ = try await env.store.importArchive(url: archive("RJ01910002.zip", token: "one", in: env.root))
+
+        let deferred = SubtitleLibraryStore(directory: env.library, importService: env.service, deferInitialLoad: true)
+        XCTAssertTrue(deferred.isHydrating)
+        XCTAssertThrowsError(try deferred.removeAllSubtitles(), "异步加载完成前应拒绝同步写入，防止覆盖磁盘索引")
+
+        await deferred.waitForInitialLoadIfNeeded()
+        XCTAssertFalse(deferred.isHydrating)
+        XCTAssertNil(deferred.error)
+        XCTAssertEqual(deferred.snapshot.entries.count, 2)
+        XCTAssertEqual(deferred.browseProjection.folders.count, 1)
+
+        let ctx = context(work, ["MP3", "01.mp3"])
+        let resolved = deferred.resolution(for: ctx, remoteURL: nil)
+        XCTAssertEqual(resolved.status, .ready)
+        XCTAssertEqual(resolved.candidates.count, 2)
+    }
+
+    @MainActor
+    func testRegisterPlaybackWorkIfRelevantSkipsUnsubtitledWorksAndAssociatesMatchingWork() async throws {
+        let env = try environment(packages: ["one": ["01.lrc": verse]])
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        _ = try await env.store.importArchive(url: archive("RJ00910003.zip", token: "one", in: env.root))
+        let revisionAfterImport = env.store.revision
+
+        let unsubtitled = reference(9999999, "RJ09999999")
+        try await env.store.registerPlaybackWorkIfRelevant(unsubtitled)
+        XCTAssertEqual(env.store.revision, revisionAfterImport, "库内没有对应字幕的作品不应触发整库重写")
+        XCTAssertTrue(env.store.snapshot.verifiedWorks.isEmpty)
+
+        let matching = reference(910003, "RJ00910003")
+        try await env.store.registerPlaybackWorkIfRelevant(matching)
+        XCTAssertEqual(env.store.revision, revisionAfterImport + 1)
+        XCTAssertEqual(env.store.snapshot.groups.first?.resolvedWork, matching)
+        XCTAssertEqual(env.store.browseProjection.scopeCounts(packageID: nil).associated, 1)
+        XCTAssertEqual(env.store.browseProjection.scopeCounts(packageID: nil).pending, 0)
+
+        let revisionAfterAssoc = env.store.revision
+        try await env.store.registerPlaybackWorkIfRelevant(matching)
+        XCTAssertEqual(env.store.revision, revisionAfterAssoc, "已关联且标题一致时重复播放应直接跳过写盘")
+    }
+}
+
+private final class PartialBatchTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<SubtitlePreparedImport, Error>?
+    private var requested = false
+    private(set) var batchCount = 0
+
+    func install(_ task: Task<SubtitlePreparedImport, Error>) {
+        lock.lock()
+        self.task = task
+        let shouldCancel = requested
+        lock.unlock()
+        if shouldCancel { task.cancel() }
+    }
+
+    func recordBatch() -> Int {
+        lock.lock()
+        batchCount += 1
+        let value = batchCount
+        lock.unlock()
+        return value
+    }
+
+    func cancel() {
+        lock.lock()
+        requested = true
+        let current = task
+        lock.unlock()
+        current?.cancel()
+    }
 }

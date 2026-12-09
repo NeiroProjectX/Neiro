@@ -271,6 +271,17 @@ private actor PaginationFixtureProvider: ExternalSourceProvider {
     func search(keyword: String, page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
         try result(keyword: keyword, page: page, requestedSize: pageSize)
     }
+    func list(_ request: ExternalSourceListRequest) async throws -> ExternalSourcePage<Work> {
+        let supportsSort = request.sortOrder == .latest
+            || (descriptor.identityKey == ExternalSourceID.asmrHentai && request.sortOrder == .latestRelease)
+        guard request.category == nil, request.entity == nil, supportsSort else {
+            throw ExternalSourceError.unsupportedFilter
+        }
+        let query = request.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty
+            ? try await browse(page: request.page, pageSize: request.pageSize)
+            : try await search(keyword: query, page: request.page, pageSize: request.pageSize)
+    }
     func fetchWork(ref: SourceWorkRef) async throws -> Work {
         guard requiresListMetadataEnrichment else { throw ExternalSourceError.workNotFound }
         metadataRequestCount += 1

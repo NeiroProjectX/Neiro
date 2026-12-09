@@ -12,8 +12,8 @@ enum WorkContextAction: Int, CaseIterable {
     /// 静态文案（仅 mark/addToPlaylist/copyTitle/copyRJ 使用；favourite 动态文案在调用方生成）。
     var title: String {
         switch self {
-        case .favourite:     return "收藏" // 占位；实际文案见 WorkContextActionRouter.favouriteTitle
-        case .mark:          return "标记"
+        case .favourite:     return "收藏作品" // 占位；实际文案见 WorkContextActionRouter.favouriteTitle
+        case .mark:          return "标记进度"
         case .addToPlaylist: return "添加歌单"
         case .copyTitle:     return "复制标题"
         case .copyRJ:        return "复制 RJ 号"

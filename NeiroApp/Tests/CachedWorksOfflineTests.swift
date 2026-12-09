@@ -309,4 +309,114 @@ final class CachedWorksOfflineTests: XCTestCase {
         XCTAssertTrue(maintenance.protectedKeys.isEmpty)
         XCTAssertEqual(maintenance.protectionCount(for: makeKey(100, 1)), 0)
     }
+
+    // MARK: - 纯音频格式过滤（防视频/图片/PDF 混入音频缓存）
+
+    func testTrackNodeRejectsVideoImagePDFMislabelledAsAudio() throws {
+        let mp4 = try TrackNode(type: .audio, title: "特典映像.mp4", hash: "100/v1")
+        let mkv = try TrackNode(type: .audio, title: "bonus.mkv", hash: "100/v2")
+        let pdf = try TrackNode(type: .audio, title: "小册子.pdf", hash: "100/d1")
+        let jpg = try TrackNode(type: .audio, title: "cover.jpg", hash: "100/i1")
+        let zip = try TrackNode(type: .audio, title: "extra.zip", hash: "100/z1")
+        let mp3 = try TrackNode(type: .audio, title: "Tr01.mp3", hash: "100/a1")
+        let flac = try TrackNode(type: .audio, title: "Tr02.FLAC", hash: "100/a2")
+        let versioned = try TrackNode(type: .audio, title: "Tr03 (ver.1)", hash: "100/a3")
+        let plain = try TrackNode(type: .audio, title: "本編", hash: "100/a4")
+
+        XCTAssertFalse(mp4.isAudio)
+        XCTAssertFalse(mkv.isAudio)
+        XCTAssertFalse(pdf.isAudio)
+        XCTAssertFalse(jpg.isAudio)
+        XCTAssertFalse(zip.isAudio)
+        XCTAssertTrue(mp3.isAudio)
+        XCTAssertTrue(flac.isAudio)
+        XCTAssertTrue(versioned.isAudio)
+        XCTAssertTrue(plain.isAudio)
+
+        XCTAssertFalse(TrackNode.isPlayableAudioTitle("特典映像.mp4"))
+        XCTAssertFalse(TrackNode.isPlayableAudioTitle("小册子.pdf"))
+        XCTAssertTrue(TrackNode.isPlayableAudioTitle("Tr01.wav"))
+
+        let nonAudioFolder = try makeFolderNode(children: [mp4, pdf, jpg])
+        XCTAssertFalse(nonAudioFolder.containsAudio)
+        XCTAssertFalse(nonAudioFolder.containsSelectableAudio)
+        XCTAssertTrue(nonAudioFolder.flattenAudio().isEmpty)
+
+        let mixedFolder = try makeFolderNode(children: [mp4, mp3, pdf, flac])
+        XCTAssertEqual(mixedFolder.flattenAudio().compactMap(\.hash), ["100/a1", "100/a2"])
+
+        let dottedWithHint = try TrackNode(type: .audio, title: "作品名 feat.Aoi", hash: "100/ext1", formatHint: "mp3")
+        XCTAssertTrue(dottedWithHint.isAudio, "显式 formatHint 应优先于标题中的点号后缀")
+
+        let dottedWithURL = try TrackNode(
+            type: .audio,
+            title: "Vol.2b",
+            hash: "100/ext2",
+            mediaStreamUrl: "https://cdn.example.com/tracks/sample.opus"
+        )
+        XCTAssertTrue(dottedWithURL.isAudio, "流链接扩展名应优先于标题中的点号后缀")
+
+        let hlsAudio = try TrackNode(
+            type: .audio,
+            title: "本編",
+            hash: "100/hls1",
+            mediaStreamUrl: "https://cdn.example.com/hls/playlist.m3u8"
+        )
+        XCTAssertTrue(hlsAudio.isAudio, "音频类型下的 HLS 清单应保留可播判定")
+    }
+
+    // MARK: - 离线展柜多选与格式化
+
+    func testCachedTrackSelectionStateSupportsWorkAndSingleTrackToggles() {
+        let work1 = CachedWorkMetadataSnapshot(
+            workID: 1,
+            sourceID: "RJ01000001",
+            title: "作品一",
+            circleName: "社团",
+            coverURLString: "",
+            tracks: [
+                "1/1": CachedTrackMetadata(hash: "1/1", title: "Tr1.mp3", duration: 65, size: 1_000),
+                "1/2": CachedTrackMetadata(hash: "1/2", title: "Tr2.mp3", duration: 120, size: 2_000)
+            ],
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        let work2 = CachedWorkMetadataSnapshot(
+            workID: 2,
+            sourceID: "RJ01000002",
+            title: "作品二",
+            circleName: "社团",
+            coverURLString: "",
+            tracks: [
+                "2/1": CachedTrackMetadata(hash: "2/1", title: "Only.wav", duration: 180, size: 3_000)
+            ],
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+
+        var state = CachedTrackSelectionState()
+        XCTAssertEqual(state.workSelectionKind(for: work1), .none)
+
+        state.toggleTrack(hash: "1/1")
+        XCTAssertEqual(state.workSelectionKind(for: work1), .partial)
+        XCTAssertEqual(state.selectedCount, 1)
+
+        state.toggleWork(work1)
+        XCTAssertEqual(state.workSelectionKind(for: work1), .all)
+        XCTAssertEqual(state.selectedCount, 2)
+
+        state.toggleSelectAll(snapshots: [work1, work2])
+        XCTAssertEqual(state.selectedCount, 3)
+        XCTAssertEqual(state.workSelectionKind(for: work2), .all)
+
+        state.toggleSelectAll(snapshots: [work1, work2])
+        XCTAssertTrue(state.isEmpty)
+    }
+
+    func testTrackMetadataTextOmitsTrackIndexPrefix() {
+        let track = CachedTrackMetadata(hash: "1/1", title: "Tr1.对俘虏的挑衅.mp3", duration: 1062, size: 26_214_400)
+        let text = CachedWorkMetadataFormat.trackMetadataText(track: track, cachedBytes: nil)
+        XCTAssertTrue(text.hasPrefix("MP3 · 17:42"))
+        XCTAssertFalse(text.contains("音轨"))
+    }
 }

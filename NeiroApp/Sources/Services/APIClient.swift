@@ -22,11 +22,8 @@ enum AsmrAPIError: Error, LocalizedError {
             // 不向 UI 暴露原始 DecodingError 描述，避免系统语言或调试信息泄漏。
             return NeiroLocalization.string("数据解析失败，请稍后重试")
         case .transport(let err):
-            // 必须走 App 自有映射：`err.localizedDescription` 的语言由**系统**按设备
-            // 语言决定，设备是日语时 TLS 失败会显示成日文，而界面是中文。
-            // 注意 `.transport` 是唯一一处 `URLError` 会被包进 `AsmrAPIError` 的地方，
-            // 若这里不转发，上层拿到的是 `AsmrAPIError`（不是 `URLError`），
-            // `NetworkErrorText` 就再也认不出它是 TLS 失败。
+            // 必须委托 NetworkErrorText，否则系统会按设备语言本地化 URLError，
+            // 且外层无法从枚举关联值中拆出原始传输错误（如 TLS 失败）。
             return NetworkErrorText.message(for: err)
         case .unauthorized:             return "未登录或登录已过期"
         case .business(let msg):        return "服务暂不可用：\(msg)"
@@ -152,7 +149,7 @@ final class APIClient: ObservableObject {
 
     private(set) var capabilities: ServerCapabilities = .official
 
-    // MARK: - 完全断网纯离线极速模式 (AirGap / Pure Offline Mode)
+    // MARK: - 完全断网纯离线模式 (AirGap / Pure Offline Mode)
 
     public static let pureOfflineModeKey = "neiro.network.pureOfflineMode"
 
@@ -181,6 +178,7 @@ final class APIClient: ObservableObject {
 
     /// 不持有主 actor 上的设置 Store；未配置策略时仅使用 baseURL。
     private let routingPolicy: EndpointRoutingPolicy?
+    private static let networkLogger = NeiroLogger(category: "Network")
 
     /// 创建可注入 URLSession 和路由策略的客户端。
     init(baseURL: URL = APIClient.defaultBaseURL,
@@ -332,14 +330,19 @@ final class APIClient: ObservableObject {
         }
         var lastError: Error = AsmrAPIError.invalidURL
         for endpoint in candidates {
+            let startedAt = ContinuousClock.now
             do {
                 let url = try urlBuilder(endpoint)
                 let result = try await sendOnce(url: url, method: method, bodyData: bodyData,
                                                  as: type, authSnapshot: authSnapshot)
+                let elapsed = startedAt.duration(to: .now)
+                let elapsedMs = Int(elapsed.components.seconds * 1000)
+                    + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
+                Self.networkLogger.debug("\(method) \(url.path) HTTP 2xx (\(elapsedMs)ms)", detail: "endpoint=\(endpoint.displayName)")
                 if let validator {
                     switch validator(result) {
                     case .ok:
-                        break  // 验证通过，走到下方统一返回
+                        break
                     case .anomaly(let msg):
                         if capability.allowsMirrorFallback {
                             lastError = AsmrAPIError.business(msg)
@@ -353,30 +356,39 @@ final class APIClient: ObservableObject {
                 throw CancellationError()
             } catch let error as AsmrAPIError {
                 switch error {
-                case .unauthorized, .rateLimited:
+                case .unauthorized:
+                    Self.networkLogger.warning("\(method) 端点 \(endpoint.displayName) 返回 401 未授权")
+                    throw error
+                case .rateLimited:
+                    Self.networkLogger.warning("\(method) 端点 \(endpoint.displayName) 请求触发限流 (429)")
                     throw error
                 case .httpStatus(let code, _):
                     if capability.allowsMirrorFallback && (500..<600).contains(code) {
+                        Self.networkLogger.warning("\(method) 端点 \(endpoint.displayName) 返回 HTTP \(code)，切换镜像回退")
                         lastError = error
                         continue
                     }
+                    Self.networkLogger.error("\(method) 端点 \(endpoint.displayName) 请求失败: HTTP \(code)")
                     throw error
-                case .decoding:
+                case .decoding(let detail):
+                    Self.networkLogger.warning("\(method) 端点 \(endpoint.displayName) 响应解码失败", detail: detail.localizedDescription)
                     if capability.allowsMirrorFallback {
                         lastError = error
                         continue
                     }
                     throw error
-                case .business:
+                case .business(let msg):
+                    Self.networkLogger.warning("\(method) 端点 \(endpoint.displayName) 业务校验异常: \(msg)")
                     if capability.allowsMirrorFallback {
                         lastError = error
                         continue
                     }
                     throw error
                 case .invalidURL, .custom:
+                    Self.networkLogger.error("\(method) 请求异常", detail: error.localizedDescription)
                     throw error
                 case .transport:
-                    // 当前发送路径直接抛出传输错误；保留分类以兼容显式包装的错误。
+                    // 纯离线拦截直接抛出 .transport；URLSession 传输错误由下方 catch 分类。
                     if capability.allowsMirrorFallback {
                         lastError = error
                         continue
@@ -388,9 +400,11 @@ final class APIClient: ObservableObject {
                     throw CancellationError()
                 }
                 if capability.allowsMirrorFallback {
+                    Self.networkLogger.warning("\(method) 端点 \(endpoint.displayName) 传输故障，尝试下一镜像", detail: error.localizedDescription)
                     lastError = AsmrAPIError.transport(error)
                     continue
                 }
+                Self.networkLogger.error("\(method) 请求传输失败", detail: error.localizedDescription)
                 throw AsmrAPIError.transport(error)
             }
         }

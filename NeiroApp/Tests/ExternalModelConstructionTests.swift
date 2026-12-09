@@ -95,7 +95,7 @@ final class ExternalModelConstructionTests: XCTestCase {
     // MARK: - displayId
 
     func testWorkDisplayIdShowsBadgeAndCleanedTitleWithoutSourceId() throws {
-        // 角标随挂载身份一起传递，展示层不再按 provider 组合键回查。
+        // 角标随挂载身份一并传递，展示层直接读取而不按 provider 组合键回查。
         let badge = ExternalSourceID.badgeName(for: ExternalSourceID.alistMoon)
         let mount = makeMount(displayTitle: workTitle, sourceBadge: badge)
         let work = try Work(id: 1_000_000_004, title: "asmr1", sourceId: nil, sourceMount: mount)

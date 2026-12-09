@@ -23,9 +23,16 @@ struct WorkContextProgressView: View {
     }
 
     var body: some View {
-        NativeActionMenu(minimumWidth: 280) {
+        ScrollView {
             contentView
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(title: NeiroLocalization.string("标记进度"))
         .task(id: taskKey) {
             // 写入要求完整草稿，以免覆盖尚未加载的评分与评论。
             if isCurrentSession {
@@ -46,9 +53,8 @@ struct WorkContextProgressView: View {
     private var contentView: some View {
         switch auth.state {
         case .restoring, .authenticating:
-            // 未知状态不能显示为已确认的“未标记”。
-            rowsHeader(loading: true)
-            rows(knownProgress: nil, canWrite: false, isWriting: false, isComplete: false)
+            // 未知状态展示骨架占位，加载完成前不展示未确认选项。
+            skeletonRows
         case .loggedOut, .expired:
             VStack(spacing: 12) {
                 Image(systemName: "person.crop.circle.badge.exclamationmark")
@@ -83,44 +89,55 @@ struct WorkContextProgressView: View {
         let knownProgress = snapshot?.progress
         let canWrite = isComplete && !isWriting
         if isLoading && !isComplete {
-            rowsHeader(loading: true)
+            skeletonRows
+        } else {
+            rows(knownProgress: knownProgress, canWrite: canWrite, isWriting: isWriting, isComplete: isComplete)
         }
-        rows(knownProgress: knownProgress, canWrite: canWrite, isWriting: isWriting, isComplete: isComplete)
     }
 
-    @ViewBuilder
-    private func rowsHeader(loading: Bool) -> some View {
-        if loading {
-            HStack(spacing: 8) {
-                ProgressView().scaleEffect(0.7)
-                Text("加载标记状态…")
-                    .font(.caption)
-                    .foregroundStyle(FloatingPanelTheme.tertiaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
+    private var skeletonRows: some View {
+        let labelWidths: [CGFloat] = [68, 56, 72, 56, 56, 72]
+        return VStack(spacing: 6) {
+            ForEach(0..<labelWidths.count, id: \.self) { index in
+                HStack(spacing: 12) {
+                    NeiroSkeletonBlock(cornerRadius: 6)
+                        .frame(width: 22, height: 22)
+                    NeiroSkeletonBlock(cornerRadius: 6)
+                        .frame(width: labelWidths[index], height: 15)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .frame(minHeight: 46)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(NeiroTheme.surface)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(NeiroTheme.hairline, lineWidth: 0.6)
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .frame(minHeight: 34)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(NeiroLocalization.string("加载中…"))
     }
 
     /// 部分快照可高亮已知进度；只有完整快照才能确认“未标记”。
     @ViewBuilder
     private func rows(knownProgress: ReviewProgress?, canWrite: Bool, isWriting: Bool, isComplete: Bool) -> some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 6) {
             progressRow(nil, label: "未标记", icon: "circle",
                         selected: isComplete && knownProgress == nil,
-                        isWriting: isWriting, canWrite: canWrite)
+                        isComplete: isComplete, isWriting: isWriting, canWrite: canWrite)
             ForEach(ReviewProgress.allCases) { p in
                 progressRow(p, label: p.localizedKey, icon: p.iconName,
                             selected: knownProgress == p,
-                            isWriting: isWriting, canWrite: canWrite)
+                            isComplete: isComplete, isWriting: isWriting, canWrite: canWrite)
             }
             if let err = review.errors[workID] {
                 Text(err)
                     .font(.caption)
-                    .foregroundStyle(FloatingPanelTheme.accent)
+                    .foregroundStyle(NeiroTheme.dangerText)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity)
@@ -128,19 +145,54 @@ struct WorkContextProgressView: View {
                     .padding(.vertical, 8)
             }
         }
-        .padding(.vertical, 6)
     }
 
     private func progressRow(_ progress: ReviewProgress?, label: LocalizedStringKey, icon: String,
-                             selected: Bool, isWriting: Bool, canWrite: Bool) -> some View {
-        NeiroMenuButton(label, systemImage: icon, isSelected: selected, isLoading: isWriting && selected) {
-            guard let presentationID = floatingPanel.currentPresentationID else { return }
+                             selected: Bool, isComplete: Bool, isWriting: Bool, canWrite: Bool) -> some View {
+        Button {
+            guard canWrite, let presentationID = floatingPanel.currentPresentationID else { return }
             Task { await mark(progress, presentationID: presentationID) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .symbolVariant(.none)
+                    .font(.body.weight(selected ? .semibold : .regular))
+                    .frame(width: 22)
+                Text(label)
+                    .font(.body.weight(selected ? .bold : .medium))
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.subheadline.weight(.bold))
+                }
+            }
+            .foregroundStyle(selected ? NeiroTheme.accentText : NeiroTheme.textPrimary)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 46)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? Color.clear : NeiroTheme.surface)
+            )
+            .overlay {
+                if isWriting && selected {
+                    ProgressRowSyncOverlay(cornerRadius: 10)
+                }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        selected ? NeiroTheme.accentText : NeiroTheme.hairline,
+                        lineWidth: selected ? 1.5 : 0.6
+                    )
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!canWrite)
+        // 提交中仅禁止命中而不置灰，避免其余选项整体变暗。
+        .disabled(!isComplete)
+        .allowsHitTesting(canWrite)
         .accessibilityLabel(Text(label))
-        .accessibilityValue(isWriting ? "更新中" : (selected ? "已选中" : ""))
+        .accessibilityValue(NeiroLocalization.string(isWriting ? "更新中" : (selected ? "已选中" : "")))
     }
 
     private func mark(_ progress: ReviewProgress?, presentationID: Int) async {
@@ -154,6 +206,45 @@ struct WorkContextProgressView: View {
         if review.errors[workID] == nil {
             onCompleted?()
             floatingPanel.dismiss(ifCurrent: presentationID)
+        }
+    }
+}
+
+/// 标记提交期间在当前选中项上呈现轻柔扫光，替代会致整页变暗的菊花转圈。
+private struct ProgressRowSyncOverlay: View {
+    let cornerRadius: CGFloat
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var sweepPhase: CGFloat = -0.65
+
+    var body: some View {
+        if !reduceMotion {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            GeometryReader { proxy in
+                let width = max(proxy.size.width, 80)
+                let height = max(proxy.size.height, 44)
+                LinearGradient(
+                    colors: [
+                        .clear,
+                        (colorScheme == .dark ? Color.white : NeiroTheme.accentCrimson).opacity(colorScheme == .dark ? 0.12 : 0.14),
+                        .clear
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: width * 0.45, height: height * 2.2)
+                .rotationEffect(.degrees(20))
+                .offset(x: sweepPhase * width * 1.4, y: -height * 0.6)
+                .onAppear {
+                    sweepPhase = -0.65
+                    withAnimation(.linear(duration: 1.05).repeatForever(autoreverses: false)) {
+                        sweepPhase = 1.15
+                    }
+                }
+            }
+            .clipShape(shape)
+            .allowsHitTesting(false)
         }
     }
 }

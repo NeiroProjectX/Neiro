@@ -9,6 +9,8 @@ struct AgeWorksView: View {
     @Environment(AuthSession.self) private var auth
     @Environment(UserLibraryService.self) private var library
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+    @Environment(BlocklistStore.self) private var blocklist: BlocklistStore?
+    @State private var scrollTracker = NeiroScrollOffsetTracker()
 
     private let isSheetPresentation: Bool
 
@@ -41,7 +43,7 @@ struct AgeWorksView: View {
     }
 
     var body: some View {
-        applyHeader(to: scrollBody)
+        applyHeader(to: pagedScroll)
             .navigationDestination(item: $selectedWork) { work in
                 WorkDetailView(work: work, api: vm.api)
             }
@@ -51,27 +53,35 @@ struct AgeWorksView: View {
             .task { if vm.works.isEmpty { await vm.loadFirst() } }
     }
 
-    @ViewBuilder
-    private var scrollBody: some View {
-        if isSheetPresentation {
-            pagedScroll
-        } else {
-            pagedScroll
-                .neiroRefreshable { await vm.loadFirst() }
-        }
+    private var visibleWorks: [Work] {
+        blocklist?.filter(vm.works) ?? vm.works
+    }
+
+    private var hiddenCount: Int {
+        vm.works.count - visibleWorks.count
     }
 
     private var pagedScroll: some View {
-        PagedScrollView(page: [vm.currentPage, vm.pageSize]) {
+        PagedScrollView(
+            page: [vm.currentPage, vm.pageSize],
+            showsQuickScrollButtons: true,
+            topOverscrollPolicy: isSheetPresentation ? .bounded(maxDistance: 28) : .bounded(maxDistance: 52),
+            scrollTracker: scrollTracker
+        ) {
             VStack(spacing: 0) {
                 if !isSheetPresentation {
-                    Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
+                    Color.clear.frame(height: TransparentHeaderStyle.secondary.visualHeight)
                 }
                 WorksFilterBar(
                     order: $vm.order,
                     sort: $vm.sort,
                     subtitle: $vm.subtitle,
                     totalCount: vm.totalCount,
+                    hiddenCount: hiddenCount,
+                    allHidden: visibleWorks.isEmpty,
+                    fadeTracker: scrollTracker,
+                    fadeStart: isSheetPresentation ? 2 : 6,
+                    fadeEnd: isSheetPresentation ? 14 : 22,
                     onApply: { Task { await vm.applyFilters() } }
                 )
                 content
@@ -86,18 +96,54 @@ struct AgeWorksView: View {
         if isSheetPresentation {
             content
                 .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
-                .neiroSheetHeader(title: vm.group.displayLabel, onClose: nil)
+                .neiroSheetHeader(title: vm.group.displayLabel, onClose: nil) {
+                    if !vm.works.isEmpty {
+                        NeiroDockedTransitionHost(tracker: scrollTracker, dockStart: 4, dockEnd: 16) {
+                            WorksStickyFilterSubbar(
+                                isVisible: true,
+                                isSheetPresentation: true,
+                                order: $vm.order,
+                                sort: $vm.sort,
+                                subtitle: $vm.subtitle,
+                                totalCount: vm.totalCount,
+                                hiddenCount: hiddenCount,
+                                onApply: { Task { await vm.applyFilters() } }
+                            )
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                }
         } else {
             content
-                .transparentHeader(.secondary, vm.group.displayLabel, onBack: { dismiss() })
+                .transparentHeader(.secondary, vm.group.displayLabel, onBack: { dismiss() }) {
+                    EmptyView()
+                } subbar: {
+                    if !vm.works.isEmpty {
+                        NeiroDockedTransitionHost(tracker: scrollTracker, dockStart: 8, dockEnd: 24) {
+                            WorksStickyFilterSubbar(
+                                isVisible: true,
+                                isSheetPresentation: false,
+                                order: $vm.order,
+                                sort: $vm.sort,
+                                subtitle: $vm.subtitle,
+                                totalCount: vm.totalCount,
+                                hiddenCount: hiddenCount,
+                                onApply: { Task { await vm.applyFilters() } }
+                            )
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                }
                 .background(NeiroTheme.background)
         }
     }
 
     @ViewBuilder
     private var content: some View {
-        if vm.isLoading && vm.works.isEmpty {
-            LoadingView(text: "加载中…").frame(minHeight: 300)
+        if vm.isLoading {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 300, alignment: .top)
         } else if vm.works.isEmpty, let error = vm.error {
             EmptyStateView(
                 title: "加载失败",
@@ -111,12 +157,6 @@ struct AgeWorksView: View {
                            systemImage: "person.crop.circle.badge.questionmark",
                            message: "该年龄分级下没有作品")
         } else {
-            // 刷新时保留旧网格，避免内容闪空。
-            if vm.isLoading {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-            }
             // 请求失败后保留旧作品，并提供错误提示和重试。
             if let error = vm.error {
                 errorBannerView(error)
@@ -126,7 +166,8 @@ struct AgeWorksView: View {
                 coverURLs: vm.coverURLs,
                 onTapWork: { work in selectedWork = work },
                 onContextAction: handleContextAction,
-                favouriteLabel: favouriteLabel
+                favouriteLabel: favouriteLabel,
+                showsBlockedNotice: false
             )
             .padding(.horizontal, 14)
 

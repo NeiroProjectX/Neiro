@@ -11,13 +11,19 @@ struct FootprintCompactButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(isPrimary ? Color.white : NeiroTheme.textPrimary)
+            .foregroundStyle(isPrimary ? Color.white : FloatingPanelTheme.primaryText)
             .padding(.horizontal, 10)
             .frame(height: 28)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isPrimary ? NeiroTheme.accentCrimson : NeiroTheme.controlFill)
+                    .fill(isPrimary ? NeiroTheme.accentCrimson : FloatingPanelTheme.secondaryActionFill)
             )
+            .overlay {
+                if !isPrimary {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(FloatingPanelTheme.separator, lineWidth: 0.6)
+                }
+            }
             .opacity(configuration.isPressed ? 0.75 : 1.0)
     }
 }
@@ -46,7 +52,7 @@ struct FootprintsDrawerView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: store.footprints.isEmpty ? 18 : 8) {
             headerBar
 
             if store.footprints.isEmpty {
@@ -55,34 +61,33 @@ struct FootprintsDrawerView: View {
                 worksList
             }
         }
-        .padding(.vertical, 14)
+        .padding(.top, 16)
+        .padding(.bottom, store.footprints.isEmpty ? 16 : 6)
         .frame(maxWidth: 348)
-        .neiroPanelSurface(cornerRadius: 12)
+        .neiroPanelSurface(cornerRadius: NativePanelMetrics.cardCornerRadius)
     }
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "clock.arrow.circlepath")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(NeiroTheme.accentCrimson)
-
+        ZStack {
             Text(NeiroLocalization.string("试听历史"))
-                .font(.headline.weight(.semibold))
+                .font(.system(size: 17, weight: .bold))
                 .foregroundStyle(NeiroTheme.textPrimary)
 
-            Spacer()
-
-            Button(action: onClose) {
-                Text(NeiroLocalization.string("关闭"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
+            HStack {
+                Button(action: onClose) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(NeiroLocalization.string("返回"))
+                Spacer()
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(NeiroLocalization.string("关闭"))
         }
-        .padding(.horizontal, 16)
+        .frame(minHeight: 30)
+        .padding(.horizontal, 14)
     }
 
     private var worksList: some View {
@@ -93,13 +98,30 @@ struct FootprintsDrawerView: View {
                 }
             }
             .padding(.horizontal, 16)
+            .padding(.vertical, 14)
         }
         .frame(maxHeight: 330)
+        .mask {
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [.clear, .black],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 14)
+                Color.black
+                LinearGradient(
+                    colors: [.black, .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 14)
+            }
+        }
     }
 
     private func footprintRow(work: Work) -> some View {
         HStack(spacing: 10) {
-            // 每行左侧 48×48pt 高清方形圆角封面（8pt .continuous）
             RemoteImage(
                 url: api.coverURL(workId: work.id, type: "240x240"),
                 contentMode: .fill,
@@ -108,7 +130,6 @@ struct FootprintsDrawerView: View {
             .frame(width: 48, height: 48)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            // 中间展示 RJ 编号与声优名
             VStack(alignment: .leading, spacing: 3) {
                 Text(work.displayId)
                     .font(.system(size: 13, weight: .bold, design: .monospaced))
@@ -127,7 +148,6 @@ struct FootprintsDrawerView: View {
 
             Spacer(minLength: 4)
 
-            // 右侧提供独立的「翻牌」与「试听」紧凑按钮（8pt 方形倒角，buttonStyle）
             HStack(spacing: 6) {
                 Button {
                     onSelectForPreview(work)

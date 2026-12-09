@@ -207,6 +207,17 @@ final class SearchViewModel {
         await submit()
     }
 
+    /// 使用当前编辑器确认的条件集合替换原条件并重新执行搜索。
+    func replaceTokensAndSearch(_ newTokens: [SearchToken]) async {
+        var deduplicated: [SearchToken] = []
+        for t in newTokens where !deduplicated.contains(t) {
+            deduplicated.append(t)
+        }
+        tokens = deduplicated
+        draftText = ""
+        await submit()
+    }
+
     func addToken(_ token: SearchToken) {
         if !tokens.contains(token) {
             tokens.append(token)
@@ -338,7 +349,7 @@ final class SearchViewModel {
     // MARK: - 内部
 
     private func runSearch(page: Int, gen: Int) async {
-        let expr = activeExpression
+        let expr = Self.apiQueryExpression(for: activeExpression)
         let sub = subtitle ? 1 : 0
         let playlistStatus = playlistStatusProvider()
         do {
@@ -365,6 +376,34 @@ final class SearchViewModel {
             guard gen == requestGeneration else { return }
             self.error = NetworkErrorText.message(for: error)
         }
+    }
+
+    nonisolated private static let paddedRJQueryRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: #"(?i)(?<![0-9a-zA-Z])RJ00(\d{6})(?![0-9a-zA-Z])"#)
+    }()
+
+    /// 将目录只按 6 位检索的 8 位补零旧番号（如 `RJ00123456` → `RJ123456`）规整为目录可搜形式，
+    /// 保留用户草稿与搜索历史原样不变。
+    nonisolated static func apiQueryExpression(for expression: String) -> String {
+        let tokens = SearchExpression.parse(expression)
+        guard !tokens.isEmpty else { return expression }
+        let normalizedTokens = tokens.map { token -> SearchToken in
+            switch token {
+            case .plainText(let text):
+                return .plainText(normalizePaddedRJTerms(in: text))
+            case .excludeText(let text):
+                return .excludeText(normalizePaddedRJTerms(in: text))
+            case .structured:
+                return token
+            }
+        }
+        return SearchExpression.serialize(normalizedTokens)
+    }
+
+    nonisolated private static func normalizePaddedRJTerms(in text: String) -> String {
+        guard let regex = paddedRJQueryRegex else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "RJ$1")
     }
 
     private func cacheCovers(for works: [Work]) {

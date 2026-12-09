@@ -5,14 +5,13 @@ import SwiftUI
 import SQLite3
 #endif
 
-/// Persists playback history, listening sessions, and checkpoints with revision and deletion gates.
-/// Compound history/session writes and privacy clears are atomic; ordinary checkpoint writes use separate calls.
-/// Queries return immutable records so SwiftData models do not cross the actor boundary.
+/// Persists history, sessions, and checkpoints with revision/deletion gates, returning immutable records across the actor boundary.
+/// Compound history/session/tick-checkpoint writes and privacy clears commit atomically; lifecycle checkpoints use separate calls.
 actor PlaybackPersistenceStore {
     private(set) var diagnostics: String?
     /// 容器打开失败的原因；成功时为 nil。用于区分"没有数据"与"库打不开"。
     private(set) var containerFailureReason: String?
-    private let container: ModelContainer?
+    private var container: ModelContainer?
 
     /// Highest applied delta revision per work; only newer deltas may accumulate.
     private var deltaLatestRevision: [Int: Int] = [:]
@@ -59,10 +58,7 @@ actor PlaybackPersistenceStore {
         }
     }
 
-    /// 记录容器打开失败的具体原因，供界面/诊断展示。
-    ///
-    /// 容器打不开时历史与断点会整体不可用，但**数据文件仍在磁盘上**；
-    /// 必须把原因说清楚，否则用户只会看到"历史空了"而以为数据被删。
+    /// 记录容器打开失败原因以供诊断展示，区分存储不可用与空历史（避免误判为磁盘数据丢失）。
     func reportContainerFailure(_ reason: String?) {
         guard let reason, !reason.isEmpty else { return }
         containerFailureReason = reason
@@ -1229,6 +1225,64 @@ actor PlaybackPersistenceStore {
         }
     }
 
+    /// 切换账号时热替换底层 SwiftData 容器，清空内存防倒退缓存并重载新容器墓碑门禁。
+    func switchContainer(_ newContainer: ModelContainer?, failureReason: String? = nil) {
+        deltaLatestRevision.removeAll()
+        snapshotLatestRevision.removeAll()
+        historyTombstoneRevision.removeAll()
+        historyWorkTombstone.removeAll()
+        historyGlobalTombstone = nil
+        sessionWorkTombstone.removeAll()
+        sessionGlobalTombstone = nil
+        checkpointLatestRevision.removeAll()
+        checkpointKeyTombstone.removeAll()
+        checkpointWorkTombstone.removeAll()
+        checkpointGlobalTombstone = nil
+        sessionIDTombstoneRevisions.removeAll()
+        containerFailureReason = nil
+        diagnostics = nil
+        tombstonesReady = false
+        tombstoneLoadFailed = false
+
+        let previousContainerURL: URL? = {
+            guard let existing = self.container,
+                  let config = existing.configurations.first,
+                  !config.isStoredInMemoryOnly else { return nil }
+            return config.url
+        }()
+
+        self.container = newContainer
+        #if canImport(SQLite3)
+        if let previousContainerURL {
+            Self.compactSQLiteStore(at: previousContainerURL)
+        }
+        #endif
+        guard let newContainer else {
+            if let failureReason, !failureReason.isEmpty {
+                reportContainerFailure(failureReason)
+            } else {
+                diagnostics = "持久化存储未初始化：本地数据库不可用，历史/会话功能已禁用"
+            }
+            return
+        }
+        let ctx = ModelContext(newContainer)
+        do {
+            let all = try ctx.fetch(FetchDescriptor<PrivacyTombstone>())
+            let parsed = Self.parseTombstones(all)
+            historyWorkTombstone = parsed.historyWork
+            historyGlobalTombstone = parsed.historyGlobal
+            sessionWorkTombstone = parsed.sessionWork
+            sessionGlobalTombstone = parsed.sessionGlobal
+            checkpointWorkTombstone = parsed.checkpointWork
+            checkpointGlobalTombstone = parsed.checkpointGlobal
+            sessionIDTombstoneRevisions = parsed.sessionIDTombstones
+            tombstonesReady = true
+        } catch {
+            tombstoneLoadFailed = true
+            diagnostics = "tombstone 加载失败：清理防复活不可用"
+        }
+    }
+
     /// Returns the highest persisted session revision, or zero for missing data or query failure.
     /// This does not replace the persistent allocator needed for process-local history and checkpoint gates.
     func maxKnownSessionRevision() -> Int {
@@ -1241,6 +1295,83 @@ actor PlaybackPersistenceStore {
         return (try? context.fetch(descriptor).first?.revision) ?? 0
     }
 
+    /// 汇总当前容器中达到统计投影门槛（>= 120s）的收听会话总时长，保持个人页与统计页口径一致。
+    func totalListeningSeconds() -> Double {
+        guard let container else { return 0 }
+        let context = ModelContext(container)
+        let descriptor = FetchDescriptor<ListeningSession>()
+        guard let sessions = try? context.fetch(descriptor) else { return 0 }
+        var sum = 0.0
+        for session in sessions
+            where session.listenSeconds.isFinite
+            && session.listenSeconds >= ListeningStatistics.minimumProjectionSeconds {
+            sum += session.listenSeconds
+        }
+        return sum
+    }
+
+    /// 检查当前持久化容器是否至少包含一条收听历史、会话或断点记录。
+    func hasAnyRecords() -> Bool {
+        guard let container else { return false }
+        let context = ModelContext(container)
+        var historyDesc = FetchDescriptor<WorkPlaybackHistory>()
+        historyDesc.fetchLimit = 1
+        if let items = try? context.fetch(historyDesc), !items.isEmpty { return true }
+
+        var sessionDesc = FetchDescriptor<ListeningSession>()
+        sessionDesc.fetchLimit = 1
+        if let items = try? context.fetch(sessionDesc), !items.isEmpty { return true }
+
+        var cpDesc = FetchDescriptor<PlaybackCheckpoint>()
+        cpDesc.fetchLimit = 1
+        if let items = try? context.fetch(cpDesc), !items.isEmpty { return true }
+
+        return false
+    }
+
+    /// 备份覆盖恢复前清空当前账户库内全部历史、会话、断点与墓碑，
+    /// 不写阻断全局墓碑，确保后续导入的备份条目与将来新增播放均可正常落盘。
+    func wipeAllDataForBackupRestore() async {
+        guard let container else { return }
+        let context = ModelContext(container)
+        do {
+            for item in try context.fetch(FetchDescriptor<WorkPlaybackHistory>()) {
+                context.delete(item)
+            }
+            for item in try context.fetch(FetchDescriptor<ListeningSession>()) {
+                context.delete(item)
+            }
+            for item in try context.fetch(FetchDescriptor<PlaybackCheckpoint>()) {
+                context.delete(item)
+            }
+            for item in try context.fetch(FetchDescriptor<PrivacyTombstone>()) {
+                context.delete(item)
+            }
+            try context.save()
+        } catch {
+            context.rollback()
+            diagnostics = "覆盖前清理失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))"
+            return
+        }
+        deltaLatestRevision.removeAll()
+        snapshotLatestRevision.removeAll()
+        historyTombstoneRevision.removeAll()
+        checkpointLatestRevision.removeAll()
+        checkpointKeyTombstone.removeAll()
+        historyWorkTombstone.removeAll()
+        historyGlobalTombstone = nil
+        sessionWorkTombstone.removeAll()
+        sessionGlobalTombstone = nil
+        checkpointWorkTombstone.removeAll()
+        checkpointGlobalTombstone = nil
+        sessionIDTombstoneRevisions.removeAll()
+        tombstonesReady = true
+        tombstoneLoadFailed = false
+        #if canImport(SQLite3)
+        Self.compactSQLiteStoreIfOnDisk(container: container)
+        #endif
+    }
+
     // MARK: - Track listened state queries
 
     /// 查询指定作品中已听完的音轨 hash 集合。
@@ -1250,7 +1381,6 @@ actor PlaybackPersistenceStore {
         let context = ModelContext(container)
         var listened = Set<String>()
 
-        // 1. PlaybackCheckpoint: 检查断点进度是否达到 85%
         let cpDesc = FetchDescriptor<PlaybackCheckpoint>(
             predicate: #Predicate { $0.workID == workID }
         )
@@ -1263,7 +1393,6 @@ actor PlaybackPersistenceStore {
             }
         }
 
-        // 2. ListeningSession: 检查会话是否标记为 completed
         let sessDesc = FetchDescriptor<ListeningSession>(
             predicate: #Predicate { $0.workID == workID }
         )
@@ -1276,7 +1405,6 @@ actor PlaybackPersistenceStore {
             }
         }
 
-        // 3. WorkPlaybackHistory: 检查作品历史的最后轨道
         var histDesc = FetchDescriptor<WorkPlaybackHistory>(
             predicate: #Predicate { $0.workID == workID }
         )
@@ -1736,7 +1864,10 @@ actor PlaybackPersistenceStore {
     private static func compactSQLiteStoreIfOnDisk(container: ModelContainer) {
         guard let config = container.configurations.first,
               !config.isStoredInMemoryOnly else { return }
-        let url = config.url
+        compactSQLiteStore(at: config.url, performVacuum: true)
+    }
+
+    private static func compactSQLiteStore(at url: URL, performVacuum: Bool = false) {
         guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { return }
         var db: OpaquePointer?
         let openRC = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil)
@@ -1746,7 +1877,7 @@ actor PlaybackPersistenceStore {
         guard openRC == SQLITE_OK, let db else { return }
         sqlite3_busy_timeout(db, 1000)
         guard sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil) == SQLITE_OK else { return }
-        if sqlite3_exec(db, "VACUUM;", nil, nil, nil) == SQLITE_OK {
+        if performVacuum, sqlite3_exec(db, "VACUUM;", nil, nil, nil) == SQLITE_OK {
             _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
         }
     }
@@ -1825,7 +1956,7 @@ actor PlaybackPersistenceStore {
         return .applied
     }
 
-    /// 查询所有未播完音轨精确断点记录（供数据备份导出）。
+    /// 按更新时间倒序查询最近的精确断点记录（供数据备份导出）。
     func fetchRecentCheckpoints(limit: Int = 10000) async -> [PlaybackCheckpointSnapshot] {
         guard let container else { return [] }
         let context = ModelContext(container)
@@ -1987,7 +2118,7 @@ actor PlaybackPersistenceStore {
         let lastPlayedAt = mostRecent.lastActiveAt
         let anyCompleted = remaining.contains { $0.completed }
         if let h = histItems.first {
-            let originalTrackHash = h.lastTrackHash  // 位置恢复依据剩余会话和可匹配断点，不依赖此旧标识。
+            let originalTrackHash = h.lastTrackHash
             h.totalListenSeconds = totalSeconds
             h.playCount = playCount
             h.lastPlayedAt = lastPlayedAt
@@ -2104,7 +2235,7 @@ public enum PersistenceOpStatus: Sendable, Equatable {
     case failed
 }
 
-/// 在同一事务提交历史与会话操作；普通断点写入由协调器另行调用同一存储。
+/// 在同一事务提交历史、会话与可选断点操作；生命周期断点写入由协调器另行调用同一存储。
 struct CompoundPersistenceOperation: Sendable, Equatable {
     enum HistoryOp: Sendable, Equatable {
         case delta(workID: Int, deltaSeconds: Double, deltaPlays: Int, track: PlaybackTrackRef, revision: Int, at: Date)

@@ -223,4 +223,26 @@ final class SubtitleLibraryBrowseTests: XCTestCase {
         XCTAssertEqual(projection2.pendingLookupGroupCount, 1)
         XCTAssertEqual(projection2.lookupMissedGroupCount, 1, "已确认未收录且未关联的组单独计数")
     }
+
+    func testTitleSearchPackageFilterAndFileMetadataProjection() throws {
+        let projection = SubtitleLibraryBrowseProjection(snapshot: fixture())
+        let byTitle = projection.folders(matchingQuery: "synthetic b")
+        XCTAssertEqual(byTitle.map(\.sourceID), ["RJ100002"])
+        let scoped = projection.folders(matchingQuery: "", association: .associated, packageID: "p1")
+        XCTAssertEqual(scoped.count, 1)
+        XCTAssertEqual(Set(scoped.flatMap(\.groupIDs)), ["a1", "a2"])
+        let emptyPackagePending = projection.folders(matchingQuery: "", association: .unassociated, packageID: "p1")
+        XCTAssertTrue(emptyPackagePending.isEmpty)
+
+        var mixed = fixture()
+        mixed.bindings = [
+            .init(context: .init(workID: 101, sourceID: "RJ100001", relativePath: ["01.mp3"], trackHash: nil, duration: 10),
+                  selection: .asset("shared"))
+        ]
+        let fileProjection = SubtitleLibraryBrowseProjection(snapshot: mixed)
+        let firstItem = try XCTUnwrap(fileProjection.files(in: ["a1"]).first)
+        XCTAssertEqual(firstItem.format, "LRC")
+        XCTAssertEqual(firstItem.boundTrackCount, 1)
+        XCTAssertFalse(firstItem.needsParseReview)
+    }
 }

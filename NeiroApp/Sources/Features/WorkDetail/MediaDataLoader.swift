@@ -58,7 +58,6 @@ final class MediaDataLoader {
         }
     }
 
-    /// 重置为初始状态。
     func reset() {
         stopTimer()
         state = .idle

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 可刷新分页作品列表，分页栏随内容滚动，供作品分类页面复用。
+/// 分页作品列表，分页栏随内容滚动，供作品分类页面复用。
 struct PaginatedWorkListView: View {
     let works: [Work]
     let coverURLs: [Int: URL]
@@ -12,7 +12,6 @@ struct PaginatedWorkListView: View {
     var totalCount: Int? = nil
     var onTapWork: ((Work) -> Void)? = nil
     var onApply: (() -> Void)? = nil
-    var onRefresh: (() async -> Void)? = nil
     var onContextAction: ((Work, WorkContextAction) -> Void)? = nil
     var favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil
     /// 透明导航栏的顶部占位，首项额外留出间距，滚动时可进入导航栏后方。
@@ -22,7 +21,11 @@ struct PaginatedWorkListView: View {
     var showsEmptyState: Bool = true
 
     var body: some View {
-        PagedScrollView(page: [page, pageSize]) {
+        PagedScrollView(
+            page: [page, pageSize],
+            showsQuickScrollButtons: true,
+            topOverscrollPolicy: .bounded(maxDistance: 52)
+        ) {
             VStack(spacing: 0) {
                 MasonryWorkGrid(
                     works: works,
@@ -38,7 +41,7 @@ struct PaginatedWorkListView: View {
                 if showsEmptyState, works.isEmpty {
                     EmptyStateView(title: "暂无作品",
                                    systemImage: "waveform",
-                                   message: "换个条件或下拉刷新试试")
+                                   message: "换个条件试试")
                         .frame(minHeight: 260)
                         .padding(.top, 40)
                 }
@@ -58,8 +61,5 @@ struct PaginatedWorkListView: View {
         .frame(maxWidth: .infinity)
         .clipped()
         .background(NeiroTheme.background)
-        .neiroRefreshable {
-            if let onRefresh { await onRefresh() }
-        }
     }
 }

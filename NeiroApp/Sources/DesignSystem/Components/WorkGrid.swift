@@ -21,15 +21,17 @@ struct WorkGrid: View {
     ]
 
     var body: some View {
-        let visibleWorks = blocklist.filter(works)
+        let unblockedCount = blocklist.filter(works).count
+        let hiddenCount = works.count - unblockedCount
+        let visibleWorks = blocklist.visibleWorks(in: works)
         ScrollView {
             VStack(spacing: 0) {
-            BlockedWorksNotice(hiddenCount: works.count - visibleWorks.count, allHidden: visibleWorks.isEmpty)
+            BlockedWorksNotice(hiddenCount: hiddenCount, allHidden: unblockedCount == 0)
             LazyVGrid(columns: typeSize.isAccessibilitySize ? [GridItem(.flexible())] : columns, spacing: 24) {
                 ForEach(visibleWorks) { work in
                     WorkCard(work: work, coverURL: coverURLs[work.id], density: density, onTap: {
                         onTapWork?(work)
-                    }, onContextAction: onContextAction, favouriteLabel: favouriteLabel)
+                    }, onContextAction: onContextAction, favouriteLabel: favouriteLabel, appliesBlocklistBadge: true)
                         .onAppear { tryLoadMore(reaching: work, visibleWorks: visibleWorks) }
                 }
 
@@ -57,6 +59,7 @@ struct WorkGrid: View {
             .padding(.top, 12)
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .background(NeiroTheme.background)
     }
 

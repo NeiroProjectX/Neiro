@@ -5,16 +5,31 @@ import UIKit
 
 // MARK: - 协调器
 
-/// 协调当前呈现层的悬浮卡片与关闭回调，按呈现代次隔离延迟清理。
+/// 协调当前呈现层的悬浮卡片、原生 Sheet 与关闭回调，按呈现代次隔离延迟清理。
 @MainActor @Observable
 final class FloatingPanelCoordinator {
+    struct SheetPresentation: Identifiable {
+        let id = UUID()
+        let presentationID: Int
+        let detents: Set<PresentationDetent>
+        let content: AnyView
+    }
+
     private(set) var isPresented: Bool = false
     private(set) var content: AnyView? = nil
     private(set) var dismissOnOutsideTap: Bool = false
+    private(set) var sheetPresentation: SheetPresentation? = nil
+    /// 供测试与状态判断识别当前是否处于任意浮层卡片或半屏弹窗展示中。
+    var hasActivePresentation: Bool { isPresented || sheetPresentation != nil }
     /// 呈现代次使旧弹层的延迟清理失效，避免清除随后打开的内容。
     private var presentationGeneration: Int = 0
+    private var pendingSheetDismiss: (() -> Void)? = nil
 
     func present<C: View>(_ content: C, dismissOnOutsideTap: Bool = true) {
+        if sheetPresentation != nil {
+            sheetPresentation = nil
+            pendingSheetDismiss = nil
+        }
         presentationGeneration &+= 1
         self.dismissOnOutsideTap = dismissOnOutsideTap
         self.content = AnyView(content)
@@ -23,7 +38,26 @@ final class FloatingPanelCoordinator {
         }
     }
 
-    var currentPresentationID: Int? { isPresented ? presentationGeneration : nil }
+    /// 通过宿主 `.sheet` 呈现半屏/全屏弹窗，在主标签、设置与详情内保持完全一致的原生容器体验。
+    func presentSheet<C: View>(_ content: C, detents: Set<PresentationDetent> = [.medium, .large]) {
+        if isPresented {
+            isPresented = false
+            self.content = nil
+            dismissOnOutsideTap = false
+        }
+        presentationGeneration &+= 1
+        pendingSheetDismiss = nil
+        sheetPresentation = SheetPresentation(
+            presentationID: presentationGeneration,
+            detents: detents,
+            content: AnyView(content)
+        )
+    }
+
+    var currentPresentationID: Int? {
+        if let sheetPresentation { return sheetPresentation.presentationID }
+        return isPresented ? presentationGeneration : nil
+    }
 
     func dismiss(ifCurrent expectedID: Int) {
         guard currentPresentationID == expectedID else { return }
@@ -35,7 +69,7 @@ final class FloatingPanelCoordinator {
     }
 
     func dismissFromOutsideTap(ifCurrent expectedID: Int? = nil, onCancel: (() -> Void)? = nil) {
-        guard let currentID = currentPresentationID, dismissOnOutsideTap,
+        guard isPresented, let currentID = currentPresentationID, dismissOnOutsideTap,
               expectedID == nil || expectedID == currentID else { return }
         if let onCancel {
             onCancel()
@@ -44,7 +78,24 @@ final class FloatingPanelCoordinator {
         }
     }
 
+    func clearSheetPresentation() {
+        sheetPresentation = nil
+    }
+
+    func completeSheetDismiss() {
+        guard sheetPresentation == nil else { return }
+        let callback = pendingSheetDismiss
+        pendingSheetDismiss = nil
+        callback?()
+    }
+
     func dismiss(onDismiss: (() -> Void)?) {
+        if sheetPresentation != nil {
+            pendingSheetDismiss = onDismiss
+            sheetPresentation = nil
+            return
+        }
+        guard isPresented else { return }
         let gen = presentationGeneration
         withAnimation(.easeOut(duration: 0.18)) {
             isPresented = false
@@ -58,6 +109,28 @@ final class FloatingPanelCoordinator {
             self.dismissOnOutsideTap = false
             onDismiss?()
         }
+    }
+}
+
+private struct NeiroSheetPresentedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private struct NeiroSheetOverlayCoordinatorKey: EnvironmentKey {
+    static let defaultValue: FloatingPanelCoordinator? = nil
+}
+
+extension EnvironmentValues {
+    /// 标识当前视图正处于宿主原生 `.sheet` 容器内，供表单组件自适应呈现模式。
+    var neiroSheetPresented: Bool {
+        get { self[NeiroSheetPresentedKey.self] }
+        set { self[NeiroSheetPresentedKey.self] = newValue }
+    }
+
+    /// 宿主 `.sheet` 内的独立浮层协调器，供确认框等就地浮层显示而不打断原 Sheet。
+    var neiroSheetOverlayCoordinator: FloatingPanelCoordinator? {
+        get { self[NeiroSheetOverlayCoordinatorKey.self] }
+        set { self[NeiroSheetOverlayCoordinatorKey.self] = newValue }
     }
 }
 
@@ -91,6 +164,8 @@ struct FloatingPanelCancellationModifier: ViewModifier {
 /// 悬浮弹层的背景、文字与状态配色。
 enum FloatingPanelTheme {
     static let secondaryButtonFill = NeiroTheme.controlFill
+    static let fieldFill = NeiroTheme.adaptiveColor(light: 0xF2F2F6, dark: 0x131217)
+    static let secondaryActionFill = NeiroTheme.adaptiveColor(light: 0xECECF1, dark: 0x28272D)
     static let primaryText = NeiroTheme.textPrimary
     static let secondaryText = NeiroTheme.textSecondary
     static let tertiaryText = NeiroTheme.textTertiary
@@ -101,17 +176,17 @@ enum FloatingPanelTheme {
 
 /// 悬浮卡片的共享宽度与圆角约束。
 enum NativePanelMetrics {
-    static let maxCardWidth: CGFloat = 348
-    static let cardCornerRadius: CGFloat = 12
+    static let maxCardWidth: CGFloat = 320
+    static let cardCornerRadius: CGFloat = 16
     static let menuCornerRadius: CGFloat = 8
     static let pickerListMaxHeightRatio: CGFloat = 0.68
 }
 
 
 extension View {
-    /// 复用共享玻璃表面，避免叠加多层材质采样。
+    /// 复用高净度稳定玻璃表面，避免杂色背景穿透染脏文字与叠加多层采样。
     func neiroPanelSurface(cornerRadius: CGFloat) -> some View {
-        neiroGlassSurface(cornerRadius: cornerRadius, interactive: true)
+        neiroGlassSurface(cornerRadius: cornerRadius, interactive: false, stabilizesBackdrop: true)
     }
 }
 
@@ -122,7 +197,7 @@ private func panelHeader(title: String,
     ZStack {
         // 标题是 String（调用方常需拼串），在边界统一解析；对已解析文本幂等。
         Text(title.neiroLocalized)
-            .font(.title3.weight(.semibold))
+            .font(.system(size: 17, weight: .bold))
             .foregroundStyle(FloatingPanelTheme.primaryText)
             .multilineTextAlignment(.center)
             .lineLimit(2)
@@ -135,10 +210,10 @@ private func panelHeader(title: String,
             if let accessory { accessory }
         }
     }
-    .frame(minHeight: 44)
-    .padding(.horizontal, 12)
-    .padding(.top, 12)
-    .padding(.bottom, 12)
+    .frame(minHeight: 40)
+    .padding(.horizontal, 16)
+    .padding(.top, 14)
+    .padding(.bottom, 10)
 }
 
 
@@ -300,31 +375,41 @@ struct CompactPrimaryActionStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.body.weight(.bold))
+            .font(.subheadline.weight(.bold))
             .foregroundStyle(isEnabled ? Color.white : FloatingPanelTheme.tertiaryText)
             .frame(width: width)
             .frame(minHeight: 44)
-            .padding(.horizontal, width == nil ? 24 : 0)
-            .background(
+            .padding(.horizontal, width == nil ? 18 : 0)
+            .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(isEnabled ? NeiroTheme.accentCrimson : FloatingPanelTheme.secondaryButtonFill)
-            )
+                    .fill(isEnabled ? NeiroTheme.accentCrimson : NeiroTheme.surface.opacity(0.65))
+            }
+            .overlay {
+                if !isEnabled {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(FloatingPanelTheme.separator, lineWidth: 1)
+                }
+            }
             .opacity(configuration.isPressed ? 0.85 : 1)
     }
 }
 
-/// 紧凑次要操作按钮样式，保持与主要操作一致的字号、字重与触控区域。
+/// 紧凑次要操作按钮样式，保持清晰的边界与对比度区分于禁用态主按钮。
 struct CompactSecondaryActionStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.body.weight(.bold))
-            .foregroundStyle(isEnabled ? FloatingPanelTheme.secondaryText : FloatingPanelTheme.tertiaryText)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(isEnabled ? FloatingPanelTheme.primaryText : FloatingPanelTheme.tertiaryText)
             .frame(minHeight: 44)
-            .padding(.horizontal, 24)
-            .background(FloatingPanelTheme.secondaryButtonFill,
+            .padding(.horizontal, 16)
+            .background(FloatingPanelTheme.secondaryActionFill,
                         in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                    .strokeBorder(FloatingPanelTheme.separator, lineWidth: 0.6)
+            }
             .opacity(configuration.isPressed ? 0.72 : 1)
     }
 }
@@ -390,9 +475,9 @@ struct FloatingPanelHost: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .backgroundPreferenceValue(FloatingPanelCancellationKey.self) { onCancel in
-                if let presentationID = coordinator.currentPresentationID {
+                if coordinator.isPresented, let presentationID = coordinator.currentPresentationID {
                     // 背景固定全屏，不跟随卡片的键盘位移或内容过渡。
-                    Color.black.opacity(colorScheme == .dark ? 0.16 : 0.04)
+                    Color.black.opacity(colorScheme == .dark ? 0.42 : 0.22)
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -415,6 +500,26 @@ struct FloatingPanelHost: View {
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityHidden(!coordinator.isPresented)
+        .sheet(
+            item: Binding(
+                get: { coordinator.sheetPresentation },
+                set: { next in
+                    if next == nil {
+                        coordinator.clearSheetPresentation()
+                    }
+                }
+            ),
+            onDismiss: { coordinator.completeSheetDismiss() }
+        ) { presentation in
+            SheetPresentationWrapper {
+                presentation.content
+            }
+            .environment(\.neiroSheetPresented, true)
+            .environment(coordinator)
+            .neiroSheetSurface()
+            .presentationDetents(presentation.detents)
+            .presentationDragIndicator(.visible)
+        }
     }
 
     private func applyKeyboard(_ minY: CGFloat?, animation: Animation) {
@@ -423,6 +528,20 @@ struct FloatingPanelHost: View {
         } else {
             withAnimation(animation) { keyboardMinYLocal = minY }
         }
+    }
+}
+
+private struct SheetPresentationWrapper<Content: View>: View {
+    @ViewBuilder let content: Content
+    @State private var sheetOverlayCoordinator = FloatingPanelCoordinator()
+
+    var body: some View {
+        content
+            .overlay {
+                FloatingPanelHost()
+                    .environment(sheetOverlayCoordinator)
+            }
+            .environment(\.neiroSheetOverlayCoordinator, sheetOverlayCoordinator)
     }
 }
 
@@ -442,18 +561,32 @@ struct LoginPromptFloatingCard: View {
 
     var body: some View {
         CompactFormPanel(title: NeiroLocalization.string("需要登录"), onClose: onCancel) {
-            VStack(spacing: 14) {
+            VStack(spacing: 16) {
                 Text(message.neiroLocalized)
                     .font(.subheadline)
                     .foregroundStyle(FloatingPanelTheme.secondaryText)
                     .multilineTextAlignment(.center)
-                Button { onLogin() } label: {
-                    Text("去登录")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                HStack(spacing: 10) {
+                    Button(action: onCancel) {
+                        Text("取消")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(CompactSecondaryActionStyle())
+                    Button(action: onLogin) {
+                        Text("去登录")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(CompactPrimaryActionStyle())
                 }
-                .buttonStyle(CompactPrimaryActionStyle())
+                .frame(maxWidth: .infinity)
             }
             .padding(.top, 4)
-            .padding(.bottom, 4)
             .frame(maxWidth: .infinity)
         }
     }
@@ -474,57 +607,69 @@ struct JumpToPageFloatingCard: View {
         return n
     }
 
+    private var showsRangeError: Bool {
+        !jumpInput.isEmpty && parsed == nil
+    }
+
     var body: some View {
         CompactFormPanel(title: NeiroLocalization.string("跳转到页码"), onClose: onClose) {
-            VStack(spacing: 16) {
-                Text("共 \(max(1, totalPages)) 页")
-                    .font(.subheadline)
-                    .foregroundStyle(FloatingPanelTheme.secondaryText)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("共 \(max(1, totalPages)) 页")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(FloatingPanelTheme.secondaryText)
+                        .monospacedDigit()
+                    Spacer()
+                }
                 TextField("输入页码", text: $jumpInput)
                     .keyboardType(.numberPad)
                     .multilineTextAlignment(.leading)
-                    .font(.system(size: 18, weight: .medium))
-                    .frame(height: 50)
-                    .padding(.horizontal, 16)
-                    .background(RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
-                        .fill(FloatingPanelTheme.secondaryButtonFill))
+                    .font(.system(size: 18, weight: .semibold).monospacedDigit())
+                    .frame(height: 46)
+                    .padding(.horizontal, 14)
+                    .background(
+                        RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                            .fill(FloatingPanelTheme.fieldFill)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
-                            .stroke(isFocused ? NeiroTheme.accentText : FloatingPanelTheme.separator, lineWidth: 0.5)
+                            .strokeBorder(
+                                showsRangeError
+                                    ? NeiroTheme.dangerText
+                                    : (isFocused ? NeiroTheme.accentText : FloatingPanelTheme.separator),
+                                lineWidth: (showsRangeError || isFocused) ? 1.2 : 0.6
+                            )
                     )
                     .foregroundStyle(FloatingPanelTheme.primaryText)
                     .focused($isFocused)
                     .onAppear { isFocused = true }
-                Text("请输入 1–\(max(1, totalPages)) 之间的页码")
-                    .font(.caption)
-                    .foregroundStyle(!jumpInput.isEmpty && parsed == nil ? FloatingPanelTheme.accent : FloatingPanelTheme.secondaryText)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
-                // 在标签内部撑满等分槽位，使按钮背景与命中区域一致。
-                HStack(spacing: 12) {
-                    Button {
-                        onClose()
-                    } label: {
+                if showsRangeError {
+                    Text("请输入 1–\(max(1, totalPages)) 之间的页码")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(NeiroTheme.dangerText)
+                }
+                HStack(spacing: 10) {
+                    Button(action: onClose) {
                         Text("取消")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(CompactSecondaryActionStyle())
-                    .frame(maxWidth: .infinity)
                     Button {
                         if let n = parsed { onJump(n) }
                     } label: {
                         Text("跳转")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(CompactPrimaryActionStyle())
                     .disabled(parsed == nil)
-                    .frame(maxWidth: .infinity)
                 }
+                .frame(maxWidth: .infinity)
             }
-            .padding(.top, 12)
-            .padding(.bottom, 8)
+            .padding(.top, 4)
             .frame(maxWidth: .infinity)
         }
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 音效升级文案的键完整性检查（薄包装，真正的检查在 check_localization_keys.py）。
+# 本地化键值与三表（Base/en/ja）完整性检查（调用 check_localization_keys.py）。
 #
 # 校验逻辑放在 Python 里：这份检查要做 UTF-8 精确匹配，而 shell 的 perl/grep/cut 组合
 # 在不同平台与 locale 下行为不一致，失败时还只能报出"缺少键"这种误导性现象。

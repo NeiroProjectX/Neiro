@@ -9,7 +9,7 @@ import Foundation
 struct AudioCacheCapacity: Sendable, Equatable, Codable {
     /// 用户可选容量下限，与低磁盘空间阈值独立。
     static let minimumOptionBytes: Int64 = 100_000_000
-    /// 最高档位字节数，须恒等于 `optionsBytes.last`，否则 `init?(bytes:)` 会拒绝末档。
+    /// 最高档位字节数，须与 `optionsBytes.last` 保持一致（供 UI 与校验引用）。
     static let maximumOptionBytes: Int64 = 50_000_000_000
     /// 旧容量下界，同时用作 `AudioDiskCache` 的低磁盘空间阈值。
     static let legacyMinimumBytes: Int64 = 268_435_456
@@ -20,7 +20,7 @@ struct AudioCacheCapacity: Sendable, Equatable, Codable {
     static let legacyMaxBytes: Int64 = 5_368_709_120
     /// 旧 256 MiB 步进，仅供遗留值整除判定。
     static let legacyStepBytes: Int64 = 268_435_456
-    /// 按升序排列的用户可选容量档位，单位为字节：27 档 100 MB~10 GB，追加 7 档 12 GB~50 GB。
+    /// 按升序排列的用户可选容量档位（共 34 档，100 MB~50 GB），单位为字节。
     static let optionsBytes: [Int64] = [
         100, 200, 300, 400, 500, 600, 700, 800, 900, 1000,
         1250, 1500, 1750, 2000, 2250, 2500, 2750, 3000,
@@ -202,10 +202,8 @@ enum AudioCacheRetention: Sendable, Equatable, Hashable, Codable {
 
 // MARK: - 缓存身份（跨镜像稳定）
 
-/// 由作品 ID 和资源 hash 组成的稳定缓存身份。
-///
+/// 由作品 ID 和修剪后非空 `hash` 组成的跨镜像稳定缓存身份（原样保留路径分隔符）。
 /// 镜像与签名 URL 不参与身份，避免同一资源重复占用磁盘。
-/// hash 去除首尾空白后必须非空，内部路径分隔符原样保留。
 struct AudioCacheKey: Sendable, Equatable, Hashable, Codable {
     let workId: Int
     /// 资源 hash（如 `"1614939/1895968"`），已 trim 首尾空白，非空。
@@ -284,9 +282,8 @@ struct ByteRange: Sendable, Equatable, Hashable, Comparable, Codable {
         lower <= other.upper && other.lower <= upper
     }
 
-    /// 合并重叠或端点恰好相邻的区间，相离时返回 `nil`。
-    /// 双向相邻判断必须使用等值比较，避免误合并反向排列且有缺口的区间。
-    /// 端点递增前检查上界，避免整数溢出。
+    /// 合并重叠或端点相邻的区间，相离时返回 `nil`。
+    /// 双向相邻采用等值判断并守卫 `Int64.max` 溢出，防止误合并有缺口区间。
     func merged(_ other: ByteRange) -> ByteRange? {
         let rightAdjacent = upper < Int64.max && other.lower == upper + 1
         let leftAdjacent = other.upper < Int64.max && lower == other.upper + 1
@@ -395,11 +392,8 @@ struct RangeSet: Sendable, Equatable, Hashable, Codable {
         return RangeSet(clipped)
     }
 
-    /// 在 bounds 内未覆盖的缺口区间列表；bounds 全覆盖时返回 []。
-    /// 仅返回完全位于 [bounds.lower, bounds.upper] 内的缺口。
-    ///
-    /// 不使用越界哨兵（`bounds.upper + 1` 在 upper==Int64.max 时溢出）；
-    /// 用 `coveredToEnd` 标志表示已覆盖到 bounds.upper。
+    /// 返回 `[bounds.lower, bounds.upper]` 内未覆盖的缺口区间（全覆盖返回 `[]`）。
+    /// 以 `coveredToEnd` 标志收尾而非 `bounds.upper + 1` 哨兵，避免 `Int64.max` 溢出。
     func gaps(within bounds: ByteRange) -> [ByteRange] {
         var result: [ByteRange] = []
         var cursor = bounds.lower
@@ -453,10 +447,8 @@ enum AudioCacheManifestStatus: Sendable, Equatable, Hashable, Codable {
     case complete
 }
 
-/// 单条音频的缓存清单，记录有效字节区间与淘汰所需元数据。
-///
-/// 构造与解码时均裁剪区间，并派生缓存字节数和完成状态，避免信任伪造字段。
-/// 仅持久化用户显式保留标志；播放和写入保护保存在运行时，避免崩溃后条目永久无法淘汰。
+/// 单条音频的缓存清单；构造与解码时裁剪区间并派生状态与字节数，避免信任伪造字段。
+/// 仅持久化用户保留标志，播放与写入保护置于运行时，防止崩溃后条目永久无法淘汰。
 struct AudioCacheManifest: Sendable, Equatable, Hashable, Codable {
     let key: AudioCacheKey
     let contentLength: Int64

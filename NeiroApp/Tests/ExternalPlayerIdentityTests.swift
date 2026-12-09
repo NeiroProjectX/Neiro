@@ -31,6 +31,45 @@ final class ExternalPlayerIdentityTests: XCTestCase {
         }
     }
 
+    func testExternalPlayerSubtitlePrefersCreatorsAndHandlesSingleFieldGracefully() throws {
+        let descriptor = ExternalSourceDescriptor(
+            providerID: ExternalSourceID.jasmrProvider,
+            instanceID: ExternalSourceID.jasmrInstance,
+            displayName: "JASMR",
+            badgeName: "JASMR",
+            baseURL: URL(string: "https://jasmr.net/")!,
+            capabilities: .readOnlyExternal
+        )
+        let mount = SourceMountIdentity(providerID: descriptor.providerID, instanceID: descriptor.instanceID,
+                                        rawWorkKey: "rj01", catalogRJ: "RJ01",
+                                        sourcePageURL: nil, coverURL: nil)
+        let ref = SourceTrackRef(work: SourceWorkRef(descriptor: descriptor, rawWorkKey: "rj01"), rawTrackKey: "t1")
+        let node = try TrackNode(type: .audio, title: "01.mp3", hash: "t1",
+                                 sourceTrackMount: SourceTrackMount(rawTrackKey: "t1"))
+
+        var bothWork = try Work(id: ExternalWorkIDAllocator.firstID, title: "Work", sourceMount: mount)
+        bothWork.externalMetadata = ExternalWorkMetadata(circleName: "CircleX", voiceActors: ["CV1", "CV2"])
+        let bothTrack = try XCTUnwrap(AudioTrack.external(
+            from: node, work: bothWork, mount: mount, capabilities: descriptor.capabilities,
+            workTitle: bothWork.title, sourceTrackRef: ref))
+        XCTAssertEqual(PlayerTrackSubtitle.text(for: bothTrack, work: nil), "CircleX ｜ CV1·CV2")
+        XCTAssertEqual(PlayerTrackSubtitle.text(for: bothTrack, work: bothWork), "CircleX ｜ CV1·CV2")
+
+        var circleOnlyWork = try Work(id: ExternalWorkIDAllocator.firstID + 1, title: "Work", sourceMount: mount)
+        circleOnlyWork.externalMetadata = ExternalWorkMetadata(circleName: "CircleOnly", voiceActors: [])
+        let circleOnlyTrack = try XCTUnwrap(AudioTrack.external(
+            from: node, work: circleOnlyWork, mount: mount, capabilities: descriptor.capabilities,
+            workTitle: circleOnlyWork.title, sourceTrackRef: ref))
+        XCTAssertEqual(PlayerTrackSubtitle.text(for: circleOnlyTrack, work: circleOnlyWork), "CircleOnly")
+
+        var vaOnlyWork = try Work(id: ExternalWorkIDAllocator.firstID + 2, title: "Work", sourceMount: mount)
+        vaOnlyWork.externalMetadata = ExternalWorkMetadata(circleName: nil, voiceActors: ["CVSolo"])
+        let vaOnlyTrack = try XCTUnwrap(AudioTrack.external(
+            from: node, work: vaOnlyWork, mount: mount, capabilities: descriptor.capabilities,
+            workTitle: vaOnlyWork.title, sourceTrackRef: ref))
+        XCTAssertEqual(PlayerTrackSubtitle.text(for: vaOnlyTrack, work: vaOnlyWork), "CVSolo")
+    }
+
     func testOfficialPlayerSubtitlePreservesCreatorsAndRejectsStaleDetail() throws {
         let work = try JSONDecoder().decode(Work.self, from: Data(#"""
         {"id":42,"title":"Official","name":" Circle ","vas":[

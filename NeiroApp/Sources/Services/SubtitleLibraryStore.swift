@@ -4,18 +4,26 @@ import Observation
 @Observable
 @MainActor
 final class SubtitleLibraryStore {
-    static let shared = SubtitleLibraryStore()
+    static let shared = SubtitleLibraryStore(deferInitialLoad: true)
+    nonisolated private static let compressedIndexMagic = Data("NEIRO_SUB_IDX_LZFSE_1\n".utf8)
     nonisolated private static let maximumIndexBytes = 128 * 1024 * 1024
+    nonisolated private static let maximumReadableIndexBytes = 256 * 1024 * 1024
+    nonisolated private static let maximumDecodedIndexBytes = 512 * 1024 * 1024
 
     private(set) var snapshot = SubtitleLibrarySnapshot()
     private(set) var error: String?
+    private(set) var isHydrating = false
     private(set) var isLoading = false
     private(set) var isRemoving = false
     private(set) var importProgress: String?
+    private(set) var importPhase: SubtitleArchiveProgress.Phase?
+    private(set) var importProcessedCount = 0
+    private(set) var importTotalCount: Int?
+    private(set) var importCurrentPath: String?
     private(set) var lastImportReport: SubtitleImportReport?
     private(set) var pendingImportNoticeID: String?
     var revision: UInt64 { snapshot.revision }
-    var assetByteCount: Int64 { snapshot.assets.reduce(0) { $0 + $1.byteCount } }
+    var assetByteCount: Int64 { browseProjection.totalAssetByteCount }
     var browseProjection: SubtitleLibraryBrowseProjection {
         if let latestBrowseProjection, latestBrowseProjection.revision == revision { return latestBrowseProjection.value }
         let value = SubtitleLibraryBrowseProjection(snapshot: snapshot)
@@ -49,8 +57,21 @@ final class SubtitleLibraryStore {
     @ObservationIgnored private var encodingGenerations: [String: UInt64] = [:]
     @ObservationIgnored private var latestMatch: (key: String, revision: UInt64, value: SubtitleMatchResolution)?
     @ObservationIgnored private var latestBrowseProjection: (revision: UInt64, value: SubtitleLibraryBrowseProjection)?
+    @ObservationIgnored private var latestMatchIndex: (revision: UInt64, value: SubtitleMatchLookupIndex)?
+    @ObservationIgnored private var latestAssetsByID: (revision: UInt64, values: [String: SubtitleLibraryAsset])?
+    @ObservationIgnored private var initialLoadTask: Task<Void, Never>?
+
+    private struct InitialLoadResult: Sendable {
+        let snapshot: SubtitleLibrarySnapshot
+        let browseProjection: SubtitleLibraryBrowseProjection
+        let matchIndex: SubtitleMatchLookupIndex
+        let errorMessage: String?
+        let storageFailure: String?
+        let storageRecoveryWarnings: [String]
+    }
 
     init(directory: URL? = nil, importService: SubtitleImportService = SubtitleImportService(),
+         deferInitialLoad: Bool = false,
          reclaimAssets: ((URL, SubtitleLibrarySnapshot) throws -> Void)? = nil,
          writeIndex: @escaping (Data, URL) throws -> Void = { data, url in
              try data.write(to: url, options: .atomic)
@@ -64,36 +85,89 @@ final class SubtitleLibraryStore {
                 try FileManager.default.createDirectory(at: self.directory.appendingPathComponent(component, isDirectory: true),
                                                         withIntermediateDirectories: true)
             }
-            let indexURL = self.directory.appendingPathComponent("Index/library.json")
-            if FileManager.default.fileExists(atPath: indexURL.path) {
-                let size = try indexURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
-                guard let size, size <= Self.maximumIndexBytes else {
-                    throw SubtitleLibraryError.invalid("字幕索引超过可读取大小，原数据已保留。")
-                }
-                let loaded = try JSONDecoder().decode(SubtitleLibrarySnapshot.self, from: Data(contentsOf: indexURL, options: .mappedIfSafe))
-                try Self.validate(loaded)
-                snapshot = loaded
-            }
         } catch {
             let message = "字幕库无法读取，已暂停修改并保留原数据：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))"
             storageFailure = message
             self.error = message
-            // 索引不可读时库是只读的，用户无法手动清理，所以这里仍要回收导入暂存：
-            // 崩溃残留（压缩包副本 + 解压内容，可能数 GB）否则会永久占着磁盘。
-            // 只清 Imports/，不碰 Assets/ —— 没有可信 snapshot 时删除孤儿会误删全部字幕。
-            // 告警单独保存，不再拼进 error：那是"存储失败"本身的消息，修复入口分开展示两者。
             storageRecoveryWarnings = SubtitleImportService.discardAllStaging(directory: self.directory)
             return
         }
-        do {
-            let warnings = try SubtitleImportService.recover(directory: self.directory, snapshot: snapshot)
-            if !warnings.isEmpty { error = warnings.joined(separator: "\n") }
-        } catch {
-            self.error = "字幕库已读取，未完成暂存清理：\(NetworkErrorText.message(for: error, fallback: "本地文件操作失败，请重试"))"
+
+        let storeDirectory = self.directory
+        if deferInitialLoad {
+            isHydrating = true
+            initialLoadTask = Task { @MainActor [weak self] in
+                let result = await Task.detached(priority: .userInitiated) {
+                    Self.loadInitialState(directory: storeDirectory, validateEntryHashes: false)
+                }.value
+                self?.applyInitialLoadResult(result)
+            }
+        } else {
+            let result = Self.loadInitialState(directory: storeDirectory, validateEntryHashes: true)
+            applyInitialLoadResult(result)
         }
     }
 
-    func importArchive(url: URL) async throws -> SubtitleImportReport {
+    func waitForInitialLoadIfNeeded() async {
+        if let initialLoadTask { await initialLoadTask.value }
+    }
+
+    private func applyInitialLoadResult(_ result: InitialLoadResult) {
+        initialLoadTask = nil
+        isHydrating = false
+        if let failure = result.storageFailure {
+            storageFailure = failure
+            error = failure
+            storageRecoveryWarnings = result.storageRecoveryWarnings
+            return
+        }
+        snapshot = result.snapshot
+        latestBrowseProjection = (result.snapshot.revision, result.browseProjection)
+        latestMatchIndex = (result.snapshot.revision, result.matchIndex)
+        if let message = result.errorMessage { error = message }
+    }
+
+    nonisolated private static func loadInitialState(directory: URL, validateEntryHashes: Bool) -> InitialLoadResult {
+        var loaded = SubtitleLibrarySnapshot()
+        let indexURL = directory.appendingPathComponent("Index/library.json")
+        do {
+            if FileManager.default.fileExists(atPath: indexURL.path) {
+                let size = try indexURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                guard let size, size <= Self.maximumReadableIndexBytes else {
+                    throw SubtitleLibraryError.invalid("字幕索引超过可读取大小，原数据已保留。")
+                }
+                let rawData = try Data(contentsOf: indexURL, options: .mappedIfSafe)
+                let isCompressed = rawData.starts(with: compressedIndexMagic)
+                let indexData = try Self.decodeIndexData(rawData)
+                loaded = try JSONDecoder().decode(SubtitleLibrarySnapshot.self, from: indexData)
+                // 仅在同步校验或旧版未压缩索引时重算逐条哈希，已压缩索引在后台加载阶段做结构与引用校验。
+                let level: ValidationLevel = (validateEntryHashes || !isCompressed) ? .full : .commit
+                try Self.validate(loaded, level: level)
+            }
+        } catch {
+            let message = "字幕库无法读取，已暂停修改并保留原数据：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))"
+            // 只回收 Imports/ 暂存残留，缺少可信索引时绝不触碰 Assets/。
+            let warnings = SubtitleImportService.discardAllStaging(directory: directory)
+            return InitialLoadResult(snapshot: SubtitleLibrarySnapshot(),
+                                     browseProjection: SubtitleLibraryBrowseProjection(snapshot: SubtitleLibrarySnapshot()),
+                                     matchIndex: SubtitleMatchLookupIndex(snapshot: SubtitleLibrarySnapshot()),
+                                     errorMessage: nil, storageFailure: message, storageRecoveryWarnings: warnings)
+        }
+        var recoveryError: String?
+        do {
+            let warnings = try SubtitleImportService.recover(directory: directory, snapshot: loaded)
+            if !warnings.isEmpty { recoveryError = warnings.joined(separator: "\n") }
+        } catch {
+            recoveryError = "字幕库已读取，未完成暂存清理：\(NetworkErrorText.message(for: error, fallback: "本地文件操作失败，请重试"))"
+        }
+        return InitialLoadResult(snapshot: loaded,
+                                 browseProjection: SubtitleLibraryBrowseProjection(snapshot: loaded),
+                                 matchIndex: SubtitleMatchLookupIndex(snapshot: loaded),
+                                 errorMessage: recoveryError, storageFailure: nil, storageRecoveryWarnings: [])
+    }
+
+    func importArchive(url: URL, preservePartialOnCancel: Bool = false) async throws -> SubtitleImportReport {
+        await waitForInitialLoadIfNeeded()
         try ensureWritable()
         guard !isLoading else { throw SubtitleLibraryError.unavailable("已有字幕包正在导入。") }
         guard !isRemoving else { throw SubtitleLibraryError.unavailable("字幕正在删除，请稍后再导入。") }
@@ -108,6 +182,10 @@ final class SubtitleLibraryStore {
         pendingImportNoticeID = nil
         importCancellationRequested = false
         importProgress = "正在复制压缩包…"
+        importPhase = .extracting
+        importProcessedCount = 0
+        importTotalCount = nil
+        importCurrentPath = nil
         activeImportID = importID
         defer {
             progressRelay.finish()
@@ -115,13 +193,40 @@ final class SubtitleLibraryStore {
             importTask = nil
             activeImportID = nil
             importProgress = nil
+            importPhase = nil
+            importProcessedCount = 0
+            importTotalCount = nil
+            importCurrentPath = nil
         }
+
+        let accumulator = StreamingImportAccumulator(wasAlreadyImportedAtStart: snapshot.packages.contains {
+            SubtitleContentHash.isValid($0.id) && url.lastPathComponent == $0.fileName
+        })
+        let batchHandler: @Sendable (SubtitlePreparedImport) async throws -> Void = { [weak self] slice in
+            guard let self else { return }
+            let sliceReport = try await self.commitPreparedSliceOffMain(slice, mergePackageDiagnostics: true)
+            accumulator.record(
+                sliceReport,
+                workGroups: slice.groups.map(\.id),
+                assetIDs: slice.assets.map(\.asset.id),
+                synchronizedAssetIDs: slice.assets.filter(\.asset.isSynchronized).map(\.asset.id),
+                diagnostics: slice.package.diagnostics
+            )
+        }
+        let onBatch: (@Sendable (SubtitlePreparedImport) async throws -> Void)? = preservePartialOnCancel ? batchHandler : nil
+
         let task = Task.detached(priority: .utility) { [weak self] in
             try await service.prepare(archiveURL: url, libraryDirectory: directory, importID: importID,
-                                      existingAssets: existingAssets) { progress in
+                                      existingAssets: existingAssets,
+                                      preservePartialOnCancel: preservePartialOnCancel,
+                                      onBatch: onBatch) { progress in
                 guard progressRelay.offer(progress) else { return }
                 Task { @MainActor [weak self] in
                     guard let progress = progressRelay.take(), self?.activeImportID == importID else { return }
+                    self?.importPhase = progress.phase
+                    self?.importProcessedCount = progress.entriesProcessed
+                    self?.importTotalCount = progress.totalEntries
+                    self?.importCurrentPath = progress.currentPath
                     switch progress.phase {
                     case .extracting:
                         self?.importProgress = "已解包 \(progress.entriesProcessed) 项 · \(progress.currentPath)"
@@ -140,24 +245,39 @@ final class SubtitleLibraryStore {
         var report: SubtitleImportReport
         do {
             prepared = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
-            try Task.checkCancellation()
-            guard !task.isCancelled, !importCancellationRequested else { throw CancellationError() }
-            progressRelay.finish()
-            importProgress = "正在保存字幕索引…"
-            while true {
-                let baseRevision = revision
-                let current = snapshot
-                let merged = try await Self.prepareOffMain(before: _testBeforeBackgroundPreparation) {
-                    let merged = Self.merge(prepared, into: current)
-                    return (index: try Self.encode(merged.snapshot, after: baseRevision, prepareBrowse: true), report: merged.report)
-                }
+            if !prepared.wasPartial {
                 try Task.checkCancellation()
                 guard !task.isCancelled, !importCancellationRequested else { throw CancellationError() }
-                // 手动选择或偏移可能并发更新，提交前必须重新合并，不能覆盖。
-                guard revision == baseRevision else { continue }
-                try publish(merged.index)
-                report = merged.report
-                break
+            }
+            progressRelay.finish()
+            importProgress = "正在保存字幕索引…"
+            if preservePartialOnCancel && accumulator.hasCommittedSlices {
+                report = accumulator.buildFinalReport(
+                    packageID: prepared.package.id,
+                    fileName: prepared.package.fileName,
+                    wasPartial: prepared.wasPartial
+                )
+            } else {
+                while true {
+                    let baseRevision = revision
+                    let current = snapshot
+                    let merged = try await Self.prepareOffMain(before: _testBeforeBackgroundPreparation) {
+                        let merged = Self.merge(prepared, into: current)
+                        return (index: try Self.encode(merged.snapshot, after: baseRevision, prepareBrowse: true), report: merged.report)
+                    }
+                    if !prepared.wasPartial {
+                        try Task.checkCancellation()
+                        guard !task.isCancelled, !importCancellationRequested else { throw CancellationError() }
+                    }
+                    // 手动选择或偏移可能并发更新，提交前必须重新合并，不能覆盖。
+                    guard revision == baseRevision else { continue }
+                    try publish(merged.index)
+                    report = merged.report
+                    if prepared.wasPartial {
+                        report.wasPartial = true
+                    }
+                    break
+                }
             }
         } catch {
             let original = error
@@ -169,8 +289,18 @@ final class SubtitleLibraryStore {
             } catch {
                 self.error = "\(NetworkErrorText.message(for: original, fallback: "本地文件操作失败，请重试"))\n导入暂存已保留，稍后恢复清理：\(NetworkErrorText.message(for: error, fallback: "本地文件操作失败，请重试"))"
             }
+            if preservePartialOnCancel && accumulator.hasCommittedSlices && original is CancellationError {
+                let partialReport = accumulator.buildFinalReport(
+                    packageID: snapshot.packages.last?.id ?? "",
+                    fileName: url.lastPathComponent,
+                    wasPartial: true
+                )
+                lastImportReport = partialReport
+                return partialReport
+            }
             if self.error == nil, !(original is CancellationError) {
                 self.error = NetworkErrorText.message(for: original, fallback: "本地文件操作失败，请重试")
+                NeiroLogger(category: "Subtitle").error("字幕包导入失败: \(url.lastPathComponent)", detail: original.localizedDescription)
             }
             throw original
         }
@@ -189,10 +319,11 @@ final class SubtitleLibraryStore {
                 workGroups: report.workGroups, synchronizedAssets: report.synchronizedAssets,
                 reviewAssets: report.reviewAssets, wasAlreadyImported: report.wasAlreadyImported,
                 diagnostics: report.diagnostics + [.init(path: report.fileName, message: message)],
-                repairedAssets: report.repairedAssets)
+                repairedAssets: report.repairedAssets, wasPartial: report.wasPartial)
         }
         lastImportReport = report
         pendingImportNoticeID = importID
+        NeiroLogger(category: "Subtitle").info("字幕包导入完成: \(report.fileName) (新增 \(report.addedEntries) 条)")
         return report
     }
 
@@ -214,6 +345,9 @@ final class SubtitleLibraryStore {
     /// 不删除 `Assets/`，避免没有可信索引时误删字幕文件；`Imports/` 由启动清理负责。
     @discardableResult
     func discardUnreadableLibrary() throws -> URL? {
+        guard !isHydrating else {
+            throw SubtitleLibraryError.unavailable("字幕索引正在加载，请稍候再试。")
+        }
         guard storageFailure != nil else {
             throw SubtitleLibraryError.unavailable("字幕库当前可以正常读取，无需修复。")
         }
@@ -231,6 +365,7 @@ final class SubtitleLibraryStore {
         }
         snapshot = SubtitleLibrarySnapshot()
         latestBrowseProjection = nil
+        latestMatchIndex = nil
         latestMatch = nil
         storageFailure = nil
         error = nil
@@ -255,7 +390,7 @@ final class SubtitleLibraryStore {
     }
 
     func assetSource(id: String) throws -> SubtitleSource {
-        guard let asset = snapshot.assets.first(where: { $0.id == id }) else {
+        guard let asset = asset(forID: id) else {
             throw SubtitleLibraryError.missingAsset(id)
         }
         try SubtitleImportService.validateAssetPath(asset)
@@ -302,7 +437,7 @@ final class SubtitleLibraryStore {
                 return result(remote, .needsAssociation, "本地字幕已保存，仍有作品组等待关联或确认。")
             }
             if context == nil, !snapshot.entries.isEmpty, remote == nil {
-                return result(nil, .unavailable, "当前音轨缺少原始目录身份，请从作品页面重新开始播放以使用本地字幕。")
+                return result(nil, .unavailable, "缺少目录来源，请从作品页重新播放以匹配本地字幕")
             }
             return result(remote, remote == nil ? .none : .ready)
         }
@@ -313,6 +448,35 @@ final class SubtitleLibraryStore {
             try Self.validateContext(context)
             var confirmedAssociation = false
             if case .asset(let id) = selection {
+                let hasExactGroup = next.groups.contains {
+                    $0.resolvedWork?.catalogueID == context.catalogueID && $0.resolvedWork?.workID == context.workID
+                }
+                if !hasExactGroup {
+                    let candidateGroups = SubtitleMatching.candidateGroups(for: context, in: next).filter { group in
+                        next.entries.contains { $0.groupID == group.id && $0.assetID == id }
+                    }
+                    if !candidateGroups.isEmpty {
+                        let verifiedTitle = next.verifiedWorks.first {
+                            $0.catalogueID == context.catalogueID && $0.workID == context.workID
+                        }?.title ?? ""
+                        let work = SubtitleWorkReference(catalogueID: context.catalogueID,
+                                                         workID: context.workID,
+                                                         sourceID: context.sourceID,
+                                                         title: verifiedTitle)
+                        try Self.validateWork(work)
+                        if !next.verifiedWorks.contains(where: { $0.identityKey == work.identityKey }) {
+                            next.verifiedWorks.append(work)
+                        }
+                        let candidateIDs = Set(candidateGroups.map(\.id))
+                        for index in next.groups.indices where candidateIDs.contains(next.groups[index].id) {
+                            next.groups[index].resolvedWork = work
+                            next.groups[index].isManuallyAssociated = true
+                            next.groups[index].associationIssue = nil
+                            next.groups[index].lookupMissed = false
+                        }
+                        confirmedAssociation = true
+                    }
+                }
                 guard Self.hasContribution(assetID: id, for: context, in: next) else {
                     throw SubtitleLibraryError.invalid("所选字幕不属于当前作品，需先关联作品组。")
                 }
@@ -325,6 +489,16 @@ final class SubtitleLibraryStore {
                     next.groups[index].isManuallyAssociated = true
                     confirmedAssociation = true
                 }
+            }
+            if selection == .automatic,
+               let existingIndex = next.bindings.firstIndex(where: { $0.id == context.stableKey }) {
+                if next.bindings[existingIndex].offset == 0 && next.bindings[existingIndex].remoteEncoding == .automatic {
+                    next.bindings.remove(at: existingIndex)
+                    return true
+                }
+                guard next.bindings[existingIndex].selection != .automatic else { return confirmedAssociation }
+                next.bindings[existingIndex].selection = .automatic
+                return true
             }
             let index = Self.bindingIndex(for: context, in: &next)
             guard next.bindings[index].selection != selection else { return confirmedAssociation }
@@ -354,7 +528,35 @@ final class SubtitleLibraryStore {
         }
     }
 
+    /// 解除指定音轨绑定：恢复为自动匹配；若无自定义偏移与远程编码则清理空记录。
+    func clearTrackBindings(ids bindingIDs: Set<String>) throws {
+        guard !bindingIDs.isEmpty else { return }
+        try mutate { next in
+            var changed = false
+            var kept: [SubtitleTrackBinding] = []
+            kept.reserveCapacity(next.bindings.count)
+            for var binding in next.bindings {
+                guard bindingIDs.contains(binding.id) else {
+                    kept.append(binding)
+                    continue
+                }
+                if binding.selection != .automatic {
+                    binding.selection = .automatic
+                    changed = true
+                }
+                if binding.selection == .automatic && binding.offset == 0 && binding.remoteEncoding == .automatic {
+                    changed = true
+                    continue
+                }
+                kept.append(binding)
+            }
+            if changed { next.bindings = kept }
+            return changed
+        }
+    }
+
     func setEncoding(_ encoding: SubtitleTextEncoding, assetID: String) async throws {
+        await waitForInitialLoadIfNeeded()
         try ensureWritable()
         guard let asset = snapshot.assets.first(where: { $0.id == assetID }) else {
             throw SubtitleLibraryError.missingAsset(assetID)
@@ -396,7 +598,16 @@ final class SubtitleLibraryStore {
         try mutate { next in try Self.mergeVerifiedWorks([work], into: &next) }
     }
 
+    /// 播放主站作品时按需把当前作品登记进字幕库：先等待冷启动加载就绪，仅当本地存在可建立或更新关联的字幕组时才写盘。
+    func registerPlaybackWorkIfRelevant(_ work: SubtitleWorkReference) async throws {
+        await waitForInitialLoadIfNeeded()
+        guard !snapshot.verifiedWorks.contains(work),
+              browseProjection.hasPendingPlaybackAssociation(for: work) else { return }
+        try await registerVerifiedWorks([work])
+    }
+
     func registerVerifiedWorks(_ works: [SubtitleWorkReference]) async throws {
+        await waitForInitialLoadIfNeeded()
         try ensureWritable()
         guard !works.isEmpty else { return }
         do {
@@ -426,6 +637,7 @@ final class SubtitleLibraryStore {
 
     /// 把权威端点确认未收录的 RJ 标记到对应作品组；自动匹配从此跳过它们。
     func markLookupMisses(sourceIDs: Set<String>) async throws {
+        await waitForInitialLoadIfNeeded()
         try ensureWritable()
         guard !sourceIDs.isEmpty else { return }
         try await mutateOffMain { snapshot in
@@ -443,6 +655,7 @@ final class SubtitleLibraryStore {
 
     /// 复位全部未收录标记，让自动匹配重新尝试这些 RJ。
     func resetLookupMisses() async throws {
+        await waitForInitialLoadIfNeeded()
         guard snapshot.groups.contains(where: \.lookupMissed) else { return }
         try await mutateOffMain { snapshot in
             var changed = false
@@ -519,6 +732,7 @@ final class SubtitleLibraryStore {
     }
 
     func removeEntriesInBackground(ids: Set<String>) async throws {
+        await waitForInitialLoadIfNeeded()
         try ensureCanRemove()
         guard !ids.isEmpty else { return }
         isRemoving = true
@@ -584,6 +798,7 @@ final class SubtitleLibraryStore {
             guard let removal = try Self.removing(scope, from: snapshot) else { return }
             try commit(removal.snapshot)
             didRemoveAssets(removal.removedAssetIDs)
+            NeiroLogger(category: "Subtitle").info("已移除字幕条目 (\(removal.removedAssetIDs.count) 个资源)")
         } catch {
             if !(error is CancellationError) {
                 self.error = NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试")
@@ -665,19 +880,63 @@ final class SubtitleLibraryStore {
         let synchronizedAssets = prepared.assets.reduce(into: 0) { count, item in
             if item.asset.isSynchronized { count += 1 }
         }
-        return (next, SubtitleImportReport(packageID: prepared.package.id, fileName: prepared.package.fileName,
+        var report = SubtitleImportReport(packageID: prepared.package.id, fileName: prepared.package.fileName,
             addedAssets: newAssets.count, reusedAssets: prepared.assets.count - newAssets.count,
             addedEntries: newEntries.count, workGroups: prepared.groups.count,
             synchronizedAssets: synchronizedAssets, reviewAssets: prepared.assets.count - synchronizedAssets,
             wasAlreadyImported: alreadyImported, diagnostics: prepared.package.diagnostics,
-            repairedAssets: prepared.repairedAssets))
+            repairedAssets: prepared.repairedAssets, wasPartial: prepared.wasPartial)
+        return (next, report)
+    }
+
+    private func commitPreparedSliceOffMain(_ prepared: SubtitlePreparedImport,
+                                            mergePackageDiagnostics: Bool = false) async throws -> SubtitleImportReport {
+        while true {
+            let baseRevision = revision
+            let current = snapshot
+            let respectCancellation = !prepared.wasPartial
+            let task = Task.detached(priority: .utility) {
+                if respectCancellation { try Task.checkCancellation() }
+                return try Self.prepareSliceIndex(prepared, into: current, after: baseRevision,
+                                                  mergePackageDiagnostics: mergePackageDiagnostics,
+                                                  respectCancellation: respectCancellation)
+            }
+            let result = try await withTaskCancellationHandler(
+                operation: { try await task.value },
+                onCancel: { if respectCancellation { task.cancel() } }
+            )
+            if respectCancellation { try Task.checkCancellation() }
+            try ensureWritable()
+            // 手动选择或后台匹配可能并发推进 revision，发布前核对基线版本避免覆盖并发修改。
+            guard revision == baseRevision else { continue }
+            try publish(result.index)
+            return result.report
+        }
+    }
+
+    nonisolated private static func prepareSliceIndex(_ prepared: SubtitlePreparedImport,
+                                                      into current: SubtitleLibrarySnapshot,
+                                                      after revision: UInt64,
+                                                      mergePackageDiagnostics: Bool,
+                                                      respectCancellation: Bool) throws
+        -> (index: PreparedIndex, report: SubtitleImportReport) {
+        var next = current
+        let alreadyIndex = next.packages.firstIndex { $0.id == prepared.package.id }
+        let merged = Self.merge(prepared, into: next)
+        next = merged.snapshot
+        if mergePackageDiagnostics, let idx = alreadyIndex, !prepared.package.diagnostics.isEmpty {
+            next.packages[idx].diagnostics.append(contentsOf: prepared.package.diagnostics)
+        }
+        let encoded = try Self.encode(next, after: revision, prepareBrowse: true,
+                                      validation: .commit, respectCancellation: respectCancellation)
+        return (encoded, merged.report)
     }
 
     private func localResolution(id: String, candidates: [SubtitleMatchCandidate], selection: SubtitleSelection,
                                   offset: Double) -> SubtitleResolvedSelection {
         do {
             let source = try assetSource(id: id)
-            let asset = snapshot.assets.first { $0.id == id }
+            let asset = asset(forID: id)
             // 可播放字幕的提示交给正文页展示，提示本身不等于解析失败。
             let issue = asset?.isSynchronized == true ? nil : asset?.parseIssue
             return SubtitleResolvedSelection(source: source, diagnostic: issue, candidates: candidates, offset: offset,
@@ -691,10 +950,29 @@ final class SubtitleLibraryStore {
         }
     }
 
+    private func asset(forID id: String) -> SubtitleLibraryAsset? {
+        if let latestMatchIndex, latestMatchIndex.revision == revision {
+            return latestMatchIndex.value.assetsByID[id]
+        }
+        if let latestAssetsByID, latestAssetsByID.revision == revision {
+            return latestAssetsByID.values[id]
+        }
+        let values = Dictionary(snapshot.assets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        latestAssetsByID = (revision, values)
+        return values[id]
+    }
+
+    private func matchLookupIndex() -> SubtitleMatchLookupIndex {
+        if let latestMatchIndex, latestMatchIndex.revision == revision { return latestMatchIndex.value }
+        let value = SubtitleMatchLookupIndex(snapshot: snapshot)
+        latestMatchIndex = (revision, value)
+        return value
+    }
+
     private func matchingCandidates(for context: SubtitleTrackContext) -> SubtitleMatchResolution {
         let key = context.stableKey
         if let latestMatch, latestMatch.key == key, latestMatch.revision == revision { return latestMatch.value }
-        let value = SubtitleMatching.resolve(context: context, snapshot: snapshot)
+        let value = SubtitleMatching.resolve(context: context, snapshot: snapshot, lookup: matchLookupIndex())
         latestMatch = (key, revision, value)
         return value
     }
@@ -710,7 +988,7 @@ final class SubtitleLibraryStore {
         do {
             var next = snapshot
             guard try change(&next) else { return }
-            try commit(next)
+            try commit(next, validation: .commit)
         } catch {
             self.error = NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试")
             throw error
@@ -718,23 +996,27 @@ final class SubtitleLibraryStore {
     }
 
     private func ensureWritable() throws {
+        if isHydrating { throw SubtitleLibraryError.unavailable("字幕索引正在加载，请稍候再试。") }
         if let storageFailure { throw SubtitleLibraryError.unavailable(storageFailure) }
     }
 
-    private func commit(_ candidate: SubtitleLibrarySnapshot) throws {
-        try publish(Self.encode(candidate, after: revision))
+    private func commit(_ candidate: SubtitleLibrarySnapshot, validation: ValidationLevel = .full) throws {
+        try publish(Self.encode(candidate, after: revision, validation: validation))
     }
 
     private struct PreparedIndex: Sendable {
         let snapshot: SubtitleLibrarySnapshot
         let data: Data
         let browseProjection: SubtitleLibraryBrowseProjection?
+        let matchIndex: SubtitleMatchLookupIndex?
     }
 
     private func publish(_ encoded: PreparedIndex) throws {
         try SubtitleImportService.ensureDiskSpace(in: directory, additionalBytes: Int64(encoded.data.count))
         try writeIndex(encoded.data, directory.appendingPathComponent("Index/library.json"))
         latestBrowseProjection = encoded.browseProjection.map { (encoded.snapshot.revision, $0) }
+        latestMatchIndex = encoded.matchIndex.map { (encoded.snapshot.revision, $0) }
+        latestAssetsByID = nil
         snapshot = encoded.snapshot
         error = nil
     }
@@ -745,22 +1027,46 @@ final class SubtitleLibraryStore {
         case full, commit
     }
 
+    nonisolated private static func decodeIndexData(_ rawData: Data) throws -> Data {
+        guard rawData.starts(with: compressedIndexMagic) else { return rawData }
+        let payload = Data(rawData.dropFirst(compressedIndexMagic.count))
+        let decoded = try (payload as NSData).decompressed(using: .lzfse) as Data
+        guard decoded.count <= maximumDecodedIndexBytes else {
+            throw SubtitleLibraryError.invalid("字幕索引超过可读取大小，原数据已保留。")
+        }
+        return decoded
+    }
+
     nonisolated private static func encode(_ candidate: SubtitleLibrarySnapshot, after revision: UInt64,
                                           prepareBrowse: Bool = false,
-                                          validation: ValidationLevel = .full) throws -> PreparedIndex {
-        try Task.checkCancellation()
+                                          validation: ValidationLevel = .full,
+                                          respectCancellation: Bool = true) throws -> PreparedIndex {
+        if respectCancellation { try Task.checkCancellation() }
         var next = candidate
         guard revision < UInt64.max else { throw SubtitleLibraryError.invalid("字幕库版本计数已超出范围。") }
         next.revision = revision + 1
         try Self.validate(next, level: validation)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(next)
-        guard data.count <= Self.maximumIndexBytes else { throw SubtitleLibraryError.invalid("字幕索引超过可保存大小。") }
-        try Task.checkCancellation()
+        let data: Data = try autoreleasepool {
+            let encoder = JSONEncoder()
+            let jsonData = try encoder.encode(next)
+            guard jsonData.count <= Self.maximumDecodedIndexBytes else {
+                throw SubtitleLibraryError.invalid("字幕索引超过可保存大小。")
+            }
+            let compressed = try (jsonData as NSData).compressed(using: .lzfse) as Data
+            var packaged = Data()
+            packaged.reserveCapacity(compressedIndexMagic.count + compressed.count)
+            packaged.append(compressedIndexMagic)
+            packaged.append(compressed)
+            guard packaged.count <= Self.maximumIndexBytes else {
+                throw SubtitleLibraryError.invalid("字幕索引超过可保存大小。")
+            }
+            return packaged
+        }
+        if respectCancellation { try Task.checkCancellation() }
         let projection = prepareBrowse ? SubtitleLibraryBrowseProjection(snapshot: next) : nil
-        try Task.checkCancellation()
-        return PreparedIndex(snapshot: next, data: data, browseProjection: projection)
+        let matchIndex = prepareBrowse ? SubtitleMatchLookupIndex(snapshot: next) : nil
+        if respectCancellation { try Task.checkCancellation() }
+        return PreparedIndex(snapshot: next, data: data, browseProjection: projection, matchIndex: matchIndex)
     }
 
     nonisolated private static func prepareOffMain<Value: Sendable>(before: (@Sendable () async -> Void)?,
@@ -964,5 +1270,65 @@ private final class SubtitleImportProgressRelay: @unchecked Sendable {
         defer { lock.unlock() }
         finished = true
         latest = nil
+    }
+}
+
+private final class StreamingImportAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var hasCommittedSlices = false
+    private var addedAssets = 0
+    private var reusedAssets = 0
+    private var addedEntries = 0
+    private var repairedAssets = 0
+    private var groupIDs: Set<String> = []
+    private var syncAssetIDs: Set<String> = []
+    private var allAssetIDs: Set<String> = []
+    private var diagnostics: [SubtitleImportDiagnostic] = []
+    private var lastEntryIDs: Set<String> = []
+    private var wasAlreadyImportedAtStart: Bool
+
+    init(wasAlreadyImportedAtStart: Bool) {
+        self.wasAlreadyImportedAtStart = wasAlreadyImportedAtStart
+    }
+
+    func record(_ report: SubtitleImportReport,
+                workGroups: [String],
+                assetIDs: [String],
+                synchronizedAssetIDs: [String],
+                diagnostics: [SubtitleImportDiagnostic]) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !hasCommittedSlices {
+            wasAlreadyImportedAtStart = report.wasAlreadyImported
+        }
+        hasCommittedSlices = true
+        addedAssets += report.addedAssets
+        reusedAssets += report.reusedAssets
+        addedEntries += report.addedEntries
+        repairedAssets = max(repairedAssets, report.repairedAssets)
+        groupIDs.formUnion(workGroups)
+        syncAssetIDs.formUnion(synchronizedAssetIDs)
+        allAssetIDs.formUnion(assetIDs)
+        self.diagnostics.append(contentsOf: diagnostics)
+    }
+
+    func buildFinalReport(packageID: String, fileName: String, wasPartial: Bool) -> SubtitleImportReport {
+        lock.lock()
+        defer { lock.unlock() }
+        let totalAssets = max(allAssetIDs.count, addedAssets + reusedAssets)
+        return SubtitleImportReport(
+            packageID: packageID,
+            fileName: fileName,
+            addedAssets: addedAssets,
+            reusedAssets: reusedAssets,
+            addedEntries: addedEntries,
+            workGroups: groupIDs.count,
+            synchronizedAssets: syncAssetIDs.count,
+            reviewAssets: max(0, totalAssets - syncAssetIDs.count),
+            wasAlreadyImported: wasAlreadyImportedAtStart,
+            diagnostics: diagnostics,
+            repairedAssets: repairedAssets,
+            wasPartial: wasPartial
+        )
     }
 }

@@ -24,7 +24,6 @@ enum AppProxyMode: String, CaseIterable, Sendable {
 final class NetworkRouteManager {
     static let shared = NetworkRouteManager()
 
-    // 存储键
     private static let proxyModeKey = "neiro.network.proxyMode"
     private static let proxyHostKey = "neiro.network.proxyHost"
     private static let proxyPortKey = "neiro.network.proxyPort"
@@ -177,6 +176,7 @@ struct ExternalSourcePingItem: Identifiable, Sendable {
     let checkURL: URL
 
     static let allSites: [ExternalSourcePingItem] = [
+        ExternalSourcePingItem(id: "jasmr", name: "JASMR", badgeText: "JM", checkURL: URL(string: "https://www.jasmr.net")!),
         ExternalSourcePingItem(id: "hentai-asmr", name: "HENTAI-ASMR", badgeText: "HA", checkURL: URL(string: "https://hentaiasmr.moe")!),
         ExternalSourcePingItem(id: "asmr18fans", name: "ASMR18FANS", badgeText: "AF", checkURL: URL(string: "https://asmr18.fans")!),
         ExternalSourcePingItem(id: "japanese-asmr", name: "JAPANESE-ASMR", badgeText: "JA", checkURL: URL(string: "https://japaneseasmr.com")!),

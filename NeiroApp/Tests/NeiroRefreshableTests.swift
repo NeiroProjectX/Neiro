@@ -196,6 +196,50 @@ final class NeiroRefreshableTests: XCTestCase {
         XCTAssertEqual(scroll.refreshControl?.tintColor, .purple)
     }
 
+    func testBoundedTopOverscrollRecoversToRestingTopInsteadOfStickingAtClampFloor() async throws {
+        let root = UIHostingController(rootView: BoundedOverscrollFixture())
+        let window = try makeWindow(root: root)
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await waitUntil {
+            guard let scroll = self.scrollViews(in: root.view).first else { return false }
+            return !scroll.showsVerticalScrollIndicator
+        }
+        let scroll = try XCTUnwrap(scrollViews(in: root.view).first)
+        let minY = -scroll.adjustedContentInset.top
+        scroll.setContentOffset(CGPoint(x: 0, y: minY - 90), animated: false)
+        try await waitUntil {
+            abs(scroll.contentOffset.y - minY) <= 1.0
+        }
+        XCTAssertEqual(scroll.contentOffset.y, minY, accuracy: 1.0)
+    }
+
+    func testSheetScrollStabilizerLocksTopBounceEvenWhenContentExceedsSheetHeight() async throws {
+        let presenter = UIViewController()
+        let window = try makeWindow(root: presenter)
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let sheet = UIHostingController(rootView: SheetScrollStabilizerFixture())
+        sheet.modalPresentationStyle = .pageSheet
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            presenter.present(sheet, animated: false) { continuation.resume() }
+        }
+        try await waitUntil {
+            guard let scroll = self.scrollViews(in: sheet.view).first else { return false }
+            return scroll.contentSize.height > scroll.bounds.height && !scroll.bounces
+        }
+        let scroll = try XCTUnwrap(scrollViews(in: sheet.view).first)
+        XCTAssertGreaterThan(scroll.contentSize.height, scroll.bounds.height)
+        XCTAssertFalse(scroll.bounces, "内容超出半屏高度时顶部仍须锁定回弹，避免抢占下拉收起手势")
+
+        let minY = -scroll.adjustedContentInset.top
+        scroll.setContentOffset(CGPoint(x: 0, y: minY + 80), animated: false)
+        try await waitUntil { scroll.bounces }
+        XCTAssertTrue(scroll.bounces, "滚离顶部后须保留底部弹性")
+
+        scroll.setContentOffset(CGPoint(x: 0, y: minY), animated: false)
+        try await waitUntil { !scroll.bounces }
+        XCTAssertFalse(scroll.bounces)
+    }
+
     private func makeScroll(frame: CGRect, color: UIColor) -> UIScrollView {
         let scroll = UIScrollView(frame: frame)
         scroll.refreshControl = UIRefreshControl()
@@ -306,6 +350,24 @@ private struct SiblingNativeRefreshFixture: View {
                 .refreshable {}
                 .frame(maxWidth: .infinity)
         }
+    }
+}
+
+private struct BoundedOverscrollFixture: View {
+    var body: some View {
+        ScrollView {
+            Text("内容").frame(maxWidth: .infinity, minHeight: 1200)
+        }
+        .neiroSoftTopOverscroll(maxDistance: 52)
+    }
+}
+
+private struct SheetScrollStabilizerFixture: View {
+    var body: some View {
+        ScrollView {
+            Text("半屏长内容").frame(maxWidth: .infinity, minHeight: 1400)
+        }
+        .neiroSheetSurface()
     }
 }
 

@@ -40,34 +40,142 @@ final class HentaiAsmrSourceProviderTests: XCTestCase {
         XCTAssertNil(parameters["_fields"], "不能通过 _fields 丢掉嵌入的标签和封面")
     }
 
-    func testKeywordSearchKeepsMetadataWithoutAdditionalRequests() async throws {
+    func testKeywordSearchFetchesSearchHTMLAndParsesArticleMetadata() async throws {
+        let searchHTML = """
+        <html><body class="search search-results wp-theme-retrotube">
+        <article data-video-uid="1" data-post-id="166928" class="loop-video post-166928 hentry category-asmr">
+          <a href="https://hentaiasmr.moe/rj01766491-calm-work.html" title="RJ01766491 – Calm &amp; quiet">
+            <div class="post-thumbnail"><div class="post-thumbnail-container">
+              <img src="placeholder.jpg" data-src="https://hentaiasmr.moe/wp-content/uploads/2026/11/RJ01766491.jpg">
+            </div><span class="duration"><i class="fa fa-clock-o"></i>01:49:45</span></div>
+            <header class="entry-header"><span>RJ01766491 – Calm &amp; quiet</span></header>
+            <span class="rjcodes">RJ01766491</span>
+          </a>
+        </article>
+        <article data-video-uid="2" data-post-id="166929" class="loop-video post-166929 tag-video">
+          <a href="https://hentaiasmr.moe/video-post.html" title="Tagged Video">
+            <header class="entry-header"><span>Tagged Video</span></header>
+          </a>
+        </article>
+        <div class="pagination"><ul>
+          <li><a class="current">1</a></li>
+          <li><a href="https://hentaiasmr.moe/page/12?s=calm%20%26%20quiet">最後</a></li>
+        </ul></div>
+        </body></html>
+        """
         let (provider, fixture, session) = makeProvider(responses: [
-            "GET /wp-json/wp/v2/posts": .json(Self.listJSON, total: 2)
+            "GET /?s=calm & quiet": .html(searchHTML)
         ])
         defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
 
         let page = try await provider.search(keyword: "  calm & quiet  ", page: 1, pageSize: 20)
 
-        XCTAssertEqual(page.items.first?.externalMetadata?.genres, ["ASMR", "日常"])
-        XCTAssertEqual(page.items.first?.externalMetadata?.publishedDate, "2026-10-08T10:00:00")
+        XCTAssertEqual(page.items.count, 1)
+        let work = try XCTUnwrap(page.items.first)
+        XCTAssertEqual(work.sourceMount?.rawWorkKey, "post:166928")
+        XCTAssertEqual(work.title, "Calm & quiet")
+        XCTAssertEqual(work.sourceMount?.catalogRJ, "RJ01766491")
+        XCTAssertEqual(work.externalMetadata?.totalDurationSeconds, 6585)
+        XCTAssertEqual(page.totalPages, 12)
         XCTAssertEqual(fixture.requests.count, 1)
-        let parameters = query(try XCTUnwrap(fixture.requests.first))
-        XCTAssertEqual(parameters["search"], "calm & quiet")
-        XCTAssertEqual(parameters["_embed"], "1")
-        XCTAssertNil(parameters["slug"])
+        let request = try XCTUnwrap(fixture.requests.first)
+        XCTAssertEqual(request.url?.path, "/")
+        XCTAssertEqual(query(request)["s"], "calm & quiet")
     }
 
-    func testRJSearchUsesExactSlug() async throws {
+    func testRJSearchAndTagArchiveUseHTMLRoutesWithSearchFallback() async throws {
+        let tagHTML = """
+        <html><body class="archive tag wp-theme-retrotube">
+        <article data-post-id="144676" class="loop-video post-144676 hentry tag-healing-">
+          <a href="https://hentaiasmr.moe/rj353248.html" title="Healing Work">
+            <div class="post-thumbnail"><div class="post-thumbnail-container">
+              <img data-src="https://hentaiasmr.moe/wp-content/uploads/2026/05/rj353248_img_main.jpg">
+            </div><span class="duration"><i class="fa fa-clock-o"></i>23:15</span></div>
+            <header class="entry-header"><span>Healing Work</span></header>
+            <span class="rjcodes">RJ353248</span>
+          </a>
+        </article>
+        <div class="pagination"><ul><li><a href="https://hentaiasmr.moe/tag/asmr/page/4">最後</a></li></ul></div>
+        </body></html>
+        """
+        let rjSearchHTML = """
+        <html><body class="search search-results wp-theme-retrotube">
+        <article data-post-id="42" class="loop-video post-42">
+          <a href="https://hentaiasmr.moe/rj01728828.html" title="RJ01728828 – Exact RJ">
+            <header class="entry-header"><span>RJ01728828 – Exact RJ</span></header>
+            <span class="rjcodes">RJ01728828</span>
+          </a>
+        </article>
+        </body></html>
+        """
         let (provider, fixture, session) = makeProvider(responses: [
-            "GET /wp-json/wp/v2/posts": .json(Self.listJSON, total: 2)
+            "GET /?s=RJ01728828": .html(rjSearchHTML),
+            "GET /tag/asmr": .html(tagHTML),
+            "GET /tag/治愈": .status(404),
+            "GET /?s=治愈": .html(rjSearchHTML)
         ])
         defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
 
-        _ = try await provider.search(keyword: " rj01728828\n", page: 1, pageSize: 20)
+        let rjPage = try await provider.search(keyword: " rj01728828\n", page: 1, pageSize: 20)
+        XCTAssertEqual(rjPage.items.first?.sourceMount?.catalogRJ, "RJ01728828")
 
-        let parameters = query(try XCTUnwrap(fixture.requests.first))
-        XCTAssertEqual(parameters["slug"], "rj01728828")
-        XCTAssertNil(parameters["search"])
+        let tagPage = try await provider.list(ExternalSourceListRequest(
+            keyword: "ASMR", tagQuery: "ASMR", page: 1, pageSize: 20
+        ))
+        XCTAssertEqual(tagPage.items.first?.sourceMount?.catalogRJ, "RJ353248")
+        XCTAssertEqual(tagPage.items.first?.externalMetadata?.totalDurationSeconds, 1395)
+        XCTAssertEqual(tagPage.totalPages, 4)
+
+        let fallbackPage = try await provider.list(ExternalSourceListRequest(
+            keyword: "治愈", tagQuery: "治愈", page: 1, pageSize: 20
+        ))
+        XCTAssertEqual(fallbackPage.items.first?.sourceMount?.rawWorkKey, "post:42")
+    }
+
+    func testExactRJSearchPrefersSlugAPIAndFiltersFuzzyHTMLFallback() async throws {
+        let slugJSON = #"[{"id":777,"slug":"rj01562884","date":"2026-10-08T10:00:00","title":{"rendered":"Exact Target"}}]"#
+        let (slugProvider, slugFixture, slugSession) = makeProvider(responses: [
+            "GET /wp-json/wp/v2/posts?slug=rj01562884": .json(slugJSON, total: 1)
+        ])
+        defer { slugSession.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(slugFixture) }
+
+        let exactSlugPage = try await slugProvider.search(keyword: " rj01562884 ", page: 1, pageSize: 20)
+        XCTAssertEqual(exactSlugPage.items.count, 1)
+        XCTAssertEqual(exactSlugPage.items.first?.sourceMount?.catalogRJ, "RJ01562884")
+        XCTAssertEqual(exactSlugPage.items.first?.title, "Exact Target")
+        XCTAssertEqual(slugFixture.requests.first?.url?.path, "/wp-json/wp/v2/posts")
+
+        let fuzzyHTML = """
+        <html><body class="search search-results wp-theme-retrotube">
+        <article data-post-id="1" class="loop-video post-1">
+          <a href="https://hentaiasmr.moe/rj01582844.html" title="RJ01582844 – Wrong 1">
+            <header class="entry-header"><span>RJ01582844 – Wrong 1</span></header>
+            <span class="rjcodes">RJ01582844</span>
+          </a>
+        </article>
+        <article data-post-id="2" class="loop-video post-2">
+          <a href="https://hentaiasmr.moe/rj01562884.html" title="RJ01562884 – Exact Match">
+            <header class="entry-header"><span>RJ01562884 – Exact Match</span></header>
+            <span class="rjcodes">RJ01562884</span>
+          </a>
+        </article>
+        <article data-post-id="3" class="loop-video post-3">
+          <a href="https://hentaiasmr.moe/rj01562844.html" title="RJ01562844 – Wrong 2">
+            <header class="entry-header"><span>RJ01562844 – Wrong 2</span></header>
+            <span class="rjcodes">RJ01562844</span>
+          </a>
+        </article>
+        </body></html>
+        """
+        let (htmlProvider, htmlFixture, htmlSession) = makeProvider(responses: [
+            "GET /?s=RJ01562884": .html(fuzzyHTML)
+        ])
+        defer { htmlSession.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(htmlFixture) }
+
+        let filteredPage = try await htmlProvider.search(keyword: "rj01562884", page: 1, pageSize: 20)
+        XCTAssertEqual(filteredPage.items.count, 1)
+        XCTAssertEqual(filteredPage.items.first?.sourceMount?.catalogRJ, "RJ01562884")
+        XCTAssertEqual(filteredPage.items.first?.title, "Exact Match")
     }
 
     func testBrowseWithoutOptionalMetadataLeavesMetadataAbsent() async throws {
@@ -88,6 +196,12 @@ final class HentaiAsmrSourceProviderTests: XCTestCase {
             "GET /maniax/product/info/ajax": .json("""
             {"RJ01728828":{"price":500,"official_price":1000,"is_sale":true,"discount_rate":50,
               "rate_average_2dp":4.25,"rate_count":12,"dl_count":30,"regist_date":"2026-10-01 00:00:00"}}
+            """),
+            "GET /maniax/api/=/product.json": .json("""
+            [{"workno":"RJ01728828","work_name":"Cleaned DLsite Title","maker_name":"CircleA",
+              "age_category_string":"18禁","regist_date":"2026-10-01 00:00:00",
+              "creaters":{"voice_by":[{"name":"CV1"},{"name":"CV2"}]},
+              "genres":[{"name":"治愈"},{"name":"掏耳"}]}]
             """)
         ])
         defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
@@ -95,22 +209,34 @@ final class HentaiAsmrSourceProviderTests: XCTestCase {
 
         let work = try await provider.fetchWork(ref: ref)
 
-        XCTAssertEqual(work.externalMetadata?.genres, ["ASMR", "日常"])
+        XCTAssertEqual(work.title, "Cleaned DLsite Title")
+        XCTAssertEqual(work.circleName, "CircleA")
+        XCTAssertEqual(work.externalMetadata?.circleName, "CircleA")
+        XCTAssertEqual(work.externalMetadata?.voiceActors, ["CV1", "CV2"])
+        XCTAssertEqual(work.externalMetadata?.ageRating, "18禁")
+        XCTAssertEqual(work.externalMetadata?.genres, ["治愈", "掏耳"])
         XCTAssertEqual(work.externalMetadata?.publishedDate, "2026-10-08T10:00:00")
         XCTAssertEqual(work.externalMetadata?.releaseDate, "2026-10-01 00:00:00")
         XCTAssertEqual(work.externalMetadata?.price, 500)
         XCTAssertEqual(work.externalMetadata?.strikethroughPrice, 1000)
         XCTAssertEqual(work.externalMetadata?.rating, 4.25)
-        XCTAssertEqual(fixture.requests.count, 2)
-        let request = try XCTUnwrap(fixture.requests.last)
-        XCTAssertEqual(request.url?.host, "www.dlsite.com")
-        XCTAssertEqual(query(request)["product_id"], "RJ01728828")
+        XCTAssertTrue(fixture.requests.contains {
+            $0.url?.host == "www.dlsite.com"
+                && $0.url?.path == "/maniax/product/info/ajax"
+                && query($0)["product_id"] == "RJ01728828"
+        })
+        XCTAssertTrue(fixture.requests.contains {
+            $0.url?.host == "www.dlsite.com"
+                && $0.url?.path == "/maniax/api/=/product.json"
+                && query($0)["workno"] == "RJ01728828"
+        })
     }
 
     func testFailedDetailEnrichmentKeepsListMetadata() async throws {
         let (provider, fixture, session) = makeProvider(responses: [
             "GET /wp-json/wp/v2/posts": .json("[\(Self.postJSON)]", total: 1),
-            "GET /maniax/product/info/ajax": .status(503)
+            "GET /maniax/product/info/ajax": .status(503),
+            "GET /maniax/api/=/product.json": .status(503)
         ])
         defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
         let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "post:42")
@@ -121,6 +247,113 @@ final class HentaiAsmrSourceProviderTests: XCTestCase {
         XCTAssertEqual(work.externalMetadata?.publishedDate, "2026-10-08T10:00:00")
         XCTAssertNil(work.externalMetadata?.price)
         XCTAssertNil(work.externalMetadata?.releaseDate)
+    }
+
+    func testListFiltersVideoPostsAndStripsRJTitlePrefix() async throws {
+        let mixedJSON = """
+        [
+          {"id":100,"slug":"video-1","date":"2026-12-01T10:00:00","title":{"rendered":"[Video] Demo"}},
+          {"id":101,"slug":"vodeo-2","date":"2026-12-01T10:00:00","title":{"rendered":"[Vodeo] Typo"}},
+          {"id":102,"slug":"tagged-video","date":"2026-12-01T10:00:00","title":{"rendered":"Real Video"},
+           "_embedded":{"wp:term":[[{"taxonomy":"post_tag","name":"Video"}]]}},
+          {"id":103,"slug":"rj01777069","date":"2026-12-01T10:00:00",
+           "title":{"rendered":"RJ01777069 – Clean Audio Work"}}
+        ]
+        """
+        let (provider, fixture, session) = makeProvider(responses: [
+            "GET /wp-json/wp/v2/tags": .json("[]"),
+            "GET /wp-json/wp/v2/categories": .json("[]"),
+            "GET /wp-json/wp/v2/posts": .json(mixedJSON, total: 4)
+        ])
+        defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
+
+        let page = try await provider.list(ExternalSourceListRequest(page: 1, pageSize: 20))
+
+        XCTAssertEqual(page.items.compactMap { $0.sourceMount?.rawWorkKey }, ["post:103"])
+        XCTAssertEqual(page.items.first?.title, "Clean Audio Work")
+    }
+
+    func testSixDigitBracketedRJExtractsCatalogIDAndDLsiteCoverAndStripsPrefix() async throws {
+        let sixDigitJSON = """
+        [
+          {"id":208,"slug":"a-day-on-human-farm","date":"2021-06-25T10:00:00",
+           "title":{"rendered":"[RJ168039] A Day On Human Farm"},
+           "_embedded":{"wp:term":[[{"taxonomy":"post_tag","name":"RJ168039"}]]}}
+        ]
+        """
+        let (provider, fixture, session) = makeProvider(responses: [
+            "GET /wp-json/wp/v2/tags": .json("[]"),
+            "GET /wp-json/wp/v2/categories": .json("[]"),
+            "GET /wp-json/wp/v2/posts": .json(sixDigitJSON, total: 1)
+        ])
+        defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
+
+        let page = try await provider.list(ExternalSourceListRequest(page: 1, pageSize: 20))
+        let item = try XCTUnwrap(page.items.first)
+        XCTAssertEqual(item.title, "A Day On Human Farm")
+        XCTAssertEqual(item.sourceId, "RJ168039")
+        XCTAssertEqual(item.sourceMount?.catalogRJ, "RJ168039")
+        XCTAssertEqual(item.sourceMount?.coverURL?.absoluteString,
+                       "https://img.dlsite.jp/modpub/images2/work/doujin/RJ169000/RJ168039_img_main.jpg")
+    }
+
+    func testFilteredHTMLSortPaginationFetchesIncludeOrder() async throws {
+        let html = """
+        <article id="post-101"></article>
+        <article id="post-102"></article>
+        <a href="https://hentaiasmr.moe/page/3/?filter=longest">3</a>
+        """
+        let includeJSON = """
+        [
+          {"id":102,"slug":"rj01728828","date":"2026-10-08T10:00:00","title":{"rendered":"Second"}},
+          {"id":101,"slug":"rj01728827","date":"2026-10-07T10:00:00","title":{"rendered":"First"}}
+        ]
+        """
+        let (provider, fixture, session) = makeProvider(responses: [
+            "GET /wp-json/wp/v2/tags": .json("[]"),
+            "GET /wp-json/wp/v2/categories": .json("[]"),
+            "GET /": .html(html),
+            "GET /page/3": .html(html),
+            "GET /wp-json/wp/v2/posts": .json(includeJSON, total: 2)
+        ])
+        defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
+
+        let page = try await provider.list(ExternalSourceListRequest(
+            sortOrder: .longest, sortDirection: .asc, page: 1, pageSize: 20
+        ))
+
+        XCTAssertEqual(page.items.count, 2)
+        let postsReq = try XCTUnwrap(fixture.requests.last { $0.url?.path == "/wp-json/wp/v2/posts" })
+        XCTAssertEqual(query(postsReq)["orderby"], "include")
+        XCTAssertEqual(query(postsReq)["include"], "102,101")
+    }
+
+    func testMP3HeaderDurationParserEstimatesXingDuration() {
+        // ID3v2 header (0 bytes payload -> total 10 bytes) + MPEG1 Layer3 128kbps 44100Hz Xing header (1000 frames).
+        var data = Data([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        var frame = [UInt8](repeating: 0, count: 64)
+        // MPEG1 (11) Layer3 (01) no-CRC (1) -> 0xFF, 0xFB; 128kbps (9) 44100Hz (0) pad=0 -> 0x90; mono (11) -> 0xC0
+        frame[0] = 0xFF
+        frame[1] = 0xFB
+        frame[2] = 0x90
+        frame[3] = 0xC0
+        // Mono side info = 17 bytes -> Xing at offset 4 + 17 = 21
+        frame[21] = 0x58 // 'X'
+        frame[22] = 0x69 // 'i'
+        frame[23] = 0x6E // 'n'
+        frame[24] = 0x67 // 'g'
+        frame[28] = 0x01 // flags: frames present
+        // frames = 1000
+        frame[29] = 0x00
+        frame[30] = 0x00
+        frame[31] = 0x03
+        frame[32] = 0xE8
+        data.append(contentsOf: frame)
+
+        let duration = MP3HeaderDurationParser.estimateDuration(from: data, sliceOffset: 0, totalFileBytes: 418_000)
+        // 1000 * 1152 / 44100 ≈ 26.122s
+        XCTAssertNotNil(duration)
+        XCTAssertEqual(duration ?? 0, 1000.0 * 1152.0 / 44100.0, accuracy: 0.05)
     }
 
     func testBrowseRejectsInvalidPaginationBeforeRequesting() async {
@@ -273,6 +506,82 @@ final class HentaiAsmrSourceProviderTests: XCTestCase {
         XCTAssertEqual(headPaths(fixture), ["/mf/42/1.mp3", "/mf/42/2.mp3"])
     }
 
+    func testEnrichTracksSendsRefererAndFallsBackToContentRangeForSizeAndDuration() async throws {
+        // 构造带 MPEG1-L3 CBR 帧与总字节声明的 Range 响应，模拟 HEAD 返回 405 时仅靠 Range GET 恢复体积和时长。
+        var mp3Slice = Data([0xFF, 0xFB, 0x90, 0x00]) // 44.1kHz, 128 kbps -> frame = 417 bytes
+        mp3Slice.append(Data(repeating: 0, count: 413))
+        mp3Slice.append(contentsOf: [0xFF, 0xFB, 0x90, 0x00])
+        mp3Slice.append(Data(repeating: 0, count: 413))
+        let totalBytes = 1_600_000 // ~100s at 128kbps
+        let rangeResponse = HentaiAsmrFixture.Response(
+            statusCode: 206,
+            headers: [
+                "Content-Type": "audio/mpeg",
+                "Content-Range": "bytes 0-\(mp3Slice.count - 1)/\(totalBytes)"
+            ],
+            body: mp3Slice
+        )
+        let (provider, fixture, session) = makeProvider(responses: [
+            "HEAD /mf/42/1.mp3": .status(405),
+            "GET /mf/42/1.mp3": rangeResponse
+        ])
+        defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "post:42")
+        let node = try TrackNode(
+            type: .audio,
+            title: "Track 1.mp3",
+            hash: "post:42/track:1",
+            mediaStreamUrl: "https://hentaiasmr.moe/mf/42/1.mp3",
+            sourceTrackMount: SourceTrackMount(rawTrackKey: "post:42/track:1")
+        )
+        let enriched = await provider.enrichTracks([node], ref: ref)
+        XCTAssertEqual(enriched.count, 1)
+        XCTAssertEqual(enriched[0].size, totalBytes)
+        XCTAssertEqual(try XCTUnwrap(enriched[0].duration), 100.0, accuracy: 0.5)
+        let getRequests = fixture.requests.filter { $0.httpMethod == "GET" && $0.url?.path == "/mf/42/1.mp3" }
+        XCTAssertEqual(getRequests.first?.value(forHTTPHeaderField: "Referer"), "https://hentaiasmr.moe/")
+    }
+
+    func testSearchEnrichmentPreservesDurationAndHandlesRichCooldown() async throws {
+        let searchHTML = """
+        <html><body class="search search-results wp-theme-retrotube">
+        <article data-post-id="99" class="loop-video post-99">
+          <a href="https://hentaiasmr.moe/rj168039-fallback.html" title="[RJ168039] Fallback Work">
+            <div class="post-thumbnail"><div class="post-thumbnail-container">
+              <img data-src="https://hentaiasmr.moe/wp-content/uploads/2026/05/rj168039.jpg">
+            </div><span class="duration"><i class="fa fa-clock-o"></i>45:10</span></div>
+            <header class="entry-header"><span>[RJ168039] Fallback Work</span></header>
+            <span class="rjcodes">RJ168039</span>
+          </a>
+        </article>
+        </body></html>
+        """
+        let (provider, fixture, session) = makeProvider(responses: [
+            "GET /?s=RJ168039": .html(searchHTML),
+            "GET /maniax/product/info/ajax": .json("""
+            {"RJ168039":{"work_name":"公式标题Fallback","price":660}}
+            """),
+            "GET /maniax/api/=/product.json": HentaiAsmrFixture.Response(
+                statusCode: 429,
+                headers: ["Content-Type": "text/plain", "Retry-After": "30"],
+                body: Data()
+            )
+        ])
+        defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
+
+        let page = try await provider.search(keyword: "RJ168039", page: 1, pageSize: 20)
+        XCTAssertEqual(page.items.count, 1)
+        XCTAssertEqual(page.items.first?.sourceMount?.catalogRJ, "RJ168039")
+
+        let enriched = await provider.enrichWorks(page.items)
+        let work = try XCTUnwrap(enriched.first)
+        XCTAssertEqual(work.title, "公式标题Fallback")
+        XCTAssertEqual(work.externalMetadata?.price, 660)
+        XCTAssertEqual(work.externalMetadata?.totalDurationSeconds, 2710)
+        XCTAssertEqual(work.externalMetadata?.hasCatalogEnrichment, false,
+                       "richProduct 触发 429 冷却时应允许冷却结束后继续补齐官方标签")
+    }
+
     private func makeProvider(responses: [String: HentaiAsmrFixture.Response])
         -> (HentaiAsmrSourceProvider, HentaiAsmrFixture, URLSession) {
         let fixture = HentaiAsmrFixture(responses: responses)
@@ -311,7 +620,7 @@ final class HentaiAsmrSourceProviderTests: XCTestCase {
     """
 }
 
-/// 每个会话通过独立 header 找到固定响应，未配置的请求直接失败，绝不访问外网。
+/// 每个会话通过独立 header 找到固定响应，未配置的请求直接失败，隔离外部网络。
 private final class HentaiAsmrFixture: @unchecked Sendable {
     struct Response {
         let statusCode: Int
@@ -322,6 +631,10 @@ private final class HentaiAsmrFixture: @unchecked Sendable {
             var headers = ["Content-Type": "application/json"]
             if let total { headers["X-WP-Total"] = String(total) }
             return Response(statusCode: 200, headers: headers, body: Data(text.utf8))
+        }
+
+        static func html(_ text: String) -> Response {
+            Response(statusCode: 200, headers: ["Content-Type": "text/html"], body: Data(text.utf8))
         }
 
         static func status(_ code: Int) -> Response {
@@ -357,7 +670,16 @@ private final class HentaiAsmrFixture: @unchecked Sendable {
     func response(for request: URLRequest) -> Response? {
         lock.lock(); defer { lock.unlock() }
         recorded.append(request)
-        return responses["\(request.httpMethod ?? "GET") \(request.url?.path ?? "")"]
+        let baseKey = "\(request.httpMethod ?? "GET") \(request.url?.path ?? "")"
+        if let queryItems = request.url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }) {
+            for item in queryItems {
+                let exactKey = "\(baseKey)?\(item.name)=\(item.value ?? "")"
+                if let exact = responses[exactKey] {
+                    return exact
+                }
+            }
+        }
+        return responses[baseKey]
     }
 }
 

@@ -312,7 +312,7 @@ final class PopularRankingTests: XCTestCase {
     }
 
     func testAllInvalidRankDateExcludedFromBoard() throws {
-        // 该组合所有匹配记录的 rank_date 均非法/空 → 该组合不入榜（不再兜底取最小 rank）
+        // 该组合所有匹配记录的 rank_date 均非法或为空时直接排除，不回退取最小 rank
         // 空 rank_date rank=5 vs 非法 2024-02-30 rank=2 → 两者均被忽略，board 空
         let json = response(works: [
             workJSON(id: 1, title: "W", rankArray: "[\(rank("day", "all", "", 5)),\(rank("day", "all", "2024-02-30", 2))]")

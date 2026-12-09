@@ -567,11 +567,9 @@ enum AudioResourceEOFDecision: Sendable, Equatable {
 
 // MARK: - ResourceLoader
 
-/// 为普通 HTTP 音频提供 Range 加载、缓存与原生播放回退。
-/// 先探测资源长度与类型；仅有效的 `206 Content-Range` 响应使用区间缓存。
-/// 不支持 Range、HLS 或过大的响应交由原生 `AVURLAsset` 处理。
-/// 认证错误不切换端点；网络错误与服务器错误可按候选端点有限重试。
-/// 互相包含的区间可共享请求；响应前检查取消状态与播放代次。
+/// 为 HTTP 音频提供分块 Range 加载、磁盘/内存缓存与单飞请求合并；不支持时回退原生 `AVURLAsset`。
+/// 先对字节 `0-0` 探测资源长度与 MIME，仅有效 `206 Content-Range` 走分块缓存；200、HLS 或超过 2 MB 上限的响应交还原生播放。
+/// 401/403 认证错误立即终止不切换镜像，5xx 与传输错误在候选端点间有限重试，所有回调前均校验取消状态与播放代次。
 final class AudioCacheResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     static let scheme = "neiro-audio"
 

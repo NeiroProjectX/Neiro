@@ -62,10 +62,32 @@ private struct ListeningTimelineRow: View {
     @Binding var swipeTarget: TimelineSwipeTarget?
     let onTap: ((TimelineListeningSession) -> Void)?
     let onDelete: (([String]) -> Void)?
+    @Environment(\.asmrAPI) private var api
+    @Environment(\.isEnabled) private var isEnabled
     @State private var isExpanded = false
+    @State private var headerHeight: CGFloat = 72
+    @State private var groupDragStartOffset: CGFloat?
+    @State private var groupDragTranslation: CGFloat = 0
 
     private var isSwipeOpen: Bool { swipeTarget == .group(session.id) }
     private var canDelete: Bool { onDelete != nil && session.deletableSessionIDs != nil }
+
+    private var cardOffset: CGFloat {
+        let base = groupDragStartOffset ?? TimelineSwipeLayout.cardOffset(isOpen: isSwipeOpen)
+        guard canDelete else { return base }
+        return TimelineSwipeLayout.clampedOffset(
+            origin: base,
+            translation: groupDragTranslation,
+            openOffset: TimelineSwipeLayout.cardOffset(isOpen: true)
+        )
+    }
+
+    private var groupRevealProgress: Double {
+        TimelineSwipeLayout.revealProgress(
+            offset: cardOffset,
+            openOffset: TimelineSwipeLayout.cardOffset(isOpen: true)
+        )
+    }
 
     var body: some View {
         let entries = session.entries
@@ -78,7 +100,7 @@ private struct ListeningTimelineRow: View {
                     }
                     .foregroundStyle(NeiroTheme.textTertiary)
                     .frame(width: TimelineSwipeLayout.buttonGap, height: 48)
-                    .opacity(isSwipeOpen ? 1 : 0)
+                    .opacity(groupRevealProgress)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                     deleteButton
@@ -94,11 +116,24 @@ private struct ListeningTimelineRow: View {
             .padding(.leading, TimelineSwipeLayout.axisInset)
             // 卡片决定整行高度，轨道只消费 overlay 的高度，不参与测量回写。
             .overlay(alignment: .leading) { mainAxis }
-            // 时间、轨道和卡片一同滑出边界；背景按钮始终居中对齐整张卡片。
-            .offset(x: TimelineSwipeLayout.cardOffset(isOpen: isSwipeOpen))
+            // 锁定整卡为单一合成图层并实时跟随水平拖拽，底行摘要与背景/标题严格保持刚体同步。
+            .compositingGroup()
+            .offset(x: cardOffset)
         }
         .clipped()
         .contentShape(Rectangle())
+        .onChange(of: canDelete) { _, enabled in
+            if !enabled {
+                if isSwipeOpen { swipeTarget = nil }
+                groupDragStartOffset = nil
+                groupDragTranslation = 0
+            }
+        }
+        .onDisappear {
+            groupDragStartOffset = nil
+            groupDragTranslation = 0
+            if isSwipeOpen { swipeTarget = nil }
+        }
         .onChange(of: entries) { _, entries in
             let validIDs = Set(entries.filter { $0.uniqueSessionID != nil }.map(\.id))
             if !session.isMerged { isExpanded = false }
@@ -120,7 +155,7 @@ private struct ListeningTimelineRow: View {
                 .fill(NeiroTheme.accentCrimson)
                 .frame(width: 6, height: 6)
             if !isLast {
-                Capsule()
+                RoundedRectangle(cornerRadius: 1, style: .continuous)
                     .fill(NeiroTheme.hairline)
                     .frame(width: 1.5)
                     .frame(maxHeight: .infinity)
@@ -136,9 +171,10 @@ private struct ListeningTimelineRow: View {
     }
 
     private var deleteButton: some View {
-        let hitDecision = DeleteHitDecision.resolve(isSwipeOpen: isSwipeOpen)
+        let hitDecision = DeleteHitDecision.resolve(isSwipeOpen: isSwipeOpen && groupDragStartOffset == nil)
         return Button {
-            guard hitDecision.shouldFireDelete, let ids = session.deletableSessionIDs else { return }
+            guard DeleteHitDecision.resolve(isSwipeOpen: isSwipeOpen && groupDragStartOffset == nil).shouldFireDelete,
+                  let ids = session.deletableSessionIDs else { return }
             closeSwipe()
             onDelete?(ids)
         } label: {
@@ -152,178 +188,168 @@ private struct ListeningTimelineRow: View {
         .buttonStyle(.plain)
         .accessibilityLabel("删除\(session.workTitle)的全部 \(session.sessionCount) 段收听记录")
         .accessibilityHidden(!hitDecision.allowsHitTesting)
-        .opacity(hitDecision.opacityValue)
+        .opacity(groupRevealProgress)
         .allowsHitTesting(hitDecision.allowsHitTesting)
     }
 
     private var header: some View {
-        HStack(spacing: 4) {
-            workHeader
-            if session.isMerged {
-                Button {
-                    activateHeader(.disclosure)
-                } label: {
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NeiroTheme.textTertiary)
-                        .frame(width: TimelineSwipeLayout.disclosureTargetSize,
-                               height: TimelineSwipeLayout.disclosureTargetSize)
-                        .contentShape(Rectangle())
+        workHeader
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { headerHeight = geo.size.height }
+                        .onChange(of: geo.size.height) { _, newHeight in
+                            headerHeight = newHeight
+                        }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isExpanded ? "收起音轨记录" : "展开音轨记录")
             }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+            .background {
+                headerArtworkBackdrop
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+            .background {
+                // 使用窗口坐标 UIPanGestureRecognizer 与 shouldBeRequiredToFailBy 仲裁滚动，
+                // 避免局部坐标拖拽复位引起位移抖动。
+                SubtitleRowInteractionView(
+                    isEnabled: isEnabled,
+                    canSwipe: canDelete,
+                    canSwipeRight: isSwipeOpen,
+                    handlesTap: true,
+                    onTap: {},
+                    onSwipeChanged: updateGroupSwipe,
+                    onSwipeEnded: finishGroupSwipe,
+                    onTapLocation: { point in
+                        let isDisclosureHit = session.isMerged && point.y >= max(40, headerHeight - 30)
+                        activateHeader(isDisclosureHit ? .disclosure : .work)
+                    }
+                )
+                .accessibilityHidden(true)
+            }
     }
 
-    /// 主区域只导航；独立箭头不在该手势树内，避免一次点击同时展开和打开作品。
+    /// 封面仅固定在分割线上方头部区间，四周保留 7pt 内缩边距并保持 4:3 主体比例，展开下方明细时不向下拉伸。
+    private var headerArtworkBackdrop: some View {
+        NeiroInsetGradientArtworkLayer(
+            url: headerCoverURL,
+            targetPointSize: CGSize(width: 240, height: 180),
+            inset: 7,
+            cornerRadius: 6,
+            maxArtworkWidth: 96,
+            widthRatio: 0.44
+        )
+    }
+
+    private var headerCoverURL: URL? {
+        session.coverURL ?? api?.coverURL(workId: session.workID, type: "240x240")
+    }
+
+    /// 标题、音轨与底行摘要同处于卡片刚体容器内，由外层 `header` 统一分发点击与左划手势。
     private var workHeader: some View {
-        HStack(spacing: 10) {
-            coverImage
-            VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(session.workTitle)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(NeiroTheme.textPrimary)
-                    .lineLimit(2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 if !session.lastTrackTitle.isEmpty {
                     Text(session.lastTrackTitle)
                         .font(.caption)
-                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .foregroundStyle(NeiroTheme.textSecondary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-                Text(session.isMerged
-                     ? TimelineText.mergedSummary(trackCount: session.trackCount,
+            }
+            .padding(.leading, 72)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if session.isMerged {
+                HStack(spacing: 6) {
+                    Text(TimelineText.mergedSummary(trackCount: session.trackCount,
                                                   sessionCount: session.sessionCount,
-                                                  seconds: session.listenSeconds)
-                     : TimelineText.duration(session.listenSeconds))
+                                                  seconds: session.listenSeconds))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(NeiroTheme.accentText)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.leading, 72)
+                .padding(.top, 2)
+                .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+            } else {
+                Text(TimelineText.duration(session.listenSeconds))
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(NeiroTheme.accentText)
+                    .padding(.leading, 72)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
+        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+        .accessibilityElement(children: .contain)
         .accessibilityHint("轻点查看作品，左滑删除记录")
         .accessibilityAction { activateHeader(.work) }
+        .accessibilityAction(named: isExpanded ? "收起音轨记录" : "展开音轨记录") {
+            guard session.isMerged else { return }
+            activateHeader(.disclosure)
+        }
         .accessibilityAction(named: "删除全部收听记录") {
             guard canDelete, let ids = session.deletableSessionIDs else { return }
             onDelete?(ids)
         }
-        .simultaneousGesture(
-            TapGesture().exclusively(before: DragGesture(minimumDistance: 12))
-                .onEnded { value in
-                    switch value {
-                    case .first:
-                        activateHeader(.work)
-                    case .second(let drag):
-                        handleSwipe(drag, target: .group(session.id), canDelete: canDelete)
-                    }
-                }
-        )
     }
 
     private func expandedEntries(_ entries: [TimelineListeningEntry]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Divider().overlay(NeiroTheme.hairline)
             ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                entryRow(entry, isLast: index == entries.count - 1)
+                TimelineEntrySwipeRow(
+                    groupID: session.id,
+                    entry: entry,
+                    isLast: index == entries.count - 1,
+                    timeRangeText: "\(timeString(entry.record.startedAt))–\(timeString(entry.record.endedAt ?? entry.record.lastActiveAt))",
+                    startTimeText: timeString(entry.record.startedAt),
+                    swipeTarget: $swipeTarget,
+                    onDelete: onDelete
+                )
             }
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 10)
     }
 
-    private func entryRow(_ entry: TimelineListeningEntry, isLast: Bool) -> some View {
-        let target = TimelineSwipeTarget.entry(groupID: session.id, entryID: entry.id)
-        let isOpen = swipeTarget == target
-        let canDeleteEntry = onDelete != nil && entry.uniqueSessionID != nil
-        return ZStack(alignment: .trailing) {
-            if canDeleteEntry {
-                entryDeleteButton(entry, isOpen: isOpen)
-            }
-            HStack(alignment: .top, spacing: 8) {
-                VStack(spacing: 5) {
-                    Circle().fill(TimelineEntryColors.dot).frame(width: 4, height: 4)
-                    if !isLast {
-                        Capsule().fill(NeiroTheme.hairline).frame(width: 1, height: 24)
-                    }
-                }
-                .frame(width: 6)
-                .padding(.top, 5)
-                VStack(alignment: .leading, spacing: 4) {
-                    (Text("音轨\(entry.trackNumber) ").foregroundColor(TimelineEntryColors.trackPrefix)
-                     + Text((entry.record.trackTitle.isEmpty ? "未命名音轨" : entry.record.trackTitle).neiroLocalized)
-                        .foregroundColor(NeiroTheme.textPrimary))
-                        .font(.caption.weight(.medium))
-                        .lineLimit(2)
-                    Text("\(timeString(entry.record.startedAt))–\(timeString(entry.record.endedAt ?? entry.record.lastActiveAt)) • \(TimelineText.duration(entry.record.listenSeconds))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(TimelineEntryColors.time)
-                    if entry.hasDuplicateTitle {
-                        Text("同名音轨，按音轨编号区分")
-                            .font(.caption2)
-                            .foregroundStyle(NeiroTheme.textTertiary)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .contentShape(Rectangle())
-            .accessibilityElement(children: .combine)
-            .accessibilityHint(canDeleteEntry ? "左滑删除这一段收听记录" : "记录无法删除")
-            .accessibilityAction(named: "删除这一段收听记录") {
-                guard canDeleteEntry, let id = entry.uniqueSessionID else { return }
-                closeSwipe()
-                onDelete?([id])
-            }
-            .simultaneousGesture(
-                TapGesture().exclusively(before: DragGesture(minimumDistance: 12))
-                    .onEnded { value in
-                        switch value {
-                        case .first:
-                            closeSwipe()
-                        case .second(let drag):
-                            handleSwipe(drag, target: target, canDelete: canDeleteEntry)
-                        }
-                    }
-            )
-            // 点、线和文字一起移动；裁剪边界始终位于外卡片的内边距之内。
-            .offset(x: TimelineSwipeLayout.entryOffset(isOpen: isOpen))
+    private func updateGroupSwipe(_ translation: CGFloat) {
+        guard canDelete else { return }
+        let target = TimelineSwipeTarget.group(session.id)
+        if groupDragStartOffset == nil {
+            groupDragStartOffset = TimelineSwipeLayout.cardOffset(isOpen: isSwipeOpen)
+            if swipeTarget != target { swipeTarget = nil }
         }
-        .clipped()
-        .contentShape(Rectangle())
+        groupDragTranslation = translation
     }
 
-    private func entryDeleteButton(_ entry: TimelineListeningEntry, isOpen: Bool) -> some View {
-        let hitDecision = DeleteHitDecision.resolve(isSwipeOpen: isOpen)
-        return Button {
-            guard hitDecision.shouldFireDelete, let id = entry.uniqueSessionID else { return }
-            closeSwipe()
-            onDelete?([id])
-        } label: {
-            Image(systemName: "trash.fill")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: TimelineSwipeLayout.entryButtonWidth, height: 44)
-                .background(NeiroTheme.destructiveAccent)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    private func finishGroupSwipe(_ translation: CGFloat, cancelled: Bool) {
+        guard let origin = groupDragStartOffset else { return }
+        let target = TimelineSwipeTarget.group(session.id)
+        let next = TimelineSwipeTarget.resolvedAfterDragEnd(
+            origin: origin,
+            target: target,
+            canDelete: canDelete,
+            translationWidth: translation,
+            cancelled: cancelled
+        )
+        withAnimation(.easeInOut(duration: 0.2)) {
+            swipeTarget = next
+            groupDragTranslation = 0
+            groupDragStartOffset = nil
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("删除音轨\(entry.trackNumber)在\(timeString(entry.record.startedAt))的收听记录")
-        .accessibilityHidden(!hitDecision.allowsHitTesting)
-        .opacity(hitDecision.opacityValue)
-        .allowsHitTesting(hitDecision.allowsHitTesting)
-    }
-
-    private func handleSwipe(_ drag: DragGesture.Value, target: TimelineSwipeTarget, canDelete: Bool) {
-        let next = TimelineSwipeTarget.afterDrag(
-            current: swipeTarget, target: target, canDelete: canDelete,
-            translationWidth: drag.translation.width, translationHeight: drag.translation.height)
-        withAnimation(.easeInOut(duration: 0.2)) { swipeTarget = next }
     }
 
     private func activateHeader(_ target: TimelineHeaderAction.Target) {
@@ -344,31 +370,176 @@ private struct ListeningTimelineRow: View {
         withAnimation(.easeInOut(duration: 0.2)) { swipeTarget = nil }
     }
 
-    private var coverImage: some View {
-        Group {
-            if let url = session.coverURL {
-                AsyncImage(url: url) { phase in
-                    if case .success(let image) = phase { image.resizable().scaledToFill() }
-                    else { placeholderCover }
-                }
-            } else {
-                placeholderCover
-            }
-        }
-        .frame(width: 44, height: 44)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var placeholderCover: some View {
-        RoundedRectangle(cornerRadius: 8)
-            .fill(NeiroTheme.controlFill)
-            .overlay(Image(systemName: "music.note").foregroundStyle(NeiroTheme.textSecondary))
-    }
-
     private func timeString(_ date: Date) -> String {
         timelineFormatterCache.string(date, calendar: calendar)
     }
 
+}
+
+/// 展开后的单条音轨记录行：复用窗口坐标系横滑仲裁，确保与主卡同款跟手零回弹。
+private struct TimelineEntrySwipeRow: View {
+    let groupID: String
+    let entry: TimelineListeningEntry
+    let isLast: Bool
+    let timeRangeText: String
+    let startTimeText: String
+    @Binding var swipeTarget: TimelineSwipeTarget?
+    let onDelete: (([String]) -> Void)?
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var dragStartOffset: CGFloat?
+    @State private var dragTranslation: CGFloat = 0
+
+    private var target: TimelineSwipeTarget {
+        TimelineSwipeTarget.entry(groupID: groupID, entryID: entry.id)
+    }
+
+    private var isOpen: Bool { swipeTarget == target }
+    private var canDeleteEntry: Bool { onDelete != nil && entry.uniqueSessionID != nil }
+
+    private var rowOffset: CGFloat {
+        let origin = dragStartOffset ?? TimelineSwipeLayout.entryOffset(isOpen: isOpen)
+        guard canDeleteEntry else { return origin }
+        return TimelineSwipeLayout.clampedOffset(
+            origin: origin,
+            translation: dragTranslation,
+            openOffset: TimelineSwipeLayout.entryOffset(isOpen: true)
+        )
+    }
+
+    private var revealProgress: Double {
+        TimelineSwipeLayout.revealProgress(
+            offset: rowOffset,
+            openOffset: TimelineSwipeLayout.entryOffset(isOpen: true)
+        )
+    }
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if canDeleteEntry {
+                entryDeleteButton
+            }
+            HStack(alignment: .top, spacing: 8) {
+                VStack(spacing: 5) {
+                    Circle().fill(TimelineEntryColors.dot).frame(width: 4, height: 4)
+                    if !isLast {
+                        RoundedRectangle(cornerRadius: 1, style: .continuous).fill(NeiroTheme.hairline).frame(width: 1, height: 24)
+                    }
+                }
+                .frame(width: 6)
+                .padding(.top, 5)
+                VStack(alignment: .leading, spacing: 4) {
+                    (Text("音轨\(entry.trackNumber) ").foregroundColor(TimelineEntryColors.trackPrefix)
+                     + Text("· ").foregroundColor(NeiroTheme.textTertiary)
+                     + Text((entry.record.trackTitle.isEmpty ? "未命名音轨" : entry.record.trackTitle).neiroLocalized)
+                        .foregroundColor(NeiroTheme.textPrimary))
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text("\(timeRangeText) • \(TimelineText.duration(entry.record.listenSeconds))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(TimelineEntryColors.time)
+                    if entry.hasDuplicateTitle {
+                        Text("同名音轨，按音轨编号区分")
+                            .font(.caption2)
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(canDeleteEntry ? "左滑删除这一段收听记录" : "记录无法删除")
+            .accessibilityAction(named: "删除这一段收听记录") {
+                guard canDeleteEntry, let id = entry.uniqueSessionID else { return }
+                closeSwipe()
+                onDelete?([id])
+            }
+            .background {
+                SubtitleRowInteractionView(
+                    isEnabled: isEnabled,
+                    canSwipe: canDeleteEntry,
+                    canSwipeRight: isOpen,
+                    handlesTap: true,
+                    onTap: closeSwipe,
+                    onSwipeChanged: updateSwipe,
+                    onSwipeEnded: finishSwipe
+                )
+                .accessibilityHidden(true)
+            }
+            // 点、线和文字一起移动；裁剪边界始终位于外卡片的内边距之内。
+            .offset(x: rowOffset)
+        }
+        .clipped()
+        .contentShape(Rectangle())
+        .onChange(of: canDeleteEntry) { _, enabled in
+            if !enabled {
+                if isOpen { swipeTarget = nil }
+                dragStartOffset = nil
+                dragTranslation = 0
+            }
+        }
+        .onDisappear {
+            dragStartOffset = nil
+            dragTranslation = 0
+            if isOpen { swipeTarget = nil }
+        }
+    }
+
+    private var entryDeleteButton: some View {
+        let hitDecision = DeleteHitDecision.resolve(isSwipeOpen: isOpen && dragStartOffset == nil)
+        return Button {
+            guard DeleteHitDecision.resolve(isSwipeOpen: isOpen && dragStartOffset == nil).shouldFireDelete,
+                  let id = entry.uniqueSessionID else { return }
+            closeSwipe()
+            onDelete?([id])
+        } label: {
+            Image(systemName: "trash.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 32, height: 32)
+                .background(
+                    NeiroTheme.destructiveAccent,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .frame(width: TimelineSwipeLayout.entryButtonWidth, height: 44, alignment: .trailing)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("删除音轨\(entry.trackNumber)在\(startTimeText)的收听记录")
+        .accessibilityHidden(!hitDecision.allowsHitTesting)
+        .opacity(revealProgress)
+        .allowsHitTesting(hitDecision.allowsHitTesting)
+    }
+
+    private func updateSwipe(_ translation: CGFloat) {
+        guard canDeleteEntry else { return }
+        if dragStartOffset == nil {
+            dragStartOffset = TimelineSwipeLayout.entryOffset(isOpen: isOpen)
+            if swipeTarget != target { swipeTarget = nil }
+        }
+        dragTranslation = translation
+    }
+
+    private func finishSwipe(_ translation: CGFloat, cancelled: Bool) {
+        guard let origin = dragStartOffset else { return }
+        let next = TimelineSwipeTarget.resolvedAfterDragEnd(
+            origin: origin,
+            target: target,
+            canDelete: canDeleteEntry,
+            translationWidth: translation,
+            cancelled: cancelled
+        )
+        withAnimation(.easeInOut(duration: 0.2)) {
+            swipeTarget = next
+            dragTranslation = 0
+            dragStartOffset = nil
+        }
+    }
+
+    private func closeSwipe() {
+        withAnimation(.easeInOut(duration: 0.2)) { swipeTarget = nil }
+    }
 }
 
 private enum TimelineEntryColors {
@@ -440,6 +611,24 @@ enum TimelineSwipeTarget: Equatable {
         default: return current
         }
     }
+
+    /// 结束拖拽时依据起源与水平位移原子落定目标状态，避免松手先归零再弹开。
+    static func resolvedAfterDragEnd(
+        origin: CGFloat,
+        target: TimelineSwipeTarget,
+        canDelete: Bool,
+        translationWidth: CGFloat,
+        cancelled: Bool
+    ) -> TimelineSwipeTarget? {
+        guard canDelete else { return nil }
+        let decision = cancelled ? RowInteractionDecision.none
+            : RowInteractionDecision.resolveDrag(translationWidth: translationWidth, translationHeight: 0)
+        switch decision {
+        case .open: return target
+        case .close: return nil
+        default: return origin < 0 ? target : nil
+        }
+    }
 }
 
 /// 卡片平移量包含按钮宽度和留白，避免卡片命中区域遮住删除按钮。
@@ -458,6 +647,16 @@ enum TimelineSwipeLayout {
 
     static func entryOffset(isOpen: Bool) -> CGFloat {
         isOpen ? -(entryButtonWidth + entryButtonGap) : 0
+    }
+
+    static func clampedOffset(origin: CGFloat, translation: CGFloat, openOffset: CGFloat) -> CGFloat {
+        min(0, max(openOffset, origin + translation))
+    }
+
+    static func revealProgress(offset: CGFloat, openOffset: CGFloat) -> Double {
+        let full = abs(openOffset)
+        guard full > 0 else { return 0 }
+        return min(1, max(0, Double(abs(offset) / full)))
     }
 }
 

@@ -17,7 +17,7 @@ struct ExternalSourceDescriptor: Hashable, Sendable, Codable {
     var identityKey: String { "\(providerID)|\(instanceID)" }
 }
 
-/// 来源能力声明，取代散落在 UI 里的整数判断。
+/// 来源能力声明，集中描述数据源支持的检索、播放与账户功能。
 struct SourceCapabilities: Sendable, Equatable, Hashable, Codable {
     var canSearch: Bool
     var canBrowseWork: Bool
@@ -38,7 +38,7 @@ struct SourceCapabilities: Sendable, Equatable, Hashable, Codable {
     /// 是否需要注入自定义请求头才能取到媒体。
     var requiresCustomMediaHeaders: Bool
 
-    /// 第一期只读外源：可搜索、可看详情、可播放在线媒体，不写账户、不写本地状态。
+    /// 只读外源默认能力集：支持搜索、详情与在线播放，禁用账户及本地持久化操作。
     static let readOnlyExternal = SourceCapabilities(
         canSearch: true,
         canBrowseWork: true,
@@ -95,37 +95,199 @@ struct SourceEntityRef: Hashable, Sendable, Identifiable {
 }
 
 enum ExternalSourceSortOrder: String, CaseIterable, Hashable, Sendable {
-    case latest, trending, popular, topRated
+    case latest, latestRelease, oldestRelease, latestUpload, titleAsc, titleDesc, trending, popular, topRated, relevance, longest, mostViewed, mostCommented, random
 
     var displayName: String {
         switch self {
         case .latest: return "最新"
+        case .latestRelease: return "最新发布"
+        case .oldestRelease: return "最早发布"
+        case .latestUpload: return "最新上传"
+        case .titleAsc: return "标题 A-Z"
+        case .titleDesc: return "标题 Z-A"
         case .trending: return "急上升"
         case .popular: return "人气"
         case .topRated: return "高评价"
+        case .relevance: return "相关度"
+        case .longest: return "最长"
+        case .mostViewed: return "最多观看"
+        case .mostCommented: return "最多评论"
+        case .random: return "随机"
         }
     }
+
+    var supportsSortDirection: Bool {
+        switch self {
+        case .random, .oldestRelease, .titleAsc, .titleDesc, .mostCommented, .relevance:
+            return false
+        default:
+            return true
+        }
+    }
+}
+
+enum ExternalSourceSortDirection: String, CaseIterable, Hashable, Sendable {
+    case desc, asc
+
+    var label: String { self == .asc ? "升序" : "降序" }
+}
+
+/// 排序附加的时间窗口（部分外源支持按周/月/半年/年过滤观看或评论排行）。
+enum ExternalSourceSortTimeRange: String, CaseIterable, Hashable, Sendable {
+    case all, recent, week, twoWeeks, month, sixMonths, year
+
+    var displayName: String {
+        switch self {
+        case .all: return "全部时间"
+        case .recent: return "近期"
+        case .week: return "本周"
+        case .twoWeeks: return "两周"
+        case .month: return "本月"
+        case .sixMonths: return "半年"
+        case .year: return "今年"
+        }
+    }
+
+    var japaneseAsmrQueryValue: String? {
+        switch self {
+        case .all: return nil
+        case .recent: return "recent"
+        case .week: return "week"
+        case .twoWeeks: return "2_weeks"
+        case .month: return "month"
+        case .sixMonths: return "6_months"
+        case .year: return "year"
+        }
+    }
+}
+
+/// 外部音源按年/月归档浏览的条件（`month == nil` 表示整年）。
+struct ExternalSourceArchiveMonth: Hashable, Sendable {
+    let year: Int
+    let month: Int?
+
+    init?(year: Int, month: Int? = nil) {
+        guard (2018...2100).contains(year) else { return nil }
+        if let month {
+            guard (1...12).contains(month) else { return nil }
+        }
+        self.year = year
+        self.month = month
+    }
+
+    var pathPrefix: String {
+        if let month {
+            return String(format: "/date/%04d/%02d/", year, month)
+        }
+        return String(format: "/date/%04d/", year)
+    }
+
+    var shortLabel: String {
+        if let month {
+            return String(format: "%04d/%02d", year, month)
+        }
+        return String(format: "%04d", year)
+    }
+}
+
+/// JASMR 高级多维筛选条件（上传日期、时长区间、年龄分级与搜索曲目开关）。
+struct ExternalJasmrFilterOptions: Hashable, Sendable {
+    enum UploadDate: String, CaseIterable, Hashable, Sendable {
+        case alltime, week, month, year
+
+        var displayName: String {
+            switch self {
+            case .alltime: return "全部时间"
+            case .week: return "本周"
+            case .month: return "本月"
+            case .year: return "今年"
+            }
+        }
+    }
+
+    static let unlimitedMaxDurationMinutes = 6000
+    static let minDurationPresets = [0, 10, 30, 60, 120, 180, 300]
+    static let maxDurationPresets = [unlimitedMaxDurationMinutes, 300, 180, 120, 60, 30, 10]
+    static let defaultFilter = ExternalJasmrFilterOptions()
+
+    var uploadDate: UploadDate = .alltime
+    var minDurationMinutes: Int = 0
+    var maxDurationMinutes: Int = ExternalJasmrFilterOptions.unlimitedMaxDurationMinutes
+    var includeAllAges: Bool = true
+    var includeR15: Bool = true
+    var includeR18: Bool = true
+    var searchTracks: Bool = false
+
+    static func durationPresetLabel(minutes: Int, isMaxLimit: Bool = false) -> String {
+        if isMaxLimit && minutes >= unlimitedMaxDurationMinutes { return "无" }
+        switch minutes {
+        case 0: return "无"
+        case 10: return "10 分钟"
+        case 30: return "30 分钟"
+        case 60: return "1 小时"
+        case 120: return "2 小时"
+        case 180: return "3 小时"
+        case 300: return "5 小时"
+        default: return "\(minutes)m"
+        }
+    }
+}
+
+/// 外部音源作品的多语言文本视图（同作品音频下即时切换标题、标签与章节）。
+enum ExternalSourceContentLanguage: String, CaseIterable, Hashable, Sendable {
+    case japanese, chinese, english
+
+    var displayName: String {
+        switch self {
+        case .japanese: return "日文"
+        case .chinese: return "中文"
+        case .english: return "英文"
+        }
+    }
+}
+
+struct ExternalLocalizedVariant: Hashable, Sendable {
+    let language: ExternalSourceContentLanguage
+    let title: String
+    let genres: [String]
+    let audioChapters: [ExternalAudioChapter]
+    let circleName: String?
+    let voiceActors: [String]
 }
 
 /// 一次列表请求的完整位置；排序与筛选条件随分页、缓存和重试一起传递。
 struct ExternalSourceListRequest: Hashable, Sendable {
     let keyword: String
+    let tagQuery: String?
     let directory: String?
     let category: SourceEntityRef?
     let entity: SourceEntityRef?
     let sortOrder: ExternalSourceSortOrder
+    let sortDirection: ExternalSourceSortDirection
+    let sortTimeRange: ExternalSourceSortTimeRange
+    let archiveMonth: ExternalSourceArchiveMonth?
+    let jasmrFilters: ExternalJasmrFilterOptions?
     let page: Int
     let pageSize: Int
 
-    init(keyword: String = "", directory: String? = nil,
+    init(keyword: String = "", tagQuery: String? = nil, directory: String? = nil,
          category: SourceEntityRef? = nil, entity: SourceEntityRef? = nil,
          sortOrder: ExternalSourceSortOrder = .latest,
+         sortDirection: ExternalSourceSortDirection = .desc,
+         sortTimeRange: ExternalSourceSortTimeRange = .all,
+         archiveMonth: ExternalSourceArchiveMonth? = nil,
+         jasmrFilters: ExternalJasmrFilterOptions? = nil,
          page: Int, pageSize: Int) {
         self.keyword = keyword
+        self.tagQuery = tagQuery
         self.directory = directory
         self.category = category
         self.entity = entity
         self.sortOrder = sortOrder
+        self.sortDirection = sortDirection
+        self.sortTimeRange = sortTimeRange
+        self.archiveMonth = archiveMonth
+        self.jasmrFilters = jasmrFilters
         self.page = page
         self.pageSize = pageSize
     }
@@ -152,15 +314,12 @@ struct ExternalWorkMetadata: Hashable, Sendable {
     let price: Int?
     /// 原价（日元）；仅在打折时与 `price` 不同。
     let officialPrice: Int?
-    /// 是否处于打折中。
     let isOnSale: Bool
     /// 折扣百分比。
     let discountRate: Int?
     /// 评分（5 分制，两位小数）。
     let rating: Double?
-    /// 评分人数。
     let ratingCount: Int?
-    /// 销量。
     let salesCount: Int?
     /// 发售日期文本，原样展示不做解析。
     let releaseDate: String?
@@ -176,6 +335,24 @@ struct ExternalWorkMetadata: Hashable, Sendable {
     let audioChapters: [ExternalAudioChapter]
     let categories: [SourceEntityRef]
     let creators: [SourceEntityRef]
+    /// DLsite 社团名、声优名单、年龄分级与音频总时长（秒）；缺失为 nil/空。
+    let circleName: String?
+    let voiceActors: [String]
+    let ageRating: String?
+    let totalDurationSeconds: Int?
+    let hasCatalogEnrichment: Bool
+    let localizedVariants: [ExternalSourceContentLanguage: ExternalLocalizedVariant]
+
+    var availableContentLanguages: [ExternalSourceContentLanguage] {
+        ExternalSourceContentLanguage.allCases.filter { localizedVariants[$0] != nil }
+    }
+
+    func resolvedVariant(for language: ExternalSourceContentLanguage) -> ExternalLocalizedVariant? {
+        localizedVariants[language]
+            ?? localizedVariants[.chinese]
+            ?? localizedVariants[.japanese]
+            ?? localizedVariants[.english]
+    }
 
     /// 只提供部分字段的构造入口：站点标签随列表响应到达，价格类字段由详情补齐。
     init(price: Int? = nil,
@@ -192,7 +369,13 @@ struct ExternalWorkMetadata: Hashable, Sendable {
          genres: [String] = [],
          audioChapters: [ExternalAudioChapter] = [],
          categories: [SourceEntityRef] = [],
-         creators: [SourceEntityRef] = []) {
+         creators: [SourceEntityRef] = [],
+         circleName: String? = nil,
+         voiceActors: [String] = [],
+         ageRating: String? = nil,
+         totalDurationSeconds: Int? = nil,
+         hasCatalogEnrichment: Bool = false,
+         localizedVariants: [ExternalSourceContentLanguage: ExternalLocalizedVariant] = [:]) {
         self.price = price
         self.officialPrice = officialPrice
         self.isOnSale = isOnSale
@@ -208,13 +391,26 @@ struct ExternalWorkMetadata: Hashable, Sendable {
         self.audioChapters = audioChapters
         self.categories = categories
         self.creators = creators
+        self.circleName = circleName
+        self.voiceActors = voiceActors
+        self.ageRating = ageRating
+        self.totalDurationSeconds = totalDurationSeconds
+        self.hasCatalogEnrichment = hasCatalogEnrichment
+        self.localizedVariants = localizedVariants
     }
 
     /// 是否含详情增强字段；目录修改时间由目录行展示，不能单独撑出空的详情区域。
     var hasContent: Bool {
         price != nil || rating != nil || ratingCount != nil
-            || salesCount != nil || releaseDate != nil || publishedDate != nil || updatedDate != nil || !genres.isEmpty
-            || !categories.isEmpty || !creators.isEmpty
+            || salesCount != nil || releaseDate != nil || publishedDate != nil || updatedDate != nil
+            || !genres.isEmpty || !categories.isEmpty || !creators.isEmpty
+            || circleName != nil || !voiceActors.isEmpty || ageRating != nil || totalDurationSeconds != nil
+            || !audioChapters.isEmpty || !localizedVariants.isEmpty
+    }
+
+    /// 供外源详情与卡片统一展示：社团/声优/分级/发售日/总时长等目录级字段。
+    var hasRichCatalogFields: Bool {
+        circleName != nil || !voiceActors.isEmpty || ageRating != nil || releaseDate != nil || totalDurationSeconds != nil
     }
 
     /// 打折时展示「原价」，未打折或原价不高于现价时返回 nil。
@@ -467,15 +663,13 @@ enum ExternalSourceError: Error, Equatable, LocalizedError {
     case malformedResponse(endpoint: String, field: String)
     case unsupportedMedia
     case unsupportedFilter
+    case rateLimited(retryAfterSeconds: Int?)
     case identityAllocationFailed
     /// 服务端以业务信封返回的应用级错误（如 AList 的 `code != 200`），不属于网络故障。
     case remoteApplicationError(code: Int, message: String)
 
-    /// `localizedDescription` 只能返回 `String`，界面按原样显示。
-    ///
-    /// 单个词的文案保留中文原文（既是键、也是 `AListSourceProviderTests` 锁定的断言），
-    /// 由展示方用 `neiroLocalized` 查表解析；插值拼出来的整句不是语言表的键，
-    /// 必须在这里用语言表里的 `%@`/`%lld` 模式重新组装。
+    /// 无参错误返回中文键名供展示方 `.neiroLocalized` 查表（并对齐 `AListSourceProviderTests` 断言）。
+    /// 带插值整句必须在此通过 `NeiroLocalization.string(...)` 按 `%@`/`%lld` 格式化返回。
     var errorDescription: String? {
         switch self {
         case .providerUnavailable: return "外部音源暂时不可用"
@@ -493,9 +687,17 @@ enum ExternalSourceError: Error, Equatable, LocalizedError {
             return String(format: NeiroLocalization.string("外部音源响应格式异常（%@：%@）"), endpoint, field)
         case .unsupportedMedia: return "外部音源的媒体格式暂不支持"
         case .unsupportedFilter: return "此外部音源不支持所选筛选条件"
+        case .rateLimited(let retryAfterSeconds):
+            if let seconds = retryAfterSeconds, seconds > 0 {
+                return String(format: NeiroLocalization.string("请求过于频繁，请约 %lld 秒后重试"), Int64(seconds))
+            }
+            return "请求过于频繁，请稍后重试"
         case .identityAllocationFailed: return "外部音源身份注册失败"
         case .remoteApplicationError(let code, let message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if code == 451 {
+                return "当前地区受限（451）"
+            }
             guard !trimmed.isEmpty, Self.isDisplayableRemoteMessage(trimmed) else {
                 return String(format: NeiroLocalization.string("外部音源返回错误（%lld）"), code)
             }
@@ -523,12 +725,14 @@ enum ExternalSourceError: Error, Equatable, LocalizedError {
 
 // MARK: - Provider 协议
 
-/// 外部音源适配器：搜索、浏览、详情、文件树与媒体解析。
-/// 第一期实现必须只读，不得调用任何账户写入或站点写入接口。
+/// 外部音源适配器：提供搜索、浏览、详情、文件树与媒体解析。
+/// 实现必须保持只读，不得调用任何账户或站点写入接口。
 protocol ExternalSourceProvider: Sendable {
     var descriptor: ExternalSourceDescriptor { get }
     /// 列表不带详情元数据的来源，在首屏显示后按需补齐；不改变持久化能力模型。
     var requiresListMetadataEnrichment: Bool { get }
+    /// 来源是否提供 `enrichWorks` 批量丰富接口；为 false 时视图模型逐项并发调用 `fetchWork`。
+    var supportsBatchMetadataEnrichment: Bool { get }
     func list(_ request: ExternalSourceListRequest) async throws -> ExternalSourcePage<Work>
     func fetchCategories() async throws -> [SourceEntityRef]
     func search(keyword: String, page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work>
@@ -546,12 +750,21 @@ protocol ExternalSourceProvider: Sendable {
     func fetchChildWorks(ref: SourceWorkRef) async throws -> [Work]
     /// 显式刷新时丢弃当前来源的目录缓存；普通导航仍可复用已加载目录。
     func invalidateDirectoryCache() async
+    /// 列表批量元数据补全；默认按需逐项调用 `fetchWork`，支持批量的来源可重写以减少请求次数。
+    func enrichWorks(_ works: [Work]) async -> [Work]
+    /// 详情页音轨文件大小与时长按需异步探测补全；默认原样返回。
+    func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode]
 }
 
 extension ExternalSourceProvider {
     var requiresListMetadataEnrichment: Bool { false }
+    var supportsBatchMetadataEnrichment: Bool { false }
 
     func fetchCategories() async throws -> [SourceEntityRef] { [] }
+
+    func enrichWorks(_ works: [Work]) async -> [Work] { works }
+
+    func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode] { tracks }
 
     func list(_ request: ExternalSourceListRequest) async throws -> ExternalSourcePage<Work> {
         guard request.category == nil, request.entity == nil, request.sortOrder == .latest else {
@@ -595,7 +808,7 @@ enum ExternalRJPattern {
         normalized(raw) != nil
     }
 
-    /// 规范化为大写 `RJ########`；不匹配时返回 nil。
+    /// 规范化为大写 `RJ` + 6~8 位数字（不补零）；不匹配时返回 nil。
     static func normalized(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard trimmed.count >= 8, trimmed.count <= 10, trimmed.hasPrefix("RJ") else { return nil }
@@ -619,7 +832,7 @@ enum ExternalRJPattern {
 
 // MARK: - 本地 ID 分配
 
-/// 第一期会话内 ID 分配器：只保证单次运行内唯一，不落地持久化。
+/// 会话内临时 ID 分配器：仅保证单次运行内唯一，不落地持久化。
 /// 稳定身份由 `SourceMountIdentity` 承担，不从整数 ID 反推。
 @MainActor
 final class ExternalWorkIDAllocator {

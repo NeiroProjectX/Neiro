@@ -40,26 +40,36 @@ final class AnnualListeningHeatmapTests: XCTestCase {
 
     func testHeatLevel1ForSmallPositive() {
         XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 1), 1)
-        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 599), 1)
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 299), 1)
     }
 
-    func testHeatLevel2ForTenMin() {
-        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 600), 2)
-        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 1799), 2)
+    func testHeatLevel2ForFiveMin() {
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 300), 2)
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 899), 2)
     }
 
-    func testHeatLevel3ForThirtyMin() {
-        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 1800), 3)
-        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 3599), 3)
+    func testHeatLevel3ForFifteenMin() {
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 900), 3)
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 1799), 3)
     }
 
-    func testHeatLevel4ForSixtyMin() {
-        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 3600), 4)
-        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 7200), 4)
+    func testHeatLevel4ForThirtyMin() {
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 1800), 4)
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 3599), 4)
+    }
+
+    func testHeatLevel5ForSixtyMin() {
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 3600), 5)
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 7199), 5)
+    }
+
+    func testHeatLevel6ForTwoHours() {
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 7200), 6)
+        XCTAssertEqual(AnnualHeatPalette.heatLevel(seconds: 14400), 6)
     }
 
     func testColorDoesNotCrash() {
-        for level in 0...4 {
+        for level in 0...6 {
             _ = AnnualHeatPalette.color(level: level, isDark: true)
             _ = AnnualHeatPalette.color(level: level, isDark: false)
         }
@@ -187,7 +197,7 @@ final class AnnualListeningHeatmapTests: XCTestCase {
             }
         }
         XCTAssertEqual(target?.seconds, 7200)
-        XCTAssertEqual(target?.level, 4)
+        XCTAssertEqual(target?.level, 6)
     }
 
     // MARK: - 月标签结构（week==真实列，不篡改 rawWeek）

@@ -143,7 +143,6 @@ actor ArtworkColorExtractor {
         while steps < Self.playedGradientMaxSegmentsPerPair {
             steps += 1
             let fraction = CGFloat(steps - 1) / CGFloat(steps)
-            // 计算各通道分量插值以检查步进变化。
             let next = (start.0 + (end.0 - start.0) * fraction,
                         start.1 + (end.1 - start.1) * fraction,
                         start.2 + (end.2 - start.2) * fraction)
@@ -185,7 +184,7 @@ actor ArtworkColorExtractor {
     /// 相邻颜色对之间的最大细分步数。
     private static let playedGradientMaxSegmentsPerPair = 8
 
-    // MARK: - 浅色调色板
+    // MARK: - 封面取色与浅色调色板
 
     private struct Swatch {
         var red: CGFloat = 0

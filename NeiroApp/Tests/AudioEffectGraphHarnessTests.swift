@@ -21,9 +21,7 @@ final class AudioEffectGraphHarnessTests: XCTestCase {
         graph.setChannelMode(.leftOnly)
         graph.setGainDB(12)
         graph.confirmPendingGain()
-        // 峰值保护现在是**可选的前瞻限制器**（天花板 -0.3 dBFS），不再是原来那个
-        // 只要 |x|>0.9 就无条件动作的即时软限幅。要断言"正增益触发削峰保护"，
-        // 必须先把它打开——否则这条断言测的是"默认关闭"，不再代表任何防护。
+        // 峰值保护为可选的前瞻限制器（天花板 -0.3 dBFS），须显式启用后再断言正增益削峰保护。
         graph.setLimiterEnabled(true)
         try graph.attach(to: item, track: track, captureCapacity: 48_000)
         // Updating an attached tap must be possible without rebuilding it.
@@ -84,9 +82,7 @@ final class AudioEffectGraphHarnessTests: XCTestCase {
         XCTAssertEqual(originalRMS, 0.05 / sqrt(2), accuracy: 0.0005)
 
         // 1 kHz 探针落在十段表的哪一段，就把 6 dB 加在哪一段。
-        // 六段时代的"下标 2"曾经正好是 1 kHz；现在频点是
-        // [31, 60, 125, 250, 500, 1k, 2k, 4k, 8k, 16k]，按频率查表而不是写死下标，
-        // 以后再调频点表也不会让这条断言静默失效。
+        // 按 1 kHz 频率在 AudioEQBand.frequencies 中动态定位下标，避免频段表调整导致下标错位。
         let probeFrequency = 1_000.0
         let band = try XCTUnwrap(AudioEQBand.frequencies.firstIndex(of: probeFrequency),
                                  "十段表里必须有 1 kHz 这一条，否则探针与提升段对不上")

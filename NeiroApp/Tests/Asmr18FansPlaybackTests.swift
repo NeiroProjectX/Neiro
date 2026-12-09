@@ -113,6 +113,10 @@ final class Asmr18FansPlaybackTests: XCTestCase {
         snapshots.append(snapshot(player: player, service: service, phase: "chapter-advanced"))
 
         service.pause()
+        try await wait(item: item, player: player, service: service, deadline: deadline,
+                       phase: "hls pause settled") {
+            player.rate == 0 && player.timeControlStatus == .paused && !service.isPlaying
+        }
         let pausedAt = player.currentTime().seconds
         try await Task.sleep(for: .milliseconds(180))
         XCTAssertEqual(player.rate, 0)

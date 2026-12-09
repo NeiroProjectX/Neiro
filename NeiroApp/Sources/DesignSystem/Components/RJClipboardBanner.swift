@@ -32,10 +32,10 @@ final class ClipboardWorkCoordinator {
 
         guard let match = RJClipboardMatcher.match(trimmed) else { return }
 
-        // 立即展示悬浮面板！无需等待网络请求，零延迟呈现
+        // 先立即呈现内嵌提示条，不阻塞等待网络请求
         self.present(match: match)
 
-        // 后台异步预取完整作品元数据（若成功则无缝升级）
+        // 后台异步预取完整作品元数据（若成功则补全 detectedWork）
         Task { @MainActor in
             do {
                 let work = try await api.getWork(id: match.id)
@@ -100,7 +100,6 @@ struct RJClipboardBanner: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 8) {
-                // 左侧 14pt 绯红小图钉图标 + 等宽加粗 RJ 号
                 HStack(spacing: 6) {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 14, weight: .semibold))
@@ -113,7 +112,6 @@ struct RJClipboardBanner: View {
 
                 Spacer(minLength: 12)
 
-                // 右侧提示文字固定为「打开」
                 HStack(spacing: 4) {
                     Text(NeiroLocalization.string("打开"))
                         .font(.system(size: 13, weight: .semibold))

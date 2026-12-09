@@ -58,7 +58,7 @@ struct SwipeDeleteRow<Content: View>: View {
             }
             // 整个链条随 reveal 向左平移
             .offset(x: -reveal * revealDistance)
-            // 裁剪卡片区域。
+            // 将行主体与右侧滑出按钮裁剪在原行矩形边界内。
             .clipShape(RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
             .contentShape(Rectangle())
             .background {
@@ -80,7 +80,6 @@ struct SwipeDeleteRow<Content: View>: View {
                 onChanged: handleSwipeChanged,
                 onEnded: handleSwipeEnded
             ))
-            // 直接手势模式下的轻点操作处理。
             .onTapGesture { if useDirectSwipe { handleTap() } }
             .onChange(of: enabled) { _, isNowEnabled in
                 if !isNowEnabled && reveal > 0 {
@@ -123,12 +122,10 @@ struct SwipeDeleteRow<Content: View>: View {
     private func handleTap() {
         guard isEnabled else { return }
         if isOpen {
-            // 已展开时轻点收起。
             withAnimation(.easeOut(duration: 0.2)) {
                 reveal = 0
             }
         } else {
-            // 未展开时触发打开操作。
             onOpen?()
         }
     }

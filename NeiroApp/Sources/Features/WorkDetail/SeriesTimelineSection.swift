@@ -20,8 +20,8 @@ struct SeriesTimelineSection: View {
             cardsScrollView
                 .padding(.top, 10)
         }
-        .padding(.top, 20)
-        .padding(.bottom, 8)
+        .padding(.top, 14)
+        .padding(.bottom, 4)
     }
 
     // MARK: - 标题栏
@@ -63,7 +63,7 @@ struct SeriesTimelineSection: View {
 
     private var cardsScrollView: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: 16) {
+            HStack(alignment: .top, spacing: 16) {
                 ForEach(group.items) { item in
                     WorkCard(
                         work: item.primaryWork,

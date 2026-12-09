@@ -17,6 +17,13 @@ struct SearchEntity: Decodable, Identifiable, Equatable, Hashable {
         case id, name, count, i18n
     }
 
+    init(id: String, name: String, count: Int = 0, i18n: [String: String]? = nil) {
+        self.id = id
+        self.name = name
+        self.count = count
+        self.i18n = i18n
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         if let intId = try? c.decode(Int.self, forKey: .id) {
@@ -203,4 +210,15 @@ final class SearchCandidateIndex {
     }
 
     func state(for kind: Kind) -> LoadState { stateFor(kind) }
+
+    /// 按表达式原值精确匹配已缓存实体，供重开高级搜索时恢复真实计数与身份。
+    func findEntity(_ kind: Kind, matchingExpressionValue value: String) -> SearchEntity? {
+        let pool: [SearchEntity]
+        switch kind {
+        case .tag:    pool = tags
+        case .va:     pool = vas
+        case .circle: pool = circles
+        }
+        return pool.first { $0.expressionValue.caseInsensitiveCompare(value) == .orderedSame }
+    }
 }

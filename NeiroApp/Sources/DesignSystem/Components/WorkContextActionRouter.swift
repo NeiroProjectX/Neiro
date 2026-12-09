@@ -17,7 +17,7 @@ struct WorkContextActionRouter {
 
     func favouriteTitle(for workID: Int) -> String {
         let isFav = library.isFavourite(workID: workID) ?? false
-        return isFav ? "取消收藏" : "收藏"
+        return isFav ? "取消收藏" : "收藏作品"
     }
 
     func favouriteImage(for workID: Int) -> String {
@@ -81,13 +81,13 @@ struct WorkContextActionRouter {
                 await library.toggleFavourite(workID: work.id)
             }
         case .mark:
-            floatingPanel.present(
+            floatingPanel.presentSheet(
                 WorkContextProgressView(workID: work.id, workSnapshot: work, accountKey: accountKey,
                                         sessionRevision: auth.sessionRevision),
-                dismissOnOutsideTap: true
+                detents: [.height(390), .medium]
             )
         case .addToPlaylist:
-            floatingPanel.present(AddToPlaylistSheet(workID: work.id))
+            floatingPanel.presentSheet(AddToPlaylistSheet(workID: work.id), detents: [.medium, .large])
         case .copyTitle, .copyRJ:
             break // 已在上方处理
         }

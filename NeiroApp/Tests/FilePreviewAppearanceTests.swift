@@ -74,7 +74,7 @@ final class FilePreviewAppearanceTests: XCTestCase {
             FilePreviewAppearance.apply(to: view, colorScheme: scheme)
             let style: UIUserInterfaceStyle = scheme == .dark ? .dark : .light
             XCTAssertEqual(view.overrideUserInterfaceStyle, style)
-            XCTAssertEqual(view.backgroundColor, UIColor(NeiroTheme.background)
+            XCTAssertEqual(view.backgroundColor, UIColor(NeiroTheme.surface)
                 .resolvedColor(with: UITraitCollection(userInterfaceStyle: style)))
             XCTAssertTrue(view.document === document)
             XCTAssertTrue(view.currentPage === page)

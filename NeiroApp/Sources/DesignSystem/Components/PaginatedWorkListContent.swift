@@ -18,6 +18,8 @@ struct PaginatedWorkListContent: View {
     /// 是否显示内置空态。调用方自行控制状态互斥时传 false。
     var showsEmptyState: Bool = true
     var appliesBlocklist: Bool = true
+    var showsBlockedNotice: Bool = true
+    var blockedNoticeTotalCount: Int? = nil
 
     var body: some View {
         MasonryWorkGrid(
@@ -27,14 +29,16 @@ struct PaginatedWorkListContent: View {
             onTapWork: onTapWork,
             onContextAction: onContextAction,
             favouriteLabel: favouriteLabel,
-            appliesBlocklist: appliesBlocklist
+            appliesBlocklist: appliesBlocklist,
+            showsBlockedNotice: showsBlockedNotice,
+            blockedNoticeTotalCount: blockedNoticeTotalCount
         )
         .padding(.horizontal, 14)
 
         if showsEmptyState, works.isEmpty {
             EmptyStateView(title: "暂无作品",
                            systemImage: "waveform",
-                           message: "换个条件或下拉刷新试试")
+                           message: "换个条件试试")
                 .frame(minHeight: 260)
                 .padding(.top, 40)
         }

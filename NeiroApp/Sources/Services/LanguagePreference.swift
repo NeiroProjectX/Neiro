@@ -63,6 +63,7 @@ final class LanguagePreference {
         didSet {
             guard choice != oldValue else { return }
             defaults.set(choice.rawValue, forKey: Self.storageKey)
+            syncAppleLanguages()
         }
     }
 
@@ -73,6 +74,25 @@ final class LanguagePreference {
         // 已保存的选择优先；没有保存或值已失效时跟随系统。
         let stored = defaults.string(forKey: Self.storageKey)
         self.choice = stored.flatMap(Choice.init(rawValue:)) ?? .system
+        syncAppleLanguages()
+    }
+
+    /// 同步 `AppleLanguages`，避免系统编辑菜单等 UIKit 控件回退为日语或与当前选择不一致。
+    private func syncAppleLanguages() {
+        guard defaults === UserDefaults.standard else { return }
+        switch choice {
+        case .system:
+            defaults.removeObject(forKey: "AppleLanguages")
+            if let globalLanguages = defaults.array(forKey: "AppleLanguages") as? [String],
+               let first = globalLanguages.first {
+                let resolved = Self.systemIdentifier(from: globalLanguages)
+                if !Self.isDirectBundleMatch(first, resolved: resolved) {
+                    defaults.set([resolved], forKey: "AppleLanguages")
+                }
+            }
+        case .simplifiedChinese, .japanese, .english:
+            defaults.set([choice.rawValue], forKey: "AppleLanguages")
+        }
     }
 
     /// 注入 `\.locale` 的语言。跟随系统时也给出明确结果，不使用
@@ -88,10 +108,15 @@ final class LanguagePreference {
 
     /// 系统语言映射到我们支持的语言；不认识的一律回落简体中文。
     ///
-    /// `nonisolated`：只读 `Locale.preferredLanguages` 与静态常量，不碰 actor 状态，
+    /// `nonisolated`：只读 `UserDefaults` 语言列表、`Locale.preferredLanguages` 与静态常量，不碰 actor 状态，
     /// 但 `NeiroLocalization` 需要在非主线程上下文里取用。
     nonisolated static var systemIdentifier: String {
-        let preferred = Locale.preferredLanguages
+        let preferred = (UserDefaults.standard.array(forKey: "AppleLanguages") as? [String])
+            ?? Locale.preferredLanguages
+        return systemIdentifier(from: preferred)
+    }
+
+    nonisolated private static func systemIdentifier(from preferred: [String]) -> String {
         for identifier in preferred {
             if let matched = match(identifier) {
                 return matched
@@ -100,11 +125,24 @@ final class LanguagePreference {
         return fallbackIdentifier
     }
 
+    nonisolated private static func isDirectBundleMatch(_ identifier: String, resolved: String) -> Bool {
+        let normalized = identifier.replacingOccurrences(of: "_", with: "-").lowercased()
+        switch resolved {
+        case "zh-Hans":
+            return normalized.hasPrefix("zh-hans")
+        case "ja":
+            return normalized == "ja" || normalized.hasPrefix("ja-")
+        case "en":
+            return normalized == "en" || normalized.hasPrefix("en-")
+        default:
+            return false
+        }
+    }
+
     /// 把任意语言标识归一到支持列表里的一个；无法归一返回 nil。
     ///
-    /// 先按去掉地区后缀的语言码判断，再按脚本细分中文，
-    /// 这样 `zh-Hant-TW`、`zh-Hant`、`zh-TW` 都落到简体中文，
-    /// 而不是被 CFBundle 当成「不匹配」再挑到日语。
+    /// 按主语言子标签直接匹配，将全部 `zh` 变体（含 `zh-Hant-TW`、`zh-Hant`、`zh-TW`）
+    /// 统一归入简体中文，避免被 CFBundle 当成「不匹配」而挑到日语。
     nonisolated static func match(_ identifier: String) -> String? {
         let normalized = identifier.replacingOccurrences(of: "_", with: "-").lowercased()
         guard let language = normalized.split(separator: "-").first.map(String.init),

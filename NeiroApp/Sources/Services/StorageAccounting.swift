@@ -218,23 +218,17 @@ final class StorageAccountingService: StorageAccounting {
     /// 不覆盖 `lastSuccessfulSnapshot`，防止迟到旧快照覆盖清理后新快照。
     private var scanGeneration: UInt64 = 0
 
-    /// per-category clear operation token：每类 clear 开始时递增各自槽位；`forcedRescan` 按类别
-    /// 检查对应 token（非 `scanGeneration`），不受普通 `cancel`（仅递增 `scanGeneration`）影响。
-    /// **image/audio token 独立**：一类 clear 递增自己的 token 不影响另一类复核 apply
-    /// （旧单一 `clearOperationToken` 会被并发另一类 clear 覆盖，导致先开始的一类复核失效）。
+    /// 按类别独立的 clear operation token：每类 clear 开始时递增各自槽位，`forcedRescan` 仅校验
+    /// 对应类别 token，不受普通 `cancel`（仅递增 `scanGeneration`）或其他类别 clear 影响。
     private var clearOperationTokens: [StorageCategory: UInt64] = [:]
 
     /// clear 进行中计数：任意类别 clear 进行中时 >0，阻塞外部 `refresh`（返回 `.cancelled`），
-    /// 防止外部 refresh 产生可被 clear 复核复用的中间态。按类别递增/递减，使并发 image/audio clear
-    /// 不因一方先完成而提前释放另一方 barrier。
-    /// clear 复核用专属 `forcedRescan` 绕过 single-flight 创建独立新一代 scan。
+    /// 防止外部扫描产生可被复核误用的中间态；clear 复核改走独立 `forcedRescan`。
     private var clearBarrierCount: Int = 0
     private var isClearing: Bool { clearBarrierCount > 0 }
 
-    /// 按类别的 clear 单飞任务：并发同类别 `clear` 复用同一清理 Task，避免第二个 clear 覆盖
-    /// `clearOperationTokens[category]`/barrier 或提前结束。image/audio 各自独立槽位，不互相覆盖。
-    /// Task 闭包只执行 perform；等待结果的调用方负责清槽，避免过早释放屏障。
-    /// 由 owner/复用者 await 后调用 `finishClearIfCurrent(category:id:)` 幂等收口。
+    /// 按类别的 clear 单飞任务：同类别并发 `clear` 复用同一 Task；各可清类别独立槽位。
+    /// Task 仅执行 perform，由 owner 与复用者 await 后经 `finishClearIfCurrent(category:id:)` 幂等释放屏障。
     private var clearTasks: [StorageCategory: Task<ClearResult, Error>] = [:]
 
     /// 按类别的当前 clear 单飞操作 id（owner 创建时递增分配）；`finishClearIfCurrent` 仅当传入 id
@@ -494,9 +488,8 @@ final class StorageAccountingService: StorageAccounting {
         }
     }
 
-    /// 按类别的 clear 单飞调度：并发同类别 clear 复用同一清理 Task；image/audio 各自独立槽位，
-    /// 不互相覆盖。**跨类别串行**：不同类别 clear 等待当前 clear 完成再启动，不并发扫描，
-    /// 防止两个类别 forcedRescan（全快照）交错导致旧快照覆盖另一类更新。成功/失败都幂等 finish 释放 barrier。
+    /// 按类别的 clear 单飞调度：同类别并发复用同一清理 Task；跨类别通过串行门闩排队启动，
+    /// 防止多类 `forcedRescan` 全快照交错覆盖。成功与失败均通过 `finishClearIfCurrent` 幂等释放屏障。
     private func performClearSingleFlight(category: StorageCategory,
                                          perform: @escaping @MainActor () async throws -> ClearResult) async throws -> ClearResult {
         // 同类别单飞：复用进行中的同类别 clear（task 存在意味着 crossCategoryClearBusy=true，
@@ -761,7 +754,7 @@ final class StorageAccountingService: StorageAccounting {
     /// - 临时文件、头像和字幕不跳过隐藏文件；字幕资产、索引与导入暂存一起计量。
     nonisolated static func defaultMeasureDirectory(at url: URL, category: StorageCategory) async throws -> CategoryMeasurement {
         if category == .audioCache {
-            // 防御：scan 不应经 measureDirectory 测 audioCache，但若被调到则走不可靠兑底。
+            // 防御：scan 不应经 measureDirectory 测 audioCache，若被直接调用则回退不可靠兜底。
             return try await unreliableAudioCacheMeasurement(at: url)
         }
         let fm = FileManager.default
@@ -774,7 +767,7 @@ final class StorageAccountingService: StorageAccounting {
         return .value(bytes)
     }
 
-    /// 无 seam 兑底音频计量：目录不存在 → `.missing`（真实 0）；目录存在 → `.failed`
+    /// 无 seam 兜底音频计量：目录不存在 → `.missing`（真实 0）；目录存在 → `.failed`
     /// （无法可靠计量稀疏文件—— 单数据文件 + `seek(toOffset:)` Range 写产生稀疏文件，
     /// 逻辑长度远大于实际已缓存字节，**不能按 fileSize 伪精确**）。
     /// 集成层由 `AudioCacheClearing.currentCachedBytes` seam（`AudioDiskCacheClearingAdapter`）提供 manifests.cachedBytes 权威值。
@@ -791,54 +784,75 @@ final class StorageAccountingService: StorageAccounting {
         return .failed("audioCache 无法可靠计量：稀疏文件逻辑长度不代表已缓存字节，须注入 AudioCacheClearing seam")
     }
 
-    /// 默认 SwiftData 测量：store + sidecar（`.store` / `.store-wal` / `.store-shm`）字节求和。
+    /// 默认 SwiftData 测量：扫描 `resolver()` 所在目录及多账号隔离目录 `NeiroAccounts/*/` 中的主库与 sidecar（`.wal` / `.shm`）字节求和；
     /// resolver 返回 nil → `.failed`（无法解析，unknown，不扫父目录）；
-    /// 三文件全不存在 → `.missing`（真实 0，container init 失败未建 store）；
-    /// 读大小失败 → `.failed`；累加溢出 → `.failed`（不回绕负数）。
-    /// SwiftData 仅 3 文件不涉及大目录递归，不主动 throw `CancellationError`；签名 `throws` 与 seam 一致。
+    /// 目标主库与多账号隔离目录均未建库 → `.missing`（真实 0，container init 失败未建 store）；
+    /// `resolver()` 指向的 store 若存在，则直接测量该路径及同级文件（兼顾单账号旧库与测试注入路径）；
+    /// 若在应用支持目录下已启用多账号隔离目录，再汇总 `NeiroAccounts/*/` 中的各账号 `playback.sqlite`。
     nonisolated static func defaultMeasureSwiftData(_ resolver: @Sendable () -> URL?) async throws -> CategoryMeasurement {
-        guard var storeURL = resolver() else {
+        guard let storeURL = resolver() else {
             return .failed("无法解析 SwiftData store URL")
         }
         let fm = FileManager.default
-        if !fm.fileExists(atPath: storeURL.path) {
-            let parent = storeURL.deletingLastPathComponent()
-            if let files = try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
-                let candidates = files.filter { $0.pathExtension == "store" || $0.pathExtension == "sqlite" }
-                if let match = candidates.first(where: { fm.fileExists(atPath: $0.path) }) {
-                    storeURL = match
+        let parent = storeURL.deletingLastPathComponent()
+        var storeRoots: [URL] = []
+
+        if fm.fileExists(atPath: storeURL.path) {
+            storeRoots.append(storeURL)
+        } else if let files = try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
+            let candidates = files.filter { $0.pathExtension == "store" || $0.pathExtension == "sqlite" }
+            if let match = candidates.first(where: { fm.fileExists(atPath: $0.path) }) {
+                storeRoots.append(match)
+            }
+        }
+
+        if let accountsDir = AccountStorageScope.accountsRootDirectory(base: parent),
+           let accountFolders = try? fm.contentsOfDirectory(
+                at: accountsDir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+           ) {
+            for folder in accountFolders {
+                let scopedDB = folder.appendingPathComponent(AccountStorageScope.playbackDatabaseFileName, isDirectory: false)
+                if fm.fileExists(atPath: scopedDB.path) {
+                    storeRoots.append(scopedDB)
                 }
             }
         }
-        let storePath = storeURL.path
-        let walURL = URL(fileURLWithPath: storePath + "-wal")
-        #if canImport(SQLite3)
-        if fm.fileExists(atPath: walURL.path) {
-            checkpointWALIfPossible(at: storeURL)
+
+        guard !storeRoots.isEmpty else {
+            return .missing
         }
-        #endif
-        let candidates = [
-            storeURL,
-            walURL,
-            URL(fileURLWithPath: storePath + "-shm")
-        ]
+
         var total: Int64 = 0
-        var anyExists = false
-        for candidate in candidates {
-            guard fm.fileExists(atPath: candidate.path) else { continue }
-            anyExists = true
-            do {
-                let values = try candidate.resourceValues(forKeys: [.fileSizeKey])
-                if let size = values.fileSize {
-                    let (sum, overflow) = total.addingReportingOverflow(Int64(size))
-                    if overflow { return .failed("SwiftData 文件大小累加溢出") }
-                    total = sum
+        for root in storeRoots {
+            let storePath = root.path
+            let walURL = URL(fileURLWithPath: storePath + "-wal")
+            #if canImport(SQLite3)
+            if fm.fileExists(atPath: walURL.path) {
+                checkpointWALIfPossible(at: root)
+            }
+            #endif
+            let candidates = [
+                root,
+                walURL,
+                URL(fileURLWithPath: storePath + "-shm")
+            ]
+            for candidate in candidates {
+                guard fm.fileExists(atPath: candidate.path) else { continue }
+                do {
+                    let values = try candidate.resourceValues(forKeys: [.fileSizeKey])
+                    if let size = values.fileSize {
+                        let (sum, overflow) = total.addingReportingOverflow(Int64(size))
+                        if overflow { return .failed("SwiftData 文件大小累加溢出") }
+                        total = sum
+                    }
+                } catch {
+                    return .failed("读取 store 文件大小失败：\(error.localizedDescription)")
                 }
-            } catch {
-                return .failed("读取 store 文件大小失败：\(error.localizedDescription)")
             }
         }
-        return anyExists ? .value(total) : .missing
+        return .value(total)
     }
 
 #if canImport(SQLite3)
@@ -868,14 +882,35 @@ final class StorageAccountingService: StorageAccounting {
         return Int64(values?.fileSize ?? 0)
     }
 
-    /// 声音打点与拾遗胶囊存储目录的实际字节数（供 StorageView 展示真实占用）。
+    /// 声音打点与拾遗胶囊存储目录的实际字节数（含多账号隔离目录与历史旧路径）。
     nonisolated static func measureSoundBookmarkBytes() -> Int64 {
-        measureLocalUserFileBytes(at: SoundBookmarkStore.defaultDirectory())
+        var total = measureLocalUserFileBytes(at: SoundBookmarkStore.defaultDirectory())
+        total += measureMultiAccountFileBytes(fileName: AccountStorageScope.bookmarksFileName)
+        return total
     }
 
-    /// 作品画像元数据快照目录的实际字节数（供 StorageView 展示真实占用）。
+    /// 作品画像元数据快照目录的实际字节数（含多账号隔离目录与历史旧路径）。
     nonisolated static func measureWorkMetadataBytes() -> Int64 {
-        measureLocalUserFileBytes(at: WorkMetadataSnapshotStore.defaultDirectory())
+        var total = measureLocalUserFileBytes(at: WorkMetadataSnapshotStore.defaultDirectory())
+        total += measureMultiAccountFileBytes(fileName: AccountStorageScope.workMetadataFileName)
+        return total
+    }
+
+    nonisolated private static func measureMultiAccountFileBytes(fileName: String) -> Int64 {
+        guard let root = AccountStorageScope.accountsRootDirectory(),
+              let contents = try? FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+              ) else { return 0 }
+        var total: Int64 = 0
+        for folder in contents {
+            let fileURL = folder.appendingPathComponent(fileName, isDirectory: false)
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                total += measureLocalUserFileBytes(at: fileURL)
+            }
+        }
+        return total
     }
 
     /// 递归求和目录下所有常规文件字节数。

@@ -57,6 +57,7 @@ struct SubtitleArchiveEntry: Sendable {
 struct SubtitleArchiveExtraction: Sendable {
     let entries: [SubtitleArchiveEntry]
     let diagnostics: [SubtitleImportDiagnostic]
+    var wasCancelled: Bool = false
 }
 
 struct SubtitleArchiveProgress: Sendable {
@@ -106,16 +107,19 @@ enum SubtitleArchiveReader {
         destination: URL,
         originalFileName: String? = nil,
         limits: SubtitleArchiveLimits = .default,
+        preserveOnCancel: Bool = false,
         progress: (@Sendable (SubtitleArchiveProgress) -> Void)? = nil
     ) async throws -> SubtitleArchiveExtraction {
         try Task.checkCancellation()
         let job = try NativeArchiveJob(limits: limits)
+        job.setPreserveOnCancel(preserveOnCancel)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 worker.async {
                     do {
                         let result = try run(job: job, archiveURL: archiveURL, destination: destination,
-                                             originalFileName: originalFileName, progress: progress)
+                                             originalFileName: originalFileName, preserveOnCancel: preserveOnCancel,
+                                             progress: progress)
                         continuation.resume(returning: result)
                     } catch {
                         continuation.resume(throwing: error)
@@ -132,6 +136,7 @@ enum SubtitleArchiveReader {
         archiveURL: URL,
         destination: URL,
         originalFileName: String?,
+        preserveOnCancel: Bool,
         progress: (@Sendable (SubtitleArchiveProgress) -> Void)?
     ) throws -> SubtitleArchiveExtraction {
         guard archiveURL.isFileURL, destination.isFileURL else {
@@ -178,8 +183,17 @@ enum SubtitleArchiveReader {
             }
         }
         if let error = callback.pathError { throw error }
+        var diagnostics = callback.diagnostics
+        if let summary = callback.collisionSummary {
+            diagnostics.append(.init(path: sourceName, message: summary))
+        }
         guard status == Int32(NEIRO_ARCHIVE_OK.rawValue) else {
-            if status == Int32(NEIRO_ARCHIVE_CANCELLED.rawValue) { throw CancellationError() }
+            if status == Int32(NEIRO_ARCHIVE_CANCELLED.rawValue) {
+                if preserveOnCancel, !callback.entries.isEmpty {
+                    return SubtitleArchiveExtraction(entries: callback.entries, diagnostics: diagnostics, wasCancelled: true)
+                }
+                throw CancellationError()
+            }
             let reason: SubtitleArchiveError.Reason
             switch status {
             case Int32(NEIRO_ARCHIVE_UNSUPPORTED.rawValue): reason = .unsupported
@@ -195,10 +209,6 @@ enum SubtitleArchiveReader {
                 path: String(cString: neiro_archive_error_path(job.pointer)),
                 detail: String(cString: neiro_archive_error(job.pointer))
             )
-        }
-        var diagnostics = callback.diagnostics
-        if let summary = callback.collisionSummary {
-            diagnostics.append(.init(path: sourceName, message: summary))
         }
         return SubtitleArchiveExtraction(entries: callback.entries, diagnostics: diagnostics)
     }
@@ -217,6 +227,7 @@ private final class NativeArchiveJob: @unchecked Sendable {
         self.limits = limits
     }
 
+    func setPreserveOnCancel(_ preserve: Bool) { neiro_archive_job_set_preserve_on_cancel(pointer, preserve ? 1 : 0) }
     func cancel() { neiro_archive_job_cancel(pointer) }
     deinit { neiro_archive_job_destroy(pointer) }
 }
@@ -233,6 +244,7 @@ private final class NativeArchiveCallback {
     private var pendingFile: (path: String, occurrence: UInt32)?
     private var collisionCount = 0
     private static let maximumDetailedCollisions = 100
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
     private final class RegisteredPath {
         let originalPath: String
@@ -271,7 +283,7 @@ private final class NativeArchiveCallback {
             let partialPath = String(decoding: partialBytes, as: UTF8.self)
             let directory = index < components.count - 1 || isDirectory
             let key = partialPath
-                .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+                .folding(options: .caseInsensitive, locale: Self.posixLocale)
                 .precomposedStringWithCanonicalMapping
             let record: RegisteredPath
             if let existing = paths[key] {

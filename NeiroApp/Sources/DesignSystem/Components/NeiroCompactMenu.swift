@@ -68,14 +68,28 @@ struct NeiroMenuPresentationState {
 
 /// 普通菜单由内容决定宽度；排序等选择菜单可显式加入 Divider。
 struct NeiroCompactMenu<Label: View, Content: View>: View {
+    private let minHitWidth: CGFloat
+    private let minHitHeight: CGFloat
     @ViewBuilder let content: Content
     @ViewBuilder let label: Label
     @State private var isPresented = false
 
+    init(
+        minHitWidth: CGFloat = 44,
+        minHitHeight: CGFloat = 44,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder label: () -> Label
+    ) {
+        self.minHitWidth = minHitWidth
+        self.minHitHeight = minHitHeight
+        self.content = content()
+        self.label = label()
+    }
+
     var body: some View {
         Button { isPresented = true } label: {
             label
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: minHitWidth, minHeight: minHitHeight)
                 .contentShape(Rectangle())
         }
             .buttonStyle(.plain)
@@ -334,6 +348,7 @@ struct NeiroCompactMenuContent<Content: View>: View {
                 ScrollView(.vertical) {
                     menuRows
                 }
+                .scrollIndicators(.hidden)
                 .scrollBounceBehavior(.basedOnSize)
             }
         }

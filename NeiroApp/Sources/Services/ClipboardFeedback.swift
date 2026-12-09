@@ -9,6 +9,12 @@ enum ClipboardFeedback {
     /// `message` 的形参是 `String`，气泡与无障碍播报都按原样显示，因此在这里
     /// 统一把中文原文当键查表：调用方（菜单、页面、播放器）只需传键本身。
     /// 对不同语言下已经解析过的文本是幂等的。
+    static func showToast(message: String) {
+        let resolved = message.neiroLocalized
+        UIAccessibility.post(notification: .announcement, argument: resolved)
+        show(resolved)
+    }
+
     static func copy(_ text: String, message: String) {
         UIPasteboard.general.string = text
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -17,7 +23,7 @@ enum ClipboardFeedback {
         show(resolved)
     }
 
-    /// 复制图片操作：直接写入 UIPasteboard.general.image，严禁再写入 string 冲掉位图。
+    /// 将图片写入 UIPasteboard.general.image 并弹出反馈；不写入 string 字段，避免覆盖剪贴板位图。
     static func copyImage(_ image: UIImage, message: String) {
         UIPasteboard.general.image = image
         UIImpactFeedbackGenerator(style: .light).impactOccurred()

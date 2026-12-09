@@ -1,6 +1,10 @@
 import SwiftUI
 import UIKit
 
+enum FileBrowserPreferencesKeys {
+    static let hideSubtitles = "hideSubtitlesInFileBrowser"
+}
+
 /// 以面包屑导航浏览作品文件树，播放音频并预览其他附件。
 struct FileBrowserView: View {
     let nodes: [TrackNode]
@@ -15,14 +19,19 @@ struct FileBrowserView: View {
 
     /// 偏好目录路径。由上层动态传入，变化时通过 onChange 应用。
     var preferredPath: [Int] = []
+    /// 是否在文件树浏览列表中隐藏字幕文件（不影响播放器读取字幕）。
+    var hidesSubtitles: Bool = false
 
     /// 选择状态由上层持有，切换目录或懒加载重建本视图时不丢失。
     var selection: Binding<WorkCacheSelectionState>? = nil
     /// 提交缓存：已选缓存身份与是否锁定保留。
     var onStartCaching: (([AudioCacheKey], _ pinned: Bool) -> Void)? = nil
+    /// 取消当前正在进行的缓存。
+    var onCancelCaching: (() -> Void)? = nil
     var cachingBusy = false
     /// 缓存结果提示条文案；非空时渲染在管理栏下方，仅主站来源注入。
     var cacheStatusText: String? = nil
+    var cacheStatusIsError: Bool = false
     /// 提示条点按消除回调；消除与自动消失逻辑由上层持有。
     var onDismissCacheStatus: (() -> Void)? = nil
     /// 已听完曲目的 hash 集合；非空时在曲目元数据行展示弱化「已听完」标记。
@@ -52,15 +61,19 @@ struct FileBrowserView: View {
         onPlay: ((TrackNode, [Int]) -> Void)? = nil,
         onOpenFile: ((TrackNode) -> Void)? = nil,
         onLoadFolder: (([Int]) -> Void)? = nil,
+        hidesSubtitles: Bool = false,
         selection: Binding<WorkCacheSelectionState>? = nil,
         onStartCaching: (([AudioCacheKey], _ pinned: Bool) -> Void)? = nil,
+        onCancelCaching: (() -> Void)? = nil,
         cachingBusy: Bool = false,
         cacheStatusText: String? = nil,
+        cacheStatusIsError: Bool = false,
         onDismissCacheStatus: (() -> Void)? = nil,
         listenedTrackHashes: Set<String> = []
     ) {
         self.nodes = nodes
         self.preferredPath = preferredPath
+        self.hidesSubtitles = hidesSubtitles
         self.isExternalSource = isExternalSource
         self.sourceMount = sourceMount
         self.isSourceLoading = isSourceLoading
@@ -70,8 +83,10 @@ struct FileBrowserView: View {
         self.onLoadFolder = onLoadFolder
         self.selection = selection
         self.onStartCaching = onStartCaching
+        self.onCancelCaching = onCancelCaching
         self.cachingBusy = cachingBusy
         self.cacheStatusText = cacheStatusText
+        self.cacheStatusIsError = cacheStatusIsError
         self.onDismissCacheStatus = onDismissCacheStatus
         self.listenedTrackHashes = listenedTrackHashes
         _path = State(initialValue: Self.directoryPath(preferredPath, in: nodes) ?? [])
@@ -88,10 +103,13 @@ struct FileBrowserView: View {
         onPlay: ((TrackNode, [Int]) -> Void)? = nil,
         onOpenFile: ((TrackNode) -> Void)? = nil,
         onLoadFolder: (([Int]) -> Void)? = nil,
+        hidesSubtitles: Bool = false,
         selection: Binding<WorkCacheSelectionState>? = nil,
         onStartCaching: (([AudioCacheKey], _ pinned: Bool) -> Void)? = nil,
+        onCancelCaching: (() -> Void)? = nil,
         cachingBusy: Bool = false,
         cacheStatusText: String? = nil,
+        cacheStatusIsError: Bool = false,
         onDismissCacheStatus: (() -> Void)? = nil,
         listenedTrackHashes: Set<String> = []
     ) {
@@ -99,8 +117,11 @@ struct FileBrowserView: View {
                   sourceMount: sourceMount, isSourceLoading: isSourceLoading,
                   directoryLoadState: directoryLoadState, onPlay: onPlay,
                   onOpenFile: onOpenFile, onLoadFolder: onLoadFolder,
-                  selection: selection, onStartCaching: onStartCaching, cachingBusy: cachingBusy,
-                  cacheStatusText: cacheStatusText, onDismissCacheStatus: onDismissCacheStatus,
+                  hidesSubtitles: hidesSubtitles,
+                  selection: selection, onStartCaching: onStartCaching,
+                  onCancelCaching: onCancelCaching, cachingBusy: cachingBusy,
+                  cacheStatusText: cacheStatusText, cacheStatusIsError: cacheStatusIsError,
+                  onDismissCacheStatus: onDismissCacheStatus,
                   listenedTrackHashes: listenedTrackHashes)
     }
 
@@ -111,6 +132,12 @@ struct FileBrowserView: View {
 
     private var currentNodes: [TrackNode] {
         TrackNode.nodes(at: path, in: nodes) ?? []
+    }
+
+    private var visibleIndexedNodes: [(offset: Int, element: TrackNode)] {
+        let indexed = Array(currentNodes.enumerated())
+        guard hidesSubtitles else { return indexed }
+        return indexed.filter { !$0.element.isSubtitleFile }
     }
 
     private var currentDirectoryLoadState: ExternalDirectoryLoadState {
@@ -138,28 +165,40 @@ struct FileBrowserView: View {
         return ByteFormatter.humanReadable(bytes)
     }
 
-    /// 行勾选态；文件夹按子树内可缓存音频是否均已选中判定，无可用音频一律未选。
+    /// 行勾选态；文件夹按子树内未缓存可勾选音频是否均已选中判定，无可用音频一律未选。
     private func isNodeSelected(_ node: TrackNode) -> Bool {
         guard let state = cacheSelection else { return false }
         if node.isFolder {
             guard node.containsSelectableAudio else { return false }
-            let hashes = node.flattenAudio().compactMap { audio -> String? in
-                guard let hash = audio.hash, !hash.isEmpty else { return nil }
+            let uncompletedHashes = node.flattenAudio().compactMap { audio -> String? in
+                guard let raw = audio.hash else { return nil }
+                let hash = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !hash.isEmpty else { return nil }
+                if let store = cacheProgressStore,
+                   let key = AudioCacheKey(workId: state.workID, hash: hash),
+                   store.isReady(key) {
+                    return nil
+                }
                 return hash
             }
-            return hashes.allSatisfy { state.isSelected(hash: $0) }
+            guard !uncompletedHashes.isEmpty else { return false }
+            return Set(uncompletedHashes).allSatisfy { state.isSelected(hash: $0) }
         }
-        guard let hash = node.hash, !hash.isEmpty else { return false }
+        guard let rawHash = node.hash else { return false }
+        let hash = rawHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hash.isEmpty else { return false }
         return state.isSelected(hash: hash)
     }
 
     /// 行内缓存状态：仅在已缓存或正在缓存时返回，未缓存行返回 nil 不呈现任何图形。
-    /// 未缓存行不画空心圈，避免整屏圆圈噪声；管理态下也不会与行首 20pt 勾选圈形成同行双圈。
+    /// 未缓存行不画空心圈，避免整屏圆圈噪声；管理态下也不会与行首勾选圈形成同行双圈。
     /// 数据来自后台批量对账发布的进度快照，逐行只做 O(1) 查表，不查盘。
     private func cacheStatus(for node: TrackNode) -> (fraction: Double?, isReady: Bool)? {
         guard node.isAudio, let store = cacheProgressStore,
               let workID = cacheSelection?.workID,
-              let hash = node.hash, !hash.isEmpty,
+              let rawHash = node.hash else { return nil }
+        let hash = rawHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !hash.isEmpty,
               let key = AudioCacheKey(workId: workID, hash: hash) else { return nil }
         let fraction = store.fraction(for: key)
         let isReady = store.isReady(key)
@@ -175,7 +214,6 @@ struct FileBrowserView: View {
         withAnimation(.easeInOut(duration: 0.18)) { isManaging.toggle() }
     }
 
-    /// 从当前选择集合中剔除已就绪（已完整缓存）的项目。
     private func purgeReadyFromSelection() {
         guard let store = cacheProgressStore,
               let workID = cacheSelection?.workID,
@@ -195,7 +233,9 @@ struct FileBrowserView: View {
             let audios = node.flattenAudio()
             guard !audios.isEmpty else { return }
             let uncompleted = audios.compactMap { audio -> (String, TrackNode)? in
-                guard let hash = audio.hash, !hash.isEmpty else { return nil }
+                guard let rawHash = audio.hash else { return nil }
+                let hash = rawHash.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !hash.isEmpty else { return nil }
                 if let store = cacheProgressStore,
                    let key = AudioCacheKey(workId: state.workID, hash: hash),
                    store.isReady(key) {
@@ -206,7 +246,7 @@ struct FileBrowserView: View {
             guard !uncompleted.isEmpty else { return }
             let hashes = Set(uncompleted.map(\.0))
             if hashes.allSatisfy({ state.isSelected(hash: $0) }) {
-                for (h, _) in uncompleted { state.toggle(hash: h) }
+                for h in hashes { state.toggle(hash: h) }
             } else {
                 for (h, audio) in uncompleted {
                     if !state.isSelected(hash: h) {
@@ -220,44 +260,85 @@ struct FileBrowserView: View {
         selection?.wrappedValue = state
     }
 
+    private func uncompletedAudioNodes(in nodes: [TrackNode], workID: Int) -> [TrackNode] {
+        let store = cacheProgressStore
+        return nodes.flatMap { $0.flattenAudio() }.filter { audio in
+            guard let raw = audio.hash else { return false }
+            let hash = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !hash.isEmpty else { return false }
+            if let store, let key = AudioCacheKey(workId: workID, hash: hash), store.isReady(key) {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func toggleSelectAllInCurrentDirectory() {
+        guard var state = selection?.wrappedValue else { return }
+        let candidates = uncompletedAudioNodes(in: currentNodes, workID: state.workID)
+        guard !candidates.isEmpty else { return }
+        let hashes = Set(candidates.compactMap { $0.hash?.trimmingCharacters(in: .whitespacesAndNewlines) })
+        if hashes.allSatisfy({ state.isSelected(hash: $0) }) {
+            for h in hashes { state.toggle(hash: h) }
+        } else {
+            for audio in candidates {
+                if let h = audio.hash?.trimmingCharacters(in: .whitespacesAndNewlines), !state.isSelected(hash: h) {
+                    state.toggle(node: audio)
+                }
+            }
+        }
+        selection?.wrappedValue = state
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showsBreadcrumb {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     breadcrumb
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if showsCacheControls {
-                        // 常态为与面包屑文件夹同规格的线框图标；管理态改用「完成」文字，不用图标表达退出管理。
-                        if isManaging {
-                            Button {
-                                toggleManaging()
-                            } label: {
-                                // 与面包屑 ROOT 同字号；Text 自身字体重写 NeiroTextActionStyle 的固定字号。
-                                Text(NeiroLocalization.string("完成"))
-                                    .font(.caption.weight(.semibold))
+                        if !isManaging && cachingBusy, let onCancelCaching {
+                            Button(action: onCancelCaching) {
+                                Text(NeiroLocalization.string("取消缓存"))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(NeiroTheme.accentText)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        NeiroTheme.surface,
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(NeiroTheme.accentText.opacity(0.65), lineWidth: 0.7)
+                                    )
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(NeiroTextActionStyle())
-                        } else {
-                            CacheEntryIconButton(label: NeiroLocalization.string("缓存")) {
-                                toggleManaging()
-                            }
+                            .buttonStyle(.plain)
+                        }
+                        CacheEntryTextButton(
+                            title: NeiroLocalization.string(isManaging ? "完成" : "缓存"),
+                            isActive: isManaging
+                        ) {
+                            toggleManaging()
                         }
                     }
                 }
-                .padding(.horizontal, 20)
-                Divider()
+                .modifier(NeiroBreadcrumbTrackModifier())
+                .padding(.horizontal, 16)
             }
-            // 管理栏是列表内的普通行，进入管理态时从顶部浮现。
             if isManagingActive {
                 CacheManagementBar(
                     selectedCount: cacheSelection?.selectedCount ?? 0,
                     selectedBytesText: selectedBytesText,
                     isPinned: cacheSelection?.pinned ?? false,
                     isBusy: cachingBusy,
+                    selectAllTitle: NeiroLocalization.string("全选"),
                     pinTitle: NeiroLocalization.string("锁定"),
-                    startTitle: NeiroLocalization.string("缓存"),
+                    startTitle: NeiroLocalization.string("开始"),
+                    onToggleSelectAll: toggleSelectAllInCurrentDirectory,
                     onTogglePin: {
-                        // 经 if-let 取得 Binding 再改，避免在可选链的临时值上调用 mutating 成员。
                         if let selection { selection.wrappedValue.pinned.toggle() }
                     },
                     onStart: {
@@ -265,26 +346,31 @@ struct FileBrowserView: View {
                         let keys = state.selectedKeys()
                         let pinned = state.pinned
                         onStartCaching?(keys, pinned)
-                        // 提交后清空已选集合，下次再进入管理态时无需手动逐个取消勾选。
                         if let selection { selection.wrappedValue.clear() }
-                        // 提交后回到常态浏览，让行内进度直接可见；退出动画与列表显隐同一时长。
                         withAnimation(.easeInOut(duration: 0.18)) { isManaging = false }
                     }
                 )
-                .padding(.horizontal, 20)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 16)
+                .padding(.top, 7)
             }
-            // 结果提示条紧随管理栏，位于文件列表之上。
             if let cacheStatusText, !cacheStatusText.isEmpty {
-                CacheStatusBar(text: cacheStatusText) { onDismissCacheStatus?() }
-                    .padding(.horizontal, 20)
+                CacheStatusBar(text: cacheStatusText, isError: cacheStatusIsError) { onDismissCacheStatus?() }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 7)
             }
-            if currentNodes.isEmpty {
+            if showsBreadcrumb || isManagingActive || !(cacheStatusText ?? "").isEmpty {
+                Rectangle()
+                    .fill(NeiroTheme.hairline)
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 9)
+                    .padding(.bottom, 4)
+            }
+            if visibleIndexedNodes.isEmpty {
                 switch currentDirectoryLoadState {
                 case .idle, .loading:
-                    LoadingView(text: "加载目录…", fillsSpace: false)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 20)
+                    DirectoryRowsSkeleton(count: 5, horizontalPadding: 16)
+                        .padding(.top, showsBreadcrumb || isManagingActive ? 4 : 2)
                         .accessibilityIdentifier("file-directory-loading")
                 case .failed(let message):
                     VStack(spacing: 10) {
@@ -307,23 +393,31 @@ struct FileBrowserView: View {
                         .accessibilityIdentifier("file-directory-empty")
                 }
             }
-            ForEach(Array(currentNodes.enumerated()), id: \.offset) { index, node in
-                FileRow(node: node,
-                        isExternalSource: isExternalSource,
-                        sourceMount: sourceMount,
-                        onPlay: { onPlay?($0, path + [index]) },
-                        onOpenFile: onOpenFile,
-                        onEnterFolder: { enter(index) },
-                        isManaging: isManagingActive,
-                        isSelected: isNodeSelected(node),
-                        onToggleSelection: {
-                            toggleSelection(for: node)
-                        },
-                        allowsCacheSelection: node.isAudio || (node.isFolder && node.containsAudio),
-                        cacheStatus: cacheStatus(for: node),
-                        isListened: node.isAudio && (node.hash.map { listenedTrackHashes.contains($0) } ?? false))
+            if !visibleIndexedNodes.isEmpty {
+                VStack(spacing: 5) {
+                    ForEach(visibleIndexedNodes, id: \.offset) { entry in
+                        let index = entry.offset
+                        let node = entry.element
+                        FileRow(node: node,
+                                isExternalSource: isExternalSource,
+                                sourceMount: sourceMount,
+                                onPlay: { onPlay?($0, path + [index]) },
+                                onOpenFile: onOpenFile,
+                                onEnterFolder: { enter(index) },
+                                isManaging: isManagingActive,
+                                isSelected: isNodeSelected(node),
+                                onToggleSelection: {
+                                    toggleSelection(for: node)
+                                },
+                                allowsCacheSelection: node.containsSelectableAudio,
+                                cacheStatus: cacheStatus(for: node),
+                                isListened: node.isAudio && (node.hash.map { listenedTrackHashes.contains($0) } ?? false))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, showsBreadcrumb || isManagingActive || !(cacheStatusText ?? "").isEmpty ? 3 : 0)
+                .opacity(contentOpacity)
             }
-            .opacity(contentOpacity)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: DirectoryLoadRequest(path: path, state: currentDirectoryLoadState,
@@ -406,26 +500,25 @@ struct FileBrowserView: View {
         action: @escaping () -> Void
     ) -> some View {
         let isHighlighted = isCurrent && !isRoot
-        let currentFill = NeiroTheme.accentCrimson
         return Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 if showsFolder {
                     Image(systemName: isCurrent && !isRoot ? "folder.fill" : "folder")
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(isHighlighted ? .white : NeiroTheme.textSecondary)
                 }
-                Text(title)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .fixedSize(horizontal: true, vertical: false)
+                if isRoot {
+                    Text(title)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Text(title)
+                        .lineLimit(1)
+                        .truncationMode(isCurrent ? .middle : .tail)
+                        .frame(maxWidth: isCurrent ? 148 : 82, alignment: .leading)
+                }
             }
-            .font(.caption.weight(isCurrent ? .semibold : .medium))
-            .foregroundStyle(isHighlighted ? .white : NeiroTheme.textSecondary)
-            .padding(.horizontal, isHighlighted ? 7 : 4)
-            .padding(.vertical, isHighlighted ? 3 : 2)
-            .background(isHighlighted ? currentFill : .clear,
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .frame(minHeight: 28)
-            .contentShape(Rectangle())
+            .modifier(NeiroBreadcrumbSegmentModifier(isHighlighted: isHighlighted, isCurrent: isCurrent))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityName)
@@ -570,42 +663,42 @@ private struct FileRow: View {
             .accessibilityValue(Text(isCurrent ? (player.isPlaying ? "当前曲目，正在播放" : "当前曲目，已暂停") : ""))
     }
 
-    /// 管理态在内容左侧固定 20pt 勾选槽；音频行整行切换勾选，其余行保持常态激活。
+    /// 紧凑微卡行视图：保持 `9pt` 圆角与轻细描边，管理态在可缓存卡片内左侧呈现勾选圈。
     @ViewBuilder
     private var activatedRow: some View {
-        if isManaging {
-            HStack(spacing: 10) {
+        let cardContent = HStack(spacing: 9) {
+            if isManaging && allowsCacheSelection {
                 selectionSlot
-                if node.isAudio {
-                    rowContent
-                        .contentShape(Rectangle())
-                        .onTapGesture { onToggleSelection?() }
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityAction(.default) { onToggleSelection?() }
-                } else {
-                    rowContent
-                        .neiroCompactContextMenu(onOpen: activate, appearance: .compactActions) {
-                            NeiroMenuButton("复制文件名", systemImage: "doc.on.doc", centersLabel: true) {
-                                ClipboardFeedback.copy(node.title, message: "已复制文件名")
-                            }
-                        } preview: {
-                            NeiroMenuNamePreview(node.title)
-                        }
-                }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 6)
-            .frame(minHeight: 52, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .sensoryFeedback(.selection, trigger: node.id)
-        } else {
             rowContent
-                .padding(.horizontal, 20)
-                .padding(.vertical, 6)
-                .frame(minHeight: 52, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .sensoryFeedback(.selection, trigger: node.id)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, isFolder ? 7 : 6)
+        .frame(minHeight: isFolder ? 38 : 42, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .neiroCardSurface(cornerRadius: 9)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.04), radius: 3.5, y: 1.5)
+        .overlay {
+            if isManaging && isSelected && allowsCacheSelection {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(NeiroTheme.accentCrimson.opacity(0.9), lineWidth: 0.7)
+                    .shadow(color: NeiroTheme.accentCrimson.opacity(0.35), radius: 4)
+            } else if isCurrent {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(NeiroTheme.accentText.opacity(0.88), lineWidth: 0.7)
+                    .shadow(color: NeiroTheme.accentText.opacity(0.36), radius: 4)
+            }
+        }
+        .contentShape(Rectangle())
+        .sensoryFeedback(.selection, trigger: node.id)
+
+        if isManaging && node.isAudio && allowsCacheSelection {
+            cardContent
+                .onTapGesture { onToggleSelection?() }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction(.default) { onToggleSelection?() }
+        } else {
+            cardContent
                 .neiroCompactContextMenu(onOpen: activate, appearance: .compactActions) {
                     NeiroMenuButton("复制文件名", systemImage: "doc.on.doc", centersLabel: true) {
                         ClipboardFeedback.copy(node.title, message: "已复制文件名")
@@ -616,32 +709,25 @@ private struct FileRow: View {
         }
     }
 
-    /// 管理态前导槽：可勾选放勾选圈，不可勾选放等宽透明占位以保持图标列对齐。
-    @ViewBuilder
+    /// 勾选按钮热区：文件夹仅勾选圈切换，行主体仍保持点击进目录。
     private var selectionSlot: some View {
-        if allowsCacheSelection {
-            CacheSelectionIndicator(isSelected: isSelected)
-                // 文件夹行仅圈可切换选择，纵向扩到 40pt 命中区且不改变 52pt 行高。
-                .frame(height: 40)
-                .contentShape(Rectangle())
-                .onTapGesture { onToggleSelection?() }
-        } else {
-            Color.clear
-                .frame(width: CacheSelectionIndicator.size, height: CacheSelectionIndicator.size)
-        }
+        CacheSelectionIndicator(isSelected: isSelected)
+            .frame(width: 22, height: 28)
+            .contentShape(Rectangle())
+            .onTapGesture { onToggleSelection?() }
     }
 
-    /// 行内容：图标、标题与元数据；不含勾选槽与行内边距。
+    /// 行内容：无底托纯图标、单行标题与次级元信息。
     private var rowContent: some View {
         HStack(spacing: 10) {
             Image(systemName: iconName)
-                .font(.system(size: 18))
-                .foregroundStyle(iconColor)
-                .frame(width: 26)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(isCurrent ? NeiroTheme.accentText : iconColor)
+                .frame(width: 22)
 
             if isFolder {
                 if isExternalSource, let modifiedAt = node.sourceModifiedAt {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 2.5) {
                         folderTitle
                         ExternalSourceModificationTime(date: modifiedAt)
                     }
@@ -651,37 +737,35 @@ private struct FileRow: View {
                 Spacer(minLength: 0)
                 if let countText = folderCountText {
                     Text(countText)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(NeiroTheme.textTertiary)
                 }
                 Image(systemName: "chevron.right")
                     .font(.caption2)
                     .foregroundStyle(NeiroTheme.textTertiary)
                     .frame(width: 12)
             } else {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 2.5) {
                     Text(displayTitle)
-                        .font(isCurrent ? .subheadline.weight(.semibold) : .subheadline)
+                        .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
                         .foregroundStyle(isCurrent ? NeiroTheme.accentText : NeiroTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .neiroMenuSourceAnchor()
-                    // 缓存状态紧随时长、音频类型、大小同处一行，以统一的间隔与分隔点无缝接入元信息流。
-                    // 用户硬性要求：“已听完”微标记必须插入到缓存状态之前！
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Text(secondaryLine)
-                            .font(.caption)
-                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(NeiroTheme.textTertiary)
                             .lineLimit(1)
                             .layoutPriority(1)
                         if isListened {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 4) {
                                 Text("·")
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 10))
                                     .foregroundStyle(NeiroTheme.textTertiary)
                                 Text(NeiroLocalization.string("已听完"))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(NeiroTheme.textTertiary)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(NeiroTheme.infoText)
                             }
                             .fixedSize()
                         }
@@ -696,7 +780,7 @@ private struct FileRow: View {
                         NowPlayingWaveform(color: NeiroTheme.accentText)
                     } else {
                         Image(systemName: "pause.fill")
-                            .font(.system(size: 13, weight: .bold))
+                            .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(NeiroTheme.accentText)
                             .frame(width: 22)
                     }
@@ -707,7 +791,7 @@ private struct FileRow: View {
 
     private var folderTitle: some View {
         Text(node.title)
-            .font(.subheadline.weight(.semibold))
+            .font(.system(size: 12.5, weight: .semibold))
             .foregroundStyle(NeiroTheme.textPrimary)
             .lineLimit(1)
             .truncationMode(.tail)
@@ -743,25 +827,8 @@ private struct FileRow: View {
 
     // MARK: - 显示标题与次级信息
 
-    /// 已知扩展名集合：仅这些扩展名才隐藏主标题扩展名，避免误删含点的普通文件名。
-    private static let knownExtensions: Set<String> = [
-        "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "wma",
-        "mp4", "m4v", "mov", "webm", "mkv", "avi",
-        "jpg", "jpeg", "png", "gif", "webp", "bmp",
-        "lrc", "vtt", "srt",
-        "txt", "pdf"
-    ]
-
-    /// 主标题循环剥离连续已知扩展名（TRACK1.wav.vtt → TRACK1），保留未知点号名称。
-    /// 仅扩展名文件（.txt/.mp3）剥离后为空，回退原始文件名避免空标题。
     private var displayTitle: String {
-        var name = node.title
-        while true {
-            let ext = (name as NSString).pathExtension.lowercased()
-            guard !ext.isEmpty, Self.knownExtensions.contains(ext) else { break }
-            name = (name as NSString).deletingPathExtension
-        }
-        return name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? node.title : name
+        TrackNodeFileStyle.displayTitle(for: node)
     }
 
     private var secondaryLine: String {
@@ -774,7 +841,7 @@ private struct FileRow: View {
     /// 优先按真实扩展名判定类型，避免 API 将 PDF 归为文本时显示为 TXT。
     private var typeLabel: String {
         let ext = node.fileExtension
-        if !ext.isEmpty, Self.knownExtensions.contains(ext) {
+        if !ext.isEmpty, TrackNodeFileStyle.knownExtensions.contains(ext) {
             if ext == "jpg" || ext == "jpeg" { return "JPEG" }
             return ext.uppercased()
         }
@@ -805,7 +872,40 @@ private struct FileRow: View {
     // MARK: - 图标
 
     private var iconName: String {
-        if isFolder { return "folder" }
+        TrackNodeFileStyle.iconName(for: node)
+    }
+
+    private var iconColor: Color {
+        TrackNodeFileStyle.iconColor(for: node, colorScheme: colorScheme)
+    }
+}
+
+/// 主站与外部音源共享的节点显示标题与图标视觉映射，避免多处复制分类与颜色表。
+enum TrackNodeFileStyle {
+    /// 已知扩展名集合：仅这些扩展名才隐藏主标题扩展名，避免误删含点的普通文件名。
+    static let knownExtensions: Set<String> = [
+        "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "wma",
+        "mp4", "m4v", "mov", "webm", "mkv", "avi",
+        "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic",
+        "lrc", "vtt", "srt",
+        "txt", "md", "markdown", "pdf", "log", "csv", "json"
+    ]
+
+    /// 主标题循环剥离连续已知扩展名（TRACK1.wav.vtt → TRACK1），保留文件夹与未知点号名称。
+    /// 仅扩展名文件（.txt/.mp3）剥离后为空，回退原始文件名避免空标题。
+    static func displayTitle(for node: TrackNode) -> String {
+        guard !node.isFolder else { return node.title }
+        var name = node.title
+        while true {
+            let ext = (name as NSString).pathExtension.lowercased()
+            guard !ext.isEmpty, knownExtensions.contains(ext) else { break }
+            name = (name as NSString).deletingPathExtension
+        }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? node.title : name
+    }
+
+    static func iconName(for node: TrackNode) -> String {
+        if node.isFolder { return "folder" }
         if node.isVideoFile { return "film" }
         if node.isImageFile { return "photo" }
         if node.isSubtitleFile { return "captions.bubble" }
@@ -815,9 +915,15 @@ private struct FileRow: View {
         return "doc"
     }
 
-    private var iconColor: Color {
+    static func folderColor(colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 194/255, green: 138/255, blue: 162/255)
+            : Color(red: 168/255, green: 108/255, blue: 134/255)
+    }
+
+    static func iconColor(for node: TrackNode, colorScheme: ColorScheme) -> Color {
         let dark = colorScheme == .dark
-        if isFolder { return dark ? Color(red: 209/255, green: 97/255, blue: 97/255) : Color(red: 190/255, green: 64/255, blue: 65/255) }
+        if node.isFolder { return folderColor(colorScheme: colorScheme) }
         if node.isVideoFile { return dark ? Color(red: 212/255, green: 129/255, blue: 73/255) : Color(red: 178/255, green: 93/255, blue: 37/255) }
         if node.isImageFile { return dark ? Color(red: 167/255, green: 106/255, blue: 182/255) : Color(red: 138/255, green: 82/255, blue: 153/255) }
         if node.isSubtitleFile { return dark ? Color(red: 233/255, green: 198/255, blue: 73/255) : Color(red: 232/255, green: 184/255, blue: 50/255) }

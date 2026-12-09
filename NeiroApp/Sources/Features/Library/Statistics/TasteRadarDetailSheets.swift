@@ -8,7 +8,6 @@ struct TagWorksSheet: View {
     let weightedSeconds: [Int: Double]
     let api: AsmrAPI?
 
-    @Environment(\.dismiss) private var dismiss
     @State private var selectedWorkID: Int? = nil
 
     private var matchedWorks: [WorkTasteMetadata] {
@@ -23,121 +22,70 @@ struct TagWorksSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("# \(tag.name)")
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(NeiroTheme.textPrimary)
-                        Text(String(format: NeiroLocalization.string("累计收听 %@ · 共 %d 部作品"),
-                                    formatDuration(tag.totalSeconds),
-                                    matchedWorks.count))
-                            .font(.caption)
-                            .foregroundStyle(NeiroTheme.textSecondary)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 16)
-
-                if matchedWorks.isEmpty {
-                    Text(NeiroLocalization.string("暂无相关作品缓存"))
-                        .font(.caption)
+                HStack(spacing: 8) {
+                    Text(String(format: NeiroLocalization.string("累计收听 %@"), TasteRadarDurationFormatter.string(tag.totalSeconds)))
+                        .foregroundStyle(NeiroTheme.accentText)
+                    Text(verbatim: "·")
                         .foregroundStyle(NeiroTheme.textTertiary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 32)
-                } else {
-                    LazyVStack(spacing: 8) {
-                        ForEach(matchedWorks, id: \.workID) { work in
-                            Button {
-                                selectedWorkID = work.workID
-                            } label: {
-                                sheetWorkRow(work: work)
+                    Text(String(format: NeiroLocalization.string("共 %d 部作品"), matchedWorks.count))
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                }
+                .font(.footnote.weight(.semibold).monospacedDigit())
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    TasteRadarWorksSectionHeader(count: matchedWorks.count)
+
+                    if matchedWorks.isEmpty {
+                        Text(NeiroLocalization.string("暂无相关作品缓存"))
+                            .font(.caption)
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 32)
+                    } else {
+                        LazyVStack(spacing: 8) {
+                            ForEach(matchedWorks, id: \.workID) { work in
+                                Button {
+                                    selectedWorkID = work.workID
+                                } label: {
+                                    TasteRadarWorkRowCard(
+                                        work: work,
+                                        subtitle: work.circleName,
+                                        durationSeconds: weightedSeconds[work.workID] ?? 0,
+                                        coverURL: api?.coverURL(workId: work.workID, type: "240x240")
+                                    )
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 20)
                 }
+                .padding(.horizontal, 20)
             }
             .padding(.bottom, 24)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
         .background(NeiroTheme.background)
-        .navigationTitle(tag.name)
-        .navigationBarTitleDisplayMode(.inline)
+        .neiroSheetHeader(title: tag.name)
         .navigationDestination(item: $selectedWorkID) { workID in
-            PlaybackHistoryWorkDestination(workID: workID)
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(NeiroLocalization.string("完成")) {
-                    dismiss()
+            let meta = matchedWorks.first(where: { $0.workID == workID })
+            PlaybackHistoryWorkDestination(
+                workID: workID,
+                snapshot: meta.map {
+                    PlaybackWorkSnapshot(
+                        workID: $0.workID,
+                        title: $0.title,
+                        circle: $0.circleName.isEmpty ? nil : $0.circleName,
+                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                    )
                 }
-                .buttonStyle(NeiroTextActionStyle())
-            }
-            .neiroToolbarActionBackground()
-        }
-    }
-
-    private func sheetWorkRow(work: WorkTasteMetadata) -> some View {
-        let sec = weightedSeconds[work.workID] ?? 0
-        let coverURL = api?.coverURL(workId: work.workID, type: "240x240")
-        return HStack(alignment: .center, spacing: 12) {
-            RemoteImage(
-                url: coverURL,
-                contentMode: .fill,
-                targetPointSize: CGSize(width: 88, height: 88)
             )
-            .frame(width: 44, height: 44)
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(NeiroTheme.hairline, lineWidth: 0.5)
-            )
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(work.displayId)
-                        .font(.caption2.weight(.bold).monospaced())
-                        .foregroundStyle(NeiroTheme.accentText)
-                    if !work.circleName.isEmpty {
-                        Text(work.circleName)
-                            .font(.caption2)
-                            .foregroundStyle(NeiroTheme.textTertiary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    if sec > 0 {
-                        Text(formatDuration(sec))
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(NeiroTheme.accentText)
-                    }
-                }
-
-                Text(work.title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-            }
         }
-        .padding(12)
-        .neiroCardSurface(cornerRadius: 12)
     }
 
-    private func formatDuration(_ seconds: Double) -> String {
-        let s = seconds.isFinite ? seconds : 0
-        let m = Int(s / 60)
-        if m < 60 {
-            return String(format: NeiroLocalization.string("%d分钟"), max(1, m))
-        }
-        let h = m / 60
-        let rem = m % 60
-        if rem == 0 {
-            return String(format: NeiroLocalization.string("%d小时"), h)
-        }
-        return String(format: NeiroLocalization.string("%d时%d分"), h, rem)
-    }
 }
 
 // MARK: - 声优作品列表与深度洞察弹窗 (Top VA Insights Sheet)
@@ -149,7 +97,6 @@ struct VaWorksSheet: View {
     let weightedSeconds: [Int: Double]
     let api: AsmrAPI?
 
-    @Environment(\.dismiss) private var dismiss
     @State private var selectedWorkID: Int? = nil
 
     private var matchedWorks: [WorkTasteMetadata] {
@@ -164,12 +111,7 @@ struct VaWorksSheet: View {
     private var firstListenDateText: String {
         let matchedWorkIDs = Set(matchedWorks.map(\.workID))
         let vaSessions = sessions.filter { matchedWorkIDs.contains($0.workID) }
-        guard let earliest = vaSessions.map(\.startedAt).min() else {
-            return NeiroLocalization.string("初遇")
-        }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy.MM.dd"
-        return String(format: NeiroLocalization.string("初遇 %@"), formatter.string(from: earliest))
+        return TasteRadarDurationFormatter.firstListenDate(vaSessions.map(\.startedAt).min())
     }
 
     private var topCircles: [String] {
@@ -196,51 +138,43 @@ struct VaWorksSheet: View {
                 // 声优标题与数据指标头
                 vaHeaderSection
 
-                // 合作社团与题材类型矩阵（单行防折行）
+                // 合作社团与高频题材横向标签栏
                 if !topCircles.isEmpty || !topGenres.isEmpty {
                     circleAndGenreMatrix
                 }
 
-                // 收听作品列表（无封面、无播放按钮、高信息密度排版）
                 worksListSection
             }
             .padding(.horizontal, 20)
-            .padding(.top, 16)
+            .padding(.top, 12)
             .padding(.bottom, 24)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
         .background(NeiroTheme.background)
-        .navigationTitle(va.name)
-        .navigationBarTitleDisplayMode(.inline)
+        .neiroSheetHeader(title: va.name)
         .navigationDestination(item: $selectedWorkID) { workID in
-            PlaybackHistoryWorkDestination(workID: workID)
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(NeiroLocalization.string("完成")) {
-                    dismiss()
+            let meta = matchedWorks.first(where: { $0.workID == workID })
+            PlaybackHistoryWorkDestination(
+                workID: workID,
+                snapshot: meta.map {
+                    PlaybackWorkSnapshot(
+                        workID: $0.workID,
+                        title: $0.title,
+                        circle: $0.circleName.isEmpty ? nil : $0.circleName,
+                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                    )
                 }
-                .buttonStyle(NeiroTextActionStyle())
-            }
-            .neiroToolbarActionBackground()
+            )
         }
     }
 
     private var vaHeaderSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("# \(va.name)")
-                .font(.title3.weight(.bold))
-                .foregroundStyle(NeiroTheme.textPrimary)
-
-            HStack(spacing: 6) {
-                Text(String(format: NeiroLocalization.string("累计收听 %@"), formatDuration(va.totalSeconds)))
-                Text("·")
-                Text(firstListenDateText)
-                Text("·")
-                Text(String(format: NeiroLocalization.string("共 %d 部作品"), matchedWorks.count))
-            }
-            .font(.caption)
-            .foregroundStyle(NeiroTheme.textSecondary)
-        }
+        TasteRadarCenteredStatsLine(
+            totalSeconds: va.totalSeconds,
+            firstListenDateText: firstListenDateText,
+            workCount: matchedWorks.count
+        )
     }
 
     private var circleAndGenreMatrix: some View {
@@ -304,25 +238,9 @@ struct VaWorksSheet: View {
     }
 
     private var worksListSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(NeiroLocalization.string("收听作品"))
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-
-                Text("\(matchedWorks.count)")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(NeiroTheme.textTertiary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        NeiroTheme.controlFill,
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    )
-
-                Spacer()
-            }
-            .padding(.top, 4)
+        VStack(alignment: .leading, spacing: 10) {
+            TasteRadarWorksSectionHeader(count: matchedWorks.count)
+                .padding(.top, 4)
 
             if matchedWorks.isEmpty {
                 Text(NeiroLocalization.string("暂无相关作品缓存"))
@@ -336,74 +254,18 @@ struct VaWorksSheet: View {
                         Button {
                             selectedWorkID = work.workID
                         } label: {
-                            sheetWorkRow(work: work)
+                            TasteRadarWorkRowCard(
+                                work: work,
+                                subtitle: work.circleName,
+                                durationSeconds: weightedSeconds[work.workID] ?? 0,
+                                coverURL: api?.coverURL(workId: work.workID, type: "240x240")
+                            )
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
         }
-    }
-
-    private func sheetWorkRow(work: WorkTasteMetadata) -> some View {
-        let sec = weightedSeconds[work.workID] ?? 0
-        let coverURL = api?.coverURL(workId: work.workID, type: "240x240")
-        return HStack(alignment: .center, spacing: 12) {
-            RemoteImage(
-                url: coverURL,
-                contentMode: .fill,
-                targetPointSize: CGSize(width: 88, height: 88)
-            )
-            .frame(width: 44, height: 44)
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(NeiroTheme.hairline, lineWidth: 0.5)
-            )
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(work.displayId)
-                        .font(.caption2.weight(.bold).monospaced())
-                        .foregroundStyle(NeiroTheme.accentText)
-                    if !work.circleName.isEmpty {
-                        Text(work.circleName)
-                            .font(.caption2)
-                            .foregroundStyle(NeiroTheme.textTertiary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    if sec > 0 {
-                        Text(formatDuration(sec))
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(NeiroTheme.accentText)
-                    }
-                }
-
-                Text(work.title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-            }
-        }
-        .padding(12)
-        .neiroCardSurface(cornerRadius: 12)
-    }
-
-    private func formatDuration(_ seconds: Double) -> String {
-        let s = seconds.isFinite ? seconds : 0
-        let m = Int(s / 60)
-        if m < 60 {
-            return String(format: NeiroLocalization.string("%d分钟"), max(1, m))
-        }
-        let h = m / 60
-        let rem = m % 60
-        if rem == 0 {
-            return String(format: NeiroLocalization.string("%d小时"), h)
-        }
-        return String(format: NeiroLocalization.string("%d时%d分"), h, rem)
     }
 }
 
@@ -416,7 +278,6 @@ struct CircleWorksSheet: View {
     let weightedSeconds: [Int: Double]
     let api: AsmrAPI?
 
-    @Environment(\.dismiss) private var dismiss
     @State private var selectedWorkID: Int? = nil
 
     private var matchedWorks: [WorkTasteMetadata] {
@@ -432,12 +293,7 @@ struct CircleWorksSheet: View {
     private var firstListenDateText: String {
         let matchedWorkIDs = Set(matchedWorks.map(\.workID))
         let circleSessions = sessions.filter { matchedWorkIDs.contains($0.workID) }
-        guard let earliest = circleSessions.map(\.startedAt).min() else {
-            return NeiroLocalization.string("初遇")
-        }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy.MM.dd"
-        return String(format: NeiroLocalization.string("初遇 %@"), formatter.string(from: earliest))
+        return TasteRadarDurationFormatter.firstListenDate(circleSessions.map(\.startedAt).min())
     }
 
     private var topVas: [String] {
@@ -466,51 +322,43 @@ struct CircleWorksSheet: View {
                 // 社团标题与数据指标头
                 circleHeaderSection
 
-                // 合作声优与题材类型矩阵（单行防折行）
+                // 合作声优与高频题材横向标签栏
                 if !topVas.isEmpty || !topGenres.isEmpty {
                     vaAndGenreMatrix
                 }
 
-                // 收听作品列表（无封面、无播放按钮、高信息密度排版）
                 worksListSection
             }
             .padding(.horizontal, 20)
-            .padding(.top, 16)
+            .padding(.top, 12)
             .padding(.bottom, 24)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
         .background(NeiroTheme.background)
-        .navigationTitle(circle.name)
-        .navigationBarTitleDisplayMode(.inline)
+        .neiroSheetHeader(title: circle.name)
         .navigationDestination(item: $selectedWorkID) { workID in
-            PlaybackHistoryWorkDestination(workID: workID)
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(NeiroLocalization.string("完成")) {
-                    dismiss()
+            let meta = matchedWorks.first(where: { $0.workID == workID })
+            PlaybackHistoryWorkDestination(
+                workID: workID,
+                snapshot: meta.map {
+                    PlaybackWorkSnapshot(
+                        workID: $0.workID,
+                        title: $0.title,
+                        circle: $0.circleName.isEmpty ? nil : $0.circleName,
+                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                    )
                 }
-                .buttonStyle(NeiroTextActionStyle())
-            }
-            .neiroToolbarActionBackground()
+            )
         }
     }
 
     private var circleHeaderSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("# \(circle.name)")
-                .font(.title3.weight(.bold))
-                .foregroundStyle(NeiroTheme.textPrimary)
-
-            HStack(spacing: 6) {
-                Text(String(format: NeiroLocalization.string("累计收听 %@"), formatDuration(circle.totalSeconds)))
-                Text("·")
-                Text(firstListenDateText)
-                Text("·")
-                Text(String(format: NeiroLocalization.string("共 %d 部作品"), matchedWorks.count))
-            }
-            .font(.caption)
-            .foregroundStyle(NeiroTheme.textSecondary)
-        }
+        TasteRadarCenteredStatsLine(
+            totalSeconds: circle.totalSeconds,
+            firstListenDateText: firstListenDateText,
+            workCount: matchedWorks.count
+        )
     }
 
     private var vaAndGenreMatrix: some View {
@@ -574,25 +422,9 @@ struct CircleWorksSheet: View {
     }
 
     private var worksListSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(NeiroLocalization.string("收听作品"))
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-
-                Text("\(matchedWorks.count)")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(NeiroTheme.textTertiary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        NeiroTheme.controlFill,
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    )
-
-                Spacer()
-            }
-            .padding(.top, 4)
+        VStack(alignment: .leading, spacing: 10) {
+            TasteRadarWorksSectionHeader(count: matchedWorks.count)
+                .padding(.top, 4)
 
             if matchedWorks.isEmpty {
                 Text(NeiroLocalization.string("暂无相关作品缓存"))
@@ -603,10 +435,17 @@ struct CircleWorksSheet: View {
             } else {
                 LazyVStack(spacing: 8) {
                     ForEach(matchedWorks, id: \.workID) { work in
+                        let vas = work.vas.map(\.name).filter { !$0.isEmpty }
+                        let vaText = vas.isEmpty ? "" : vas.joined(separator: " / ")
                         Button {
                             selectedWorkID = work.workID
                         } label: {
-                            sheetWorkRow(work: work)
+                            TasteRadarWorkRowCard(
+                                work: work,
+                                subtitle: vaText,
+                                durationSeconds: weightedSeconds[work.workID] ?? 0,
+                                coverURL: api?.coverURL(workId: work.workID, type: "240x240")
+                            )
                         }
                         .buttonStyle(.plain)
                     }
@@ -614,58 +453,25 @@ struct CircleWorksSheet: View {
             }
         }
     }
+}
 
-    private func sheetWorkRow(work: WorkTasteMetadata) -> some View {
-        let sec = weightedSeconds[work.workID] ?? 0
-        let vas = work.vas.map(\.name).filter { !$0.isEmpty }
-        let vaText = vas.isEmpty ? "" : vas.joined(separator: " / ")
-        let coverURL = api?.coverURL(workId: work.workID, type: "240x240")
+// MARK: - 雷达详情共享视觉组件
 
-        return HStack(alignment: .center, spacing: 12) {
-            RemoteImage(
-                url: coverURL,
-                contentMode: .fill,
-                targetPointSize: CGSize(width: 88, height: 88)
-            )
-            .frame(width: 44, height: 44)
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(NeiroTheme.hairline, lineWidth: 0.5)
-            )
+private enum TasteRadarDurationFormatter {
+    private static let firstListenFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy.MM.dd"
+        return formatter
+    }()
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(work.displayId)
-                        .font(.caption2.weight(.bold).monospaced())
-                        .foregroundStyle(NeiroTheme.accentText)
-                    if !vaText.isEmpty {
-                        Text(vaText)
-                            .font(.caption2)
-                            .foregroundStyle(NeiroTheme.textTertiary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    if sec > 0 {
-                        Text(formatDuration(sec))
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(NeiroTheme.accentText)
-                    }
-                }
-
-                Text(work.title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-            }
+    static func firstListenDate(_ earliest: Date?) -> String {
+        guard let earliest else {
+            return NeiroLocalization.string("初遇")
         }
-        .padding(12)
-        .neiroCardSurface(cornerRadius: 12)
+        return String(format: NeiroLocalization.string("初遇 %@"), firstListenFormatter.string(from: earliest))
     }
 
-    private func formatDuration(_ seconds: Double) -> String {
+    static func string(_ seconds: Double) -> String {
         let s = seconds.isFinite ? seconds : 0
         let m = Int(s / 60)
         if m < 60 {
@@ -677,5 +483,99 @@ struct CircleWorksSheet: View {
             return String(format: NeiroLocalization.string("%d小时"), h)
         }
         return String(format: NeiroLocalization.string("%d时%d分"), h, rem)
+    }
+}
+
+private struct TasteRadarCenteredStatsLine: View {
+    let totalSeconds: Double
+    let firstListenDateText: String
+    let workCount: Int
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Text(String(format: NeiroLocalization.string("累计收听 %@"), TasteRadarDurationFormatter.string(totalSeconds)))
+                .foregroundStyle(NeiroTheme.accentText)
+            Text(verbatim: "·")
+                .foregroundStyle(NeiroTheme.textTertiary)
+            Text(firstListenDateText)
+                .foregroundStyle(NeiroTheme.textSecondary)
+            Text(verbatim: "·")
+                .foregroundStyle(NeiroTheme.textTertiary)
+            Text(String(format: NeiroLocalization.string("共 %d 部作品"), workCount))
+                .foregroundStyle(NeiroTheme.textSecondary)
+        }
+        .font(.footnote.weight(.semibold).monospacedDigit())
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.vertical, 2)
+    }
+}
+
+private struct TasteRadarWorksSectionHeader: View {
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(NeiroLocalization.string("收听作品"))
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+            Text(verbatim: " · \(count)")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(NeiroTheme.textSecondary)
+            Spacer()
+        }
+    }
+}
+
+/// 雷达详情作品卡片：保留 7pt 安全内缩留白与早段柔和渐隐封面，标题与 RJ 号自然跨越渐隐带。
+private struct TasteRadarWorkRowCard: View {
+    let work: WorkTasteMetadata
+    let subtitle: String
+    let durationSeconds: Double
+    let coverURL: URL?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(work.displayId)
+                    .font(.caption2.weight(.bold).monospaced())
+                    .foregroundStyle(NeiroTheme.accentText)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                if durationSeconds > 0 {
+                    Text(TasteRadarDurationFormatter.string(durationSeconds))
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(NeiroTheme.accentText)
+                }
+            }
+
+            Text(work.title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(.leading, 72)
+        .padding(.trailing, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+        .background {
+            NeiroInsetGradientArtworkLayer(
+                url: coverURL,
+                targetPointSize: CGSize(width: 240, height: 180),
+                inset: 7,
+                cornerRadius: 6,
+                maxArtworkWidth: 96,
+                widthRatio: 0.44
+            )
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .neiroCardSurface(cornerRadius: 13)
     }
 }

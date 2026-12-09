@@ -3,6 +3,56 @@ import SwiftUI
 import Observation
 import OSLog
 
+/// 从外源作品详情点击标签、社团或声优跳入列表时，保留筛选语义而非填回输入框。
+struct ExternalKeywordFilter: Equatable, Hashable, Sendable {
+    enum Kind: String, Equatable, Hashable, Sendable {
+        case tag
+        case circle
+        case voiceActor
+
+        var labelKey: String {
+            switch self {
+            case .tag: return "标签"
+            case .circle: return "社团"
+            case .voiceActor: return "声优"
+            }
+        }
+    }
+
+    let term: String
+    let kind: Kind
+
+    static func normalizeTerm(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func entityMatches(_ entity: SourceEntityRef?, filter: ExternalKeywordFilter) -> Bool {
+        guard let entity else { return false }
+        let matchesTaxonomy = (entity.taxonomy == .circle && filter.kind == .circle)
+            || (entity.taxonomy == .cv && filter.kind == .voiceActor)
+        guard matchesTaxonomy else { return false }
+        return normalizeTerm(entity.name) == normalizeTerm(filter.term)
+    }
+
+    static func normalizedFilters(
+        _ filters: [ExternalKeywordFilter],
+        excluding entity: SourceEntityRef?
+    ) -> [ExternalKeywordFilter] {
+        var result: [ExternalKeywordFilter] = []
+        var seenKeys: Set<String> = []
+        for item in filters {
+            let trimmed = item.term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let clean = ExternalKeywordFilter(term: trimmed, kind: item.kind)
+            guard !entityMatches(entity, filter: clean) else { continue }
+            let key = "\(clean.kind.rawValue)::\(normalizeTerm(trimmed))"
+            guard seenKeys.insert(key).inserted else { continue }
+            result.append(clean)
+        }
+        return result
+    }
+}
+
 /// 外源页面只在目录响应确认后提交导航，含文件的目录直接打开详情并保留原页面位置。
 @MainActor
 @Observable
@@ -30,22 +80,50 @@ final class ExternalSourcesViewModel {
     private(set) var isLoading = false
     private(set) var selectedProviderID: String
     private(set) var keyword = ""
+    private(set) var selectedKeywordFilters: [ExternalKeywordFilter] = []
     private(set) var selectedCategory: SourceEntityRef?
     private(set) var selectedEntity: SourceEntityRef?
     private(set) var selectedSortOrder: ExternalSourceSortOrder = .latest
+    private(set) var selectedSortDirection: ExternalSourceSortDirection = .desc
+    private(set) var selectedSortTimeRange: ExternalSourceSortTimeRange = .all
+    private(set) var selectedArchiveMonth: ExternalSourceArchiveMonth?
+    private(set) var selectedJasmrFilters: ExternalJasmrFilterOptions = .defaultFilter
     /// 每项都是实际路径前缀；从搜索进入深层目录时也包含全部祖先。
     private(set) var directoryPath: [String] = []
     private(set) var hasLoaded = false
+    private(set) var isEnrichingMetadata = false
+    private(set) var directoryNodes: [TrackNode] = []
+    private(set) var isLoadingDirectoryNodes = false
+    private(set) var directoryNodesError: String?
+    /// 保留外源弹窗关闭前最后查看的作品，供重开外源时展示「继续查看」恢复条。
+    private(set) var lastViewedWork: Work?
 
     static let defaultPageSize = 20
 
     var totalPages: Int { pagination.totalPages(pageSize: pageSize) }
     var allowsPageSizeSelection: Bool { pagination.allowsPageSizeSelection }
-    var isBrowsing: Bool { keyword.isEmpty }
+    var isBrowsing: Bool { keyword.isEmpty && selectedKeywordFilters.isEmpty }
     var showsAudienceFilter: Bool { selectedProviderID == ExternalSourceID.asmr18Fans }
+    var showsJapaneseAsmrFilters: Bool { selectedProviderID == ExternalSourceID.japaneseAsmr }
+    var showsJasmrFilters: Bool { selectedProviderID == ExternalSourceID.jasmr }
+    var availableSortTimeRanges: [ExternalSourceSortTimeRange] {
+        guard showsJapaneseAsmrFilters, selectedArchiveMonth == nil else { return [] }
+        return JapaneseAsmrSourceProvider.supportedTimeRanges(for: selectedSortOrder)
+    }
     var audienceCategories: [SourceEntityRef] { categoryOptions[selectedProviderID] ?? [] }
     var canGoUp: Bool { isBrowsing && !directoryPath.isEmpty }
     var currentDirectoryName: String? { directoryPath.last.map { AListPaths.lastComponent($0) } }
+    var isDirectorySource: Bool {
+        registry.provider(forProviderID: selectedProviderID)?.descriptor.providerID == ExternalSourceID.alistProvider
+    }
+    var showsDirectoryBreadcrumb: Bool { isBrowsing && isDirectorySource }
+    var directoryRootLabel: String {
+        ExternalSourceID.displayName(for: selectedProviderID).uppercased()
+    }
+    var inlineDirectoryFiles: [TrackNode] {
+        guard visibleDirectoryWork != nil else { return [] }
+        return directoryNodes.filter { !$0.isFolder }
+    }
 
     var isDirectoryRoot: Bool {
         isBrowsing && directoryPath.isEmpty
@@ -64,7 +142,9 @@ final class ExternalSourcesViewModel {
         if let restriction = failure?.accessRestriction {
             return restriction.requirement == .membership ? "需要会员权限" : "访问受限"
         }
-        return failure?.operation.location.keyword.isEmpty == false ? "搜索失败" : "加载失败"
+        let hasSearchQuery = failure?.operation.location.keyword.isEmpty == false
+            || failure?.operation.location.keywordFilters.isEmpty == false
+        return hasSearchQuery ? "搜索失败" : "加载失败"
     }
 
     var errorSourcePageURL: URL? { failure?.accessRestriction?.sourcePageURL }
@@ -74,10 +154,17 @@ final class ExternalSourcesViewModel {
     private let settings: ExternalSourcesSettings
     private var loadGeneration: UInt64 = 0
     private var cache: [CacheKey: CachedPage] = [:]
+    private var directoryNodeCache: [String: [TrackNode]] = [:]
+    private var directoryLoadGeneration: UInt64 = 0
     private var sourceLocations: [String: PageLocation] = [:]
     private var categoryOptions: [String: [SourceEntityRef]] = [:]
     private var failure: FailedRequest?
     @ObservationIgnored private(set) var metadataTask: Task<Void, Never>?
+    @ObservationIgnored private var visibleEnrichDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var directoryNodesTask: Task<Void, Never>?
+    private var appearedWorkKeys: Set<String> = []
+    private var attemptedRichWorkKeys: Set<String> = []
+    private var refreshingWorkKeys: Set<String> = []
     private static let metadataLogger = Logger(subsystem: "Neiro", category: "ExternalListMetadata")
     private static let metadataConcurrency = 3
 
@@ -89,33 +176,81 @@ final class ExternalSourcesViewModel {
     private struct CacheKey: Hashable {
         let providerID: String
         let keyword: String
+        let keywordFilters: [ExternalKeywordFilter]
         let directory: String
         let categoryID: String?
         let entityID: String?
         let sortOrder: ExternalSourceSortOrder
+        let sortDirection: ExternalSourceSortDirection
+        let sortTimeRange: ExternalSourceSortTimeRange
+        let archiveMonth: ExternalSourceArchiveMonth?
+        let jasmrFilters: ExternalJasmrFilterOptions
     }
 
     private struct PageLocation: Equatable {
         let providerID: String
         let keyword: String
+        let keywordFilters: [ExternalKeywordFilter]
         let directoryPath: [String]
         let category: SourceEntityRef?
         let entity: SourceEntityRef?
         let sortOrder: ExternalSourceSortOrder
+        let sortDirection: ExternalSourceSortDirection
+        let sortTimeRange: ExternalSourceSortTimeRange
+        let archiveMonth: ExternalSourceArchiveMonth?
+        let jasmrFilters: ExternalJasmrFilterOptions
         let page: Int
         let pageSize: Int
 
+        init(providerID: String, keyword: String, keywordFilters: [ExternalKeywordFilter] = [],
+             directoryPath: [String],
+             category: SourceEntityRef?, entity: SourceEntityRef?,
+             sortOrder: ExternalSourceSortOrder, sortDirection: ExternalSourceSortDirection,
+             sortTimeRange: ExternalSourceSortTimeRange = .all,
+             archiveMonth: ExternalSourceArchiveMonth? = nil,
+             jasmrFilters: ExternalJasmrFilterOptions = .defaultFilter,
+             page: Int, pageSize: Int) {
+            self.providerID = providerID
+            self.keyword = keyword
+            self.keywordFilters = ExternalKeywordFilter.normalizedFilters(keywordFilters, excluding: entity)
+            self.directoryPath = directoryPath
+            self.category = category
+            self.entity = entity
+            self.sortOrder = sortOrder
+            self.sortDirection = sortDirection
+            self.sortTimeRange = sortTimeRange
+            self.archiveMonth = archiveMonth
+            self.jasmrFilters = jasmrFilters
+            self.page = page
+            self.pageSize = pageSize
+        }
+
         var cacheKey: CacheKey {
-            CacheKey(providerID: providerID,
-                     keyword: ExternalSourceIdentity.keyComponent(keyword),
-                     directory: ExternalSourceIdentity.keyComponent(directoryPath.last ?? ""),
-                     categoryID: category?.id, entityID: entity?.id, sortOrder: sortOrder)
+            let normalizedFilters = keywordFilters.map {
+                ExternalKeywordFilter(term: ExternalSourceIdentity.keyComponent($0.term), kind: $0.kind)
+            }
+            return CacheKey(providerID: providerID,
+                            keyword: ExternalSourceIdentity.keyComponent(keyword),
+                            keywordFilters: normalizedFilters,
+                            directory: ExternalSourceIdentity.keyComponent(directoryPath.last ?? ""),
+                            categoryID: category?.id, entityID: entity?.id,
+                            sortOrder: sortOrder, sortDirection: sortDirection,
+                            sortTimeRange: sortTimeRange, archiveMonth: archiveMonth,
+                            jasmrFilters: jasmrFilters)
         }
 
         var request: ExternalSourceListRequest {
-            ExternalSourceListRequest(keyword: keyword, directory: directoryPath.last,
-                                      category: category, entity: entity, sortOrder: sortOrder,
-                                      page: page, pageSize: pageSize)
+            let combinedKeyword = (keywordFilters.map(\.term) + (keyword.isEmpty ? [] : [keyword]))
+                .joined(separator: " ")
+            let singleTagQuery: String? = (keyword.isEmpty && entity == nil && keywordFilters.count == 1
+                && keywordFilters[0].kind == .tag) ? keywordFilters[0].term : nil
+            return ExternalSourceListRequest(keyword: combinedKeyword, tagQuery: singleTagQuery,
+                                             directory: directoryPath.last,
+                                             category: category, entity: entity, sortOrder: sortOrder,
+                                             sortDirection: sortDirection, sortTimeRange: sortTimeRange,
+                                             archiveMonth: archiveMonth,
+                                             jasmrFilters: providerID == ExternalSourceID.jasmr ? jasmrFilters : nil,
+                                             page: page, pageSize: pageSize)
         }
 
         static func == (lhs: Self, rhs: Self) -> Bool {
@@ -157,58 +292,281 @@ final class ExternalSourcesViewModel {
          initialProviderID: String? = nil, initialEntity: SourceEntityRef? = nil) {
         self.registry = registry
         self.settings = settings
-        selectedProviderID = initialEntity?.descriptor.identityKey ?? initialProviderID ?? settings.selectedProviderID
+        let initial = initialEntity?.descriptor.identityKey ?? initialProviderID ?? settings.selectedProviderID
+        selectedProviderID = initial
         selectedEntity = initialEntity
+        selectedSortOrder = Self.defaultSortOrder(for: initial)
+    }
+
+    static func defaultSortOrder(for providerID: String) -> ExternalSourceSortOrder {
+        providerID == ExternalSourceID.asmrHentai ? .latestRelease : .latest
     }
 
     // MARK: - 来源与目录导航
 
-    func selectProvider(_ providerID: String, keyword raw: String? = nil) async {
-        guard ExternalSourceID.allProviderIDs.contains(providerID),
-              providerID != selectedProviderID else { return }
+    private func resolvedLocation(forProvider providerID: String, keyword raw: String?) -> PageLocation {
         let query = (raw ?? keyword).trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.setSelectedProviderID(providerID)
         // 搜索词属于当前输入；只在无搜索词时恢复各站自己的浏览位置。
         let saved = sourceLocations[providerID]
-        let location: PageLocation
-        if query.isEmpty, providerID != ExternalSourceID.asmr18Fans,
-           let saved, saved.keyword.isEmpty, saved.category == nil, saved.entity == nil {
-            location = saved
-        } else {
-            location = PageLocation(providerID: providerID, keyword: query, directoryPath: [],
-                                    category: nil, entity: nil, sortOrder: .latest,
-                                    page: 1, pageSize: pageSize)
+        if query.isEmpty,
+           let saved, saved.keyword.isEmpty, saved.keywordFilters.isEmpty, saved.category == nil, saved.entity == nil {
+            return saved
         }
-        _ = await perform(PageOperation(location: location, opensContentDirectly: false), useCache: query.isEmpty)
+        return PageLocation(providerID: providerID, keyword: query, directoryPath: [],
+                            category: nil, entity: nil,
+                            sortOrder: Self.defaultSortOrder(for: providerID),
+                            sortDirection: .desc,
+                            page: 1, pageSize: pageSize)
+    }
+
+    /// 同步切换来源并进入骨架屏或命中缓存，避免异步任务起跑前闪出一帧空状态提示。
+    func beginProviderSwitch(_ providerID: String, keyword raw: String? = nil) {
+        guard ExternalSourceID.allProviderIDs.contains(providerID),
+              providerID != selectedProviderID else { return }
+        lastViewedWork = nil
+        let location = resolvedLocation(forProvider: providerID, keyword: raw)
+        metadataTask?.cancel()
+        metadataTask = nil
+        visibleEnrichDebounceTask?.cancel()
+        visibleEnrichDebounceTask = nil
+        isEnrichingMetadata = false
+        directoryLoadGeneration &+= 1
+        directoryNodesTask?.cancel()
+        directoryNodesTask = nil
+        isLoadingDirectoryNodes = false
+        loadGeneration &+= 1
+        failure = nil
+        appearedWorkKeys.removeAll()
+        attemptedRichWorkKeys.removeAll()
+        refreshingWorkKeys.removeAll()
+        if location.keyword.isEmpty,
+           let cached = cache[location.cacheKey], cached.location == location {
+            apply(cached)
+            isLoading = false
+        } else {
+            clearResults()
+            applyLocation(location)
+            isLoading = true
+        }
+    }
+
+    func selectProvider(_ providerID: String, keyword raw: String? = nil, forceReload: Bool = false) async {
+        guard ExternalSourceID.allProviderIDs.contains(providerID),
+              forceReload || providerID != selectedProviderID else { return }
+        lastViewedWork = nil
+        let location = resolvedLocation(forProvider: providerID, keyword: raw)
+        settings.setSelectedProviderID(providerID)
+        _ = await perform(PageOperation(location: location, opensContentDirectly: false),
+                          useCache: location.keyword.isEmpty)
     }
 
     func selectCategory(_ category: SourceEntityRef?, keyword raw: String) async {
-        await selectBrowseSection(category: category, sortOrder: .latest, keyword: raw)
+        await selectBrowseSection(category: category, sortOrder: .latest, sortDirection: .desc, keyword: raw)
+    }
+
+    func selectAudience(_ audience: Audience?, keyword raw: String) async {
+        guard let audience else {
+            await selectCategory(nil, keyword: raw)
+            return
+        }
+        if let cached = categoryOptions[selectedProviderID]?.first(where: { $0.slug == audience.rawValue }) {
+            await selectCategory(cached, keyword: raw)
+            return
+        }
+        guard let provider = registry.provider(forProviderID: selectedProviderID) else {
+            let location = PageLocation(providerID: selectedProviderID,
+                                        keyword: raw.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        keywordFilters: selectedKeywordFilters,
+                                        directoryPath: [], category: nil, entity: selectedEntity,
+                                        sortOrder: .latest, sortDirection: .desc, page: 1, pageSize: pageSize)
+            failure = FailedRequest(operation: PageOperation(location: location, opensContentDirectly: false),
+                                    cause: ExternalSourceError.providerUnavailable)
+            return
+        }
+        do {
+            let categories = try await provider.fetchCategories()
+            let ordered = try orderedAudienceCategories(categories, descriptor: provider.descriptor)
+            categoryOptions[selectedProviderID] = ordered
+            let matched = ordered.first { $0.slug == audience.rawValue }
+            await selectCategory(matched, keyword: raw)
+        } catch {
+            let location = PageLocation(providerID: selectedProviderID,
+                                        keyword: raw.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        keywordFilters: selectedKeywordFilters,
+                                        directoryPath: [], category: nil, entity: selectedEntity,
+                                        sortOrder: .latest, sortDirection: .desc, page: 1, pageSize: pageSize)
+            failure = FailedRequest(operation: PageOperation(location: location, opensContentDirectly: false),
+                                    cause: error)
+        }
+    }
+
+    func selectJapaneseAsmrCategory(_ definition: JapaneseAsmrSourceProvider.CategoryDefinition?,
+                                    keyword raw: String) async {
+        guard selectedProviderID == ExternalSourceID.japaneseAsmr else { return }
+        let descriptor = registry.provider(forProviderID: selectedProviderID)?.descriptor
+            ?? JapaneseAsmrSourceProvider.sharedDescriptor
+        let category = definition.map {
+            SourceEntityRef(descriptor: descriptor, taxonomy: .category,
+                            termID: $0.termID, name: $0.name, slug: $0.slug)
+        }
+        await selectBrowseSection(category: category,
+                                  sortOrder: selectedSortOrder,
+                                  sortDirection: selectedSortDirection,
+                                  sortTimeRange: selectedSortTimeRange,
+                                  archiveMonth: nil,
+                                  keyword: raw)
+    }
+
+    func selectJapaneseAsmrArchiveMonth(_ archiveMonth: ExternalSourceArchiveMonth?,
+                                        keyword raw: String) async {
+        guard selectedProviderID == ExternalSourceID.japaneseAsmr else { return }
+        await selectBrowseSection(category: archiveMonth == nil ? selectedCategory : nil,
+                                  sortOrder: selectedSortOrder,
+                                  sortDirection: selectedSortDirection,
+                                  sortTimeRange: archiveMonth == nil ? selectedSortTimeRange : .all,
+                                  archiveMonth: archiveMonth,
+                                  keyword: raw)
+    }
+
+    func selectJasmrFilters(_ filters: ExternalJasmrFilterOptions, keyword raw: String) async {
+        guard selectedProviderID == ExternalSourceID.jasmr else { return }
+        await selectBrowseSection(category: nil,
+                                  sortOrder: selectedSortOrder,
+                                  sortDirection: .desc,
+                                  sortTimeRange: .all,
+                                  archiveMonth: nil,
+                                  jasmrFilters: filters,
+                                  keyword: raw)
     }
 
     func selectSortOrder(_ sortOrder: ExternalSourceSortOrder, keyword raw: String) async {
-        await selectBrowseSection(category: nil, sortOrder: sortOrder, keyword: raw)
+        if selectedProviderID == ExternalSourceID.japaneseAsmr {
+            let range: ExternalSourceSortTimeRange
+            if selectedArchiveMonth == nil {
+                let allowed = JapaneseAsmrSourceProvider.supportedTimeRanges(for: sortOrder)
+                range = allowed.contains(selectedSortTimeRange) ? selectedSortTimeRange : .all
+            } else {
+                range = .all
+            }
+            await selectBrowseSection(category: selectedCategory,
+                                      sortOrder: sortOrder,
+                                      sortDirection: .desc,
+                                      sortTimeRange: range,
+                                      archiveMonth: selectedArchiveMonth,
+                                      keyword: raw)
+        } else if selectedProviderID == ExternalSourceID.jasmr {
+            await selectBrowseSection(category: nil,
+                                      sortOrder: sortOrder,
+                                      sortDirection: .desc,
+                                      sortTimeRange: .all,
+                                      archiveMonth: nil,
+                                      jasmrFilters: selectedJasmrFilters,
+                                      keyword: raw)
+        } else {
+            await selectBrowseSection(category: nil, sortOrder: sortOrder, sortDirection: .desc,
+                                      sortTimeRange: .all, archiveMonth: nil, keyword: raw)
+        }
     }
 
-    /// 受众分类与原站榜单是互斥入口；关键词与作者反查继续保留。
+    func selectSortTimeRange(_ range: ExternalSourceSortTimeRange, keyword raw: String) async {
+        guard showsJapaneseAsmrFilters, availableSortTimeRanges.contains(range) else { return }
+        await selectBrowseSection(category: selectedCategory,
+                                  sortOrder: selectedSortOrder,
+                                  sortDirection: selectedSortDirection,
+                                  sortTimeRange: range,
+                                  archiveMonth: nil,
+                                  keyword: raw)
+    }
+
+    func selectSortDirection(_ direction: ExternalSourceSortDirection, keyword raw: String) async {
+        guard selectedSortOrder.supportsSortDirection else { return }
+        await selectBrowseSection(category: selectedCategory, sortOrder: selectedSortOrder,
+                                  sortDirection: direction, sortTimeRange: selectedSortTimeRange,
+                                  archiveMonth: selectedArchiveMonth,
+                                  keyword: raw)
+    }
+
+    /// ASMR18Fans 受众分类与原站榜单互斥；JapaneseASMR 允许分类、排序与时间范围组合，年月归档与分类互斥。
     private func selectBrowseSection(category: SourceEntityRef?, sortOrder: ExternalSourceSortOrder,
+                                     sortDirection: ExternalSourceSortDirection,
+                                     sortTimeRange: ExternalSourceSortTimeRange = .all,
+                                     archiveMonth: ExternalSourceArchiveMonth? = nil,
+                                     jasmrFilters: ExternalJasmrFilterOptions? = nil,
                                      keyword raw: String) async {
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let location = PageLocation(providerID: selectedProviderID, keyword: query, directoryPath: [],
-                                    category: category, entity: selectedEntity, sortOrder: sortOrder,
+        let activeJasmrFilters = selectedProviderID == ExternalSourceID.jasmr
+            ? (jasmrFilters ?? selectedJasmrFilters)
+            : .defaultFilter
+        let location = PageLocation(providerID: selectedProviderID, keyword: query,
+                                    keywordFilters: selectedKeywordFilters, directoryPath: [],
+                                    category: category, entity: selectedEntity,
+                                    sortOrder: sortOrder, sortDirection: sortDirection,
+                                    sortTimeRange: sortTimeRange,
+                                    archiveMonth: archiveMonth,
+                                    jasmrFilters: activeJasmrFilters,
                                     page: 1, pageSize: pageSize)
-        _ = await perform(PageOperation(location: location, opensContentDirectly: false), useCache: true)
+        _ = await perform(PageOperation(location: location, opensContentDirectly: false),
+                          useCache: sortOrder != .random)
     }
 
     /// 详情反查与清除筛选共用列表入口；换来源时受众条件不跨站传递。
-    func selectEntity(_ entity: SourceEntityRef?, keyword raw: String) async {
+    func selectEntity(_ entity: SourceEntityRef?, keyword raw: String,
+                      preserveKeywordFilters: Bool = true) async {
         let providerID = entity?.descriptor.identityKey ?? selectedProviderID
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let location = PageLocation(providerID: providerID, keyword: query, directoryPath: [],
-                                    category: providerID == selectedProviderID ? selectedCategory : nil, entity: entity,
-                                    sortOrder: providerID == selectedProviderID ? selectedSortOrder : .latest,
+        let sameProvider = providerID == selectedProviderID
+        let location = PageLocation(providerID: providerID, keyword: query,
+                                    keywordFilters: (sameProvider && preserveKeywordFilters) ? selectedKeywordFilters : [],
+                                    directoryPath: [],
+                                    category: sameProvider ? selectedCategory : nil, entity: entity,
+                                    sortOrder: sameProvider ? selectedSortOrder : Self.defaultSortOrder(for: providerID),
+                                    sortDirection: sameProvider ? selectedSortDirection : .desc,
+                                    sortTimeRange: sameProvider ? selectedSortTimeRange : .all,
+                                    jasmrFilters: sameProvider ? selectedJasmrFilters : .defaultFilter,
                                     page: 1, pageSize: pageSize)
         settings.setSelectedProviderID(providerID)
+        _ = await perform(PageOperation(location: location, opensContentDirectly: false), useCache: true)
+    }
+
+    /// 详情点击标签或纯文本创作者时追加挂载到现有条件后方，并自动对相同标签/社团/声优去重。
+    func appendKeywordFilter(_ filter: ExternalKeywordFilter, keyword raw: String,
+                             preserveEntity: Bool = true) async {
+        let activeEntity = preserveEntity ? selectedEntity : nil
+        let nextFilters = ExternalKeywordFilter.normalizedFilters(selectedKeywordFilters + [filter], excluding: activeEntity)
+        await applyKeywordFilters(nextFilters, keyword: raw, entity: activeEntity)
+    }
+
+    /// 移除指定筛选芯片，保留其余组合条件。
+    func removeKeywordFilter(_ filter: ExternalKeywordFilter, keyword raw: String) async {
+        let targetTerm = ExternalKeywordFilter.normalizeTerm(filter.term)
+        let nextFilters = selectedKeywordFilters.filter {
+            !($0.kind == filter.kind && ExternalKeywordFilter.normalizeTerm($0.term) == targetTerm)
+        }
+        await applyKeywordFilters(nextFilters, keyword: raw, entity: selectedEntity)
+    }
+
+    private func applyKeywordFilters(_ filters: [ExternalKeywordFilter], keyword raw: String,
+                                     entity: SourceEntityRef?) async {
+        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clearsArchiveScopes = selectedProviderID == ExternalSourceID.japaneseAsmr
+            && (!filters.isEmpty || !query.isEmpty)
+        let preservedCategory = clearsArchiveScopes ? nil : selectedCategory
+        let preservedArchiveMonth = clearsArchiveScopes ? nil : selectedArchiveMonth
+        let location = PageLocation(
+            providerID: selectedProviderID,
+            keyword: query,
+            keywordFilters: filters,
+            directoryPath: [],
+            category: preservedCategory,
+            entity: entity,
+            sortOrder: selectedSortOrder,
+            sortDirection: selectedSortDirection,
+            sortTimeRange: selectedSortTimeRange,
+            archiveMonth: preservedArchiveMonth,
+            jasmrFilters: selectedProviderID == ExternalSourceID.jasmr ? selectedJasmrFilters : .defaultFilter,
+            page: 1,
+            pageSize: pageSize
+        )
         _ = await perform(PageOperation(location: location, opensContentDirectly: false), useCache: true)
     }
 
@@ -223,7 +581,7 @@ final class ExternalSourcesViewModel {
             return nil
         }
         let location = PageLocation(providerID: selectedProviderID, keyword: "", directoryPath: path,
-                                    category: nil, entity: nil, sortOrder: .latest,
+                                    category: nil, entity: nil, sortOrder: .latest, sortDirection: .desc,
                                     page: 1, pageSize: pageSize)
         return await perform(PageOperation(location: location, opensContentDirectly: true), useCache: true)
     }
@@ -236,19 +594,94 @@ final class ExternalSourcesViewModel {
         await goToDirectory("")
     }
 
-    /// 面包屑按真实前缀返回，不依赖用户此前是否访问过这个祖先目录。
+    /// 面包屑与网盘内联浏览共用路径跳转，始终在当前页面原地展开目录与文件。
     func goToDirectory(_ rawWorkKey: String) async {
         let location = PageLocation(providerID: selectedProviderID, keyword: "",
                                     directoryPath: Self.directoryHierarchy(for: rawWorkKey),
-                                    category: nil, entity: nil, sortOrder: .latest,
+                                    category: nil, entity: nil, sortOrder: .latest, sortDirection: .desc,
                                     page: 1, pageSize: pageSize)
         _ = await perform(PageOperation(location: location, opensContentDirectly: false), useCache: true)
+    }
+
+    func openDirectoryInline(_ rawWorkKey: String) async {
+        let path = Self.directoryHierarchy(for: rawWorkKey)
+        guard !path.isEmpty else {
+            await goToRoot()
+            return
+        }
+        if isBrowsing,
+           path.map(ExternalSourceIdentity.keyComponent) == directoryPath.map(ExternalSourceIdentity.keyComponent) {
+            await reloadInlineDirectoryNodesIfNeeded()
+            return
+        }
+        await goToDirectory(rawWorkKey)
+    }
+
+    func reloadInlineDirectoryNodesIfNeeded() async {
+        await loadInlineDirectoryNodes(forceRefresh: true)
+    }
+
+    func inlinePlaybackQueue(for selectedNode: TrackNode) -> (work: Work, tracks: [AudioTrack], startIndex: Int)? {
+        guard selectedNode.isAudio,
+              let work = visibleDirectoryWork,
+              let mount = work.sourceMount,
+              let provider = registry.provider(for: mount) else {
+            return nil
+        }
+        let audioNodes = inlineDirectoryFiles.filter(\.isAudio)
+        let builtTracks: [AudioTrack] = audioNodes.compactMap { node in
+            guard let trackKey = node.sourceTrackMount?.rawTrackKey, !trackKey.isEmpty else { return nil }
+            let ref = SourceTrackRef(
+                work: SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey),
+                rawTrackKey: trackKey
+            )
+            return AudioTrack.external(
+                from: node,
+                work: work,
+                mount: mount,
+                capabilities: provider.descriptor.capabilities,
+                workTitle: work.title.isEmpty ? nil : work.title,
+                sourceTrackRef: ref
+            )
+        }
+        guard let selectedKey = selectedNode.sourceTrackMount?.rawTrackKey,
+              let startIndex = builtTracks.firstIndex(where: { $0.hash == selectedKey }) else {
+            return nil
+        }
+        return (work, builtTracks, startIndex)
+    }
+
+    func inlineMediaResolver(for node: TrackNode) -> (@MainActor () async throws -> ResolvedExternalMedia)? {
+        guard let work = visibleDirectoryWork,
+              let mount = work.sourceMount else {
+            return nil
+        }
+        return { [registry] in
+            guard let provider = registry.provider(for: mount) else {
+                throw ExternalSourceError.providerUnavailable
+            }
+            guard let key = node.sourceTrackMount?.rawTrackKey, !key.isEmpty else {
+                throw ExternalSourceError.mediaNotFound
+            }
+            let ref = SourceTrackRef(
+                work: SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey),
+                rawTrackKey: key
+            )
+            return try await registry.resolveMedia(for: ref)
+        }
     }
 
     func cancelPendingNavigation() {
         loadGeneration &+= 1
         metadataTask?.cancel()
         metadataTask = nil
+        visibleEnrichDebounceTask?.cancel()
+        visibleEnrichDebounceTask = nil
+        isEnrichingMetadata = false
+        directoryLoadGeneration &+= 1
+        directoryNodesTask?.cancel()
+        directoryNodesTask = nil
+        isLoadingDirectoryNodes = false
         isLoading = false
     }
 
@@ -261,19 +694,90 @@ final class ExternalSourcesViewModel {
         enrichListMetadata(cached, provider: provider, generation: loadGeneration)
     }
 
+    func isPendingMetadataEnrichment(for work: Work) -> Bool {
+        guard let key = work.sourceMount?.identityKey else { return false }
+        if refreshingWorkKeys.contains(key) { return true }
+        guard let provider = registry.provider(forProviderID: selectedProviderID),
+              provider.requiresListMetadataEnrichment else {
+            return false
+        }
+        guard work.externalMetadata?.hasCatalogEnrichment != true else { return false }
+        if provider.supportsBatchMetadataEnrichment {
+            return !attemptedRichWorkKeys.contains(key)
+        }
+        return work.externalMetadata == nil && !attemptedRichWorkKeys.contains(key)
+    }
+
+    func markWorkAppeared(_ work: Work) {
+        guard let key = work.sourceMount?.identityKey else { return }
+        appearedWorkKeys.insert(key)
+        scheduleVisibleEnrichmentDebounce()
+    }
+
+    func markWorkDisappeared(_ work: Work) {
+        guard let key = work.sourceMount?.identityKey else { return }
+        appearedWorkKeys.remove(key)
+    }
+
+    /// 长按单张外源卡片「刷新作品」：清理 DLsite 共享缓存（含 HTML 兜底结果），并重新拉取该作品最新信息。
+    func refreshWorkMetadata(for work: Work) async {
+        guard let mount = work.sourceMount,
+              let provider = registry.provider(forProviderID: selectedProviderID),
+              mount.belongs(to: provider.descriptor) else { return }
+        let generation = loadGeneration
+        let key = mount.identityKey
+        refreshingWorkKeys.insert(key)
+        attemptedRichWorkKeys.remove(key)
+        defer { refreshingWorkKeys.remove(key) }
+
+        if let rj = mount.catalogRJ {
+            await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: [rj])
+        }
+        let location = currentLocation(page: page)
+        let reference = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
+        if let freshDetail = try? await provider.fetchWork(ref: reference),
+           freshDetail.externalMetadata != nil {
+            try? mergeListMetadata(freshDetail, reference: reference, location: location)
+        } else {
+            let enriched = await provider.enrichWorks([work])
+            if let first = enriched.first, first.externalMetadata != nil {
+                try? mergeListMetadata(first, reference: reference, location: location)
+            }
+        }
+        guard generation == loadGeneration else { return }
+        attemptedRichWorkKeys.insert(key)
+    }
+
     func canOpen(_ work: Work) -> Bool {
         guard let mount = work.sourceMount,
               let provider = registry.provider(forProviderID: selectedProviderID) else { return false }
         return mount.belongs(to: provider.descriptor)
     }
 
+    func recordOpenedWork(_ work: Work) {
+        lastViewedWork = work
+    }
+
+    func clearLastViewedWork() {
+        lastViewedWork = nil
+    }
+
     // MARK: - 浏览与检索
 
     func submit(keyword raw: String) async {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clearsArchiveScopes = selectedProviderID == ExternalSourceID.japaneseAsmr
+            && (!trimmed.isEmpty || !selectedKeywordFilters.isEmpty)
+        let preservedCategory = clearsArchiveScopes ? nil : selectedCategory
+        let preservedArchiveMonth = clearsArchiveScopes ? nil : selectedArchiveMonth
         let location = PageLocation(
-            providerID: selectedProviderID, keyword: trimmed, directoryPath: directoryPath,
-            category: selectedCategory, entity: selectedEntity, sortOrder: selectedSortOrder,
+            providerID: selectedProviderID, keyword: trimmed, keywordFilters: selectedKeywordFilters,
+            directoryPath: directoryPath,
+            category: preservedCategory, entity: selectedEntity,
+            sortOrder: selectedSortOrder, sortDirection: selectedSortDirection,
+            sortTimeRange: selectedSortTimeRange,
+            archiveMonth: preservedArchiveMonth,
+            jasmrFilters: selectedProviderID == ExternalSourceID.jasmr ? selectedJasmrFilters : .defaultFilter,
             page: 1, pageSize: pageSize)
         _ = await perform(PageOperation(location: location, opensContentDirectly: false))
     }
@@ -294,6 +798,22 @@ final class ExternalSourcesViewModel {
         await load(page: 1, refreshCache: true)
     }
 
+    /// 仅针对当前选中外部音源执行全面刷新：保留当前页码与目录位置，清空该站点列表缓存及已缓存关联 RJ 的 DLsite 元数据缓存。
+    func refreshCurrentProvider() async {
+        let currentRJs = works.compactMap { $0.sourceMount?.catalogRJ }
+        let cachedRJs = cache.values
+            .filter { $0.location.providerID == selectedProviderID }
+            .flatMap { $0.works.compactMap { $0.sourceMount?.catalogRJ } }
+        let targetRJs = Array(Set(currentRJs + cachedRJs))
+        if !targetRJs.isEmpty {
+            await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: targetRJs)
+        }
+        _ = await perform(
+            PageOperation(location: currentLocation(page: page), opensContentDirectly: false),
+            refreshCache: true
+        )
+    }
+
     /// 进入目录失败时重试同一个目标；不把“重试”变成刷新仍显示着的父目录。
     @discardableResult
     func retry() async -> Work? {
@@ -310,12 +830,19 @@ final class ExternalSourcesViewModel {
                          refreshCache: Bool = false) async -> Work? {
         metadataTask?.cancel()
         metadataTask = nil
+        visibleEnrichDebounceTask?.cancel()
+        visibleEnrichDebounceTask = nil
         loadGeneration &+= 1
         let generation = loadGeneration
         let location = operation.location
         isLoading = true
         failure = nil
         if !operation.opensContentDirectly {
+            if refreshCache || location != currentLocation(page: page) {
+                appearedWorkKeys.removeAll()
+                attemptedRichWorkKeys.removeAll()
+                refreshingWorkKeys.removeAll()
+            }
             if location.cacheKey != currentLocation(page: page).cacheKey { clearResults() }
             applyLocation(location)
         }
@@ -333,27 +860,39 @@ final class ExternalSourcesViewModel {
             try validateFilters(in: location, descriptor: provider.descriptor)
             if refreshCache {
                 cache = cache.filter { $0.key.providerID != location.providerID }
+                let providerPrefix = location.providerID + "::"
+                directoryNodeCache = directoryNodeCache.filter { !$0.key.hasPrefix(providerPrefix) }
                 categoryOptions.removeValue(forKey: location.providerID)
                 await provider.invalidateDirectoryCache()
                 guard isCurrent(generation, provider: provider) else { return nil }
             }
-            if location.providerID == ExternalSourceID.asmr18Fans, categoryOptions[location.providerID] == nil {
-                let categories = try await provider.fetchCategories()
-                guard isCurrent(generation, provider: provider) else { return nil }
-                categoryOptions[location.providerID] = try orderedAudienceCategories(categories, descriptor: provider.descriptor)
-            }
             if useCache, !refreshCache, let cached = cache[location.cacheKey], cached.location == location {
+                if let categories = try await fetchCategoriesIfNeeded(for: location, provider: provider) {
+                    guard isCurrent(generation, provider: provider) else { return nil }
+                    categoryOptions[location.providerID] = try orderedAudienceCategories(categories, descriptor: provider.descriptor)
+                }
                 guard isCurrent(generation, provider: provider) else { return nil }
                 let detail = try consume(cached, opensContentDirectly: operation.opensContentDirectly)
-                if detail == nil { enrichListMetadata(cached, provider: provider, generation: generation) }
+                if detail == nil {
+                    enrichListMetadata(cached, provider: provider, generation: generation)
+                    scheduleInlineDirectoryNodesLoadIfNeeded()
+                }
                 return detail
             }
+            if let fetchedCategories = try await fetchCategoriesIfNeeded(for: location, provider: provider) {
+                guard isCurrent(generation, provider: provider) else { return nil }
+                categoryOptions[location.providerID] = try orderedAudienceCategories(fetchedCategories, descriptor: provider.descriptor)
+            }
+            guard isCurrent(generation, provider: provider) else { return nil }
             let response = try await provider.list(location.request)
             guard isCurrent(generation, provider: provider) else { return nil }
             let cached = try mappedPage(response, location: location, descriptor: provider.descriptor)
             let detail = try consume(cached, opensContentDirectly: operation.opensContentDirectly)
             cache[location.cacheKey] = cached
-            if detail == nil { enrichListMetadata(cached, provider: provider, generation: generation) }
+            if detail == nil {
+                enrichListMetadata(cached, provider: provider, generation: generation)
+                scheduleInlineDirectoryNodesLoadIfNeeded()
+            }
             return detail
         } catch {
             guard isCurrent(generation, provider: provider) else { return nil }
@@ -363,9 +902,58 @@ final class ExternalSourcesViewModel {
         }
     }
 
+    private func fetchCategoriesIfNeeded(
+        for location: PageLocation,
+        provider: any ExternalSourceProvider
+    ) async throws -> [SourceEntityRef]? {
+        guard location.providerID == ExternalSourceID.asmr18Fans,
+              categoryOptions[location.providerID] == nil else {
+            return nil
+        }
+        return try await provider.fetchCategories()
+    }
+
     private func validateFilters(in location: PageLocation, descriptor: ExternalSourceDescriptor) throws {
-        guard location.sortOrder == .latest || descriptor.identityKey == ExternalSourceID.asmr18Fans else {
+        let isHentaiAsmr = descriptor.providerID == ExternalSourceID.hentaiAsmrProvider
+        let isAsmrHentai = descriptor.providerID == ExternalSourceID.asmrHentaiProvider
+        let isJapaneseAsmr = descriptor.providerID == ExternalSourceID.japaneseAsmrProvider
+        let isJasmr = descriptor.providerID == ExternalSourceID.jasmrProvider
+        let hentaiAllowed: Set<ExternalSourceSortOrder> = [.latest, .longest, .mostViewed, .random]
+        let asmrHentaiAllowed: Set<ExternalSourceSortOrder> = [.latest, .latestRelease, .latestUpload]
+        let japaneseAllowed: Set<ExternalSourceSortOrder> = [
+            .latest, .latestRelease, .oldestRelease, .titleAsc, .titleDesc, .mostViewed, .mostCommented
+        ]
+        let jasmrAllowed: Set<ExternalSourceSortOrder> = [.latest, .mostViewed, .topRated, .relevance]
+        let sortAllowed = (isJasmr ? jasmrAllowed.contains(location.sortOrder) : location.sortOrder == .latest)
+            || (!isJasmr && descriptor.identityKey == ExternalSourceID.asmr18Fans)
+            || (isHentaiAsmr && hentaiAllowed.contains(location.sortOrder))
+            || (isAsmrHentai && asmrHentaiAllowed.contains(location.sortOrder))
+            || (isJapaneseAsmr && japaneseAllowed.contains(location.sortOrder))
+        guard sortAllowed else {
             throw ExternalSourceError.unsupportedFilter
+        }
+        if isJasmr {
+            let filters = location.jasmrFilters
+            guard filters.includeAllAges || filters.includeR15 || filters.includeR18 else {
+                throw ExternalSourceError.unsupportedFilter
+            }
+            if filters.maxDurationMinutes < ExternalJasmrFilterOptions.unlimitedMaxDurationMinutes,
+               filters.minDurationMinutes > filters.maxDurationMinutes {
+                throw ExternalSourceError.unsupportedFilter
+            }
+        }
+        if location.sortTimeRange != .all {
+            guard isJapaneseAsmr,
+                  location.archiveMonth == nil,
+                  JapaneseAsmrSourceProvider.supportedTimeRanges(for: location.sortOrder)
+                      .contains(location.sortTimeRange) else {
+                throw ExternalSourceError.unsupportedFilter
+            }
+        }
+        if location.archiveMonth != nil {
+            guard isJapaneseAsmr, location.category == nil else {
+                throw ExternalSourceError.unsupportedFilter
+            }
         }
         if let category = location.category {
             guard category.descriptor == descriptor, category.taxonomy == .category, category.termID > 0 else {
@@ -399,12 +987,33 @@ final class ExternalSourcesViewModel {
     private func enrichListMetadata(_ cached: CachedPage, provider: any ExternalSourceProvider,
                                     generation: UInt64) {
         guard provider.requiresListMetadataEnrichment else { return }
-        let references = cached.works.compactMap { work -> SourceWorkRef? in
-            guard work.externalMetadata == nil, let mount = work.sourceMount else { return nil }
+        let isBatchEnriched = provider.supportsBatchMetadataEnrichment
+        let pendingWorks = cached.works.filter { work in
+            guard let key = work.sourceMount?.identityKey else { return false }
+            if attemptedRichWorkKeys.contains(key) { return false }
+            if isBatchEnriched {
+                return work.externalMetadata?.hasCatalogEnrichment != true
+            }
+            return work.externalMetadata == nil
+        }
+        guard !pendingWorks.isEmpty else { return }
+        let location = cached.location
+
+        if isBatchEnriched {
+            let visibleSubset = pendingWorks.filter { work in
+                guard let key = work.sourceMount?.identityKey else { return false }
+                return appearedWorkKeys.contains(key)
+            }
+            // 未触发滚屏可见回调前仅预加载首屏前 4 张卡片，其余保持扫光骨架并在滑入视口停留后按需拉取
+            let initialTargets = visibleSubset.isEmpty ? Array(pendingWorks.prefix(4)) : visibleSubset
+            startBatchEnrichment(targets: initialTargets, location: location, provider: provider, generation: generation)
+            return
+        }
+
+        let references = pendingWorks.compactMap { work -> SourceWorkRef? in
+            guard let mount = work.sourceMount else { return nil }
             return SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
         }
-        guard !references.isEmpty else { return }
-        let location = cached.location
         let fetch: @Sendable (SourceWorkRef) async -> MetadataFetch = { reference in
             do {
                 try Task.checkCancellation()
@@ -434,8 +1043,94 @@ final class ExternalSourcesViewModel {
                         let failure = error as NSError
                         Self.metadataLogger.error("补全外源元数据失败 \(response.reference.identityKey, privacy: .public)：\(failure.domain, privacy: .public):\(failure.code) \(failure.localizedDescription, privacy: .public)")
                     }
+                    self.attemptedRichWorkKeys.insert(response.reference.identityKey)
                     if let reference = iterator.next() { group.addTask { await fetch(reference) } }
                 }
+            }
+        }
+    }
+
+    private func scheduleVisibleEnrichmentDebounce() {
+        guard !isLoading, metadataTask == nil,
+              let provider = registry.provider(forProviderID: selectedProviderID),
+              provider.requiresListMetadataEnrichment,
+              provider.supportsBatchMetadataEnrichment else {
+            return
+        }
+        let location = currentLocation(page: page)
+        let generation = loadGeneration
+        visibleEnrichDebounceTask?.cancel()
+        visibleEnrichDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard let self, !Task.isCancelled,
+                  self.isCurrent(generation, provider: provider),
+                  self.currentLocation(page: self.page) == location,
+                  self.metadataTask == nil else {
+                return
+            }
+            let currentWorks = self.cache[location.cacheKey]?.works ?? self.works
+            let targets = currentWorks.filter { work in
+                guard let key = work.sourceMount?.identityKey else { return false }
+                return self.appearedWorkKeys.contains(key)
+                    && !self.attemptedRichWorkKeys.contains(key)
+                    && work.externalMetadata?.hasCatalogEnrichment != true
+            }
+            guard !targets.isEmpty else { return }
+            self.startBatchEnrichment(targets: targets, location: location, provider: provider, generation: generation)
+        }
+    }
+
+    private func startBatchEnrichment(targets: [Work], location: PageLocation,
+                                      provider: any ExternalSourceProvider, generation: UInt64) {
+        guard !targets.isEmpty else { return }
+        isEnrichingMetadata = true
+        metadataTask = Task { [weak self] in
+            defer {
+                if let self, generation == self.loadGeneration {
+                    self.metadataTask = nil
+                    self.isEnrichingMetadata = false
+                    self.scheduleVisibleEnrichmentDebounce()
+                }
+            }
+            let maxCooldownRetries = 2
+            for attempt in 0...maxCooldownRetries {
+                guard let self, self.isCurrent(generation, provider: provider),
+                      self.currentLocation(page: self.page) == location else { return }
+                let targetKeys = Set(targets.compactMap { $0.sourceMount?.identityKey })
+                let currentWorks = self.cache[location.cacheKey]?.works ?? self.works
+                let stepTargets = attempt == 0 ? targets : currentWorks.filter { work in
+                    guard let key = work.sourceMount?.identityKey else { return false }
+                    return targetKeys.contains(key) && work.externalMetadata?.hasCatalogEnrichment != true
+                }
+                guard !stepTargets.isEmpty else { return }
+                self.isEnrichingMetadata = true
+                let enriched = await provider.enrichWorks(stepTargets)
+                guard self.isCurrent(generation, provider: provider),
+                      self.currentLocation(page: self.page) == location else { return }
+                for detail in enriched {
+                    guard let mount = detail.sourceMount else { continue }
+                    let reference = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
+                    try? self.mergeListMetadata(detail, reference: reference, location: location)
+                }
+                let cooldown = await ExternalDLsiteMetadataClient.shared.cooldownRemainingSeconds()
+                let updatedWorks = self.cache[location.cacheKey]?.works ?? self.works
+                let remainingTargets = updatedWorks.filter { work in
+                    guard let key = work.sourceMount?.identityKey else { return false }
+                    return targetKeys.contains(key) && work.externalMetadata?.hasCatalogEnrichment != true
+                }
+                if remainingTargets.isEmpty {
+                    targetKeys.forEach { self.attemptedRichWorkKeys.insert($0) }
+                    return
+                }
+                guard attempt < maxCooldownRetries, let cooldownSeconds = cooldown else {
+                    // DLsite 正常无返回值时不永久锁死在骨架态，允许渲染源站原有信息或长按手动再刷新
+                    targetKeys.forEach { self.attemptedRichWorkKeys.insert($0) }
+                    return
+                }
+                self.isEnrichingMetadata = false
+                let delaySeconds = min(max(cooldownSeconds, 1) + 1, 95)
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                guard !Task.isCancelled else { return }
             }
         }
     }
@@ -486,9 +1181,13 @@ final class ExternalSourcesViewModel {
         var covers = makeCoverURLs(for: stamped)
         if let directoryWork, let cover = coverURL(for: directoryWork) { covers[directoryWork.id] = cover }
         let resolvedLocation = PageLocation(providerID: location.providerID, keyword: location.keyword,
+                                            keywordFilters: location.keywordFilters,
                                             directoryPath: location.directoryPath,
                                             category: location.category, entity: location.entity,
-                                            sortOrder: location.sortOrder,
+                                            sortOrder: location.sortOrder, sortDirection: location.sortDirection,
+                                            sortTimeRange: location.sortTimeRange,
+                                            archiveMonth: location.archiveMonth,
+                                            jasmrFilters: location.jasmrFilters,
                                             page: response.page, pageSize: response.pageSize)
         return CachedPage(location: resolvedLocation, works: stamped, currentDirectoryWork: directoryWork,
                           coverURLs: covers, pagination: response.pagination)
@@ -521,22 +1220,97 @@ final class ExternalSourcesViewModel {
         currentDirectoryWork = cached.currentDirectoryWork
         coverURLs = cached.coverURLs
         pagination = cached.pagination
+        if visibleDirectoryWork == nil {
+            directoryNodes = []
+            directoryNodesError = nil
+            isLoadingDirectoryNodes = false
+        }
+    }
+
+    private func scheduleInlineDirectoryNodesLoadIfNeeded() {
+        directoryNodesTask?.cancel()
+        directoryNodesTask = nil
+        guard visibleDirectoryWork != nil else { return }
+        directoryNodesTask = Task { [weak self] in
+            await self?.loadInlineDirectoryNodes(forceRefresh: false)
+        }
+    }
+
+    private func loadInlineDirectoryNodes(forceRefresh: Bool) async {
+        guard let work = visibleDirectoryWork,
+              let mount = work.sourceMount,
+              let provider = registry.provider(for: mount) else {
+            directoryNodes = []
+            directoryNodesError = nil
+            isLoadingDirectoryNodes = false
+            return
+        }
+        let cacheKey = selectedProviderID + "::" + ExternalSourceIdentity.keyComponent(mount.rawWorkKey)
+        if !forceRefresh, let cachedNodes = directoryNodeCache[cacheKey] {
+            directoryNodes = cachedNodes
+            directoryNodesError = nil
+            isLoadingDirectoryNodes = false
+            return
+        }
+        directoryLoadGeneration &+= 1
+        let expectedGeneration = directoryLoadGeneration
+        let expectedIdentity = mount.identityKey
+        directoryNodes = []
+        directoryNodesError = nil
+        isLoadingDirectoryNodes = true
+        defer {
+            if directoryLoadGeneration == expectedGeneration {
+                isLoadingDirectoryNodes = false
+            }
+        }
+        do {
+            let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
+            let fetched = try await provider.fetchTracks(ref: ref)
+            guard !Task.isCancelled,
+                  directoryLoadGeneration == expectedGeneration,
+                  visibleDirectoryWork?.sourceMount?.identityKey == expectedIdentity else {
+                return
+            }
+            directoryNodeCache[cacheKey] = fetched
+            directoryNodes = fetched
+            directoryNodesError = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled,
+                  directoryLoadGeneration == expectedGeneration,
+                  visibleDirectoryWork?.sourceMount?.identityKey == expectedIdentity else {
+                return
+            }
+            directoryNodes = []
+            directoryNodesError = NetworkErrorText.message(for: error, fallback: "加载失败")
+        }
     }
 
     private func applyLocation(_ location: PageLocation) {
         selectedProviderID = location.providerID
         keyword = location.keyword
+        selectedKeywordFilters = location.keywordFilters
         directoryPath = location.directoryPath
         selectedCategory = location.category
         selectedEntity = location.entity
         selectedSortOrder = location.sortOrder
+        selectedSortDirection = location.sortDirection
+        selectedSortTimeRange = location.sortTimeRange
+        selectedArchiveMonth = location.archiveMonth
+        selectedJasmrFilters = location.jasmrFilters
         page = location.page
         pageSize = location.pageSize
     }
 
     private func currentLocation(page: Int) -> PageLocation {
-        PageLocation(providerID: selectedProviderID, keyword: keyword, directoryPath: directoryPath,
-                     category: selectedCategory, entity: selectedEntity, sortOrder: selectedSortOrder,
+        PageLocation(providerID: selectedProviderID, keyword: keyword,
+                     keywordFilters: selectedKeywordFilters, directoryPath: directoryPath,
+                     category: selectedCategory, entity: selectedEntity,
+                     sortOrder: selectedSortOrder, sortDirection: selectedSortDirection,
+                     sortTimeRange: selectedSortTimeRange,
+                     archiveMonth: selectedArchiveMonth,
+                     jasmrFilters: selectedProviderID == ExternalSourceID.jasmr ? selectedJasmrFilters : .defaultFilter,
                      page: max(1, page), pageSize: max(1, pageSize))
     }
 
@@ -546,8 +1320,12 @@ final class ExternalSourcesViewModel {
     }
 
     private func clearResults() {
+        isEnrichingMetadata = false
         works = []
         currentDirectoryWork = nil
+        directoryNodes = []
+        directoryNodesError = nil
+        isLoadingDirectoryNodes = false
         coverURLs = [:]
         pagination = .itemCount(0)
     }

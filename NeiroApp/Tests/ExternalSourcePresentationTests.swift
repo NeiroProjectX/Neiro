@@ -60,8 +60,8 @@ final class ExternalSourcePresentationTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = ExternalSourcesSettings(defaults: defaults)
         let registry = ExternalSourceRegistry(settings: settings)
-        let sourceIDs = [ExternalSourceID.hentaiAsmr, ExternalSourceID.alistMoon, ExternalSourceID.alistGay,
-                         ExternalSourceID.japaneseAsmr, ExternalSourceID.asmrHentai]
+        let sourceIDs = [ExternalSourceID.jasmr, ExternalSourceID.hentaiAsmr, ExternalSourceID.alistMoon,
+                         ExternalSourceID.alistGay, ExternalSourceID.japaneseAsmr, ExternalSourceID.asmrHentai]
         for id in sourceIDs {
             let parts = id.split(separator: "|")
             let descriptor = ExternalSourceDescriptor(
@@ -74,7 +74,7 @@ final class ExternalSourcePresentationTests: XCTestCase {
             registry.register(ExternalPresentationProvider(child: work, audio: nil, descriptor: descriptor))
         }
         let vm = ExternalSourcesViewModel(registry: registry, settings: settings,
-                                          initialProviderID: ExternalSourceID.hentaiAsmr)
+                                          initialProviderID: ExternalSourceID.defaultProviderID)
         let content = NavigationStack {
             ExternalSourcesView(viewModel: vm)
                 .environment(registry)
@@ -87,8 +87,16 @@ final class ExternalSourcePresentationTests: XCTestCase {
             for id in sourceIDs {
                 await vm.selectProvider(id)
                 let name = ExternalSourceID.displayName(for: id).uppercased()
-                let snapshot = try await capture(window, containing: ["SOURCEWORK", "ASMR", "20261009"])
-                XCTAssertFalse(snapshot.text.contains("20261008"), "已有更新时间时不再重复显示发布日期")
+                let providerID = String(id.split(separator: "|").first ?? "")
+                let isRich = ExternalSourceID.usesRichCatalogPresentation(providerID: providerID)
+                let expected = isRich ? ["SOURCEWORK", "ASMR", "261008"] : ["SOURCEWORK", "ASMR", "20261009"]
+                let snapshot = try await capture(window, containing: expected)
+                if isRich {
+                    XCTAssertFalse(snapshot.text.contains("20261009"), "富信息来源卡片仅保留角标短日期，不再重复显示更新时间")
+                } else {
+                    XCTAssertFalse(snapshot.text.contains("20261008") || snapshot.text.contains("261008"),
+                                   "目录来源已有更新时间时不再重复显示发布日期")
+                }
                 // 只识别选择条，避免卡片上的来源角标替截断的按钮文字蒙混过关。
                 var selectorText = ""
                 let deadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -137,12 +145,12 @@ final class ExternalSourcePresentationTests: XCTestCase {
         let audio = try makeMountedWork(title: "AUDIO HERE", path: "/")
         let moon = ExternalPresentationProvider(child: child, audio: audio)
         let latest = try makeMountedWork(title: "LATEST WORK", path: "latest",
-                                         descriptor: ExternalPresentationProvider.hentaiDescriptor)
-        let hentai = ExternalPresentationProvider(child: latest, audio: nil,
-                                                 descriptor: ExternalPresentationProvider.hentaiDescriptor)
+                                         descriptor: ExternalPresentationProvider.defaultDescriptor)
+        let defaultProvider = ExternalPresentationProvider(child: latest, audio: nil,
+                                                           descriptor: ExternalPresentationProvider.defaultDescriptor)
         let registry = ExternalSourceRegistry(settings: settings)
         registry.register(moon)
-        registry.register(hentai)
+        registry.register(defaultProvider)
         let blocklist = BlocklistStore(defaults: defaults)
         let panel = FloatingPanelCoordinator()
         let content = NavigationStack {
@@ -152,14 +160,14 @@ final class ExternalSourcePresentationTests: XCTestCase {
                 .environment(blocklist)
                 .environment(panel)
         }
-        for expectedCalls in 1...2 {
+        for _ in 1...2 {
             try await withWindow(content, size: CGSize(width: 390, height: 844)) { _, window in
                 _ = try await capture(window, containing: ["LATESTWORK"])
                 XCTAssertTrue(settings.isEnabled, "进入页面即激活外源浏览")
-                XCTAssertEqual(settings.selectedProviderID, ExternalSourceID.hentaiAsmr,
+                XCTAssertEqual(settings.selectedProviderID, ExternalSourceID.defaultProviderID,
                                "再次进入不能恢复上一次留在 Moon 的选择")
-                let initialCalls = await hentai.browseCalls
-                XCTAssertEqual(initialCalls, expectedCalls)
+                let initialCalls = await defaultProvider.browseCalls
+                XCTAssertEqual(initialCalls, 1, "首次加载一次，重开复用已有列表缓存不重复请求")
                 XCTAssertFalse(descendants(in: window).contains { $0 is UISwitch }, "页面不再显示总开关")
 
             }
@@ -169,7 +177,7 @@ final class ExternalSourcePresentationTests: XCTestCase {
 
         // 直接驱动生产 VM 后观察同一个生产页面，不把 hosted XCTest 当作触控测试。
         let vm = ExternalSourcesViewModel(registry: registry, settings: settings,
-                                          initialProviderID: ExternalSourceID.hentaiAsmr)
+                                          initialProviderID: ExternalSourceID.defaultProviderID)
         let drivenContent = NavigationStack {
             ExternalSourcesView(viewModel: vm)
                 .environment(registry)
@@ -328,6 +336,45 @@ final class ExternalSourcePresentationTests: XCTestCase {
         }
     }
 
+    func testBeginProviderSwitchSetsLoadingOrCachedContentSynchronously() async throws {
+        let suite = "ExternalSourcePresentationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ExternalSourcesSettings(defaults: defaults)
+        settings.setEnabled(true)
+        settings.setSelectedProviderID(ExternalSourceID.alistMoon)
+        var child = try makeMountedWork(title: "MOON WORK", path: "moon-work")
+        child.isSourceDirectory = false
+        var jasmrWork = try makeMountedWork(title: "JASMR WORK", path: "jasmr-work",
+                                            descriptor: ExternalPresentationProvider.defaultDescriptor)
+        jasmrWork.isSourceDirectory = false
+        let registry = ExternalSourceRegistry(settings: settings)
+        registry.register(ExternalPresentationProvider(child: child, audio: nil))
+        registry.register(ExternalPresentationProvider(child: jasmrWork, audio: nil,
+                                                       descriptor: ExternalPresentationProvider.defaultDescriptor))
+        let vm = ExternalSourcesViewModel(registry: registry, settings: settings)
+
+        await vm.loadInitialContent()
+        XCTAssertEqual(vm.works.map(\.title), ["MOON WORK"])
+
+        // 首次切往未缓存来源：同步置入目标来源与 loading 骨架态，不出现 works.isEmpty && !isLoading 的空状态闪帧。
+        vm.beginProviderSwitch(ExternalSourceID.jasmr, keyword: "")
+        XCTAssertEqual(vm.selectedProviderID, ExternalSourceID.jasmr)
+        XCTAssertTrue(vm.isLoading)
+        XCTAssertTrue(vm.works.isEmpty)
+        XCTAssertNil(vm.error)
+
+        await vm.selectProvider(ExternalSourceID.jasmr, keyword: "", forceReload: true)
+        XCTAssertEqual(vm.works.map(\.title), ["JASMR WORK"])
+        XCTAssertFalse(vm.isLoading)
+
+        // 切回已有缓存来源：同步直接呈现缓存列表且不进入加载中。
+        vm.beginProviderSwitch(ExternalSourceID.alistMoon, keyword: "")
+        XCTAssertEqual(vm.selectedProviderID, ExternalSourceID.alistMoon)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(vm.works.map(\.title), ["MOON WORK"])
+    }
+
     func testPlayingFileIdentitySeparatesProvidersAndExactUnicodePaths() throws {
         let work = try makeMountedWork(title: "ROOT", path: "root")
         let moon = try XCTUnwrap(work.sourceMount)
@@ -389,45 +436,38 @@ final class ExternalSourcePresentationTests: XCTestCase {
         }
     }
 
-    func testExternalBreadcrumbScrollPreservesMiddleOfLongNamesAndEveryAncestor() async throws {
+    func testLongBreadcrumbNamesTruncateCleanlyWhileKeepingAncestorsVisible() async throws {
         let file = try TrackNode(type: .text, title: "VISIBLE FILE.txt", hash: "long-path-file")
         let longName = "BEGIN ALPHA ALPHA ALPHA ALPHA UNIQUE MIDDLE OMEGA OMEGA OMEGA OMEGA FINISH"
         let nested = try TrackNode(type: .folder, title: longName, hash: "long-folder", children: [file])
         let parent = try TrackNode(type: .folder, title: "PARENT", hash: "parent-folder", children: [nested])
         let content = ScrollView {
             FileBrowserView(nodes: [parent], initialPath: [0, 0], isExternalSource: true)
-                .padding(.horizontal, 20)
         }
         .environment(\.dynamicTypeSize, .large)
-        .background(Color.white)
+        .background(Color.black)
         .ignoresSafeArea()
-        try await withWindow(content, size: CGSize(width: 320, height: 480)) { _, window in
-            var mountedScroll: UIScrollView?
-            try await waitUntil("外源长路径没有形成可滚动的完整内容") {
-                window.layoutIfNeeded()
-                mountedScroll = scrollViews(in: window).first {
-                    $0.contentSize.width > $0.bounds.width + 100
-                }
-                return mountedScroll != nil
-            }
-            let scroll = try XCTUnwrap(mountedScroll)
-            XCTAssertGreaterThan(scroll.contentSize.width, 600, "中间目录名不得被 140pt 限制裁掉")
-            XCTAssertLessThanOrEqual(scroll.bounds.height, 45, "路径应保持单行")
-            let end = max(0, scroll.contentSize.width - scroll.bounds.width)
-            let step = max(1, scroll.bounds.width / 2)
-            let offsets = Array(stride(from: CGFloat.zero, to: end, by: step)) + [end]
-            var observed = ""
-            for offset in offsets {
-                scroll.setContentOffset(CGPoint(x: offset, y: 0), animated: false)
-                let snapshot = try await capture(window, containing: ["VISIBLEFILE"])
-                observed += snapshot.text
-                if offset == 0 || offset == end {
-                    attach(snapshot.image, name: offset == 0 ? "external-path-start" : "external-path-end")
-                }
-            }
-            for token in ["ROOT", "PARENT", "BEGIN", "MIDDLE", "FINISH"] {
-                XCTAssertTrue(observed.contains(token), "实际滚动帧未显示 \(token)：\(observed)")
-            }
+        try await withWindow(content, size: CGSize(width: 390, height: 480), style: .dark) { _, window in
+            let snapshot = try await capture(window, containing: ["ROOT", "PARENT", "BEGIN", "VISIBLEFILE"])
+            XCTAssertTrue(snapshot.text.contains("FINISH"), "末级长文件夹采用中间省略，应保留尾部关键字：\(snapshot.text)")
+            let breadcrumbScroll = try XCTUnwrap(scrollViews(in: window).first { $0.bounds.height <= 45 })
+            XCTAssertLessThanOrEqual(breadcrumbScroll.bounds.height, 45, "面包屑应保持紧凑单行")
+            attach(snapshot.image, name: "external-breadcrumb-truncated")
+        }
+    }
+
+    func testFileBrowserHidesSubtitleRowsWhenEnabledWithoutBreakingAudioRows() async throws {
+        let audio1 = try TrackNode(type: .audio, title: "Track1.mp3", hash: "1/1", duration: 60)
+        let sub1 = try TrackNode(type: .text, title: "Track1.vtt", hash: "1/2")
+        let audio2 = try TrackNode(type: .audio, title: "Track2.mp3", hash: "1/3", duration: 90)
+        let content = ScrollView {
+            FileBrowserView(nodes: [audio1, sub1, audio2], hidesSubtitles: true)
+        }
+        .background(Color.black)
+        .ignoresSafeArea()
+        try await withWindow(content, size: CGSize(width: 360, height: 420), style: .dark) { _, window in
+            let snapshot = try await capture(window, containing: ["TRACK1", "TRACK2"])
+            XCTAssertFalse(snapshot.text.contains("VTT"), "开启隐藏详情字幕后不得渲染字幕行：\(snapshot.text)")
         }
     }
 
@@ -670,9 +710,9 @@ private actor ExternalPresentationProvider: ExternalSourceProvider {
         displayName: "Asmrmoon", badgeName: "Moon",
         baseURL: URL(string: "https://presentation.invalid")!,
         capabilities: .readOnlyExternal)
-    nonisolated static let hentaiDescriptor = ExternalSourceDescriptor(
-        providerID: ExternalSourceID.hentaiAsmrProvider, instanceID: ExternalSourceID.hentaiAsmrInstance,
-        displayName: "HentaiAsmr", badgeName: "HentaiAsmr", baseURL: URL(string: "https://hentai-presentation.invalid")!,
+    nonisolated static let defaultDescriptor = ExternalSourceDescriptor(
+        providerID: ExternalSourceID.jasmrProvider, instanceID: ExternalSourceID.jasmrInstance,
+        displayName: "JASMR", badgeName: "JASMR", baseURL: URL(string: "https://jasmr-presentation.invalid")!,
         capabilities: .readOnlyExternal)
     nonisolated let descriptor: ExternalSourceDescriptor
     private var child: Work?
@@ -702,6 +742,15 @@ private actor ExternalPresentationProvider: ExternalSourceProvider {
 
     func search(keyword: String, page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
         throw ExternalSourceError.unsupportedMedia
+    }
+
+    func list(_ request: ExternalSourceListRequest) async throws -> ExternalSourcePage<Work> {
+        let supportsSort = request.sortOrder == .latest
+            || (descriptor.identityKey == ExternalSourceID.asmrHentai && request.sortOrder == .latestRelease)
+        guard request.category == nil, request.entity == nil, supportsSort else {
+            throw ExternalSourceError.unsupportedFilter
+        }
+        return try await browse(page: request.page, pageSize: request.pageSize)
     }
 
     func fetchWork(ref: SourceWorkRef) async throws -> Work { throw ExternalSourceError.workNotFound }

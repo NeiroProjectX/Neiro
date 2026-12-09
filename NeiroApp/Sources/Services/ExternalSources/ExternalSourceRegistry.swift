@@ -9,6 +9,7 @@ final class ExternalSourceRegistry {
     @ObservationIgnored private let settings: ExternalSourcesSettings
     @ObservationIgnored private let allocator: ExternalWorkIDAllocator
     @ObservationIgnored private var providers: [String: any ExternalSourceProvider] = [:]
+    @ObservationIgnored private var retainedBrowsingViewModel: ExternalSourcesViewModel?
 
     init(settings: ExternalSourcesSettings) {
         self.settings = settings
@@ -22,14 +23,14 @@ final class ExternalSourceRegistry {
         self.allocator = allocator
     }
 
-    /// 总开关关闭时不注册任何 provider，等价于该能力不存在。
+    /// 总开关开启且已注册至少一个来源时为 true。
     var isAvailable: Bool { settings.isEnabled && !providers.isEmpty }
 
     var enabledProviders: [any ExternalSourceProvider] {
         ExternalSourceID.allProviderIDs.compactMap { providers[$0] }
     }
 
-    /// 注册顺序与设置页展示顺序一致；同标识重复注册时后者覆盖。
+    /// 按 `providerID|instanceID` 注册来源；同标识重复注册时后者覆盖。
     func register(_ provider: any ExternalSourceProvider) {
         providers["\(provider.descriptor.providerID)|\(provider.descriptor.instanceID)"] = provider
     }
@@ -44,6 +45,18 @@ final class ExternalSourceRegistry {
         return providers[providerID]
     }
 
+    /// 跨关闭复用常规外部音源浏览状态与列表缓存，避免每次重开重复请求站点。
+    func browsingViewModel(settings: ExternalSourcesSettings) -> ExternalSourcesViewModel {
+        if let retained = retainedBrowsingViewModel { return retained }
+        let viewModel = ExternalSourcesViewModel(
+            registry: self,
+            settings: settings,
+            initialProviderID: ExternalSourceID.defaultProviderID
+        )
+        retainedBrowsingViewModel = viewModel
+        return viewModel
+    }
+
     /// 播放与附件预览共用来源解析入口；关闭或替换来源后拒绝在途结果。
     func resolveMedia(for reference: SourceTrackRef) async throws -> ResolvedExternalMedia {
         try Task.checkCancellation()
@@ -53,12 +66,19 @@ final class ExternalSourceRegistry {
               !reference.rawTrackKey.isEmpty else {
             throw ExternalSourceError.providerUnavailable
         }
-        let media = try await provider.resolveMedia(track: reference)
-        try Task.checkCancellation()
-        guard self.provider(forProviderID: descriptor.identityKey)?.descriptor == descriptor else {
-            throw ExternalSourceError.providerUnavailable
+        do {
+            let media = try await provider.resolveMedia(track: reference)
+            try Task.checkCancellation()
+            guard self.provider(forProviderID: descriptor.identityKey)?.descriptor == descriptor else {
+                throw ExternalSourceError.providerUnavailable
+            }
+            return media
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            NeiroLogger(category: "ExternalSource").warning("外源媒体解析失败: \(descriptor.providerID)", detail: error.localizedDescription)
+            throw error
         }
-        return media
     }
 
     /// 为外源作品补齐本地 ID；provider 返回的 `Work` 在映射阶段不带有效 ID。

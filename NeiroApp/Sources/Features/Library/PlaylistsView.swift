@@ -15,44 +15,88 @@ struct PlaylistsView: View {
     @State private var paginationContext = PaginationContext()
     @State private var selectedPlaylist: PlaylistSummary?
     @State private var showLogin = false
+    @State private var scrollTracker = NeiroScrollOffsetTracker()
+    @State private var scrollTopAnchor = UUID()
+    @State private var scrollBottomAnchor = UUID()
+    @State private var showsQuickScrollButtons = false
+    @State private var hideQuickButtonsTask: Task<Void, Never>?
+    @State private var viewportController = NeiroScrollViewportController()
     @ScaledMetric(relativeTo: .subheadline) private var playlistTitleSize: CGFloat = 20
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
-                if auth.state != .authenticated {
-                    notAuthenticatedView
-                } else {
-                    VStack(spacing: 12) {
-                        filterBar
-                        contentSection
+        ScrollViewReader { scrollProxy in
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear
+                        .frame(height: 1)
+                        .id(scrollTopAnchor)
+                    Color.clear.frame(height: TransparentHeaderStyle.secondary.visualHeight)
+                    if auth.state != .authenticated {
+                        notAuthenticatedView
+                    } else {
+                        VStack(spacing: 12) {
+                            filterBar
+                                .modifier(NeiroScrollFadeOutModifier(tracker: scrollTracker, fadeStart: 8, fadeEnd: 24))
+                            contentSection
+                        }
+                    }
+                    Color.clear
+                        .frame(height: 1)
+                        .id(scrollBottomAnchor)
+                }
+                .miniPlayerContentPadding()
+            }
+            .scrollIndicators(.hidden)
+            .neiroScrollViewport(topOverscrollPolicy: .bounded(maxDistance: 52), controller: viewportController) { offset in
+                handlePlaylistScrollOffset(offset)
+            }
+
+                NeiroScrollQuickButtonsOverlay(
+                    isVisible: showsQuickScrollButtons,
+                    onScrollToTop: {
+                        if viewportController.scrollToTop(animated: true) { return }
+                        withAnimation(.easeInOut(duration: 0.28)) {
+                            scrollProxy.scrollTo(scrollTopAnchor, anchor: .top)
+                        }
+                    },
+                    onScrollToBottom: {
+                        if viewportController.scrollToBottom(animated: true) { return }
+                        withAnimation(.easeInOut(duration: 0.28)) {
+                            scrollProxy.scrollTo(scrollBottomAnchor, anchor: .bottom)
+                        }
+                    }
+                )
+            }
+            .transparentHeader(.secondary, NeiroLocalization.string("播放列表"), onBack: { dismiss() }) {
+                if auth.state == .authenticated {
+                    Button { presentCreatePlaylist() } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(colorScheme == .dark ? .white : NeiroTheme.textPrimary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新建播放列表")
+                }
+            } subbar: {
+                if auth.state == .authenticated {
+                    NeiroDockedTransitionHost(
+                        tracker: scrollTracker,
+                        dockStart: 10,
+                        dockEnd: 26
+                    ) {
+                        compactFilterSubbar
                     }
                 }
             }
-            .miniPlayerContentPadding()
-        }
-        .scrollIndicators(.hidden)
-        .neiroRefreshable {
-            if auth.state == .authenticated {
-                page = 1
-                await playlists.refreshList(filter: filter)
-            }
-        }
-        .transparentHeader(.secondary, NeiroLocalization.string("播放列表"), onBack: { dismiss() }) {
-            if auth.state == .authenticated {
-                Button { presentCreatePlaylist() } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(colorScheme == .dark ? .white : NeiroTheme.textPrimary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("新建播放列表")
-            }
         }
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+        .onDisappear {
+            hideQuickButtonsTask?.cancel()
+            hideQuickButtonsTask = nil
+        }
         .navigationDestination(item: $selectedPlaylist) { playlist in
             PlaylistDetailView(playlist: playlist)
         }
@@ -80,8 +124,9 @@ struct PlaylistsView: View {
 
     private func presentCreatePlaylist() {
         guard auth.state == .authenticated else { return }
-        floatingPanel.present(
-            CreatePlaylistView(onCreateSuccess: { floatingPanel.dismiss() })
+        floatingPanel.presentSheet(
+            CreatePlaylistView(onCreateSuccess: { floatingPanel.dismiss() }),
+            detents: [.height(340)]
         )
     }
 
@@ -89,8 +134,8 @@ struct PlaylistsView: View {
     private var contentSection: some View {
         let p = partition
         if case .loading = p.state, p.playlists.isEmpty {
-            LoadingView(text: "加载播放列表…", fillsSpace: true)
-                .frame(minHeight: 300)
+            PlaylistListSkeleton(count: 5, horizontalPadding: 20)
+                .frame(minHeight: 300, alignment: .top)
         } else if case .error(let msg) = p.state, p.playlists.isEmpty {
             errorRetryView(message: msg)
         } else if p.playlists.isEmpty {
@@ -132,6 +177,43 @@ struct PlaylistsView: View {
             }
         }
         .padding(.horizontal, 14)
+    }
+
+    private var compactFilterSubbar: some View {
+        HStack(spacing: 8) {
+            ForEach(PlaylistFilter.allCases) { f in
+                let selected = filter == f
+                Button {
+                    filter = f
+                } label: {
+                    Text(f.displayName)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .neiroSelection(isSelected: selected, compact: true)
+                        .frame(height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, -14)
+        .padding(.bottom, 4)
+    }
+
+    private func handlePlaylistScrollOffset(_ newOffset: CGFloat) {
+        scrollTracker.offset = newOffset
+        if newOffset > 68 {
+            if !showsQuickScrollButtons { showsQuickScrollButtons = true }
+            hideQuickButtonsTask?.cancel()
+            hideQuickButtonsTask = Task {
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard !Task.isCancelled else { return }
+                showsQuickScrollButtons = false
+            }
+        } else {
+            hideQuickButtonsTask?.cancel()
+            if showsQuickScrollButtons { showsQuickScrollButtons = false }
+        }
     }
 
     private func filterTab(_ f: PlaylistFilter) -> some View {
@@ -217,42 +299,23 @@ struct PlaylistsView: View {
 
 
     private var emptyView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "rectangle.stack.badge.plus")
-                .font(.system(size: 44))
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Text(partition.totalPages > 1 ? "本页暂无可显示的播放列表" : (filter == .owned ? "还没有自己的播放列表" : "暂无播放列表"))
-                .font(.headline)
-                .foregroundStyle(NeiroTheme.textPrimary)
-            if filter == .owned {
-                Text("点击右上角 + 创建")
-                    .font(.subheadline)
-                    .foregroundStyle(NeiroTheme.textSecondary)
-            }
-        }
-        .frame(maxWidth: .infinity, minHeight: 240)
-        .padding(.top, 40)
+        EmptyStateView(
+            title: LocalizedStringKey(partition.totalPages > 1 ? "本页暂无可显示的播放列表" : (filter == .owned ? "还没有自己的播放列表" : "暂无播放列表")),
+            systemImage: "rectangle.stack.badge.plus",
+            message: filter == .owned ? "创建或收藏歌单后将显示在这里" : "收藏推荐歌单后将显示在这里"
+        )
+        .frame(minHeight: 320)
     }
 
     private func errorRetryView(message: String) -> some View {
-        VStack(spacing: 14) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 44))
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Text(LocalizedStringKey(message))
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .multilineTextAlignment(.center)
-            Button("重试") {
-                Task { await playlists.loadList(filter: filter, page: page, pageSize: pageSize) }
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 22)
-            .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(NeiroTheme.accentCrimson))
-        }
-        .frame(maxWidth: .infinity, minHeight: 240)
+        EmptyStateView(
+            title: "加载失败",
+            systemImage: "wifi.exclamationmark",
+            message: LocalizedStringKey(message),
+            actionTitle: "重试",
+            action: { Task { await playlists.loadList(filter: filter, page: page, pageSize: pageSize) } }
+        )
+        .frame(minHeight: 280)
     }
 
     private var notAuthenticatedView: some View {

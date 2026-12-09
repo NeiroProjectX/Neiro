@@ -35,7 +35,7 @@ final class CircleWorksViewModel {
 
     func loadFirst() async { await loadPage(1) }
 
-    /// PaginationBar 先改 binding 再 onApply，相等时仍需重新请求。
+    /// NumericPaginationBar 先改 binding 再触发 onApply，相等时仍需重新请求。
     func goToPage(_ page: Int) async {
         await loadPage(min(max(1, page), totalPages))
     }

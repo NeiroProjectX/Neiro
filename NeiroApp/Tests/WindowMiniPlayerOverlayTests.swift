@@ -386,6 +386,10 @@ final class WindowMiniPlayerOverlayTests: XCTestCase {
         sheet.dismiss(animated: true)
         try await waitUntil { sheet.transitionCoordinator?.isInteractive == true }
         transitions.interaction?.update(0.7)
+        // 交互关闭期间即便底层父视图触发布局，也不应抢先重排播放条。
+        root.view.setNeedsLayout()
+        root.view.layoutIfNeeded()
+        XCTAssertTrue(bar.superview === container)
         transitions.interaction?.finish()
         try await waitUntil { transitions.dismissalCompleted == true && bar.superview === window }
         XCTAssertNil(root.presentedViewController)

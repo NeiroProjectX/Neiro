@@ -16,7 +16,7 @@ final class SoundBookmarkStore {
     private(set) var bookmarks: [SoundBookmark] = []
     private(set) var diagnostic: String?
 
-    @ObservationIgnored private let fileURL: URL?
+    @ObservationIgnored private var fileURL: URL?
     @ObservationIgnored private let writeOperations: (Data, URL) throws -> Void
     @ObservationIgnored private var observerToken: NSObjectProtocol?
 
@@ -61,6 +61,27 @@ final class SoundBookmarkStore {
         guard let fileURL else { return }
         let result = Self.readBookmarks(at: fileURL, decoder: decoder)
         self.bookmarks = result.items
+        if let failure = result.failure { diagnostic = failure }
+    }
+
+    /// 切换账户时重定向声音打点存储目录并立即重载该账户的隔离数据。
+    func switchDirectory(_ newDirectory: URL?) {
+        let resolved = newDirectory ?? Self.defaultDirectory()
+        let nextURL = resolved?.appendingPathComponent("sound_bookmarks_v1.json", isDirectory: false)
+        if nextURL == fileURL {
+            reloadFromDisk()
+            return
+        }
+        fileURL = nextURL
+        bookmarks = []
+        diagnostic = nil
+        guard let fileURL else { return }
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let result = Self.readBookmarks(at: fileURL, decoder: decoder)
+        bookmarks = result.items
         if let failure = result.failure { diagnostic = failure }
     }
 
@@ -138,7 +159,7 @@ final class SoundBookmarkStore {
         bookmarks.filter { $0.workID == workID && $0.trackHash == trackHash }.sorted { $0.startMs < $1.startMs }
     }
 
-    /// 查询所有声音拾遗胶囊（F10，按创建时间倒序）。
+    /// 查询所有声音拾遗胶囊（按创建时间倒序）。
     func capsules() -> [SoundBookmark] {
         bookmarks.filter(\.isCapsule).sorted { $0.createdAt > $1.createdAt }
     }

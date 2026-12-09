@@ -41,16 +41,12 @@ struct AudioEffectPreset: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-/// 出厂预设。
-///
-/// 与 `AudioEQPreset` 的关系：`AudioEQPreset` 只有 6 段 EQ 曲线，是均衡器页面用的
-/// "曲线选择器"；出厂预设是**整份设置的快照**（EQ + 声道 + 阈值 + 场景 + 立体声），
-/// 因此后者包含前者而非取代它——预设的 EQ 部分直接复用 `AudioEQPreset.gains`，
-/// 两条路径不会各自维护一份曲线。
+/// 出厂预设：整份 `AudioEffectSettings` 快照（EQ 与声场、交叉馈送、限制器等组合）。
+/// 与只调整十段均衡曲线的 `AudioEQPreset` 相互独立。
 enum AudioEffectFactoryPreset: String, CaseIterable, Identifiable, Sendable {
     /// 直通：全部效果归零，用来快速回到"什么都没加"的对照状态。
     case bypass
-    /// 贴耳温润：低频略降、中高频轻抬，适合近距离耳语素材，避免 60 Hz 嗡声糊住细节。
+    /// 贴耳温润：收敛极低频（31 Hz）、轻抬 60 Hz 与中高频质感并微扩声场，适合近距离耳语素材。
     case intimate
     /// 深度助眠：削掉高频毛刺、压低整体响度并收窄声场，长时间听不刺激。
     case sleepDeep
@@ -114,7 +110,7 @@ enum AudioEffectFactoryPreset: String, CaseIterable, Identifiable, Sendable {
             break
         case .intimate:
             settings.eqEnabled = true
-            // 抬 2k–8k 的"耳语质感"，同时收一点 31/60 Hz 的低频轰鸣。
+            // 抬 2k–8k 的"耳语质感"，收敛 31 Hz 次声并微调中低频厚度。
             settings.eqGains = [-1, 1, 0, 1, 1, 1, 2, 2, 1, 0]
             settings.stereoWidth = 1.1
         case .sleepDeep:

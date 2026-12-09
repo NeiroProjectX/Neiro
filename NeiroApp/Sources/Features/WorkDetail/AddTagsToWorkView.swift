@@ -87,24 +87,54 @@ struct AddTagsToWorkView: View {
     }
 
     var body: some View {
-        Group {
-        if submission.isConfirming {
-            CompactFormPanel(title: NeiroLocalization.string("投票规则确认"), onClose: { submission.cancelConfirmation() }) {
-                voteConfirmBody
-            }
-        } else {
-            ScrollablePickerPanel(
-                title: "添加标签",
-                onClose: { floatingPanel.dismiss() },
-                footer: footerView,
-                listMaxHeight: 220
-            ) {
+        ScrollView {
+            VStack(spacing: 14) {
                 fixedHeader
-            } content: {
+                if let err = submission.errorMessage {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.dangerText)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                }
                 scrollContent
             }
+            .padding(.top, 10)
+            .padding(.bottom, 24)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(title: NeiroLocalization.string("添加标签")) {
+            if !accountSwitched && auth.state == .authenticated {
+                Button { startSubmit() } label: {
+                    if submission.isSubmitting {
+                        Text("添加中…")
+                    } else if selectedTagIDs.isEmpty {
+                        Text("添加")
+                    } else {
+                        Text("添加 (\(selectedTagIDs.count))")
+                    }
+                }
+                .buttonStyle(NeiroTextActionStyle())
+                .disabled(selectedTagIDs.isEmpty || submission.isSubmitting)
+            }
         }
+        .floatingConfirmation(
+            NeiroLocalization.string("投票规则确认"),
+            isPresented: Binding(
+                get: { submission.isConfirming },
+                set: { visible in
+                    if !visible && submission.isConfirming {
+                        submission.cancelConfirmation()
+                    }
+                }
+            ),
+            message: NeiroLocalization.string("仅支持站内已有标签，提交后需网站投票生效。"),
+            confirmTitle: NeiroLocalization.string("确认添加"),
+            cancelTitle: NeiroLocalization.string("取消"),
+            onConfirm: { confirmAndAttach() }
+        )
         .task {
             if candidateIndex == nil {
                 let idx = TagIndexHolder.shared.index ?? SearchCandidateIndex(api: api)
@@ -120,52 +150,26 @@ struct AddTagsToWorkView: View {
         }
     }
 
-    private var bottomAddButton: some View {
-        Button { startSubmit() } label: {
-            HStack(spacing: 6) {
-                if submission.isSubmitting {
-                    ProgressView().tint(NeiroTheme.textTertiary)
-                }
-                Text(selectedTagIDs.isEmpty ? "添加标签" : "添加 \(selectedTagIDs.count) 个标签")
-            }
-        }
-        .buttonStyle(CompactPrimaryActionStyle())
-        .disabled(selectedTagIDs.isEmpty || submission.isSubmitting || accountSwitched)
-        .frame(maxWidth: .infinity)
-    }
-
-    private var footerView: AnyView? {
-        guard !accountSwitched, auth.state == .authenticated else { return nil }
-        return AnyView(
-            VStack(spacing: 8) {
-                if let err = submission.errorMessage {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(NeiroTheme.dangerText)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
-                }
-                bottomAddButton
-            }
-            .padding(.horizontal, 20)
-            .zIndex(10)
-        )
-    }
-
     @ViewBuilder
     private var fixedHeader: some View {
         if !accountSwitched && auth.state == .authenticated {
-            TextField("搜索标签", text: $queryDraft)
-                .font(.subheadline)
-                .foregroundStyle(FloatingPanelTheme.primaryText)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(FloatingPanelTheme.secondaryButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .padding(.horizontal, 20)
-                .padding(.bottom, 10)
-                .submitLabel(.search)
-        } else {
-            EmptyView()
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(NeiroTheme.textTertiary)
+                TextField("搜索标签", text: $queryDraft)
+                    .font(.subheadline)
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .submitLabel(.search)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
+            }
+            .padding(.horizontal, 20)
         }
     }
 
@@ -273,18 +277,27 @@ struct AddTagsToWorkView: View {
             if isSelected { selectedTagIDs.remove(tagID) }
             else { selectedTagIDs.insert(tagID) }
         } label: {
-            HStack(spacing: 4) {
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.caption2.weight(.semibold))
-                }
+            HStack(spacing: 5) {
                 Text(e.name)
+                    .font(.caption.weight(isSelected ? .bold : .semibold))
+                    .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
                     .lineLimit(1)
-                Text("·\(e.count)")
-                    .font(.caption2.weight(.semibold))
+                Text("\(e.count)")
+                    .font(.caption2.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.86) : NeiroTheme.textTertiary)
             }
-            .neiroSelection(isSelected: isSelected, compact: true)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
             .frame(minHeight: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 1)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -306,20 +319,6 @@ struct AddTagsToWorkView: View {
         if submission.request(rulesConfirmed: voteRuleConfirmed) { attachSelectedTags() }
     }
 
-    private var voteConfirmBody: some View {
-        VStack(spacing: 14) {
-            Text("添加的标签为社区标签，提交后仍需在网站投票确认。标签来自 ASMR.ONE 已有标签库，不可自由创建。")
-                .font(.subheadline)
-                .foregroundStyle(FloatingPanelTheme.secondaryText)
-                .multilineTextAlignment(.center)
-            Button { confirmAndAttach() } label: {
-                Text("确认添加")
-            }
-            .buttonStyle(CompactPrimaryActionStyle(width: 120))
-        }
-        .padding(.top, 4)
-    }
-
     private func confirmAndAttach() {
         // 确认规则期间可能切换账户，不能沿用进入确认页时的校验。
         guard !accountSwitched, auth.state == .authenticated, liveAccountKey == accountKey else {
@@ -333,7 +332,10 @@ struct AddTagsToWorkView: View {
     }
 
     private func attachSelectedTags() {
-        guard let presentationID = floatingPanel.currentPresentationID else { return }
+        guard let presentationID = floatingPanel.currentPresentationID else {
+            submission.invalidate()
+            return
+        }
         let tagIDs = Array(selectedTagIDs)
         // 迟到响应只能更新原作品和原账户的操作状态。
         let capturedGen = operationGeneration

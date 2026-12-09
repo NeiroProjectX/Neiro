@@ -48,21 +48,26 @@ final class SubtitleWorkLookupTests: XCTestCase {
         let env = try await environment(workCount: 1, firstWorkID: 60049)
         defer { try? FileManager.default.removeItem(at: env.root) }
         let token = UUID().uuidString
-        defer { APIClientRoutingMockURLProtocol.clear(token: token) }
+        defer { SubtitleLookupPathMockURLProtocol.clear(token: token) }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [APIClientRoutingMockURLProtocol.self]
+        configuration.protocolClasses = [SubtitleLookupPathMockURLProtocol.self]
         configuration.httpAdditionalHeaders = ["X-Test-Token": token]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
         let host = "subtitle-lookup.test"
-        APIClientRoutingMockURLProtocol.setResponse(.init(statusCode: 404), forHost: host, token: token)
+        SubtitleLookupPathMockURLProtocol.setResponse(statusCode: 404, body: Data(), path: "/api/work/60049", token: token)
+        let emptySearch = try JSONSerialization.data(withJSONObject: [
+            "works": [],
+            "pagination": ["currentPage": 1, "pageSize": 100, "totalCount": 0]
+        ])
+        SubtitleLookupPathMockURLProtocol.setResponse(statusCode: 200, body: emptySearch, path: "/api/search/RJ060049", token: token)
         let api = AsmrAPI(client: APIClient(baseURL: try XCTUnwrap(URL(string: "https://\(host)")),
                                           session: session))
 
         let issues = await SubtitleWorkLookup.resolvePending(in: env.store, api: api, policy: policy())
 
-        XCTAssertEqual(APIClientRoutingMockURLProtocol.requestLog(token: token).map(\.path),
-                       ["/api/work/60049"], "404 的直查结果即为权威结论，不再回落搜索")
+        XCTAssertEqual(SubtitleLookupPathMockURLProtocol.paths(token: token),
+                       ["/api/work/60049", "/api/search/RJ060049"], "直查 404 后回落 RJ 搜索，搜索仍为空才标记未收录")
         let expectedMissIssue = String(
             format: NeiroLocalization.string("%lld 个作品未在目录中找到，已跳过，可重试或手动关联。"),
             1
@@ -71,7 +76,37 @@ final class SubtitleWorkLookupTests: XCTestCase {
         let group = try XCTUnwrap(env.store.snapshot.groups.first)
         XCTAssertTrue(group.lookupMissed)
         XCTAssertNil(group.resolvedWork)
-        XCTAssertTrue(APIClientRoutingMockURLProtocol.assertNoActive(token: token))
+    }
+
+    func testDirectNotFoundFallsBackToPaddedRJSearchAndVerifiesWork() async throws {
+        let env = try await environment(workCount: 1, firstWorkID: 910001)
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        let token = UUID().uuidString
+        defer { SubtitleLookupPathMockURLProtocol.clear(token: token) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SubtitleLookupPathMockURLProtocol.self]
+        configuration.httpAdditionalHeaders = ["X-Test-Token": token]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let host = "subtitle-lookup-fallback.test"
+        SubtitleLookupPathMockURLProtocol.setResponse(statusCode: 404, body: Data(), path: "/api/work/910001", token: token)
+        let searchBody = try JSONSerialization.data(withJSONObject: [
+            "works": [["id": 100910001, "source_id": "RJ910001", "title": "Fallback RJ910001"]],
+            "pagination": ["currentPage": 1, "pageSize": 100, "totalCount": 1]
+        ])
+        SubtitleLookupPathMockURLProtocol.setResponse(statusCode: 200, body: searchBody, path: "/api/search/RJ910001", token: token)
+        let api = AsmrAPI(client: APIClient(baseURL: try XCTUnwrap(URL(string: "https://\(host)")),
+                                          session: session))
+
+        let issues = await SubtitleWorkLookup.resolvePending(in: env.store, api: api, policy: policy())
+
+        XCTAssertTrue(issues.isEmpty)
+        XCTAssertEqual(SubtitleLookupPathMockURLProtocol.paths(token: token),
+                       ["/api/work/910001", "/api/search/RJ910001"])
+        let group = try XCTUnwrap(env.store.snapshot.groups.first)
+        XCTAssertEqual(group.resolvedWork?.workID, 100910001)
+        XCTAssertEqual(group.resolvedWork?.sourceID, "RJ910001")
+        XCTAssertFalse(group.lookupMissed)
     }
 
     func testAdaptivePacingAcceleratesAfterSuccessWithoutCrossingItsFloor() async throws {
@@ -418,8 +453,26 @@ final class SubtitleWorkLookupTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(recorder.attempts["official"] ?? 0, 2, "熔断后任务交还健康 lane")
     }
 
-    func testSourceIDMismatchGoesStraightToManualAssociation() async throws {
+    func testSourceIDMismatchFallsBackToSearchAndFallsBackToManualWhenEmpty() async throws {
         let env = try await environment(workCount: 1, firstWorkID: 101)
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        let official = EndpointID.official.endpoint
+        var searchRequests = 0
+        let issues = await SubtitleWorkLookup.resolvePending(in: env.store, policy: policy(),
+            channels: SubtitleWorkLookup.Channels(
+                direct: { _, _ in .found(try Work(id: 99999999, title: "Mismatched",
+                                                  sourceId: "RJ09999999", duration: 300, sourceMount: nil)) },
+                search: { _, _ in searchRequests += 1; return .init(works: [], hasNextPage: false) },
+                authoritativeEndpoint: official),
+            endpoints: [official])
+        XCTAssertEqual(searchRequests, 1, "直查番号不一致时先走 RJ 搜索兜底，仍未找到才转手动或未收录")
+        XCTAssertFalse(issues.isEmpty)
+        XCTAssertEqual(env.store.snapshot.verifiedWorks.count, 0)
+        XCTAssertEqual(env.store.snapshot.groups.first?.resolvedWork?.workID, nil)
+    }
+
+    func testSourceIDMismatchVerifiesWhenFallbackSearchFindsExactRJ() async throws {
+        let env = try await environment(workCount: 1, firstWorkID: 910001)
         defer { try? FileManager.default.removeItem(at: env.root) }
         let official = EndpointID.official.endpoint
         var searchRequests = 0
@@ -430,10 +483,10 @@ final class SubtitleWorkLookupTests: XCTestCase {
                 search: { identifier, _ in searchRequests += 1; return self.page(for: identifier) },
                 authoritativeEndpoint: official),
             endpoints: [official])
-        XCTAssertEqual(searchRequests, 0, "番号不一致的边缘作品不再回落搜索")
-        XCTAssertTrue(issues.contains { $0.contains("尚待手动关联") })
-        XCTAssertEqual(env.store.snapshot.verifiedWorks.count, 0)
-        XCTAssertEqual(env.store.snapshot.groups.first?.resolvedWork?.workID, nil)
+        XCTAssertEqual(searchRequests, 1)
+        XCTAssertTrue(issues.isEmpty)
+        XCTAssertEqual(env.store.snapshot.verifiedWorks.count, 1)
+        XCTAssertEqual(env.store.snapshot.groups.first?.resolvedWork?.sourceID, "RJ00910001")
     }
 
     func testMirrorVerificationHonorsRetryAfterAndRetriesSameWork() async throws {
@@ -491,6 +544,53 @@ final class SubtitleWorkLookupTests: XCTestCase {
         XCTAssertEqual(authoritativeRequests, 3, "主阶段重试耗尽后，复核不能绕过熔断重新发请求")
         XCTAssertFalse(issues.isEmpty)
         XCTAssertTrue(env.store.snapshot.groups.allSatisfy { !$0.lookupMissed && $0.resolvedWork == nil })
+    }
+
+    func testLocalWorksPreMatchResolvesWithoutNetworkRequests() async throws {
+        let env = try await environment(workCount: 1, firstWorkID: 60049)
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        let token = UUID().uuidString
+        defer { APIClientRoutingMockURLProtocol.clear(token: token) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [APIClientRoutingMockURLProtocol.self]
+        configuration.httpAdditionalHeaders = ["X-Test-Token": token]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let host = "subtitle-local-prematch.test"
+        APIClientRoutingMockURLProtocol.setResponse(.init(statusCode: 500), forHost: host, token: token)
+        let api = AsmrAPI(client: APIClient(baseURL: try XCTUnwrap(URL(string: "https://\(host)")),
+                                          session: session))
+        let localWorks = [SubtitleWorkReference(workID: 60049, sourceID: "RJ060049", title: "Local Cached Work")]
+
+        let issues = await SubtitleWorkLookup.resolvePending(in: env.store, api: api, policy: policy(), localWorks: localWorks)
+
+        XCTAssertTrue(issues.isEmpty)
+        XCTAssertTrue(APIClientRoutingMockURLProtocol.requestLog(token: token).isEmpty,
+                      "本地已缓存元数据命中后不应发起远端 HTTP 请求")
+        let group = try XCTUnwrap(env.store.snapshot.groups.first)
+        XCTAssertEqual(group.resolvedWork?.workID, 60049)
+        XCTAssertEqual(group.resolvedWork?.title, "Local Cached Work")
+    }
+
+    func testMultiLaneGlobalPacerHonorsInitialRequestInterval() async throws {
+        let env = try await environment(workCount: 3, firstWorkID: 101)
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        let clock = TestClock()
+        var customPolicy = policy(clock: clock, interval: 0.05, concurrency: 2)
+        customPolicy.initialRequestInterval = 0.25
+        let official = EndpointID.official.endpoint
+        let mirror = EndpointID.mirror100.endpoint
+
+        let issues = await SubtitleWorkLookup.resolvePending(in: env.store, policy: customPolicy,
+            channels: .init(direct: { digits, _ in .found(try self.syntheticWork(digits)) },
+                            search: { _, _ in .init(works: [], hasNextPage: false) },
+                            authoritativeEndpoint: official),
+            endpoints: [official, mirror])
+
+        XCTAssertTrue(issues.isEmpty)
+        XCTAssertEqual(env.store.snapshot.verifiedWorks.count, 3)
+        XCTAssertTrue(clock.sleeps.contains { $0 >= 0.25 && $0 < 0.5 },
+                      "GlobalPacer 应尊重配置的 initialRequestInterval，而不是写死 1.0 秒退化节奏")
     }
 
     private func policy(clock: TestClock? = nil, interval: TimeInterval = 0, concurrency: Int = 1,
@@ -572,4 +672,70 @@ final class SubtitleWorkLookupTests: XCTestCase {
 
         func release() { releaseWaiter?.resume(); releaseWaiter = nil }
     }
+}
+
+private final class SubtitleLookupPathMockURLProtocol: URLProtocol {
+    private struct Entry {
+        let statusCode: Int
+        let body: Data
+    }
+
+    private final class Bucket {
+        var responsesByPath: [String: Entry] = [:]
+        var recordedPaths: [String] = []
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var buckets: [String: Bucket] = [:]
+
+    static func setResponse(statusCode: Int, body: Data, path: String, token: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let bucket = buckets[token] ?? Bucket()
+        bucket.responsesByPath[path] = Entry(statusCode: statusCode, body: body)
+        buckets[token] = bucket
+    }
+
+    static func paths(token: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return buckets[token]?.recordedPaths ?? []
+    }
+
+    static func clear(token: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        buckets[token] = nil
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let token = request.value(forHTTPHeaderField: "X-Test-Token") ?? ""
+        let path = url.path
+        Self.lock.lock()
+        let bucket = Self.buckets[token] ?? Bucket()
+        bucket.recordedPaths.append(path)
+        let entry = bucket.responsesByPath[path] ?? Entry(statusCode: 404, body: Data())
+        Self.buckets[token] = bucket
+        Self.lock.unlock()
+
+        if let response = HTTPURLResponse(
+            url: url,
+            statusCode: entry.statusCode,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        ) {
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        }
+        client?.urlProtocol(self, didLoad: entry.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

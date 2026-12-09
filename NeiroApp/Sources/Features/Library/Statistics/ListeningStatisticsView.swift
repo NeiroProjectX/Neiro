@@ -6,6 +6,7 @@ import SwiftUI
 /// 摘要作品仅从当前统计窗口选择，上一年的记录只用于比较。
 struct ListeningStatisticsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// 应用内语言由 `RootView` 注入 `\.locale`；`DateFormatter` 不读环境值，
     /// 只能显式写进日历的 `locale`，否则日期模板跟随进程语言。
@@ -44,7 +45,7 @@ struct ListeningStatisticsView: View {
     @State private var isClearing = false
     @State private var clearError: String?
     @State private var showTasteRadarView = false
-    @State private var showLateNightReportView = false
+    @State private var selectedRhythmHour: Int?
     @State private var cachedTasteDigest: CachedTasteDigest?
     @State private var tasteMetadataRevision: Int = 0
 
@@ -137,6 +138,12 @@ struct ListeningStatisticsView: View {
         let windowRecords = currentWindowRecordsForSummary
         let workCount = Set(windowRecords.map { $0.workID }).count
         let featured = SummaryFeaturedSelector.select(from: windowRecords)
+        let featuredMetadata = featured.workID.flatMap { WorkMetadataSnapshotStore.shared.metadata(forWorkID: $0) }
+        let featuredSourceCode = SummaryFeaturedSelector.resolvedSourceCode(
+            featuredWorkID: featured.workID,
+            records: windowRecords,
+            snapshotMetadata: featuredMetadata
+        )
         let coverURL: URL?
         if let artwork = featured.artwork, !artwork.isEmpty {
             coverURL = URL(string: artwork)
@@ -153,7 +160,8 @@ struct ListeningStatisticsView: View {
             coverURL: coverURL,
             featuredWorkID: featured.workID,
             featuredTitle: featured.title,
-            featuredCircle: featured.circle)
+            featuredCircle: featured.circle,
+            featuredSourceID: featuredSourceCode)
     }
 
     private var summaryReferenceDate: Date {
@@ -281,15 +289,16 @@ struct ListeningStatisticsView: View {
 
     private var statisticsContent: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: 30) {
                 Color.clear.frame(height: (TransparentHeaderStyle.secondary.slotHeight
                                            + TransparentHeaderStyle.secondary.contentHeight) / 2)
                 summarySection
                 tasteRadarSection
-                if !storeYears.isEmpty { yearPicker }
                 heatmapSection
                 selectedDayHeader
-                if fetchStatus == .content { timelineSection }
+                if fetchStatus == .content || fetchStatus == .idle || fetchStatus == .loading {
+                    timelineSection
+                }
                 dataManagementSection
             }
             .miniPlayerContentPadding()
@@ -302,7 +311,7 @@ struct ListeningStatisticsView: View {
         if (fetchStatus == .content || fetchStatus == .empty), let title = selectedDayTitle {
             HStack {
                 Text(title)
-                    .font(.headline)
+                    .font(.callout.weight(.semibold))
                     .foregroundStyle(NeiroTheme.textPrimary)
                 Spacer()
             }
@@ -325,7 +334,7 @@ struct ListeningStatisticsView: View {
             .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
     }
 
-    /// 注册作品详情、癖好雷达与夜间节律的导航目标。
+    /// 注册作品详情与癖好雷达的导航目标。
     private func statisticsDestinations<Content: View>(_ content: Content) -> some View {
         content
             .navigationDestination(item: $selectedWorkID) { workID in
@@ -333,9 +342,6 @@ struct ListeningStatisticsView: View {
             }
             .navigationDestination(isPresented: $showTasteRadarView) {
                 TasteRadarView(initialSessions: loader.yearRecords, initialMetadata: cachedMetadata)
-            }
-            .navigationDestination(isPresented: $showLateNightReportView) {
-                LateNightReportView(initialMetadata: cachedMetadata, initialSessions: loader.yearRecords)
             }
     }
 
@@ -357,10 +363,22 @@ struct ListeningStatisticsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .playbackDataCleared)) { _ in
             cachedTasteDigest = nil
+            selectedRhythmHour = nil
             tasteMetadataRevision += 1
             if fixtureRecords == nil {
                 loader.cancel()
                 Task { await initializeFromStore(preserveRequestedYear: true) }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
+            cachedTasteDigest = nil
+            selectedRhythmHour = nil
+            tasteMetadataRevision += 1
+            selectedDayDate = nil
+            pendingAdvanceSelectedDay = nil
+            if fixtureRecords == nil {
+                loader.cancel()
+                Task { await initializeFromStore(preserveRequestedYear: false) }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .listeningSessionDeleted)) { _ in
@@ -509,9 +527,9 @@ struct ListeningStatisticsView: View {
             .padding(.horizontal, 20)
     }
 
-    // MARK: - 性癖与声优图谱 / 夜间节律卡片（F11 / F13）
+    // MARK: - 癖好雷达入口卡 & 开放背景收听作息
 
-    /// 与 `tasteRadarSection` 同源的画像元数据快照，供两个子页导航时透传。
+    /// 与 `tasteRadarSection` 同源的画像元数据快照，供雷达子页导航时透传。
     private var cachedMetadata: [WorkTasteMetadata] {
         WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: Set(loader.yearRecords.map(\.workID)))
     }
@@ -539,173 +557,249 @@ struct ListeningStatisticsView: View {
 
     @ViewBuilder
     private var tasteRadarSection: some View {
-        if !loader.yearRecords.isEmpty, let digest = cachedTasteDigest {
-            let topVas = digest.topVas
-            let topTags = digest.topTags
-            let lateNight = digest.lateNight
-            let dominantDim = digest.dominantDimension
-
-            VStack(spacing: 12) {
-                // 1. 癖好雷达入口卡片 (F11)
-                Button {
-                    showTasteRadarView = true
-                } label: {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            Text(NeiroLocalization.string("癖好雷达"))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(NeiroTheme.textPrimary)
-                            Spacer()
-                            HStack(spacing: 4) {
-                                if let dominant = dominantDim, dominant.intensity > 0 {
-                                    Text(String(format: "%@ %d%%", dominant.dimension.axisTitle, Int((dominant.intensity * 100).rounded())))
-                                        .font(.caption.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(NeiroTheme.accentText)
-                                }
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(NeiroTheme.textTertiary)
-                            }
-                        }
-
-                        if !topVas.isEmpty || !topTags.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                if !topVas.isEmpty {
-                                    HStack(alignment: .center, spacing: 6) {
-                                        Text(NeiroLocalization.string("常听声优"))
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(NeiroTheme.textTertiary)
-                                            .lineLimit(1)
-                                            .frame(minWidth: 52, alignment: .leading)
-                                        ScrollView(.horizontal, showsIndicators: false) {
-                                            HStack(spacing: 6) {
-                                                ForEach(topVas) { va in
-                                                    Text(va.name)
-                                                        .font(.system(size: 11, weight: .semibold))
-                                                        .foregroundStyle(NeiroTheme.textPrimary)
-                                                        .lineLimit(1)
-                                                        .padding(.horizontal, 7)
-                                                        .padding(.vertical, 2.5)
-                                                        .background(NeiroTheme.controlFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if !topTags.isEmpty {
-                                    HStack(alignment: .center, spacing: 6) {
-                                        Text(NeiroLocalization.string("常听标签"))
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(NeiroTheme.textTertiary)
-                                            .lineLimit(1)
-                                            .frame(minWidth: 52, alignment: .leading)
-                                        ScrollView(.horizontal, showsIndicators: false) {
-                                            HStack(spacing: 6) {
-                                                ForEach(topTags) { tag in
-                                                    Text(tag.name)
-                                                        .font(.system(size: 11, weight: .regular))
-                                                        .foregroundStyle(NeiroTheme.textSecondary)
-                                                        .lineLimit(1)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2.5)
-                                                        .background(NeiroTheme.controlFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .neiroCardSurface(cornerRadius: 12)
-                }
-                .buttonStyle(.plain)
-
-                // 2. 夜间节律入口卡片 (F13)
-                Button {
-                    showLateNightReportView = true
-                } label: {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            Text(NeiroLocalization.string("夜间节律"))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(NeiroTheme.textPrimary)
-                            Spacer()
-                            let sharePct = Int((lateNight.lateNightShare * 100).rounded())
-                            HStack(spacing: 4) {
-                                Text(String(format: NeiroLocalization.string("深夜活跃 %d%%"), sharePct))
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(NeiroTheme.accentText)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(NeiroTheme.textTertiary)
-                            }
-                        }
-
-                        // 「深夜高峰」与「收听数据」排版参数对齐上方「常听声优」与「常听标签」。
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let peak = lateNight.peakHour {
-                                HStack(spacing: 6) {
-                                    Text(NeiroLocalization.string("深夜高峰"))
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(NeiroTheme.textTertiary)
-                                        .lineLimit(1)
-                                        .frame(minWidth: 52, alignment: .leading)
-                                    Text(String(format: "%02d:00", peak))
-                                        .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                        .foregroundStyle(NeiroTheme.accentText)
-                                }
-                            }
-
-                            if lateNight.lateNightWorkCount > 0 || lateNight.lateNightSessionCount > 0 {
-                                let avgMinutes = lateNight.lateNightSessionCount > 0
-                                    ? Int((lateNight.lateNightShareSeconds / 60 / Double(lateNight.lateNightSessionCount)).rounded())
-                                    : 0
-                                HStack(spacing: 6) {
-                                    Text(NeiroLocalization.string("收听数据"))
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(NeiroTheme.textTertiary)
-                                        .lineLimit(1)
-                                        .frame(minWidth: 52, alignment: .leading)
-                                    Text(String(format: NeiroLocalization.string("%d部 • %d段 • %d分"),
-                                                lateNight.lateNightWorkCount,
-                                                lateNight.lateNightSessionCount,
-                                                avgMinutes))
-                                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                        .foregroundStyle(NeiroTheme.textPrimary)
-                                }
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .neiroCardSurface(cornerRadius: 12)
-                }
-                .buttonStyle(.plain)
+        if fetchStatus == .idle || fetchStatus == .loading
+            || (!loader.yearRecords.isEmpty && cachedTasteDigest == nil) {
+            TasteDigestCardsSkeleton()
+        } else if !loader.yearRecords.isEmpty, let digest = cachedTasteDigest {
+            VStack(alignment: .leading, spacing: 30) {
+                tasteRadarCard(digest: digest)
+                listeningRhythmSection(report: digest.lateNight)
             }
             .padding(.horizontal, 20)
         }
     }
 
-    private var yearPicker: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(storeYears, id: \.self) { year in
-                    let selected = requestedYear == year
-                    Button {
-                        onSelectYear(year)
-                    } label: {
-                        Text(String(format: NeiroLocalization.string("%lld年"), year))
-                            .neiroSelection(isSelected: selected, compact: true)
+    /// 癖好雷达区：标题外置到背景区，与「昼夜作息」「收听日历」及日期保持统一 `.callout.weight(.semibold)` 字阶。
+    private func tasteRadarCard(digest: CachedTasteDigest) -> some View {
+        let topDimensions = digest.topDimensions
+        let topIntensity = topDimensions.first?.intensity ?? 0
+        let topVa = digest.topVas.first
+        let topCircle = digest.topCircles.first
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(NeiroLocalization.string("癖好雷达"))
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+
+            Button {
+                showTasteRadarView = true
+            } label: {
+                VStack(alignment: .leading, spacing: 11) {
+                    if !topDimensions.isEmpty {
+                        let cols = Array(
+                            repeating: GridItem(.flexible(), spacing: 10, alignment: .top),
+                            count: dynamicTypeSize >= .xLarge ? 1 : max(1, topDimensions.count)
+                        )
+                        LazyVGrid(columns: cols, spacing: 8) {
+                            ForEach(topDimensions) { score in
+                                let pct = Int((score.intensity * 100).rounded())
+                                let barRatio = TasteDimension.entryBarFraction(score.intensity, topIntensity: topIntensity)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                        Text(score.dimension.axisTitle)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(NeiroTheme.textPrimary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 2)
+                                        Text("\(pct)%")
+                                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                            .foregroundStyle(score.dimension.traditionalTextColor(for: colorScheme))
+                                    }
+
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                                .fill(NeiroTheme.controlFill)
+                                            if geo.size.width > 0, barRatio > 0 {
+                                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                                    .fill(score.dimension.traditionalColor)
+                                                    .frame(width: max(4, geo.size.width * barRatio))
+                                            }
+                                        }
+                                    }
+                                    .frame(height: 3.5)
+                                }
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text(String(format: NeiroLocalization.string("%lld年"), year)))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+
+                    if topVa != nil || topCircle != nil {
+                        Rectangle()
+                            .fill(NeiroTheme.hairline)
+                            .frame(height: 0.5)
+
+                        HStack(spacing: 0) {
+                            if let topVa {
+                                tasteMetaCell(label: NeiroLocalization.string("常听声优"), value: topVa.name)
+                                    .padding(.trailing, topCircle != nil ? 10 : 0)
+                            }
+                            if topVa != nil && topCircle != nil {
+                                Rectangle()
+                                    .fill(NeiroTheme.hairline)
+                                    .frame(width: 0.5, height: 14)
+                            }
+                            if let topCircle {
+                                tasteMetaCell(label: NeiroLocalization.string("常听社团"), value: topCircle.name)
+                                    .padding(.leading, topVa != nil ? 10 : 0)
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .neiroCardSurface(cornerRadius: 12)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func tasteMetaCell(label: String, value: String) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(NeiroTheme.textTertiary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    /// 开放背景上的昼夜作息视区：保留清晨/午后/傍晚/深夜四色与充足呼吸感，避免文字冗余。
+    private func listeningRhythmSection(report: LateNightReport) -> some View {
+        let fallbackPeak = report.peakHour
+            ?? report.hourSeconds.enumerated().max(by: { $0.element < $1.element })?.offset
+            ?? 2
+        let activeHour = selectedRhythmHour ?? fallbackPeak
+        let activeSeconds = (0..<report.hourSeconds.count).contains(activeHour)
+            ? report.hourSeconds[activeHour]
+            : 0
+        let activePeriod = ListeningRhythmPeriod.period(for: activeHour)
+        let shares = report.periodShares()
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(NeiroLocalization.string("昼夜作息"))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                Spacer(minLength: 6)
+                Text(String(format: "%02d:00 · %@", activeHour, ListeningSummaryCards.localizedCompactDuration(activeSeconds)))
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(rhythmAccentTextColor(for: activePeriod))
+            }
+
+            let maxHourSeconds = report.hourSeconds.max() ?? 0
+            VStack(spacing: 6) {
+                HStack(alignment: .bottom, spacing: 3) {
+                    ForEach(TasteProfileScore.circadianDisplayHours, id: \.self) { hour in
+                        let seconds = (0..<report.hourSeconds.count).contains(hour) ? report.hourSeconds[hour] : 0
+                        let ratio = maxHourSeconds > 0 ? max(0.07, seconds / maxHourSeconds) : 0.07
+                        let period = ListeningRhythmPeriod.period(for: hour)
+                        let isSelected = hour == activeHour
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(rhythmBarColor(for: period))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 58 * ratio)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .strokeBorder(isSelected ? NeiroTheme.textPrimary : .clear, lineWidth: 1.5)
+                            )
+                            .frame(height: 58, alignment: .bottom)
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectedRhythmHour = hour }
+                            .accessibilityLabel(Text(String(format: "%02d:00 · %@", hour, ListeningSummaryCards.localizedCompactDuration(seconds))))
+                    }
+                }
+                .frame(height: 58)
+
+                HStack {
+                    ForEach(TasteProfileScore.circadianTickHours, id: \.self) { tick in
+                        Text(String(format: "%02d:00", tick))
+                            .font(.system(size: 10, weight: .regular, design: .monospaced))
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                        if tick != TasteProfileScore.circadianTickHours.last {
+                            Spacer(minLength: 2)
+                        }
+                    }
+                }
+            }
+
+            VStack(spacing: 8) {
+                GeometryReader { geo in
+                    let nonZero = shares.filter { $0.percent > 0 }
+                    if nonZero.isEmpty || geo.size.width <= 0 {
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(NeiroTheme.controlFill)
+                    } else {
+                        let gap: CGFloat = 2.5
+                        let usableWidth = max(0, geo.size.width - gap * CGFloat(max(0, nonZero.count - 1)))
+                        let rawWidths = nonZero.map { max(3.0, usableWidth * (Double($0.percent) / 100.0)) }
+                        let rawSum = rawWidths.reduce(0, +)
+                        let scale = rawSum > usableWidth && rawSum > 0 ? usableWidth / rawSum : 1.0
+                        HStack(spacing: gap) {
+                            ForEach(Array(nonZero.enumerated()), id: \.element.period) { idx, item in
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .fill(rhythmSegmentColor(for: item.period))
+                                    .frame(width: max(0, rawWidths[idx] * scale), height: 5)
+                            }
+                        }
+                    }
+                }
+                .frame(height: 5)
+
+                let legendCols = Array(
+                    repeating: GridItem(.flexible(), spacing: 6, alignment: .leading),
+                    count: dynamicTypeSize >= .xLarge ? 2 : 4
+                )
+                LazyVGrid(columns: legendCols, spacing: 6) {
+                    ForEach(shares, id: \.period) { item in
+                        HStack(spacing: 5) {
+                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                .fill(rhythmSegmentColor(for: item.period))
+                                .frame(width: 6, height: 6)
+                            Text("\(NeiroLocalization.string(item.period.titleKey)) \(item.percent)%")
+                                .font(.system(size: 10.5, weight: item.period == .lateNight ? .semibold : .regular).monospacedDigit())
+                                .foregroundStyle(item.period == .lateNight ? NeiroTheme.accentText : NeiroTheme.textTertiary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
             }
         }
-        .padding(.horizontal, 20)
+    }
+
+    private func rhythmSegmentColor(for period: ListeningRhythmPeriod) -> Color {
+        switch period {
+        case .morning:
+            return colorScheme == .dark
+                ? Color(red: 143 / 255, green: 163 / 255, blue: 173 / 255)
+                : Color(red: 116 / 255, green: 133 / 255, blue: 144 / 255)
+        case .afternoon:
+            return colorScheme == .dark
+                ? Color(red: 106 / 255, green: 174 / 255, blue: 217 / 255)
+                : Color(red: 46 / 255, green: 114 / 255, blue: 163 / 255)
+        case .evening:
+            return colorScheme == .dark
+                ? Color(red: 229 / 255, green: 152 / 255, blue: 114 / 255)
+                : Color(red: 201 / 255, green: 100 / 255, blue: 59 / 255)
+        case .lateNight:
+            return NeiroTheme.accentCrimson
+        }
+    }
+
+    private func rhythmBarColor(for period: ListeningRhythmPeriod) -> Color {
+        switch period {
+        case .morning: return rhythmSegmentColor(for: .morning).opacity(0.42)
+        case .afternoon: return rhythmSegmentColor(for: .afternoon).opacity(0.56)
+        case .evening: return rhythmSegmentColor(for: .evening).opacity(0.82)
+        case .lateNight: return NeiroTheme.accentCrimson
+        }
+    }
+
+    private func rhythmAccentTextColor(for period: ListeningRhythmPeriod) -> Color {
+        period == .lateNight ? NeiroTheme.accentText : rhythmSegmentColor(for: period)
     }
 
     /// 空年份仍显示日历并保留日期选择，区分没有记录与加载失败。
@@ -724,6 +818,8 @@ struct ListeningStatisticsView: View {
                     calendar: displayCalendar,
                     referenceDate: effectiveReferenceDate,
                     reloadToken: reloadToken,
+                    availableYears: storeYears,
+                    onSelectYear: { year in onSelectYear(year) },
                     selectedDay: Binding(
                         get: { selectedDayDate },
                         set: { newDate in
@@ -751,9 +847,9 @@ struct ListeningStatisticsView: View {
     }
 
     private var heatmapLoading: some View {
-        ProgressView()
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 40)
+        StatsCardSkeleton(showHeatmapGrid: true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
     }
 
     private func heatmapError(_ msg: String) -> some View {
@@ -774,7 +870,9 @@ struct ListeningStatisticsView: View {
 
     @ViewBuilder
     private var timelineSection: some View {
-        if loader.dayRecords.isEmpty {
+        if fetchStatus == .idle || fetchStatus == .loading {
+            ListeningTimelineSkeleton(count: 3, horizontalPadding: 20)
+        } else if loader.dayRecords.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "music.note")
                     .font(.system(size: 28))
@@ -814,25 +912,13 @@ struct ListeningStatisticsView: View {
         Button {
             showClearAllConfirm = true
         } label: {
-            HStack(spacing: 12) {
-                Group {
-                    if isClearing {
-                        ProgressView().tint(NeiroTheme.destructiveAccent)
-                    } else {
-                        Image(systemName: "trash")
-                            .font(.system(size: 18, weight: .bold))
-                    }
-                }
-                .frame(width: 28)
-                Text("清空本机数据")
-                    .font(.body.weight(.bold))
-            }
-            .foregroundStyle(NeiroTheme.destructiveAccent)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .neiroCardSurface(cornerRadius: 12)
-            .contentShape(Rectangle())
+            Text("清空本机数据")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(isClearing ? NeiroTheme.textTertiary : NeiroTheme.dangerText)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.horizontal, 14)
+                .neiroCardSurface(cornerRadius: 12)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isClearing || isDeleting)
@@ -910,6 +996,7 @@ struct ListeningStatisticsView: View {
         initializationGeneration += 1
         pendingAdvanceSelectedDay = nil
         selectedDayDate = nil
+        selectedRhythmHour = nil
         requestedYear = year
         loader.fetchYear(year, using: makeStoreFetch())
     }
@@ -1224,6 +1311,20 @@ enum SummaryFeaturedSelector {
             artwork: featured.artworkURL.isEmpty ? nil : featured.artworkURL
         )
     }
+
+    /// 按代表作品解析完整 RJ 番号，依次检查会话记录 `sourceID`、元数据快照与 ID 兜底。
+    static func resolvedSourceCode(
+        featuredWorkID: Int?,
+        records: [ListeningSessionRecord],
+        snapshotMetadata: WorkTasteMetadata? = nil
+    ) -> String? {
+        guard let featuredWorkID else { return nil }
+        let recordSource = records
+            .first(where: { $0.workID == featuredWorkID && !$0.sourceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?
+            .sourceID
+        let rawSource = recordSource ?? snapshotMetadata?.sourceID ?? ""
+        return ContinueListeningSection.formattedSourceCode(workID: featuredWorkID, sourceID: rawSource)
+    }
 }
 
 /// 画像摘要缓存键，用于过滤热力图点选与无变化轮询。
@@ -1237,13 +1338,13 @@ private struct TasteDigestKey: Equatable, Sendable {
     let metadataRevision: Int
 }
 
-/// 缓存统计页画像与深夜战报的聚合结果。
+/// 缓存统计页画像与全天作息的聚合结果。
 private struct CachedTasteDigest: Equatable, Sendable {
     let key: TasteDigestKey
     let topVas: [TasteEntityScore]
-    let topTags: [TasteTagScore]
+    let topCircles: [TasteEntityScore]
+    let topDimensions: [TasteDimensionScore]
     let lateNight: LateNightReport
-    let dominantDimension: TasteDimensionScore?
 
     static func compute(key: TasteDigestKey,
                         sessions: [ListeningSessionRecord],
@@ -1257,19 +1358,26 @@ private struct CachedTasteDigest: Equatable, Sendable {
         let activeDaysByWork = TasteProfileScore.activeDaysByWork(sessions: sessions)
         let topVas = Array(TasteProfileScore.vaScores(weightedSeconds: weighted,
                                                       metadata: metadata,
-                                                      activeDaysByWork: activeDaysByWork).prefix(3))
-        let topTags = Array(TasteProfileScore.tagScores(weightedSeconds: weighted,
-                                                        metadata: metadata,
-                                                        activeDaysByWork: activeDaysByWork).prefix(4))
+                                                      activeDaysByWork: activeDaysByWork).prefix(1))
+        let topCircles = Array(TasteProfileScore.circleScores(weightedSeconds: weighted,
+                                                              metadata: metadata,
+                                                              activeDaysByWork: activeDaysByWork).prefix(1))
         let lateNight = TasteProfileScore.lateNightReport(sessions: sessions, metadata: metadata)
-        let dimensions = TasteProfileScore.dimensionScores(weightedSeconds: weighted, metadata: metadata)
-        let dominantDim = dimensions.max(by: { $0.intensity < $1.intensity })
+        let topDimensions = Array(
+            TasteProfileScore.dimensionScores(weightedSeconds: weighted, metadata: metadata)
+                .filter { $0.intensity > 0 }
+                .sorted { lhs, rhs in
+                    if lhs.intensity != rhs.intensity { return lhs.intensity > rhs.intensity }
+                    return lhs.totalSeconds > rhs.totalSeconds
+                }
+                .prefix(3)
+        )
         return CachedTasteDigest(
             key: key,
             topVas: topVas,
-            topTags: topTags,
-            lateNight: lateNight,
-            dominantDimension: dominantDim
+            topCircles: topCircles,
+            topDimensions: topDimensions,
+            lateNight: lateNight
         )
     }
 }

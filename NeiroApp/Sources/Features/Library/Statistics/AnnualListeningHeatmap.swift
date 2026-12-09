@@ -2,45 +2,100 @@ import SwiftUI
 
 // MARK: - 热力图色阶纯函数
 
-/// 收听时长的五级色阶，由主色与深浅模式基底混合生成。
+/// 收听时长的七级动态色阶，基于任意主色在 HSB 空间拓展同色系高对比顶点。
 enum AnnualHeatPalette {
 
-    private static let darkBaseRGB = (r: 44.0, g: 44.0, b: 46.0)
-    private static let lightBaseRGB = (r: 242.0, g: 242.0, b: 247.0)
+    private static let darkBaseRGB = (r: 36.0, g: 35.0, b: 41.0)
+    private static let lightBaseRGB = (r: 239.0, g: 239.0, b: 244.0)
 
-    /// 将有效收听秒数映射为 0...4 级；零值和无效值均视为无活动。
+    /// 将有效收听秒数映射为 0...6 级；零值和无效值均视为无活动。
     static func heatLevel(seconds: Double) -> Int {
         guard seconds.isFinite, seconds > 0 else { return 0 }
         let m = seconds / 60.0
-        if m < 10 { return 1 }
-        if m < 30 { return 2 }
-        if m < 60 { return 3 }
-        return 4
+        if m < 5 { return 1 }
+        if m < 15 { return 2 }
+        if m < 30 { return 3 }
+        if m < 60 { return 4 }
+        if m < 120 { return 5 }
+        return 6
     }
 
-    private static func blend(base: (Double, Double, Double), accent: (Double, Double, Double), t: Double)
-        -> Color {
-        let r = (base.0 * (1 - t) + accent.0 * t) / 255.0
-        let g = (base.1 * (1 - t) + accent.1 * t) / 255.0
-        let b = (base.2 * (1 - t) + accent.2 * t) / 255.0
-        return Color(red: r, green: g, blue: b)
+    private static func blend(_ base: (Double, Double, Double), _ target: (Double, Double, Double), _ t: Double)
+        -> (Double, Double, Double) {
+        (base.0 * (1 - t) + target.0 * t,
+         base.1 * (1 - t) + target.1 * t,
+         base.2 * (1 - t) + target.2 * t)
     }
 
-    /// 返回色阶对应颜色，未知级别按无活动处理。
+    private static func toColor(_ rgb: (Double, Double, Double)) -> Color {
+        Color(red: rgb.0 / 255.0, green: rgb.1 / 255.0, blue: rgb.2 / 255.0)
+    }
+
+    private static func rgbToHSB(_ rgb: (Double, Double, Double)) -> (h: Double, s: Double, b: Double) {
+        let r = rgb.0 / 255.0, g = rgb.1 / 255.0, b = rgb.2 / 255.0
+        let hi = max(r, max(g, b)), lo = min(r, min(g, b)), d = hi - lo
+        var h = 0.0
+        if d > 0 {
+            if hi == r { h = ((g - b) / d + (g < b ? 6 : 0)) / 6.0 }
+            else if hi == g { h = ((b - r) / d + 2) / 6.0 }
+            else { h = ((r - g) / d + 4) / 6.0 }
+        }
+        let s = hi > 0 ? d / hi : 0
+        return (h, s, hi)
+    }
+
+    private static func hsbToRGB(h: Double, s: Double, b: Double) -> (Double, Double, Double) {
+        let scaled = h * 6.0
+        let sector = Int(scaled.rounded(.towardZero))
+        let f = scaled - Double(sector)
+        let p = b * (1 - s), q = b * (1 - f * s), t = b * (1 - (1 - f) * s)
+        let (r, g, bl): (Double, Double, Double)
+        switch sector % 6 {
+        case 0: (r, g, bl) = (b, t, p)
+        case 1: (r, g, bl) = (q, b, p)
+        case 2: (r, g, bl) = (p, b, t)
+        case 3: (r, g, bl) = (p, q, b)
+        case 4: (r, g, bl) = (t, p, b)
+        default: (r, g, bl) = (b, p, q)
+        }
+        return (r * 255.0, g * 255.0, bl * 255.0)
+    }
+
+    /// 返回七级色阶对应颜色，自动兼容任意主题/自定义主色。
     static func color(level: Int, isDark: Bool, accent: UInt32 = AppAccent.defaultRGB) -> Color {
-        let accentRGB = (Double((accent >> 16) & 0xFF), Double((accent >> 8) & 0xFF), Double(accent & 0xFF))
-        let base = isDark ? darkBaseRGB : lightBaseRGB
-        switch level {
-        case 0: return blend(base: base, accent: base, t: 0) // 纯基底
-        case 1: return blend(base: base, accent: accentRGB, t: 0.25)
-        case 2: return blend(base: base, accent: accentRGB, t: 0.50)
-        case 3: return blend(base: base, accent: accentRGB, t: 0.75)
-        case 4: return blend(base: base, accent: accentRGB, t: 1.0)
-        default: return blend(base: base, accent: base, t: 0)
+        let acc = (Double((accent >> 16) & 0xFF), Double((accent >> 8) & 0xFF), Double(accent & 0xFF))
+        let (h, s, b) = rgbToHSB(acc)
+        if isDark {
+            let base = darkBaseRGB
+            let core = hsbToRGB(h: h, s: max(s, min(1.0, s * 1.05)), b: max(b, 0.86))
+            let peak = hsbToRGB(h: h, s: s * 0.56, b: min(1.0, max(b + 0.24, 0.96)))
+            switch level {
+            case 0: return toColor(base)
+            case 1: return toColor(blend(base, core, 0.24))
+            case 2: return toColor(blend(base, core, 0.44))
+            case 3: return toColor(blend(base, core, 0.65))
+            case 4: return toColor(blend(base, core, 0.85))
+            case 5: return toColor(core)
+            case 6: return toColor(blend(core, peak, 0.72))
+            default: return toColor(base)
+            }
+        } else {
+            let base = lightBaseRGB
+            let deep = hsbToRGB(h: h, s: min(1.0, s * 1.12), b: max(0.38, b * 0.68))
+            switch level {
+            case 0: return toColor(base)
+            case 1: return toColor(blend(base, acc, 0.18))
+            case 2: return toColor(blend(base, acc, 0.36))
+            case 3: return toColor(blend(base, acc, 0.56))
+            case 4: return toColor(blend(base, acc, 0.78))
+            case 5: return toColor(acc)
+            case 6: return toColor(deep)
+            default: return toColor(base)
+            }
         }
     }
 
-    /// 选中态描边色（高对比，Level 4 上仍可见）
+    /// 选中态描边色（高对比，最高档上仍清晰可见）
     static func selectionStroke(isDark: Bool) -> Color {
         isDark ? .white : NeiroTheme.textPrimary
     }
@@ -287,6 +342,8 @@ struct AnnualListeningHeatmap: View {
     let referenceDate: Date
     /// 刷新后递增以触发自动滚动，避免比较整份每日数据字典。
     let reloadToken: Int
+    private let availableYears: [Int]
+    private let onSelectYear: ((Int) -> Void)?
     @Binding var selectedDay: Date?
     @Environment(\.colorScheme) private var colorScheme
     @State private var positionedYear: Int?
@@ -295,12 +352,16 @@ struct AnnualListeningHeatmap: View {
     init(year: Int, secondsByDay: [Date: Double], calendar: Calendar = .current,
          referenceDate: Date = Date(),
          reloadToken: Int = 0,
+         availableYears: [Int] = [],
+         onSelectYear: ((Int) -> Void)? = nil,
          selectedDay: Binding<Date?> = .constant(nil)) {
         self.year = year
         self.secondsByDay = secondsByDay
         self.calendar = calendar
         self.referenceDate = referenceDate
         self.reloadToken = reloadToken
+        self.availableYears = availableYears
+        self.onSelectYear = onSelectYear
         self._selectedDay = selectedDay
     }
 
@@ -320,8 +381,8 @@ struct AnnualListeningHeatmap: View {
         AnnualHeatGrid.monthLabels(year: year, calendar: heatmapCalendar)
     }
 
-    private let cellSize: CGFloat = 11
-    private let cellSpacing: CGFloat = 2
+    private let cellSize: CGFloat = 12.5
+    private let cellSpacing: CGFloat = 2.5
 
     private var gridTotalWidth: CGFloat {
         let cols = max(0, grid.count)
@@ -334,10 +395,12 @@ struct AnnualListeningHeatmap: View {
 
     var body: some View {
         let renderedGrid = grid
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 12) {
+            heatmapHeader
+
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 5) {
                         monthLabelRow
 
                         HStack(spacing: cellSpacing) {
@@ -351,7 +414,8 @@ struct AnnualListeningHeatmap: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 2)
+                    .padding(.leading, 2)
+                    .padding(.trailing, 18)
                 }
                 .onAppear {
                     guard positionedYear != year else { return }
@@ -362,8 +426,60 @@ struct AnnualListeningHeatmap: View {
                 .onChange(of: reloadToken) { _ in scrollToTarget(proxy, animate: true) }
             }
 
-            legend
+            HStack {
+                Spacer(minLength: 0)
+                legend
+            }
         }
+    }
+
+    private var heatmapHeader: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(NeiroLocalization.string("收听日历"))
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+
+            Spacer(minLength: 8)
+
+            yearTrailingList
+        }
+    }
+
+    /// 标题右侧无框点隔递增年份列表：2026 起向右自然增添（2026 · 2027 · 2028），选中项主题色加粗。
+    private var yearTrailingList: some View {
+        let baseYears = availableYears.isEmpty ? [year] : availableYears
+        let ascendingYears = Array(Set(baseYears)).sorted()
+        let showSuffix = ascendingYears.count == 1
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Array(ascendingYears.enumerated()), id: \.element) { idx, option in
+                    if idx > 0 {
+                        Text(verbatim: "·")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(NeiroTheme.textTertiary.opacity(0.6))
+                    }
+                    let isSelected = option == year
+                    let label = showSuffix
+                        ? String(format: NeiroLocalization.string("%lld年"), option)
+                        : String(option)
+                    Button {
+                        if let onSelectYear, option != year {
+                            onSelectYear(option)
+                        }
+                    } label: {
+                        Text(label)
+                            .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
+                            .foregroundStyle(isSelected ? NeiroTheme.accentText : NeiroTheme.textTertiary)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(onSelectYear == nil)
+                    .accessibilityLabel(Text(String(format: NeiroLocalization.string("%lld年"), option)))
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+        }
+        .fixedSize(horizontal: ascendingYears.count <= 3, vertical: false)
     }
 
     // MARK: - 月份标签行
@@ -374,6 +490,9 @@ struct AnnualListeningHeatmap: View {
 
     private var monthLabelRow: some View {
         let cols = grid.count
+        let lastVisibleIndex = monthLabelList.indices.last {
+            monthLabelList[$0].week < cols && !isSuperseded(at: $0)
+        }
         return ZStack(alignment: .topLeading) {
             ForEach(monthLabelList.indices, id: \.self) { i in
                 let label = monthLabelList[i]
@@ -381,14 +500,31 @@ struct AnnualListeningHeatmap: View {
                     let clampedSpan = min(label.span, max(1, cols - label.week))
                     let x = CGFloat(label.week) * (cellSize + cellSpacing)
                     let w = CGFloat(clampedSpan) * cellSize + CGFloat(max(0, clampedSpan - 1)) * cellSpacing
-                    Text(label.text)
-                        .font(.caption2)
-                        .foregroundStyle(NeiroTheme.textTertiary)
-                        .frame(width: w, alignment: .leading)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .offset(x: x, y: 0)
-                        .opacity(isSuperseded(at: i) ? 0 : 1)
+                    if i == lastVisibleIndex {
+                        if cols - label.week <= 2, gridTotalWidth >= 28 {
+                            // 末月仅占 1–2 周时右贴合网格尾端，既不截断为省略号也不超出滚动到尾端的首屏视野。
+                            Text(label.text)
+                                .font(.caption2)
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(width: gridTotalWidth, alignment: .trailing)
+                        } else {
+                            Text(label.text)
+                                .font(.caption2)
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .offset(x: x, y: 0)
+                        }
+                    } else {
+                        Text(label.text)
+                            .font(.caption2)
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                            .frame(width: w, alignment: .leading)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .offset(x: x, y: 0)
+                            .opacity(isSuperseded(at: i) ? 0 : 1)
+                    }
                 }
             }
         }
@@ -423,12 +559,12 @@ struct AnnualListeningHeatmap: View {
                 guard let sel = selectedDay else { return false }
                 return heatmapCalendar.isDate(cell.date, inSameDayAs: sel)
             }()
-            RoundedRectangle(cornerRadius: 2)
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                 .fill(AnnualHeatPalette.color(level: cell.level, isDark: colorScheme == .dark,
                                               accent: AppearanceSettings.shared.effectiveAccentRGB))
                 .frame(width: cellSize, height: cellSize)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 2)
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                         .stroke(AnnualHeatPalette.selectionStroke(isDark: colorScheme == .dark),
                                 lineWidth: isSel ? 1.5 : 0)
                 )
@@ -456,11 +592,11 @@ struct AnnualListeningHeatmap: View {
     private var legend: some View {
         HStack(spacing: 4) {
             Text("少").font(.caption2).foregroundStyle(NeiroTheme.textTertiary)
-            ForEach(0..<5, id: \.self) { level in
-                RoundedRectangle(cornerRadius: 2)
+            ForEach(0..<7, id: \.self) { level in
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(AnnualHeatPalette.color(level: level, isDark: colorScheme == .dark,
                                                   accent: AppearanceSettings.shared.effectiveAccentRGB))
-                    .frame(width: cellSize, height: cellSize)
+                    .frame(width: 9, height: 9)
             }
             Text("多").font(.caption2).foregroundStyle(NeiroTheme.textTertiary)
         }

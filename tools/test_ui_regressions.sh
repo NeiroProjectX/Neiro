@@ -3,6 +3,22 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+test_filter_args=()
+if [[ -n "${TEST_FILTER:-}" ]]; then
+  IFS=', ' read -r -a _raw_filters <<< "${TEST_FILTER}"
+  for _item in "${_raw_filters[@]}"; do
+    [[ -n "$_item" ]] || continue
+    if [[ "$_item" == -only-testing:* || "$_item" == -skip-testing:* ]]; then
+      test_filter_args+=("$_item")
+    elif [[ "$_item" == */* ]]; then
+      test_filter_args+=("-only-testing:$_item")
+    else
+      test_filter_args+=("-only-testing:NeiroTests/$_item")
+    fi
+  done
+fi
+
 if [[ "${REGRESSION_SCOPE:-ui}" == full ]]; then
   python3 tools/check_localization_keys.py
   python3 tools/check_strings_and_dimensions.py
@@ -12,7 +28,7 @@ if [[ "${REGRESSION_SCOPE:-ui}" == full ]]; then
   NEIRO_DSP_SANITIZER=undefined bash tools/test_audio_dsp.sh
   bash tools/test_archive_native.sh
   export TEST_RESULT_BUNDLE_PREFIX=UIRegression
-  exec bash tools/test_ios.sh
+  exec bash tools/test_ios.sh "${test_filter_args[@]+"${test_filter_args[@]}"}"
 fi
 if [[ "${REGRESSION_SCOPE:-ui}" == integration ]]; then
   export TEST_RESULT_BUNDLE_PREFIX=UIRegression
@@ -162,14 +178,12 @@ if [[ -z "${TEST_DESTINATION:-}" ]]; then
 fi
 echo "Test destination: $TEST_DESTINATION"
 regression_status=0
-# Darwin 同时验证生产 DSP 与未定义行为；失败仍保留到本轮最终退出码。
+# Darwin 同时验证生产 DSP 与未定义行为，并在全部检查结束后返回非零退出码。
 bash tools/test_audio_dsp.sh || regression_status=$?
 NEIRO_DSP_SANITIZER=undefined bash tools/test_audio_dsp.sh || regression_status=$?
 
 # 运行一个检查，把它自己的输出原样打出来；失败时额外用 `failed` 前缀重述一遍。
-# 前缀是有意为之：本车道输出被重定向进 ui-tests.log，工作流的诊断步骤只 grep
-# 含 "error:|failed" 的行，脚本自己的 FAIL 文本会被吞掉（本轮就因此只看到
-# "41 项失败"却看不到是哪个键）。重述后诊断步骤能直接把原因显示出来。
+# 失败时额外输出 "failed" 前缀，确保仅筛选 error:|failed 的 CI 日志步骤能捕获具体失败键名。
 run_visible_check() {
   local label="$1"
   shift
@@ -185,14 +199,10 @@ run_visible_check() {
 }
 
 # 新增界面文案必须在 Base/en/ja 三张表里都存在且真被翻译过。
-# 放在脚本而不是单元测试：单元测试读本地化资源会在测试目标里因
-# "文件存在但格式不可读"而失败，纯文本比对不依赖 bundle，才能稳定复现。
+# 在构建前以纯文本核对 Base/en/ja 键集与译文，不依赖 Xcode 资源打包。
 run_visible_check "localization key check failed" bash tools/test_localization_keys.sh || regression_status=$?
 
-# 本步的输出会被工作流重定向进 ui-tests.log，而诊断步骤只 tail 最后 30 行 "Executed"，
-# 于是"某个测试在跑的时候进程崩了"这种失败看不到**崩在哪个用例**，只能看到总计数
-# 仍然是 0 failures（崩溃不计入失败计数）。这里额外把关键行回显到标准输出，
-# 让下一次诊断直接显示崩溃点/失败用例名。
+# 回显关键失败与崩溃行到标准输出，便于只抓取尾部摘要的 CI 日志步骤定位具体用例。
 XCODE_LOG="$ROOT/build/ui-regression-xcodebuild.log"
 mkdir -p "$ROOT/build"
 xcodebuild test \
@@ -202,6 +212,7 @@ xcodebuild test \
   -resultBundlePath "build/UIRegression-$(date +%Y%m%d-%H%M%S)-$$.xcresult" \
   -parallel-testing-enabled NO \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO SWIFT_STRICT_CONCURRENCY=complete \
+  "${test_filter_args[@]+"${test_filter_args[@]}"}" \
   2>&1 | tee "$XCODE_LOG" || regression_status=$?
 grep -E "Fatal error|Test Case '.*' failed|error: -\[|Testing failed|TEST FAILED" "$XCODE_LOG" \
   | tail -20 | sed 's/^/  regression failure: /' || true

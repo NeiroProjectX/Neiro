@@ -341,7 +341,7 @@ struct ABLoopTimelineView: View {
     /// 白色播放头有限命中半径；与端点热区重叠时播放头优先。
     private let playheadHitRadius: CGFloat = 16
 
-    /// 优先命中播放头，再命中端点，避免拖动播放位置时误改循环范围。
+    /// 循环激活时优先命中起止端点，其余状态下进入轨道位置拖动或点选。
     /// 选择模式仅在手势结束时识别点选，不启动拖动预览。
     private func handleDragChanged(_ value: DragGesture.Value, width: CGFloat) {
         if draggingEndpoint != nil {

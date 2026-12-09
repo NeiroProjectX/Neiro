@@ -170,9 +170,8 @@ final class AudioCacheMaintenanceTests: XCTestCase {
         coord._testInflightGate = { await gate.wait() }
         // 门闩保持首个维护任务在飞，以验证期间触发的补跑。
         async let firstRun: Void = coord.runOnceNow()
-        // 让首个任务获得执行机会并进入门闩。
-        await Task.yield()
-        await Task.yield()
+        // 确定性等到首个任务已经进入门闩（inflight 已设置且挂起）。
+        await gate.waitUntilEntered()
         // inflight 进行中：触发应置 pendingAfterInflight（trailing-run 标记），不调度 debounce。
         coord.trigger(.cacheWrite)
         // 移除测试钩子，避免补跑再次挂起。
@@ -267,8 +266,7 @@ final class AudioCacheMaintenanceTests: XCTestCase {
         coord._testInflightGate = { await gate.wait() }
         // 启动 runOnceNow，performRun 设置 inflight 后卡在 gate。
         async let firstRun: Void = coord.runOnceNow()
-        await Task.yield()
-        await Task.yield()
+        await gate.waitUntilEntered()
         // inflight 期间注册 waitForNextRun（inflight 未结束，不会被运行唤醒）。
         async let waitResult: AudioCacheMaintenanceRunResult = coord.waitForNextRun()
         // 确定性等待 waiter 注册（不猜时序）。
@@ -285,13 +283,28 @@ final class AudioCacheMaintenanceTests: XCTestCase {
     }
 }
 
-/// 测试门闩 actor：控制 performRun inflight 延长以确定性测试 trailing-run。
+/// 测试门闩 actor：控制 performRun inflight 延长以确定性测试 trailing-run 与取消。
 private actor Gate {
+    private var entered = false
+    private var released = false
+    private var enterWaiter: CheckedContinuation<Void, Never>?
     private var continuation: CheckedContinuation<Void, Never>?
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { c in enterWaiter = c }
+    }
+
     func wait() async {
+        entered = true
+        enterWaiter?.resume()
+        enterWaiter = nil
+        if released { return }
         await withCheckedContinuation { c in continuation = c }
     }
-    func release() async {
+
+    func release() {
+        released = true
         continuation?.resume()
         continuation = nil
     }

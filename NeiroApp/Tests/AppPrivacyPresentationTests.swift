@@ -37,8 +37,8 @@ final class AppPrivacyPresentationTests: XCTestCase {
         XCTAssertFalse(shield.isUserInteractionEnabled)
         XCTAssertFalse(shield.isAccessibilityElement)
         XCTAssertTrue(shield.accessibilityElementsHidden)
-        // 新实现优先用纯高斯模糊窗口快照，采样/模糊/校验任一步失败才回退系统材质；
-        // 两者必有其一——"什么内容都没有"就是隐私层失败开放，这里正是要挡住它。
+        // 优先使用纯高斯模糊窗口快照，采样/模糊/校验失败时回退至系统材质；
+        // 两者须至少存在其一，防止隐私层失败开放暴露真实内容。
         XCTAssertTrue(shield.effect != nil || controller.shieldBlurImageView != nil,
                       "遮罩必须要么是材质兜底，要么已换成模糊快照")
         let scrim = try XCTUnwrap(controller.shieldScrimView)
@@ -47,7 +47,7 @@ final class AppPrivacyPresentationTests: XCTestCase {
                        AppPrivacyWindowController.scrimAlpha, accuracy: 0.001)
 
         center.post(name: UIScene.didActivateNotification, object: scene)
-        // 回前台改为淡出过渡：遮罩在动画结束后才从层级移除。
+        // 回到前台时执行淡出过渡，动画完成后再从层级移除遮罩。
         try await waitUntil { shield.superview == nil }
         XCTAssertNil(controller.overlay)
         XCTAssertNil(shield.superview)
@@ -82,7 +82,7 @@ final class AppPrivacyPresentationTests: XCTestCase {
 
         let shield = try XCTUnwrap(controller.overlay)
         assertTopLayer(shield, in: window)
-        // 采样发生在窗口已被完全覆盖之后：这是"绝不出现真实内容帧"的直接证据。
+        // 采样发生在窗口已被遮罩覆盖之后，确保不暴露真实内容帧。
         XCTAssertTrue(coveredWhenSnapshotWasRequested, "采样与模糊必须发生在窗口被材质遮罩覆盖之后")
         XCTAssertNil(shield.effect, "纯高斯模糊必须替换掉会叠加灰色调色层的系统材质")
         let blurredView = try XCTUnwrap(controller.shieldBlurImageView)
@@ -129,7 +129,7 @@ final class AppPrivacyPresentationTests: XCTestCase {
 
         let shield = try XCTUnwrap(controller.overlay)
         assertTopLayer(shield, in: window)
-        // 采样失败必须退化成系统材质遮罩，绝不允许退化成一无所有（失败开放）。
+        // 采样失败时须保留系统材质遮罩，避免隐私保护在异常路径下失败开放。
         // UIBlurEffect 没有公开的 style/effectType 读取器（只有 init(style:)），
         // 所以只能断言"它确实是一个材质遮罩"，无法断言具体样式。
         XCTAssertTrue(shield.effect is UIBlurEffect)

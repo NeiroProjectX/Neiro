@@ -15,6 +15,8 @@ final class BlocklistStore {
 
     private(set) var rules: [BlockRule] = []
     private(set) var diagnostic: String?
+    /// 会话级「临时显示屏蔽作品」开关：不写入本地存储，翻页/跨页自动同步，重启恢复隐藏。
+    var temporarilyRevealsBlocked: Bool = false
 
     private let defaults: UserDefaults
     private let key: String
@@ -59,13 +61,18 @@ final class BlocklistStore {
     }
 
     func blockWork(_ work: Work) throws {
-        let entityID = work.id > 0 ? String(work.id) : nil
-        let sourceID = BlockRule.normalizedRJ(work.sourceId)
-        guard entityID != nil || sourceID != nil else {
+        // 外源的整型 work.id 为会话内临时分配值，不能作为持久规则 ID；有 RJ 号按 RJ 屏蔽，否则按规范化标题兜底。
+        let entityID = (work.sourceMount == nil && work.id > 0) ? String(work.id) : nil
+        let sourceID = BlockRule.normalizedRJ(work.sourceId ?? work.sourceMount?.catalogRJ)
+        let titleName: String? = (entityID == nil && sourceID == nil)
+            ? BlockRule.normalizedName(work.title)
+            : nil
+        let validName = titleName.flatMap { $0.isEmpty ? nil : $0 }
+        guard entityID != nil || sourceID != nil || validName != nil else {
             throw BlocklistError.invalidInput("作品没有可用于屏蔽的 ID 或真实 RJ 番号。")
         }
         try insert(makeRule(kind: .work, entityID: entityID, sourceID: sourceID,
-                            displayName: work.title))
+                            name: validName, displayName: work.title))
     }
 
     func blockTag(_ tag: Tag) throws {
@@ -143,22 +150,56 @@ final class BlocklistStore {
         rules.contains { matches($0, work: work) }
     }
 
+    /// 仅凭本地播放快照判定是否命中屏蔽规则（离线或完整作品尚未加载时使用）。
+    func isBlocked(workID: Int, sourceID: String?, circleName: String? = nil) -> Bool {
+        let normalizedSource = BlockRule.normalizedRJ(sourceID)
+        let normalizedCircle = circleName.map(BlockRule.normalizedName)
+        return rules.contains { rule in
+            switch rule.kind {
+            case .work:
+                if workID > 0, let id = rule.entityID, id == String(workID) { return true }
+                if let ruleSource = rule.sourceID, let normalizedSource, ruleSource == normalizedSource { return true }
+                return false
+            case .circle:
+                guard rule.entityID == nil, let ruleName = rule.name, let normalizedCircle, !normalizedCircle.isEmpty else {
+                    return false
+                }
+                return ruleName == normalizedCircle
+            case .tag, .voiceActor:
+                return false
+            }
+        }
+    }
+
     func filter(_ works: [Work]) -> [Work] {
         works.filter { !isBlocked($0) }
+    }
+
+    func visibleWorks(in works: [Work]) -> [Work] {
+        temporarilyRevealsBlocked ? works : filter(works)
     }
 
     private func matches(_ rule: BlockRule, work: Work) -> Bool {
         switch rule.kind {
         case .work:
-            if let id = rule.entityID, id == String(work.id) { return true }
-            if let sourceID = rule.sourceID, sourceID == BlockRule.normalizedRJ(work.sourceId) { return true }
+            if work.sourceMount == nil, let id = rule.entityID, id == String(work.id) { return true }
+            if let sourceID = rule.sourceID,
+               sourceID == BlockRule.normalizedRJ(work.sourceId ?? work.sourceMount?.catalogRJ) { return true }
+            if work.sourceMount != nil, let name = rule.name,
+               name == BlockRule.normalizedName(work.title) { return true }
             return false
         case .tag:
-            return work.visibleTags.contains { tag in
+            let matchesVisible = work.visibleTags.contains { tag in
                 if let id = rule.entityID { return id == String(tag.id) }
                 guard let name = rule.name else { return false }
                 return name == BlockRule.normalizedName(tag.name) || tagAliases[tag.id]?.contains(name) == true
             }
+            if matchesVisible { return true }
+            if rule.entityID == nil, let name = rule.name,
+               let externalGenres = work.externalMetadata?.genres {
+                return externalGenres.contains { name == BlockRule.normalizedName($0) }
+            }
+            return false
         case .circle:
             if let id = rule.entityID {
                 let nestedID = work.circle.map { String($0.id) }
@@ -166,14 +207,21 @@ final class BlocklistStore {
                 return id == nestedID || id == flatID
             }
             guard let name = rule.name else { return false }
-            return [work.circle?.title, work.circleName].compactMap { $0 }
+            let circleCreators = (work.externalMetadata?.creators ?? [])
+                .filter { $0.taxonomy == .circle }
+                .map(\.name)
+            return ([work.circle?.title, work.circleName, work.externalMetadata?.circleName].compactMap { $0 } + circleCreators)
                 .contains { name == BlockRule.normalizedName($0) }
         case .voiceActor:
-            return (work.vas ?? []).contains { actor in
+            if (work.vas ?? []).contains(where: { actor in
                 if let id = rule.entityID { return id == actor.blockingID }
                 guard let name = rule.name else { return false }
                 return name == BlockRule.normalizedName(actor.name)
-            }
+            }) { return true }
+            guard rule.entityID == nil, let name = rule.name else { return false }
+            let externalVAs = (work.externalMetadata?.voiceActors ?? [])
+                + (work.externalMetadata?.creators ?? []).filter { $0.taxonomy == .cv }.map(\.name)
+            return externalVAs.contains { name == BlockRule.normalizedName($0) }
         }
     }
 
@@ -206,6 +254,7 @@ final class BlocklistStore {
 
     /// 手输 RJ 后长按完整作品可补足 API ID；不因去重丢掉已经确认的标识。
     private func completeWorkIdentity(_ incoming: BlockRule) throws -> Bool {
+        guard incoming.entityID != nil || incoming.sourceID != nil else { return false }
         let workRules = rules.filter { $0.kind == .work }
         let idCovered = incoming.entityID.map { id in workRules.contains { $0.entityID == id } } ?? true
         let sourceCovered = incoming.sourceID.map { source in workRules.contains { $0.sourceID == source } } ?? true
@@ -322,11 +371,20 @@ final class BlocklistStore {
                 }
             }
             if rule.kind == .work {
-                guard rule.name == nil, rule.entityID != nil || rule.sourceID != nil else {
+                if rule.entityID != nil || rule.sourceID != nil {
+                    guard rule.name == nil else {
+                        throw BlocklistError.invalidInput("作品规则缺少 ID 或真实 RJ 番号。")
+                    }
+                    if let sourceID = rule.sourceID, BlockRule.normalizedRJ(sourceID) != sourceID {
+                        throw BlocklistError.invalidInput("作品规则的 RJ 番号无效。")
+                    }
+                } else if let name = rule.name {
+                    _ = try validatedInput(name)
+                    guard name == BlockRule.normalizedName(name) else {
+                        throw BlocklistError.invalidInput("屏蔽名称未规范化。")
+                    }
+                } else {
                     throw BlocklistError.invalidInput("作品规则缺少 ID 或真实 RJ 番号。")
-                }
-                if let sourceID = rule.sourceID, BlockRule.normalizedRJ(sourceID) != sourceID {
-                    throw BlocklistError.invalidInput("作品规则的 RJ 番号无效。")
                 }
             } else {
                 guard rule.sourceID == nil, (rule.entityID != nil) != (rule.name != nil) else {

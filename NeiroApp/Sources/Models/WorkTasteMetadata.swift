@@ -2,10 +2,8 @@ import Foundation
 
 // MARK: - 性癖画像元数据模型（仅主站）
 
-/// 作品标签快照。只保留聚合与导航需要的整数字段，不复制 `Tag` 的投票态。
-///
-/// `Tag.id` 是主站全站唯一的整数标签 ID（见 `Models/Work.swift` 的 `struct Tag`），
-/// 因此本地画像可以直接按 ID 聚合，不需要跨源假名同义词表。
+/// 作品标签快照，仅保留聚合与导航所需的 `id`/`name`（不复制投票态）。
+/// `Tag.id` 在主站全站唯一（见 `Models/Work.swift` 的 `Tag`），本地画像可直接按 ID 聚合。
 struct WorkTagItem: Codable, Equatable, Hashable, Sendable, Identifiable {
     let id: Int
     let name: String
@@ -17,10 +15,8 @@ struct WorkVaItem: Codable, Equatable, Hashable, Sendable, Identifiable {
     let name: String
 }
 
-/// 单部主站作品的画像元数据。
-///
-/// 只存"能被一个整数 workID 唯一定位"的数据：主站作品天然满足这一点，
-/// 因此这里不做任何来源抽象，也不引入外部源字段。
+/// 单部主站作品的画像元数据，仅存储可由整数 `workID` 唯一定位的数据。
+/// 严格限定主站作品使用，不引入外部数据源抽象字段。
 struct WorkTasteMetadata: Codable, Equatable, Hashable, Sendable {
     let workID: Int
     /// 真实 RJ 番号（`Work.sourceId`），缺失为空串。
@@ -58,10 +54,8 @@ struct WorkTasteMetadata: Codable, Equatable, Hashable, Sendable {
     /// 至少有一项可参与画像聚合的内容；全空的记录不值得占位。
     var hasTasteContent: Bool { !tags.isEmpty || !vas.isEmpty }
 
-    /// 从主站作品建立快照；外源作品返回 `nil`（本特性严格仅适配主站）。
-    ///
-    /// 标签统一走 `Work.visibleTags`，它已剔除被用户点踩反对（`visibility == .downvoted`）
-    /// 的标签；声优按 `Va.id` 去重并丢弃空名，避免画像被脏数据放大。
+    /// 从主站作品建立快照（外源作品返回 `nil`）。
+    /// 标签经 `Work.visibleTags` 过滤反对项，声优按 `va.id` 去重并剔除空名。
     init?(mainSiteWork work: Work, at date: Date) {
         guard work.sourceMount == nil else { return nil }
         let circleTitle = work.circleTitle

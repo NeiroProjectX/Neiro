@@ -74,7 +74,7 @@ final class AppPrivacyWindowController: NSObject {
     private(set) var overlay: UIVisualEffectView?
     /// 已换成纯高斯模糊窗口快照时指向该图；为 nil 表示当前仍是系统材质兜底形态。
     private(set) var shieldBlurImageView: UIImageView?
-    /// 覆盖层顶部的浅色压暗层：纯模糊仍能辨认轮廓，靠它维持最低限度的隐私与可读性。
+    /// 覆盖层顶部的半透明黑色压暗层：纯模糊仍能辨认轮廓，靠它维持最低限度的隐私与可读性。
     private(set) var shieldScrimView: UIView?
     /// 高于系统呈现容器的默认 zPosition，使后来打开的 sheet 仍被隐私层覆盖。
     static let overlayZPosition: CGFloat = 10_000
@@ -269,7 +269,7 @@ final class AppPrivacyWindowController: NSObject {
         shieldScrimView = nil
     }
 
-    /// 回前台时淡出遮罩而不是一帧硬切；关闭"减弱动态效果"时保持原瞬时行为。
+    /// 回前台时淡出遮罩而非硬切；系统开启「减弱动态效果」时保持瞬时移除。
     private func fadeOutOverlay() {
         guard let overlay else { return }
         guard !UIAccessibility.isReduceMotionEnabled else {

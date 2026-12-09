@@ -212,6 +212,7 @@ enum SubtitleParser {
     }
 
     private static func normalizedText(_ content: String) -> String {
+        if !content.contains("\u{FEFF}") && !content.contains("\r") { return content }
         let text = content.hasPrefix("\u{FEFF}") ? String(content.dropFirst()) : content
         return text.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")

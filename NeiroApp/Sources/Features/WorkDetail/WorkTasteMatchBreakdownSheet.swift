@@ -16,50 +16,32 @@ struct TasteMatchBreakdownSheet: View {
         return work.visibleTags.filter { set.contains($0.id) }
     }
 
-    /// 作品所属社团显示名：优先嵌套 `Circle` 的标题，回退扁平字段。
-    /// 与 `TasteProfileScore.circleIdentity` 的取值口径一致（那里同样取 `work.circleTitle`）。
+    /// 作品所属社团显示名：与 `TasteProfileScore.circleIdentity` 同源，优先嵌套 `Circle` 标题并回退扁平字段。
     private var circleDisplayName: String {
         let title = work.circle?.title ?? work.circleName ?? ""
         return title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    // 1. 契合度与置信度大卡片
-                    summaryCard
-
-                    // 2. 命中声优分解 (35% 权重)
-                    vaBreakdownSection
-
-                    // 3. 命中标签与性癖偏好分解 (65% 权重，社团为加成乘子)
-                    tagBreakdownSection
-
-                    // 4. 社团加成
-                    circleBonusSection
-
-                    // 5. 契合性癖维度归属
-                    dimensionsSection
-
-                    // 6. 计分口径说明（居中简要，不带标点）
-                    scoringNote
-                }
-                .padding(20)
+        ScrollView {
+            VStack(spacing: 16) {
+                summaryCard
+                vaBreakdownSection
+                tagBreakdownSection
+                circleBonusSection
+                dimensionsSection
+                scoringNote
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .background(NeiroTheme.background)
-            .navigationTitle(NeiroLocalization.string("契合度速查仪"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(NeiroLocalization.string("完成")) {
-                        dismiss()
-                    }
-                    .buttonStyle(NeiroTextActionStyle())
-                }
-                .neiroToolbarActionBackground()
+            .padding(20)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(title: NeiroLocalization.string("契合度速查仪")) {
+            Button(NeiroLocalization.string("完成")) {
+                dismiss()
             }
+            .buttonStyle(NeiroTextActionStyle())
         }
         .neiroSheetSurface()
         .presentationDetents([.large])
@@ -264,7 +246,6 @@ struct TasteMatchBreakdownSheet: View {
         .neiroCardSurface(cornerRadius: 16)
     }
 
-    /// 计分口径说明：居中、简要、不带标点。
     private var scoringNote: some View {
         VStack(spacing: 3) {
             Text(NeiroLocalization.string("标签 65% • 声优 35% • 社团加成 • 时长 0.4 次幂 • 历史 120 天"))
@@ -292,7 +273,6 @@ struct TasteMatchBreakdownSheet: View {
                     .font(.caption)
                     .foregroundStyle(NeiroTheme.textTertiary)
             } else {
-                // 4 列等宽维度网格。
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4),
                           spacing: 6) {
                     ForEach(workDims) { dim in

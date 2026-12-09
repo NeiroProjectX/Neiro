@@ -28,6 +28,8 @@ final class SettingsSymbolTests: XCTestCase {
         XCTAssertNotEqual(SettingsSymbol.progress.systemName, "chart.bar")
         XCTAssertNotEqual(SettingsSymbol.appearance.systemName, "circle.lefthalf.filled")
         XCTAssertNotEqual(SettingsSymbol.darkMode.systemName, SettingsSymbol.lightMode.systemName)
+        XCTAssertNotEqual(SettingsSymbol.clipboardDetection.systemName, "doc.on.clipboard")
+        XCTAssertNotEqual(SettingsSymbol.hideWorkSubtitles.systemName, "captions.bubble")
     }
 
     func testAppearanceLabelsMatchTheExistingModeModel() {

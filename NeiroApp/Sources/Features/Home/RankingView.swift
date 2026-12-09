@@ -6,6 +6,7 @@ struct RankingView: View {
     let rankingService: RankingService
     let api: AsmrAPI
     let density: CardDensity
+    var isSheetPresentation: Bool = false
     /// 榜单因登录请求关闭后调用的导航入口。
     let onLogin: () -> Void
 
@@ -16,36 +17,94 @@ struct RankingView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedWork: Work?
+    @State private var scrollTracker = NeiroScrollOffsetTracker()
 
     /// 标记登录触发的关闭，避免普通返回或进入详情时误跳转登录。
     @State private var pendingLoginNavigation = false
 
     var body: some View {
-        PagedScrollView(page: rankingService.selectedTerm) {
+        applyHeader(to: pagedScroll)
+            .task { await rankingService.loadFirst() }
+            .navigationDestination(item: $selectedWork) { work in
+                WorkDetailView(work: work, api: api)
+            }
+            .onDisappear {
+                if pendingLoginNavigation {
+                    pendingLoginNavigation = false
+                    onLogin()
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var pagedScroll: some View {
+        let scroll = PagedScrollView(
+            page: rankingService.selectedTerm,
+            showsQuickScrollButtons: true,
+            topOverscrollPolicy: .native,
+            scrollTracker: scrollTracker
+        ) {
             VStack(spacing: 0) {
-                Color.clear.frame(height: TransparentHeaderStyle.secondary.contentHeight + 12)
+                if !isSheetPresentation {
+                    Color.clear.frame(height: TransparentHeaderStyle.secondary.contentHeight + 12)
+                } else {
+                    Color.clear.frame(height: 6)
+                }
                 termSelector
+                    .modifier(NeiroScrollFadeOutModifier(
+                        tracker: scrollTracker,
+                        fadeStart: isSheetPresentation ? 0 : 4,
+                        fadeEnd: isSheetPresentation ? 12 : 18
+                    ))
                 refreshBanner
                 contentSection
             }
             .miniPlayerContentPadding()
         }
         .scrollIndicators(.hidden)
-        .neiroRefreshable { await rankingService.refresh() }
-        .transparentHeader(.secondary, NeiroLocalization.string("官方排名记录")) { dismiss() }
-        .background(Color.clear)
-        .task { await rankingService.loadFirst() }
-        .navigationDestination(item: $selectedWork) { work in
-            WorkDetailView(work: work, api: api)
-        }
-        .onDisappear {
-            if pendingLoginNavigation {
-                pendingLoginNavigation = false
-                onLogin()
-            }
+
+        // 弹窗容器内不能挂载 UIRefreshControl（否则会拦截顶部下滑，卡住半屏/整屏手势收起），入场时已自动刷新。
+        if isSheetPresentation {
+            scroll
+        } else {
+            scroll.neiroRefreshable { await rankingService.refresh() }
         }
     }
 
+    @ViewBuilder
+    private func applyHeader(to content: some View) -> some View {
+        if isSheetPresentation {
+            content
+                .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+                .neiroSheetHeader(
+                    title: NeiroLocalization.string("官方排名记录"),
+                    trailing: {
+                        EmptyView()
+                    },
+                    subbar: {
+                        NeiroDockedTransitionHost(tracker: scrollTracker, dockStart: 4, dockEnd: 16) {
+                            termSelector
+                        }
+                    }
+                )
+        } else {
+            content
+                .transparentHeader(
+                    .secondary,
+                    NeiroLocalization.string("官方排名记录"),
+                    onBack: { dismiss() },
+                    trailing: {
+                        EmptyView()
+                    },
+                    subbar: {
+                        NeiroDockedTransitionHost(tracker: scrollTracker, dockStart: 8, dockEnd: 24) {
+                            termSelector
+                        }
+                    }
+                )
+                .background(Color.clear)
+        }
+    }
 
     private var termSelector: some View {
         HStack(spacing: 8) {
@@ -97,8 +156,9 @@ struct RankingView: View {
     private var contentSection: some View {
         switch rankingService.state {
         case .idle, .loading:
-            LoadingView(text: "榜单加载中…")
-                .frame(minHeight: 260)
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
         case .error(let msg):
             EmptyStateView(title: "加载失败",
                            systemImage: "wifi.exclamationmark",
@@ -112,12 +172,9 @@ struct RankingView: View {
                            message: "稍后再来看看")
                 .frame(minHeight: 260)
         case .refreshing:
-            VStack(spacing: 0) {
-                ProgressView()
-                    .tint(NeiroTheme.accentText)
-                    .padding(.vertical, 8)
-                filterableGrid
-            }
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
         case .loaded:
             filterableGrid
         }
@@ -151,8 +208,12 @@ struct RankingView: View {
         VStack(spacing: 16) {
             ForEach(groups, id: \.rankDate) { group in
                 sectionHeader(group)
-                let entries = group.entries.filter { !blocklist.isBlocked($0.work) }
-                BlockedWorksNotice(hiddenCount: group.entries.count - entries.count, allHidden: entries.isEmpty)
+                let unblockedCount = group.entries.filter { !blocklist.isBlocked($0.work) }.count
+                let hiddenCount = group.entries.count - unblockedCount
+                let entries = blocklist.temporarilyRevealsBlocked
+                    ? group.entries
+                    : group.entries.filter { !blocklist.isBlocked($0.work) }
+                BlockedWorksNotice(hiddenCount: hiddenCount, allHidden: unblockedCount == 0)
                     .padding(.horizontal, 14)
                 MasonryLayout(columns: 2, spacing: 12) {
                     ForEach(entries, id: \.work.id) { entry in
@@ -162,7 +223,8 @@ struct RankingView: View {
                                  onTap: { selectedWork = entry.work },
                                  onContextAction: handleContextAction,
                                  favouriteLabel: favouriteLabel,
-                                 artworkBottomLeading: AnyView(rankBadge(entry.rank)))
+                                 artworkBottomLeading: AnyView(rankBadge(entry.rank)),
+                                 appliesBlocklistBadge: true)
                             .frame(maxWidth: .infinity, alignment: .top)
                     }
                 }
@@ -250,6 +312,36 @@ struct RankingView: View {
     private static let goldColor = Color(red: 0.58, green: 0.42, blue: 0.05)
     private static let silverColor = Color(red: 0.42, green: 0.44, blue: 0.50)
     private static let bronzeColor = Color(red: 0.68, green: 0.38, blue: 0.24)
+}
+
+/// 大屏弹窗宿主：为官方排名记录提供独立导航栈、主题强调色、迷你播放器避让与浮层确认支持。
+struct RankingSheetHost: View {
+    let rankingService: RankingService
+    let api: AsmrAPI
+    let density: CardDensity
+    let onLogin: () -> Void
+
+    @State private var sheetFloatingPanel = FloatingPanelCoordinator()
+
+    var body: some View {
+        NavigationStack {
+            RankingView(
+                rankingService: rankingService,
+                api: api,
+                density: density,
+                isSheetPresentation: true,
+                onLogin: onLogin
+            )
+        }
+        .tint(NeiroTheme.accentText)
+        .modalMiniPlayer()
+        .overlay { FloatingPanelHost() }
+        .environment(sheetFloatingPanel)
+        .environment(\.transparentHeaderContext, .sheet)
+        .neiroSheetSurface()
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
 }
 
 

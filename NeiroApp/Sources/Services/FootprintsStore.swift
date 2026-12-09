@@ -11,8 +11,10 @@ final class FootprintsStore {
 
     private(set) var footprints: [Work] = []
 
-    @ObservationIgnored private let fileURL: URL?
+    @ObservationIgnored private var fileURL: URL?
     @ObservationIgnored private var observerToken: NSObjectProtocol?
+    @ObservationIgnored private var persistGeneration: UInt64 = 0
+    @ObservationIgnored private var persistTask: Task<Void, Never>?
     @ObservationIgnored private let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -52,18 +54,14 @@ final class FootprintsStore {
 
     /// 记录一部试听或跳过的作品：按时间倒序排重并截断至上限 15 部。
     func record(work: Work) {
-        // 先移除已有同 ID 记录（排重）
         footprints.removeAll { $0.id == work.id }
-        // 插入到最前（倒序最新）
         footprints.insert(work, at: 0)
-        // 最多保留 15 部作品
         if footprints.count > Self.maxCapacity {
             footprints = Array(footprints.prefix(Self.maxCapacity))
         }
         persist()
     }
 
-    /// 移除单部作品记录
     func remove(workID: Int) {
         let originalCount = footprints.count
         footprints.removeAll { $0.id == workID }
@@ -72,7 +70,6 @@ final class FootprintsStore {
         }
     }
 
-    /// 清空所有足迹记录
     func clear() {
         footprints.removeAll()
         persist()
@@ -82,6 +79,24 @@ final class FootprintsStore {
     func reloadFromDisk() {
         guard let fileURL else { return }
         self.footprints = Self.loadEntries(at: fileURL, decoder: decoder)
+    }
+
+    /// 切换账户时重定向声海拾遗足迹文件目录并重载。
+    func switchDirectory(_ newDirectory: URL?) {
+        let resolved = newDirectory ?? Self.defaultDirectory()
+        let nextURL = resolved?.appendingPathComponent("discovery_footprints.json", isDirectory: false)
+        if nextURL == fileURL {
+            reloadFromDisk()
+            return
+        }
+        fileURL = nextURL
+        footprints = []
+        guard let fileURL else { return }
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        footprints = Self.loadEntries(at: fileURL, decoder: decoder)
     }
 
     /// 直接批量设置足迹（供数据恢复）
@@ -111,7 +126,15 @@ final class FootprintsStore {
         guard let fileURL else { return }
         let current = footprints
         let enc = encoder
-        Task.detached(priority: .utility) {
+        persistGeneration &+= 1
+        let targetGeneration = persistGeneration
+        let previousTask = persistTask
+        persistTask = Task.detached(priority: .utility) { [weak self] in
+            if let previousTask { await previousTask.value }
+            let isLatest = await MainActor.run { [weak self] in
+                self?.persistGeneration == targetGeneration
+            }
+            guard isLatest else { return }
             if let data = try? enc.encode(current) {
                 try? data.write(to: fileURL, options: .atomic)
             }

@@ -44,6 +44,10 @@ final class NeiroDataBackupTests: XCTestCase {
         srcDefaults.set("dark", forKey: AppearanceSettings.modeKey)
         srcDefaults.set("dawn", forKey: AppearanceSettings.accentKey)
         srcDefaults.set(0x112233, forKey: AppearanceSettings.customRGBKey)
+        srcDefaults.set(false, forKey: AppearanceSettings.pipFollowsAppearanceKey)
+        srcDefaults.set(0x161D29, forKey: AppearanceSettings.pipBackgroundRGBKey)
+        srcDefaults.set(0xF2DFB4, forKey: AppearanceSettings.pipTextRGBKey)
+        srcDefaults.set("123456,ABCDEF", forKey: AppearanceSettings.savedColorSwatchesKey)
         srcDefaults.set("ja", forKey: LanguagePreference.storageKey)
         srcDefaults.set("123456", forKey: "neiro.privacy.disguiseTitle")
         srcDefaults.set("007", forKey: "neiro.privacy.disguiseArtist")
@@ -74,6 +78,10 @@ final class NeiroDataBackupTests: XCTestCase {
         XCTAssertEqual(appearance.mode, .dark)
         XCTAssertEqual(appearance.accent, .dawn)
         XCTAssertEqual(appearance.customRGB, 0x112233)
+        XCTAssertFalse(appearance.pipFollowsAppearance)
+        XCTAssertEqual(appearance.pipBackgroundRGB, 0x161D29)
+        XCTAssertEqual(appearance.pipTextRGB, 0xF2DFB4)
+        XCTAssertEqual(appearance.savedColorSwatches, [0x123456, 0xABCDEF])
 
         let language = LanguagePreference(defaults: dstDefaults)
         XCTAssertEqual(language.choice, .japanese)
@@ -372,5 +380,61 @@ final class NeiroDataBackupTests: XCTestCase {
 
         NotificationCenter.default.post(name: WorkMetadataSnapshotStore.clearedNotification, object: nil, userInfo: nil)
         XCTAssertEqual(store.count, 0)
+    }
+
+    func testWipeAllDataForBackupRestoreClearsRecordsAndAllowsFreshRestore() async throws {
+        let container = try makeInMemoryContainer()
+        let store = PlaybackPersistenceStore(container: container)
+
+        // 先写入旧记录并触发一次全局清理写入墓碑。
+        let oldSnap = PlaybackHistorySnapshot(
+            workID: 901,
+            trackHash: "901/1",
+            trackTitle: "Old Track",
+            position: 10,
+            duration: 100,
+            playedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            workTitle: "Old Work",
+            circleName: "Old Circle",
+            sourceID: "RJ901",
+            queueIndex: 0,
+            queueCount: 1,
+            completed: false,
+            totalListenSeconds: 600,
+            playCount: 1
+        )
+        _ = await store.applyRestoredHistorySnapshots([
+            PlaybackPersistenceStore.RestoredHistoryItem(snapshot: oldSnap, at: oldSnap.playedAt)
+        ])
+        _ = await store.clearAllData(revision: 50)
+
+        // 重新导入备份前的旧记录后再执行 wipeAllDataForBackupRestore，确保旧数据与旧墓碑均被清零。
+        _ = await store.applyRestoredHistorySnapshots([
+            PlaybackPersistenceStore.RestoredHistoryItem(snapshot: oldSnap, at: oldSnap.playedAt)
+        ])
+        let hasBeforeWipe = await store.hasAnyRecords()
+        XCTAssertTrue(hasBeforeWipe)
+
+        await store.wipeAllDataForBackupRestore()
+        let hasAfterWipe = await store.hasAnyRecords()
+        XCTAssertFalse(hasAfterWipe)
+
+        // 覆盖后写入的新备份与新增播放均可正常落盘（不被旧墓碑拦截）。
+        let trackRef = PlaybackTrackRef(
+            workID: 902, trackHash: "902/1", trackTitle: "Fresh Track",
+            workTitle: "Fresh Work", circleName: "Fresh Circle", sourceID: "RJ902",
+            artworkURL: "", queueIndex: 0, queueCount: 1, completed: false
+        )
+        await store.apply(.sessionStart(
+            workID: 902, track: trackRef, sessionID: "fresh-sess-1",
+            startedAt: Date(timeIntervalSince1970: 1_700_001_000),
+            statisticalDay: "2026-12-05",
+            initialTrackCount: 1, revision: 1
+        ))
+        await store.apply(.sessionTick(sessionID: "fresh-sess-1", deltaSeconds: 300, revision: 2, at: Date(timeIntervalSince1970: 1_700_001_300)))
+        let hasAfterRestore = await store.hasAnyRecords()
+        let totalAfterRestore = await store.totalListeningSeconds()
+        XCTAssertTrue(hasAfterRestore)
+        XCTAssertEqual(totalAfterRestore, 300, accuracy: 0.1)
     }
 }

@@ -39,17 +39,20 @@ struct BlocklistView: View {
             .padding(.horizontal, 20)
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         .transparentHeader(.secondary, NeiroLocalization.string("屏蔽管理")) { dismiss() }
-        .alert("无法修改屏蔽规则", isPresented: Binding(
-            get: { errorMessage != nil },
-            set: { if !$0 { errorMessage = nil } }
-        )) {
-            Button("好", role: .cancel) { errorMessage = nil }
-        } message: {
-            Text(errorMessage ?? "")
-        }
+        .floatingConfirmation(
+            "无法修改屏蔽规则",
+            isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            ),
+            message: errorMessage ?? "",
+            confirmTitle: "好",
+            cancelTitle: ""
+        ) {}
     }
 
     private var manualSection: some View {

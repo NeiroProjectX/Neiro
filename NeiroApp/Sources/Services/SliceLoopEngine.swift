@@ -13,11 +13,11 @@ struct Slice: Equatable, Hashable {
     /// `durationMs` 用于上界校验（<=0 视为未知，跳过上界检查但仍做 gap 校验）。
     static func validated(a: Int64, b: Int64, durationMs: Int64,
                           minGapMs: Int64 = Slice.minimumGapMs) -> Slice? {
-        guard a >= 0, b >= 0 else { return nil }             // 负值非法
+        guard a >= 0, b >= 0 else { return nil }
         let lo = Swift.min(a, b)
         let hi = Swift.max(a, b)
-        guard hi - lo >= minGapMs else { return nil }        // 过近不启用
-        if durationMs > 0, hi > durationMs { return nil }    // 超 duration 不启用
+        guard hi - lo >= minGapMs else { return nil }
+        if durationMs > 0, hi > durationMs { return nil }
         return Slice(startMs: lo, endMs: hi)
     }
 

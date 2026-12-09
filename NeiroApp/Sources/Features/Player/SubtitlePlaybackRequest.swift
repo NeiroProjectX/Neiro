@@ -31,7 +31,7 @@ struct SubtitlePlaybackRequest {
     }
 
     func document(from state: LyricsStore.State) -> SubtitleDocument? {
-        guard let document = LyricsBackgroundModeStartupPolicy.resolvedDocument(
+        guard let document = FloatingLyricsStartupPolicy.resolvedDocument(
             state: state, hasTrack: hasTrack, hasSource: source != nil) else { return nil }
         return document.applyingUserOffset(offset)
     }

@@ -49,6 +49,15 @@ final class AdvancedSearchEntitySelectionTests: XCTestCase {
         XCTAssertTrue(selection.tokens(namespace: .tag, negated: false).isEmpty)
     }
 
+    func testAPIQueryExpressionStripsZeroPaddingOnLegacyRJAndPreservesEightDigitRJ() {
+        XCTAssertEqual(SearchViewModel.apiQueryExpression(for: "\"RJ00910001\""), "\"RJ910001\"")
+        XCTAssertEqual(SearchViewModel.apiQueryExpression(for: "\"rj00060049\""), "\"RJ060049\"")
+        XCTAssertEqual(SearchViewModel.apiQueryExpression(for: "\"RJ01612762\""), "\"RJ01612762\"")
+        XCTAssertEqual(SearchViewModel.apiQueryExpression(for: "-\"RJ00910001\""), "-\"RJ910001\"")
+        XCTAssertEqual(SearchViewModel.apiQueryExpression(for: "\"RJ00910001 耳语\"\n$tag:纯爱$"),
+                       "\"RJ910001 耳语\"\n$tag:纯爱$")
+    }
+
     private func entity(id: String, name: String, count: Int = 1) throws -> SearchEntity {
         let object: [String: Any] = ["id": id, "name": name, "count": count]
         let data = try JSONSerialization.data(withJSONObject: object)

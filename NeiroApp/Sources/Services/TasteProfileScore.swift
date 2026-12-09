@@ -165,11 +165,7 @@ enum TasteDimension: String, CaseIterable, Sendable, Identifiable {
         }
     }
 
-    /// 预编译正则；`pattern` 是代码内常量，编译失败只可能是笔误，安全回退为不匹配。
-    ///
-    /// **必须缓存**：这是计算属性，原来每次访问都重新 `NSRegularExpression(...)`。
-    /// 而 `matches` 是"作品 × 标签 × 18 维"的三层循环，500 部作品 × 10 标签 × 18 维
-    /// 就是 9 万次正则编译 —— 画像页首帧会明显卡顿。缓存后整个进程只编译 18 次。
+    /// 预编译正则并进程内缓存，避免在标签匹配三层循环中重复编译导致卡顿。
     var regex: NSRegularExpression? {
         TasteDimension.regexCacheLock.lock()
         if let cached = TasteDimension.regexCacheStorage[self] {
@@ -264,7 +260,7 @@ struct TasteEntityScore: Equatable, Sendable, Identifiable {
     let name: String
     let totalSeconds: Double
     let workCount: Int
-    /// 参与聚合的去重收听天数。
+    /// 各作品去重活跃天数的累加值。
     let activeDays: Int
 
     /// 复合多因子得分：时长 × 作品广度加成 × 粘性加成。
@@ -281,7 +277,7 @@ struct TasteTagScore: Equatable, Sendable, Identifiable {
     let name: String
     let totalSeconds: Double
     let workCount: Int
-    /// 参与聚合的去重收听天数。
+    /// 各作品去重活跃天数的累加值。
     let activeDays: Int
 
     /// 复合多因子得分，口径同 `TasteEntityScore.compositeScore`。
@@ -326,7 +322,46 @@ struct LateNightLoopedTrack: Equatable, Sendable {
     let count: Int
 }
 
-/// 深夜战报结果。
+/// 全天作息四时段分类（按清晨到深夜作息时序排列，与 `08:00–07:00` 柱图一致）。
+enum ListeningRhythmPeriod: String, CaseIterable, Sendable, Equatable {
+    /// 清晨（05:00–11:59）
+    case morning
+    /// 午后（12:00–16:59）
+    case afternoon
+    /// 傍晚（17:00–21:59）
+    case evening
+    /// 深夜（22:00–04:59，与 `TasteProfileScore.lateNightHours` 同口径）
+    case lateNight
+
+    /// 界面显示本地化键名。
+    var titleKey: String {
+        switch self {
+        case .morning: return "清晨"
+        case .afternoon: return "午后"
+        case .evening: return "傍晚"
+        case .lateNight: return "深夜"
+        }
+    }
+
+    /// 所属自然小时集合（0...23）。
+    var hours: Set<Int> {
+        switch self {
+        case .morning: return Set(5...11)
+        case .afternoon: return Set(12...16)
+        case .evening: return Set(17...21)
+        case .lateNight: return TasteProfileScore.lateNightHours
+        }
+    }
+
+    static func period(for hour: Int) -> ListeningRhythmPeriod {
+        if TasteProfileScore.lateNightHours.contains(hour) { return .lateNight }
+        if (17...21).contains(hour) { return .evening }
+        if (12...16).contains(hour) { return .afternoon }
+        return .morning
+    }
+}
+
+/// 全天作息与深夜分布聚合结果。
 struct LateNightReport: Equatable, Sendable {
     /// 24 个自然小时的累积收听秒数（索引即小时）。
     let hourSeconds: [Double]
@@ -338,7 +373,7 @@ struct LateNightReport: Equatable, Sendable {
     let topLoopedTrack: LateNightLoopedTrack?
     /// 深夜陪伴最久的声优；无画像或无声优记录时为 `nil`。
     let topLateNightVa: TasteEntityScore?
-    /// 深夜陪伴最久的社团；无画像或无声优记录时为 `nil`。
+    /// 深夜陪伴最久的社团；无画像或无社团记录时为 `nil`。
     let topLateNightCircle: TasteEntityScore?
     /// 深夜出现频次最高的标签 Top 10（按时长排序）；无画像时为空数组。
     let topLateNightTags: [TasteTagScore]
@@ -346,6 +381,14 @@ struct LateNightReport: Equatable, Sendable {
     let lateNightWorkCount: Int
     /// 深夜时段的有效会话数量。
     let lateNightSessionCount: Int
+    /// 工作日（周一至周五）深夜窗口累计收听秒数。
+    let weekdayLateNightSeconds: Double
+    /// 工作日深夜峰值小时；无记录时为 `nil`。
+    let weekdayLateNightPeakHour: Int?
+    /// 周末（周六至周日）深夜窗口累计收听秒数。
+    let weekendLateNightSeconds: Double
+    /// 周末深夜峰值小时；无记录时为 `nil`。
+    let weekendLateNightPeakHour: Int?
 
     /// 深夜窗口内的累计收听秒数（由 `hourSeconds` 派生，空报告为 0）。
     var lateNightShareSeconds: Double {
@@ -353,6 +396,34 @@ struct LateNightReport: Equatable, Sendable {
             .filter { TasteProfileScore.lateNightHours.contains($0.offset) }
             .map(\.element)
             .reduce(0, +)
+    }
+
+    /// 某时段累计收听秒数。
+    func seconds(for period: ListeningRhythmPeriod) -> Double {
+        hourSeconds.enumerated()
+            .filter { period.hours.contains($0.offset) }
+            .map(\.element)
+            .reduce(0, +)
+    }
+
+    /// 四时段占比（使用最大余数法保证总时长大于 0 时百分比严格相加为 100%）。
+    func periodShares() -> [(period: ListeningRhythmPeriod, seconds: Double, percent: Int)] {
+        let periods = ListeningRhythmPeriod.allCases
+        let values = periods.map { seconds(for: $0) }
+        let total = values.reduce(0, +)
+        guard total > 0 else {
+            return periods.map { ($0, 0, 0) }
+        }
+        let exact = values.map { ($0 / total) * 100.0 }
+        var floors = exact.map { Int(floor($0)) }
+        let remainderCount = max(0, 100 - floors.reduce(0, +))
+        let order = exact.enumerated()
+            .sorted { ($0.element - Double(floors[$0.offset])) > ($1.element - Double(floors[$1.offset])) }
+            .map(\.offset)
+        for idx in order.prefix(remainderCount) {
+            floors[idx] += 1
+        }
+        return zip(periods, zip(values, floors)).map { ($0.0, $0.1.0, $0.1.1) }
     }
 
     static let empty = LateNightReport(
@@ -364,7 +435,11 @@ struct LateNightReport: Equatable, Sendable {
         topLateNightCircle: nil,
         topLateNightTags: [],
         lateNightWorkCount: 0,
-        lateNightSessionCount: 0)
+        lateNightSessionCount: 0,
+        weekdayLateNightSeconds: 0,
+        weekdayLateNightPeakHour: nil,
+        weekendLateNightSeconds: 0,
+        weekendLateNightPeakHour: nil)
 }
 
 /// 主站收听画像的纯函数聚合器。
@@ -546,7 +621,7 @@ enum TasteProfileScore {
 
     // MARK: - 停用词清洗与雷达图
 
-    /// 属于录音技术、体裁介质或商业评级，不赋予性癖雷达分值（但依然保留在 Top 标签榜）。
+    /// 属于录音技术、体裁介质或商业评级停用词，供雷达图与默认标签榜过滤非性癖标签。
     private static let stopListRegex = try? NSRegularExpression(
         pattern: "バイノーラル|ダミヘ|(?<![A-Za-z])ASMR(?![A-Za-z])|3D作品|音フェチ|効果音|ボイスドラマ|シチュエーションボイス|ロールプレイ|短編|長編|シリーズもの|全年齢|健全|(?<![A-Za-z])R18(?![A-Za-z])|成人向け|体験版|単体作品|(?<![A-Za-z])AI(?![A-Za-z])|VTuber|東方Project|環繞音|环绕音|双声道立体声|人头麦",
         options: [.caseInsensitive]
@@ -591,11 +666,7 @@ enum TasteProfileScore {
         dimensions(forTagName: tagName).contains(dimension)
     }
 
-    /// 标签名命中的全部维度（记忆化）。
-    ///
-    /// 18 个维度的正则匹配是画像聚合里最重的一段 CPU：三级数据下累计可达 40 万次以上，
-    /// 且 `dimensionScores` / `coveredWorkCount` 都是视图的 computed property，
-    /// 每次 body 求值都会重跑。标签名是稳定的小集合，记忆化后只算一次。
+    /// 记忆化标签命中的全部维度，避免视图多次重绘期间重复执行 18 维正则匹配。
     static func dimensions(forTagName tagName: String) -> Set<TasteDimension> {
         let name = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return [] }
@@ -638,12 +709,11 @@ enum TasteProfileScore {
 
     // MARK: - 契合度
 
-    /// 无任何重合时的中立探索基线（45~52 区间中值），不报 0% 也不用源站星级伪造成高分。
+    /// 无任何重合时的中立探索基线，不报 0% 也不用源站星级替代个人契合度。
     static let neutralExplorationPercent = 48
     /// 契合度分母只取画像权重最高的前 N 个标签，避免长尾工程标签稀释得分。
     static let matchDenominatorTagCount = 5
-    /// 契合度的时长亚线性压缩指数。0.4 比 0.55 更有区分度：
-    /// 3 小时与 30 分钟的时长权重差距从 2.8 倍拉到 4.4 倍，更贴近听感差异。
+    /// 时长亚线性压缩指数：平衡长短收听作品对权重拉开的区分度。
     static let matchDurationExponent = 0.4
 
     /// 计算主站作品与本地收听画像的契合度（标签 65%、声优 35%、社团乘子加成及时长调制）。
@@ -678,7 +748,7 @@ enum TasteProfileScore {
         let matchedTagIDs = workTagIDs.filter { tieredTagWeight[$0] != nil }
         let matchedVaIDs = workVaIDs.filter { vaWeight[$0] != nil }
 
-        // 画像不足，或作品既无标签也无声优：给中立探索基线，不再用源站星级伪造高分。
+        // 画像不足或作品无标签/声优时返回中立探索基线，不以源站评分替代个人契合度。
         if tags.count < minimumProfileTags || (workTagIDs.isEmpty && workVaIDs.isEmpty) {
             return TasteMatchScore(
                 percent: Self.neutralExplorationPercent,
@@ -698,11 +768,8 @@ enum TasteProfileScore {
         let rawRecall = denominatorWeight > 0 ? matchedWeight / denominatorWeight : 0.0
         let tagRecall = min(tierCeiling, min(1.0, rawRecall))
 
-        // 2. 时长亚线性压缩：以**用户自身画像作品的时长中位数**为参照。
-        //    固定 1 小时参照会让几乎全部作品的时长项饱和为 1.0，时长失去区分作用。
-        //
-        //    未收听的作品给中性权重而非 0：`(0)^0.55 = 0` 会让"你只是没听过"直接扣掉
-        //    约 22 个百分点，而详情页的主路径正是从推荐/搜索进入未收听作品。
+        // 时长亚线性压缩以用户自身画像时长中位数为参照，防止长尾或 1 小时阈值使系数饱和；
+        // 未收听作品使用中性比例，避免推荐页/搜索页进入的作品在开场即因零权重被低估。
         let referenceHours = Self.profileReferenceHours(weightedSeconds: weightedSeconds)
         let durationRatio: Double
         if let seconds = weightedSeconds[work.id], seconds > 0 {
@@ -791,7 +858,7 @@ enum TasteProfileScore {
     /// 三圈层分档到展示百分比。
     ///
     /// 幂次 1.35 让中低命中明显下沉，使三档之间不互相挤压：
-    /// - 无任何重合：45~52 中立探索基线
+    /// - 无重合：固定 48% 中立探索基线
     /// - 有重合：55~74 象限风格共鸣，75~99 核心精准命中
     static func matchPercent(rawScore: Double, durationWeight: Double, hasOverlap: Bool) -> Int {
         guard hasOverlap else { return neutralExplorationPercent }
@@ -807,7 +874,13 @@ enum TasteProfileScore {
 
     // MARK: - 深夜战报
 
-    /// 生成深夜战报。
+    /// 按昼夜作息周期展示的小时序列（`08:00` → 次日 `07:00`），避免自然日零点把深夜峰值割裂在图表两端。
+    static let circadianDisplayHours: [Int] = Array(8...23) + Array(0...7)
+
+    /// 作息柱状图横轴刻度小时。
+    static let circadianTickHours: [Int] = [8, 12, 18, 0, 4, 7]
+
+    /// 生成全天作息与深夜分布报告。
     ///
     /// **口径说明**：Neiro 的生产 `StatisticsDayPolicy.dayBoundaryHour` 恒为 `0`
     /// （自然日），因此这里**不以"逻辑统计日"划分深夜**，而是直接按会话真实时间
@@ -819,22 +892,29 @@ enum TasteProfileScore {
         guard !projected.isEmpty else { return .empty }
 
         var hourSeconds = Array(repeating: 0.0, count: 24)
+        var weekdayLateBuckets = Array(repeating: 0.0, count: 24)
+        var weekendLateBuckets = Array(repeating: 0.0, count: 24)
         var totalSeconds = 0.0
         for session in projected {
             let seconds = safe(session.listenSeconds)
             guard seconds > 0 else { continue }
-            // 起止时间缺失时退回 beganAt；两者都取不到就不计入小时分布。
+            // 结束时间缺失时回退至最后活跃时间，保证跨小时切分具备起止锚点。
             let anchor = session.endedAt ?? session.lastActiveAt
             let startHour = calendar.component(.hour, from: session.startedAt)
             let endHour = calendar.component(.hour, from: anchor)
             guard (0...23).contains(startHour), (0...23).contains(endHour) else { continue }
-            if startHour == endHour {
-                hourSeconds[startHour] += seconds
-            } else {
-                // 跨小时会话按跨越的小时数均分，避免整段时长被记到单一小时上。
-                let hours = spannedHours(from: startHour, to: endHour)
-                let share = seconds / Double(hours.count)
-                for hour in hours { hourSeconds[hour] += share }
+            let hours = startHour == endHour ? [startHour] : spannedHours(from: startHour, to: endHour)
+            let share = seconds / Double(max(1, hours.count))
+            let isWeekend = calendar.isDateInWeekend(session.startedAt)
+            for hour in hours {
+                hourSeconds[hour] += share
+                if lateNightHours.contains(hour) {
+                    if isWeekend {
+                        weekendLateBuckets[hour] += share
+                    } else {
+                        weekdayLateBuckets[hour] += share
+                    }
+                }
             }
             totalSeconds += seconds
         }
@@ -844,11 +924,11 @@ enum TasteProfileScore {
             .map(\.element)
             .reduce(0, +)
         let lateNightShare = totalSeconds > 0 ? lateNightSeconds / totalSeconds : 0
-        let peakHour = lateNightHours.compactMap { hour -> (Int, Double)? in
-            let value = hourSeconds[hour]
-            return value > 0 ? (hour, value) : nil
-        }
-        .max { lhs, rhs in lhs.1 < rhs.1 }?.0
+        let peakHour = peakLateNightHour(from: hourSeconds)
+        let weekdayLateNightSeconds = weekdayLateBuckets.reduce(0, +)
+        let weekendLateNightSeconds = weekendLateBuckets.reduce(0, +)
+        let weekdayLateNightPeakHour = peakLateNightHour(from: weekdayLateBuckets)
+        let weekendLateNightPeakHour = peakLateNightHour(from: weekendLateBuckets)
 
         // 单轨循环榜：同 hash 的会话数与累计时长（按 hash 优先、标题兜底分组）。
         var loopCounts: [String: (count: Int, title: String, seconds: Double)] = [:]
@@ -891,7 +971,20 @@ enum TasteProfileScore {
             topLateNightCircle: lateNightCircle,
             topLateNightTags: lateNightTags,
             lateNightWorkCount: lateNightWeights.count,
-            lateNightSessionCount: lateNightSessionCount(projected: projected, calendar: calendar))
+            lateNightSessionCount: lateNightSessionCount(projected: projected, calendar: calendar),
+            weekdayLateNightSeconds: weekdayLateNightSeconds,
+            weekdayLateNightPeakHour: weekdayLateNightPeakHour,
+            weekendLateNightSeconds: weekendLateNightSeconds,
+            weekendLateNightPeakHour: weekendLateNightPeakHour)
+    }
+
+    private static func peakLateNightHour(from buckets: [Double]) -> Int? {
+        lateNightHours.sorted().compactMap { hour -> (Int, Double)? in
+            guard hour >= 0, hour < buckets.count else { return nil }
+            let value = buckets[hour]
+            return value > 0 ? (hour, value) : nil
+        }
+        .max { lhs, rhs in lhs.1 < rhs.1 }?.0
     }
 
     /// 跨小时会话覆盖的小时列表（含首尾），用于把时长均分到每个小时。

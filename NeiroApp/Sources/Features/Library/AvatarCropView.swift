@@ -19,28 +19,26 @@ struct AvatarCropView: View {
     @State private var selectedDetent: PresentationDetent = .height(380)
 
     var body: some View {
-        NavigationStack {
-            GeometryReader { geometry in
-                // 固定紧凑预览上限；横屏或大字体时允许整体滚动，操作按钮不被裁切。
-                let diameter = AvatarCropGeometry.previewDiameter(
-                    in: CGSize(width: max(0, geometry.size.width - 40), height: 220)
-                )
-                ScrollView {
-                    VStack(spacing: 12) {
-                        cropPreview(diameter: diameter)
-                            .frame(maxWidth: .infinity)
-                        cropControls
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
+        GeometryReader { geometry in
+            // 固定紧凑预览上限；横屏或大字体时允许整体滚动，操作按钮不被裁切。
+            let diameter = AvatarCropGeometry.previewDiameter(
+                in: CGSize(width: max(0, geometry.size.width - 40), height: 220)
+            )
+            ScrollView {
+                VStack(spacing: 12) {
+                    cropPreview(diameter: diameter)
+                        .frame(maxWidth: .infinity)
+                    cropControls
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
             }
-            .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
-            .navigationTitle("裁剪头像")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(.hidden)
         }
+        .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+        .neiroSheetHeader(title: NeiroLocalization.string("裁剪头像"))
         .neiroSheetSurface()
         .presentationDetents([.height(380), .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)

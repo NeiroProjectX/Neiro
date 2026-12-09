@@ -1,10 +1,8 @@
 import Foundation
 import SwiftData
 
-/// 与数据删除原子持久化的 revision 门禁，防止迟到事件恢复已删除内容。
-///
-/// 删除和门禁在同一 `ModelContext.save` 中提交；更大的 revision 可重新写入。
-/// 支持全局、作品及单次会话范围，使用独立键前缀避免冲突。
+/// 与数据删除在同一 `ModelContext.save` 中提交的 revision 门禁，防止迟到事件恢复已删内容。
+/// 按全局、作品或单次会话范围使用独立键前缀隔离，仅更大 revision 可重新写入。
 @Model final class PrivacyTombstone {
     @Attribute(.unique) var key: String
     /// 层级：`"history"` / `"session"` / `"checkpoint"` / `"session-id"`。

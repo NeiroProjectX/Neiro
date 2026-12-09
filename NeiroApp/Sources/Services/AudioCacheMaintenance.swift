@@ -39,11 +39,8 @@ struct CacheIntegrityReport: Sendable, Equatable {
     }
 }
 
-/// 音频缓存维护协调器：debounce 聚合触发，single-flight 防并发重 I/O，trailing-run 保证尾触发不丢。
-///
-/// 时序：`trigger(.cacheWrite)` → 取消旧 debounce → 重排 2s 后运行；
-/// 若运行中又有新触发 → 置 `pendingAfterInflight` → 当前运行结束后补跑一次。
-/// 协作取消：重 I/O 循环检查 `Task.isCancelled`（AudioDiskCache.reconcile/evict 内已实现）。
+/// 音频缓存维护协调器：按 `debounceInterval`（默认 2 秒）聚合触发，通过 single-flight 串行化后台对账与淘汰；
+/// 若运行中再次触发则置 `pendingAfterInflight`，当前轮结束后补跑一次，重 I/O 循环通过 `Task.isCancelled` 协作取消。
 @MainActor
 @Observable
 final class AudioCacheMaintenance {
@@ -174,7 +171,7 @@ final class AudioCacheMaintenance {
     /// 受控唤醒所有等待者（避免挂起）：旧 inflight 迟到 guard return 不唤醒，cancel 必须手动唤醒。
     func cancel() {
         runGeneration &+= 1
-        debounceToken &+= 1  // 使在途 debounce 回调 identity 失配
+        debounceToken &+= 1
         debounceTask?.cancel()
         debounceTask = nil
         inflight?.cancel()
@@ -198,9 +195,11 @@ final class AudioCacheMaintenance {
             (try? cache.listAllManifests().map(\.key)) ?? []
         }.value
         defer { AudioCacheProgressStore.shared.remove(keys: keys) }
-        return try await Task.detached(priority: .utility) { [cache] in
+        let freedBytes = try await Task.detached(priority: .utility) { [cache] in
             try cache.clearAllCoordinated()
         }.value
+        NeiroLogger(category: "Cache").info("已清空音频缓存 (\(keys.count) 项，释放 \(freedBytes) 字节)")
+        return freedBytes
     }
 
     // MARK: - 测试门闩（确定性等待，不依赖固定 sleep）
@@ -235,6 +234,7 @@ final class AudioCacheMaintenance {
                 return true
             } catch {
                 // 维护失败时保留下次触发重试。
+                NeiroLogger(category: "Cache").warning("音频缓存后台维护失败，将在下次触发重试", detail: error.localizedDescription)
                 return false
             }
         }
@@ -255,7 +255,6 @@ final class AudioCacheMaintenance {
         } else {
             lastRunSucceeded = false
         }
-        // 终态唤醒 runWaiters（成功与失败都唤醒，避免永久挂起）。
         let runners = runWaiters
         runWaiters = []
         for w in runners { w.resume(returning: AudioCacheMaintenanceRunResult(runCount: runCount, succeeded: success)) }
@@ -295,7 +294,7 @@ final class AudioCacheMaintenance {
                     continue
                 }
 
-                // 校验已标记完整或受保留的音轨是否实际达到完整长度
+                // 已标记完整或用户保留的条目若实际字节数低于总长，判为残缺损坏
                 if manifest.isUserRetained || manifest.isFullyCached {
                     if manifest.cachedBytes < manifest.contentLength {
                         corrupt.append(key)
@@ -406,7 +405,7 @@ final class AudioCacheMaintenance {
             var wroteAny = false
             var keyFailed = false
 
-            // 已清理或无清单的损坏条目：先从 0 发起有界探测确定总长并落盘首块。
+            // 无清单或已清理损坏条目：先发起首块 Range 请求重新探测总长并落盘首段数据
             if resolvedTotalLength == nil {
                 guard let firstChunk = ByteRange(lower: 0, upper: effectiveChunkBytes - 1) else { continue }
                 var probeReq = Self.makeHealRequest(url: streamURL, range: firstChunk)

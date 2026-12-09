@@ -2,10 +2,8 @@ import Foundation
 
 // MARK: - 榜单维度
 
-/// asmr.one 官方榜单周期。
-///
-/// rawValue 与响应 `rank[]` 中的 `term` 字段一致（day/week/month）。
-/// 未知 term 值由 `RankEntry` 容错保留原字符串，但不会被这些枚举匹配，从而排除出榜。
+/// asmr.one 官方榜单周期，对应 `rank[].term`（day/week/month）。
+/// 未知 `term` 由 `RankEntry` 原样保留，但因不匹配此枚举而被排除出榜。
 enum RankingTerm: String, Codable, Equatable, CaseIterable, Sendable {
     case day, week, month
 }
@@ -146,10 +144,8 @@ struct PopularRankingResponse: Decodable, Equatable {
 }
 
 extension PopularRankingResponse {
-    /// 按周期与分类生成榜单，保留每部作品自身最新的有效排名。
-    ///
-    /// 按日期降序、名次升序、作品 ID 升序排列；保留官方并列与跳号，避免跨日期过滤丢失作品。
-    /// - Returns: 跨日期的有效榜单条目；无合法记录时返回空数组。
+    /// 按周期与分类生成榜单（日期降序、名次升序、作品 ID 升序），保留每部作品最新的有效排名。
+    /// 保留官方并列与跳号，避免跨日期过滤丢失作品；无合法记录时返回空数组。
     func leaderboard(for term: RankingTerm, category: RankingCategory) -> [LeaderboardEntry] {
         // 重复作品 ID 必须确定性合并，避免响应顺序决定最终排名。
         var bestByWork: [Int: (work: Work, entry: RankEntry)] = [:]

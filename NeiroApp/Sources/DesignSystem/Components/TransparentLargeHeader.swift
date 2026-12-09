@@ -201,39 +201,67 @@ struct TransparentBackButton: View {
     }
 }
 
-/// 将透明导航栏固定在页面安全区顶部，并保留边缘返回手势。
-/// 调用方按样式预留静态顶部空间；页面底色覆盖导航偏移与安全区。
-struct TransparentHeaderModifier<Trailing: View>: ViewModifier {
+/// 与左侧返回按钮等规的无底板切换图标按钮：常规显示 `systemImage`（默认 `ellipsis`），激活态切为 `checkmark`。
+struct TransparentHeaderManageButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    let isManaging: Bool
+    var systemImage: String = "ellipsis"
+    var inactiveLabel: LocalizedStringKey = "管理"
+    var activeLabel: LocalizedStringKey = "完成"
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: isManaging ? "checkmark" : systemImage)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(isEnabled ? NeiroTheme.textPrimary : NeiroTheme.textTertiary)
+                .shadow(color: colorScheme == .dark ? .black.opacity(0.35) : .clear, radius: 3, y: 1)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isManaging ? activeLabel : inactiveLabel)
+    }
+}
+
+/// 将透明导航栏与可选吸顶副栏固定在页面安全区顶部，共享同一层顶部渐隐底幕并保留边缘返回手势。
+struct TransparentHeaderModifier<Trailing: View, Subbar: View>: ViewModifier {
     @Environment(\.transparentHeaderContext) private var context
     @Environment(LanguagePreference.self) private var languagePreference: LanguagePreference?
+    @State private var backdropExtension = NeiroDockedBackdropExtension()
     let style: TransparentHeaderStyle
     let title: String
     let onBack: (() -> Void)?
     let trailing: () -> Trailing
+    let subbar: () -> Subbar
 
     func body(content: Content) -> some View {
         let currentLang = languagePreference?.resolvedIdentifier ?? LanguagePreference.shared.resolvedIdentifier
+        let baseTail: CGFloat = style.bottomPadding == 0 ? 14 : 6
         content
-            // 内容与导航栏共用安全区偏移，页面自身仍按 slotHeight 预留导航槽位。
-            .padding(.top, context.topPadding)
+            // 弹窗模式下通过滚动内容边距预留拖拽横条空间，保证滚动卡片能淡出穿透至顶部边缘而不被外裁剪。
+            .contentMargins(.top, context.topPadding, for: .scrollContent)
             .overlay(alignment: .top) {
-                TransparentHeader(style: style, title: title, onBack: onBack, trailing: trailing)
-                    .id(currentLang)
-                    .padding(.top, context.topPadding)
-                    .background(
-                        LinearGradient(
-                            colors: [
-                                NeiroTheme.background,
-                                NeiroTheme.background.opacity(0.96),
-                                NeiroTheme.background.opacity(0.72),
-                                NeiroTheme.background.opacity(0)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
+                VStack(spacing: 0) {
+                    TransparentHeader(style: style, title: title, onBack: onBack, trailing: trailing)
+                        .id(currentLang)
+                        .padding(.top, context.topPadding)
+                        .background(
+                            NeiroTopFadeGradient(
+                                tailPadding: baseTail + backdropExtension.reach + 18 * backdropExtension.progress
+                            )
                         )
-                        .ignoresSafeArea(edges: .top)
-                        .allowsHitTesting(false)
-                    )
+                        .zIndex(0)
+                    subbar()
+                        .zIndex(1)
+                }
+                .onPreferenceChange(NeiroDockedBackdropExtensionKey.self) { next in
+                    if abs(backdropExtension.reach - next.reach) >= 0.25
+                        || abs(backdropExtension.progress - next.progress) >= 0.01 {
+                        backdropExtension = next
+                    }
+                }
             }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
@@ -251,7 +279,7 @@ extension View {
         _ title: String,
         onBack: (() -> Void)? = nil
     ) -> some View {
-        modifier(TransparentHeaderModifier(style: style, title: title, onBack: onBack, trailing: { EmptyView() }))
+        modifier(TransparentHeaderModifier(style: style, title: title, onBack: onBack, trailing: { EmptyView() }, subbar: { EmptyView() }))
     }
 
     /// 附加带右侧操作的透明导航栏；页面须按样式预留顶部空间。
@@ -261,6 +289,39 @@ extension View {
         onBack: (() -> Void)?,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) -> some View {
-        modifier(TransparentHeaderModifier(style: style, title: title, onBack: onBack, trailing: trailing))
+        modifier(TransparentHeaderModifier(style: style, title: title, onBack: onBack, trailing: trailing, subbar: { EmptyView() }))
+    }
+
+    /// 附加带右侧操作与吸顶副栏的透明导航栏，确保副栏控件浮在渐隐底幕之上。
+    func transparentHeader<Trailing: View, Subbar: View>(
+        _ style: TransparentHeaderStyle,
+        _ title: String,
+        onBack: (() -> Void)?,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder subbar: @escaping () -> Subbar
+    ) -> some View {
+        modifier(TransparentHeaderModifier(style: style, title: title, onBack: onBack, trailing: trailing, subbar: subbar))
+    }
+}
+
+/// 顶栏与吸顶过滤栏共用的顶部渐隐底幕，保持通透柔顺的过渡层次。
+struct NeiroTopFadeGradient: View {
+    var tailPadding: CGFloat = 20
+
+    var body: some View {
+        LinearGradient(
+            stops: [
+                .init(color: NeiroTheme.background.opacity(0.96), location: 0.0),
+                .init(color: NeiroTheme.background.opacity(0.90), location: 0.45),
+                .init(color: NeiroTheme.background.opacity(0.66), location: 0.72),
+                .init(color: NeiroTheme.background.opacity(0.24), location: 0.88),
+                .init(color: NeiroTheme.background.opacity(0.0), location: 1.0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .padding(.bottom, -tailPadding)
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
     }
 }

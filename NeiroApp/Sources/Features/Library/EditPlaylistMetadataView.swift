@@ -77,6 +77,7 @@ struct EditPlaylistMetadataView: View {
     @Environment(PlaylistService.self) private var playlists
     @Environment(AuthSession.self) private var auth
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+    @Environment(\.neiroSheetPresented) private var isSheetPresented
 
     let playlist: PlaylistSummary
     private let accountKeyAtPresentation: String?
@@ -96,17 +97,14 @@ struct EditPlaylistMetadataView: View {
     }
 
     var body: some View {
-        CompactFormPanel(title: NeiroLocalization.string("编辑播放列表"), onClose: { floatingPanel.dismiss() },
-                         footer: AnyView(submitButton)) {
-            if let message = session.accountError(in: currentContext) {
-                Text(message)
-                    .font(.callout)
-                    .foregroundStyle(NeiroTheme.dangerText)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
+        Group {
+            if isSheetPresented {
+                sheetBody
             } else {
-                form
+                CompactFormPanel(title: NeiroLocalization.string("编辑播放列表"), onClose: { floatingPanel.dismiss() },
+                                 footer: AnyView(submitButton)) {
+                    bodyContent
+                }
             }
         }
         .onAppear {
@@ -114,6 +112,47 @@ struct EditPlaylistMetadataView: View {
                                     panelID: floatingPanel.currentPresentationID))
         }
         .onDisappear { session.disappear() }
+    }
+
+    private var sheetBody: some View {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSubmit = !trimmed.isEmpty && session.canSave(in: currentContext)
+        return ScrollView {
+            bodyContent
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(title: NeiroLocalization.string("编辑播放列表")) {
+            Button {
+                submit(trimmed: trimmed)
+            } label: {
+                if session.isSubmitting {
+                    ProgressView().scaleEffect(0.85)
+                } else {
+                    Text("保存")
+                }
+            }
+            .buttonStyle(NeiroTextActionStyle())
+            .disabled(!canSubmit)
+        }
+    }
+
+    @ViewBuilder
+    private var bodyContent: some View {
+        if let message = session.accountError(in: currentContext) {
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(NeiroTheme.dangerText)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+        } else {
+            form
+        }
     }
 
     @MainActor
@@ -128,7 +167,7 @@ struct EditPlaylistMetadataView: View {
     }
 
     private var form: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("名称")
                     .font(.subheadline.weight(.semibold))
@@ -136,8 +175,13 @@ struct EditPlaylistMetadataView: View {
                 TextField("输入播放列表名称", text: $name)
                     .textFieldStyle(.plain)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 14)
-                    .background(FloatingPanelTheme.secondaryButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.vertical, 10)
+                    .background(isSheetPresented ? NeiroTheme.surface : FloatingPanelTheme.fieldFill,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
+                    }
                     .onChange(of: name) { _, _ in session.clearError() }
             }
 
@@ -147,29 +191,45 @@ struct EditPlaylistMetadataView: View {
                     .foregroundStyle(FloatingPanelTheme.secondaryText)
                 HStack(spacing: 8) {
                     ForEach(Array([LocalizedStringKey("私享"), "不公开", "公开"].enumerated()), id: \.offset) { value, title in
+                        let isSelected = privacy == value
                         Button { privacy = value } label: {
                             Text(title)
+                                .font(.subheadline.weight(isSelected ? .bold : .semibold))
+                                .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
                                 .frame(maxWidth: .infinity)
-                                .neiroSelection(isSelected: privacy == value)
+                                .frame(minHeight: 36)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isSelected ? NeiroTheme.accentCrimson : (isSheetPresented ? NeiroTheme.surface : FloatingPanelTheme.secondaryActionFill))
+                                )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 0.8)
+                                }
                         }
                         .buttonStyle(.plain)
-                        .accessibilityAddTraits(privacy == value ? .isSelected : [])
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 .accessibilityLabel("隐私")
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("描述（可选）")
+                Text("描述")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(FloatingPanelTheme.secondaryText)
-                TextField("描述（可选）", text: $description, axis: .vertical)
-                    .lineLimit(1...3)
+                TextField("描述", text: $description, axis: .vertical)
+                    .lineLimit(2...3)
                     .textFieldStyle(.plain)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 12)
-                    .frame(minHeight: 44)
-                    .background(FloatingPanelTheme.secondaryButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 52, alignment: .topLeading)
+                    .background(isSheetPresented ? NeiroTheme.surface : FloatingPanelTheme.fieldFill,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
+                    }
             }
             if let message = session.errorMessage {
                 Text(message)

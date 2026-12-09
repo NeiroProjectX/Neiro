@@ -7,7 +7,7 @@ enum NetworkErrorText {
     private static let defaultFallbackKey = "数据解析失败，请稍后重试"
     private static let maxUnderlyingDepth = 8
 
-    /// 面向用户的错误文案：永远是 App 当前语言。
+    /// 按应用当前语言返回面向用户的错误文案；未识别错误回落到默认提示。
     static func message(for error: Error) -> String {
         message(for: error, fallback: defaultFallbackKey)
     }
@@ -113,7 +113,7 @@ enum NetworkErrorText {
         return false
     }
 
-    /// 仅放行应用自有领域错误，绝不透传未知或系统类型的 `LocalizedError.errorDescription`。
+    /// 仅放行应用自有领域错误，避免透传未知或系统类型的 `LocalizedError.errorDescription`。
     private static func appOwnedErrorDescription(for error: Error) -> String? {
         let localized: LocalizedError?
         switch error {

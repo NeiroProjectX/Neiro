@@ -32,10 +32,10 @@ final class ListeningSummaryPanelRegressionTests: XCTestCase {
     }
 
     func testCoverCornerRadiusInSpecRange() {
-        XCTAssertGreaterThanOrEqual(HeroPanelLayout.coverCornerRadius, 10,
-                                    "封面圆角不应小于 10pt")
-        XCTAssertLessThanOrEqual(HeroPanelLayout.coverCornerRadius, 12,
-                                 "封面圆角不应超过 12pt")
+        XCTAssertGreaterThanOrEqual(HeroPanelLayout.coverCornerRadius, 5,
+                                    "封面微倒角不应小于 5pt")
+        XCTAssertLessThanOrEqual(HeroPanelLayout.coverCornerRadius, 8,
+                                 "封面微倒角不应超过 8pt，保持方形倒角")
     }
 
     func testCoverDimmingOpacityEnsuresLegibility() {
@@ -389,7 +389,68 @@ final class ListeningSummaryMeasuredLayoutTests: XCTestCase {
         XCTAssertEqual(ListeningSummaryCards.durationString(.nan), "0m")
         XCTAssertEqual(ListeningSummaryCards.durationString(45 * 60), "45m")
         XCTAssertEqual(ListeningSummaryCards.durationString(12 * 3600), "12h")
-        XCTAssertEqual(ListeningSummaryCards.durationString(79 * 3600 + 15 * 60), "79h 15m")
+        XCTAssertEqual(ListeningSummaryCards.durationString(79 * 3600 + 15 * 60), "79.3h")
+        XCTAssertEqual(ListeningSummaryCards.durationString(98 * 3600 + 27 * 60), "98.5h")
+    }
+
+    func testLocalizedCompactDurationFormatting() {
+        let previousLanguageValue = UserDefaults.standard.object(forKey: LanguagePreference.storageKey)
+        defer {
+            if let previousLanguageValue {
+                UserDefaults.standard.set(previousLanguageValue, forKey: LanguagePreference.storageKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: LanguagePreference.storageKey)
+            }
+        }
+
+        UserDefaults.standard.set("zh-Hans", forKey: LanguagePreference.storageKey)
+        XCTAssertEqual(ListeningSummaryCards.localizedCompactDuration(0), "0分")
+        XCTAssertEqual(ListeningSummaryCards.localizedCompactDuration(45 * 60), "45分")
+        XCTAssertEqual(ListeningSummaryCards.localizedCompactDuration(12 * 3600), "12时")
+        XCTAssertEqual(ListeningSummaryCards.localizedCompactDuration(4_320), "1.2时")
+
+        UserDefaults.standard.set("en", forKey: LanguagePreference.storageKey)
+        XCTAssertEqual(ListeningSummaryCards.localizedCompactDuration(45 * 60), "45 min")
+        XCTAssertEqual(ListeningSummaryCards.localizedCompactDuration(12 * 3600), "12 hr")
+        XCTAssertEqual(ListeningSummaryCards.localizedCompactDuration(4_320), "1.2 hr")
+
+        UserDefaults.standard.set("zh-Hans", forKey: LanguagePreference.storageKey)
+        let minsParts = ListeningSummaryCards.localizedDurationParts(45 * 60)
+        XCTAssertEqual(minsParts.value, "45")
+        XCTAssertEqual(minsParts.unit, "分")
+        XCTAssertFalse(minsParts.needsSpace)
+        let hrParts = ListeningSummaryCards.localizedDurationParts(4_320)
+        XCTAssertEqual(hrParts.value, "1.2")
+        XCTAssertEqual(hrParts.unit, "时")
+        XCTAssertFalse(hrParts.needsSpace)
+    }
+
+    func testTotalListeningSecondsExcludesShortSessionsBelow120s() async throws {
+        let storeURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("neiro-total-sec-\(UUID().uuidString).store")
+        let bootstrap = PlaybackContainerBootstrap.make(url: storeURL)
+        defer { try? FileManager.default.removeItem(at: storeURL) }
+        let store = PlaybackPersistenceStore(container: bootstrap.container)
+        let trackRef = PlaybackTrackRef(
+            workID: 888, trackHash: "888/1", trackTitle: "T1",
+            workTitle: "W1", circleName: "C1", sourceID: "RJ888",
+            artworkURL: "", queueIndex: 0, queueCount: 1, completed: false
+        )
+        let now = Date()
+        await store.apply(.sessionStart(
+            workID: 888, track: trackRef, sessionID: "short-119s",
+            startedAt: now, statisticalDay: "2026-12-05",
+            initialTrackCount: 1, revision: 1
+        ))
+        await store.apply(.sessionTick(sessionID: "short-119s", deltaSeconds: 119, revision: 2, at: now.addingTimeInterval(119)))
+        await store.apply(.sessionStart(
+            workID: 888, track: trackRef, sessionID: "valid-3600s",
+            startedAt: now.addingTimeInterval(200), statisticalDay: "2026-12-05",
+            initialTrackCount: 1, revision: 3
+        ))
+        await store.apply(.sessionTick(sessionID: "valid-3600s", deltaSeconds: 3600, revision: 4, at: now.addingTimeInterval(3800)))
+        let total = await store.totalListeningSeconds()
+        XCTAssertEqual(total, 3600, accuracy: 0.1, "小于 120 秒的短试听不应计入个人页总时长")
     }
 
     func testMetricStaysSingleLineWithUniformCellHeightForLongDurations() {
@@ -401,7 +462,7 @@ final class ListeningSummaryMeasuredLayoutTests: XCTestCase {
                         .environment(\.dynamicTypeSize, size)
                 )
                 let longMetric = UIHostingController(rootView:
-                    SummaryMetricCell(title: "时长", value: "79h 15m", systemImage: "clock")
+                    SummaryMetricCell(title: "时长", value: "98.5h", systemImage: "clock")
                         .frame(width: width)
                         .environment(\.dynamicTypeSize, size)
                 )

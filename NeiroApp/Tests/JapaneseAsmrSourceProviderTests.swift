@@ -93,6 +93,42 @@ final class JapaneseAsmrSourceProviderTests: XCTestCase {
         XCTAssertNil(artworkRequest.value(forHTTPHeaderField: "Referer"))
     }
 
+    func testLegacySelectSourceSingleAndMultiTrackPagesWithSpacesAreParsedAndPlayable() async throws {
+        let legacyMultiTrackHTML = """
+        <body><h1 class="page-title">【耳舐め】人間牧場 Legacy</h1>
+        <div class="entry-content">
+          <div id="cleanp_audio" class="cleanPlayer">
+            <video title="Track 1" descr="トラック1" poster="https://pic.weeabo0.xyz/RJ364671_img_main.jpg">
+              <source src="https://v.weeab0o.xyz/RJ364671.mp3" type="audio/mpeg"/>
+              <source src="https://v.weeab0o.xyz/RJ364671.m4a" type="audio/mp4"/>
+            </video>
+            <video title="Track 2" descr="トラック2" poster="https://pic.weeabo0.xyz/RJ364671_img_main.jpg">
+              <source src="https://v.weeab0o.xyz/RJ364671 2.mp3" type="audio/mpeg"/>
+              <source src="https://v.weeab0o.xyz/RJ364671 2.m4a" type="audio/mp4"/>
+            </video>
+          </div>
+          <div class="audio_main" id="audioplayer">
+            <audio controls><source id="a_mp3" src="https://v.weeab0o.xyz/RJ364671.mp3"><source id="a_m4a" src="https://v.weeab0o.xyz/RJ364671.m4a"></audio>
+            <audio controls><source id="b_mp3" src="https://v.weeab0o.xyz/RJ364671 2.mp3"><source id="b_m4a" src="https://v.weeab0o.xyz/RJ364671 2.m4a"></audio>
+          </div>
+        </div></body>
+        """
+        let (provider, fixture, session) = makeProvider(html: legacyMultiTrackHTML)
+        defer { session.invalidateAndCancel(); JapaneseAsmrFixtureURLProtocol.remove(fixture) }
+        let reference = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "post:57913")
+        let tracks = try await provider.fetchTracks(ref: reference)
+        XCTAssertEqual(tracks.count, 2, "旧版镜像 <audio> 不得重复生成音轨，同时保留完整多轨")
+        XCTAssertEqual(tracks.map(\.title), ["Track 1.mp3", "Track 2.mp3"])
+        let firstKey = try XCTUnwrap(tracks[0].sourceTrackMount?.rawTrackKey)
+        let secondKey = try XCTUnwrap(tracks[1].sourceTrackMount?.rawTrackKey)
+        let media1 = try await provider.resolveMedia(track: SourceTrackRef(work: reference, rawTrackKey: firstKey))
+        let media2 = try await provider.resolveMedia(track: SourceTrackRef(work: reference, rawTrackKey: secondKey))
+        XCTAssertEqual(media1.url.absoluteString, "https://v.weeab0o.xyz/RJ364671.mp3")
+        XCTAssertEqual(media1.kind, .progressiveAudio)
+        XCTAssertTrue(media1.supportsAudioEffects)
+        XCTAssertEqual(media2.url.absoluteString, "https://v.weeab0o.xyz/RJ364671%202.mp3")
+    }
+
     func testChallengeRequiresExplicitRetryOfTheOriginalPage() async throws {
         let (provider, fixture, session) = makeProvider(html: Self.challengeHTML, status: 403,
                                                       headers: ["cf-mitigated": "challenge"])
@@ -233,6 +269,122 @@ final class JapaneseAsmrSourceProviderTests: XCTestCase {
                                                                   pageURL: URL(string: "https://japaneseasmr.com/151342/")!))
     }
 
+    func testCategoriesSortOrdersTimeRangesAndCategoryPagination() async throws {
+        let categoryListingHTML = Self.listingHTML(
+            page: 1,
+            totalPages: 3,
+            count: 14,
+            paginationBaseURL: "https://japaneseasmr.com/category/rating/sfw/",
+            paginationQuery: "?orderby=post_views&amp;order=desc&amp;date=month"
+        )
+        let (provider, fixture, session) = makeProvider(html: categoryListingHTML)
+        defer { session.invalidateAndCancel(); JapaneseAsmrFixtureURLProtocol.remove(fixture) }
+        let categories = try await provider.fetchCategories()
+        XCTAssertEqual(categories.map(\.slug), [
+            "tag/yuri-girls-love", "otokonoko", "futanari",
+            "rating/r-15", "rating/maniax", "rating/extreme", "rating/sfw"
+        ])
+        let sfw = try XCTUnwrap(categories.first { $0.slug == "rating/sfw" })
+        let page = try await provider.list(ExternalSourceListRequest(
+            category: sfw, sortOrder: .mostViewed, sortTimeRange: .month, page: 1, pageSize: 14
+        ))
+        XCTAssertEqual(page.totalPages, 3)
+        let firstURL = try XCTUnwrap(fixture.requests.compactMap(\.url).first {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)?.path == "/category/rating/sfw/"
+        })
+        let query = URLComponents(url: firstURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertTrue(query.contains(URLQueryItem(name: "orderby", value: "post_views")))
+        XCTAssertTrue(query.contains(URLQueryItem(name: "order", value: "desc")))
+        XCTAssertTrue(query.contains(URLQueryItem(name: "date", value: "month")))
+
+        let yuri = try XCTUnwrap(categories.first { $0.slug == "tag/yuri-girls-love" })
+        _ = try await provider.list(ExternalSourceListRequest(
+            category: yuri, sortOrder: .mostCommented, sortTimeRange: .twoWeeks, page: 2, pageSize: 14
+        ))
+        let secondURL = try XCTUnwrap(fixture.requests.compactMap(\.url).first {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)?.path == "/tag/yuri-girls-love/page/2/"
+        })
+        let secondQuery = URLComponents(url: secondURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertTrue(secondQuery.contains(URLQueryItem(name: "orderby", value: "comment_count")))
+        XCTAssertTrue(secondQuery.contains(URLQueryItem(name: "date", value: "2_weeks")))
+
+        do {
+            _ = try await provider.list(ExternalSourceListRequest(
+                category: sfw, sortOrder: .mostViewed, sortTimeRange: .week, page: 1, pageSize: 14
+            ))
+            XCTFail("观看榜不应接受仅评论榜支持的 week 时间范围")
+        } catch {
+            XCTAssertEqual(error as? ExternalSourceError, .unsupportedFilter)
+        }
+
+        let archiveListingHTML = Self.listingHTML(
+            page: 1,
+            totalPages: 4,
+            count: 14,
+            datetime: "2025-11-08",
+            dateLabel: "November 8",
+            paginationBaseURL: "https://japaneseasmr.com/date/2025/11/",
+            paginationQuery: "?orderby=post_views&amp;order=desc"
+        )
+        fixture.set(html: archiveListingHTML)
+        let nov2025 = try XCTUnwrap(ExternalSourceArchiveMonth(year: 2025, month: 11))
+        let archivePage = try await provider.list(ExternalSourceListRequest(
+            sortOrder: .mostViewed, archiveMonth: nov2025, page: 1, pageSize: 14
+        ))
+        XCTAssertEqual(archivePage.totalPages, 4)
+        let archiveURL = try XCTUnwrap(fixture.requests.compactMap(\.url).first {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)?.path == "/date/2025/11/"
+        })
+        let archiveQuery = URLComponents(url: archiveURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertTrue(archiveQuery.contains(URLQueryItem(name: "orderby", value: "post_views")))
+        XCTAssertFalse(archiveQuery.contains { $0.name == "date" })
+    }
+
+    func testEnrichWorksMergesDLsiteCatalogAndEnrichTracksParsesHLSDurationWithReferer() async throws {
+        let (provider, fixture, session) = makeProvider(html: Self.listHTML)
+        defer { session.invalidateAndCancel(); JapaneseAsmrFixtureURLProtocol.remove(fixture) }
+        fixture.setPath("/maniax/product/info/ajax", body: """
+        {"RJ01726738":{"price":880,"rate_average_2dp":4.8,"rate_count":120,"dl_count":500,"regist_date":"2026-10-01 00:00:00"}}
+        """, contentType: "application/json")
+        fixture.setPath("/maniax/api/=/product.json", body: """
+        [{"workno":"RJ01726738","work_name":"Rich Work","maker_name":"RichCircle",
+          "age_category_string":"general","regist_date":"2026-10-01 00:00:00",
+          "creaters":{"voice_by":[{"name":"RichCV"}]},
+          "genres":[{"name":"ASMR"},{"name":"治愈"}]}]
+        """, contentType: "application/json")
+        fixture.setPath("/RJ01726738.m3u8", body: """
+        #EXTM3U
+        #EXT-X-TARGETDURATION:10
+        #EXTINF:10.5,
+        seg0.ts
+        #EXTINF:20.25,
+        seg1.ts
+        #EXT-X-ENDLIST
+        """, contentType: "application/vnd.apple.mpegurl")
+
+        let page = try await provider.browse(page: 1, pageSize: 20)
+        let enriched = await provider.enrichWorks(page.items)
+        let first = try XCTUnwrap(enriched.first)
+        XCTAssertEqual(first.title, "Rich Work")
+        XCTAssertEqual(first.externalMetadata?.circleName, "RichCircle")
+        XCTAssertEqual(first.externalMetadata?.voiceActors, ["RichCV"])
+        XCTAssertEqual(first.externalMetadata?.genres, ["ASMR", "治愈"])
+        XCTAssertEqual(first.externalMetadata?.rating, 4.8)
+        XCTAssertEqual(first.externalMetadata?.ageRating, "general")
+
+        fixture.setPath("/151342/", body: Self.detailHTML)
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "post:151342")
+        let initialTracks = try await provider.fetchTracks(ref: ref)
+        XCTAssertEqual(initialTracks.first?.fileExtension, "aac")
+
+        let enrichedTracks = await provider.enrichTracks(initialTracks, ref: ref)
+        let dur = try XCTUnwrap(enrichedTracks.first?.duration)
+        XCTAssertEqual(dur, 30.75, accuracy: 0.01)
+        let m3u8Request = try XCTUnwrap(fixture.requests.last { $0.url?.path == "/RJ01726738.m3u8" })
+        XCTAssertEqual(m3u8Request.value(forHTTPHeaderField: "Referer"), "https://japaneseasmr.com/")
+        XCTAssertEqual(m3u8Request.value(forHTTPHeaderField: "User-Agent"), ExternalSourceRequestFactory.userAgent)
+    }
+
     private func makeProvider(html: String, status: Int = 200, headers: [String: String] = [:],
                               verificationSession: JapaneseAsmrVerificationSession? = nil)
         -> (JapaneseAsmrSourceProvider, JapaneseAsmrFixture, URLSession) {
@@ -259,12 +411,20 @@ final class JapaneseAsmrSourceProviderTests: XCTestCase {
     // 保留 2026-10-09 公开列表/151342/详情的结构，省去广告、推荐文本和长作品名。
     private static var listHTML: String { listingHTML(page: 1, totalPages: 1, count: 1) }
 
-    private static func listingHTML(page: Int, totalPages: Int, count: Int) -> String {
+    private static func listingHTML(
+        page: Int,
+        totalPages: Int,
+        count: Int,
+        datetime: String = "2026-10-08",
+        dateLabel: String = "October 8",
+        paginationBaseURL: String = "https://japaneseasmr.com/",
+        paginationQuery: String = ""
+    ) -> String {
         let cards = (0..<count).map { offset in
             let postID = 151342 + (page - 1) * 14 + offset
             return """
     <li class="site-archive-post post-\(postID)">
-    <div><p class="entry-tagline"><time datetime="2026-10-08" pubdate>October 8</time>
+    <div><p class="entry-tagline"><time datetime="\(datetime)" pubdate>\(dateLabel)</time>
     <a href="https://japaneseasmr.com/category/raro/">RaRo</a><a href="https://japaneseasmr.com/category/rating/sfw/">SFW</a></p>
     <h2 class="entry-title"><a href="https://japaneseasmr.com/\(postID)/">癒しのお泊り &amp; 耳かき</a></h2>
     <p><img class="lazy" src="data:image/svg+xml,placeholder" data-src="\(sourceCoverURL)">[RJ01726738]</p></div></li>
@@ -273,8 +433,8 @@ final class JapaneseAsmrSourceProviderTests: XCTestCase {
         return """
     <body><ul class="site-archive-posts">\(cards)</ul>
     <nav class="navigation pagination"><span class="page-numbers current">\(page)</span>
-    <a class="page-numbers" href="https://japaneseasmr.com/">1</a>
-    <a class="page-numbers" href="https://japaneseasmr.com/page/\(totalPages)/">\(totalPages)</a></nav>
+    <a class="page-numbers" href="\(paginationBaseURL)\(paginationQuery)">1</a>
+    <a class="page-numbers" href="\(paginationBaseURL)page/\(totalPages)/\(paginationQuery)">\(totalPages)</a></nav>
     <script>var advertising = '<li class="site-archive-post">not a work</li>';</script></body>
     """
     }
@@ -303,6 +463,7 @@ private final class JapaneseAsmrFixture: @unchecked Sendable {
     private var html: String
     private var status: Int
     private var headers: [String: String]
+    private var paths: [String: (String, Int, [String: String], String)] = [:]
     private var recorded: [URLRequest] = []
     var requests: [URLRequest] { lock.withLock { recorded } }
 
@@ -312,8 +473,20 @@ private final class JapaneseAsmrFixture: @unchecked Sendable {
     func set(html: String, status: Int = 200, headers: [String: String] = [:]) {
         lock.withLock { self.html = html; self.status = status; self.headers = headers }
     }
-    func response(for request: URLRequest) -> (String, Int, [String: String]) {
-        lock.withLock { recorded.append(request); return (html, status, headers) }
+    func setPath(_ path: String, body: String, status: Int = 200,
+                 headers: [String: String] = [:], contentType: String = "text/html; charset=utf-8") {
+        lock.withLock { paths[path] = (body, status, headers, contentType) }
+    }
+    func response(for request: URLRequest) -> (String, Int, [String: String], String) {
+        lock.withLock {
+            recorded.append(request)
+            if let url = request.url,
+               let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path,
+               let override = paths[path] {
+                return override
+            }
+            return (html, status, headers, "text/html; charset=utf-8")
+        }
     }
 }
 
@@ -331,9 +504,9 @@ private final class JapaneseAsmrFixtureURLProtocol: URLProtocol, @unchecked Send
               let fixture = Self.lock.withLock({ Self.fixtures[token] }), let url = request.url else {
             client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable)); return
         }
-        let (html, status, headers) = fixture.response(for: request)
+        let (html, status, headers, contentType) = fixture.response(for: request)
         let data = Data(html.utf8)
-        let fields = ["Content-Type": "text/html; charset=utf-8", "Content-Length": String(data.count)]
+        let fields = ["Content-Type": contentType, "Content-Length": String(data.count)]
             .merging(headers) { _, new in new }
         guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                             headerFields: fields) else {

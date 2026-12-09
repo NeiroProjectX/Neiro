@@ -176,6 +176,12 @@ struct ListeningCalendarView: View {
                 Task { await initializeFromStore() }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
+            if fixtureRecords == nil {
+                loader.cancel()
+                Task { await initializeFromStore() }
+            }
+        }
         .onChange(of: loader.state) { _, newState in
             switch newState {
             case .loaded(let result):
@@ -311,14 +317,11 @@ struct ListeningCalendarView: View {
     }
 
     private var heatmapLoading: some View {
-        VStack(spacing: 8) {
-            ProgressView()
-            Text("加载中…")
-                .font(.caption)
-                .foregroundStyle(NeiroTheme.textTertiary)
+        VStack(spacing: 16) {
+            StatsCardSkeleton(showHeatmapGrid: true)
+            ListeningTimelineSkeleton(count: 3, horizontalPadding: 0)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
+        .padding(.vertical, 8)
     }
 
     private var heatmapEmpty: some View {

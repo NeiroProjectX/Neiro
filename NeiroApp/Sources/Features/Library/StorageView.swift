@@ -39,6 +39,7 @@ struct StorageView: View {
     @State private var isExportingBackup = false
     @State private var isRestoringBackup = false
     @State private var backupFileURL: URL? = nil
+    @State private var pendingBackupImportURL: URL? = nil
     @State private var showShareSheet = false
     @State private var showFileImporter = false
     @State private var backupFeedbackMessage: String? = nil
@@ -62,6 +63,7 @@ struct StorageView: View {
             }
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
         .transparentHeader(.secondary, NeiroLocalization.string("存储管理")) { dismiss() }
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
@@ -87,6 +89,7 @@ struct StorageView: View {
             service.cancel()
             clearTask?.cancel()
             clearTask = nil
+            discardPendingBackupImport()
         }
         .floatingConfirmation(NeiroLocalization.string("清空缓存？"),
             isPresented: Binding(
@@ -101,18 +104,34 @@ struct StorageView: View {
             let gen = activityGeneration
             clearTask = Task { await performClear(target, generation: gen) }
         }
+        .floatingConfirmation(
+            NeiroLocalization.string("导入恢复备份？"),
+            isPresented: Binding(
+                get: { pendingBackupImportURL != nil },
+                set: { if !$0 { discardPendingBackupImport() } }
+            ),
+            message: NeiroLocalization.string("将清空当前账号现有的收听记录、声音打点与足迹，并替换为所选备份内容。"),
+            confirmTitle: NeiroLocalization.string("覆盖恢复")
+        ) {
+            guard let url = pendingBackupImportURL else { return }
+            pendingBackupImportURL = nil
+            handleImportBackup(url)
+        }
         .sheet(isPresented: $showShareSheet) {
             if let url = backupFileURL {
                 BackupShareSheet(items: [url])
+                    .tint(.blue)
             }
         }
         .sheet(isPresented: $showFileImporter) {
             BackupDocumentPicker(onPick: { url in
                 showFileImporter = false
-                handleImportBackup(url)
+                discardPendingBackupImport()
+                pendingBackupImportURL = url
             }, onCancel: {
                 showFileImporter = false
             })
+            .tint(.blue)
         }
     }
 
@@ -135,24 +154,30 @@ struct StorageView: View {
         let unknown = (snap == nil)
 
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text("已纳管存储")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(NeiroTheme.textSecondary)
-                if isRefreshing || isClearing {
-                    ProgressView()
-                        .controlSize(.small)
-                }
                 Spacer()
+                if isRefreshing || isClearing {
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 48, height: 12)
+                }
             }
 
             VStack(spacing: 8) {
-                Text(totalText)
-                    .font(.system(size: totalFontSize, weight: .bold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .foregroundStyle(unknown ? NeiroTheme.textSecondary : NeiroTheme.textPrimary)
-                    .accessibilityLabel(String(format: NeiroLocalization.string("已纳管存储：%@"), totalText))
+                if unknown && (isRefreshing || isClearing) {
+                    NeiroSkeletonBlock(cornerRadius: 8)
+                        .frame(width: 124, height: totalFontSize)
+                        .accessibilityLabel(NeiroLocalization.string("已纳管存储：正在统计"))
+                } else {
+                    Text(totalText)
+                        .font(.system(size: totalFontSize, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .foregroundStyle(unknown ? NeiroTheme.textSecondary : NeiroTheme.textPrimary)
+                        .accessibilityLabel(String(format: NeiroLocalization.string("已纳管存储：%@"), totalText))
+                }
                 if phase == .partial {
                     Text("部分用量未知")
                         .font(.caption2)
@@ -161,7 +186,12 @@ struct StorageView: View {
             }
             .frame(maxWidth: .infinity)
 
-            storageBar(snapshot: snap)
+            if unknown && (isRefreshing || isClearing) {
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(height: 9)
+            } else {
+                storageBar(snapshot: snap)
+            }
 
             storageLegends(snapshot: snap)
         }
@@ -179,7 +209,7 @@ struct StorageView: View {
         }
     }
 
-    /// 四色多段存储容量条：严格遵从薄红珊瑚与藤紫幽兰色谱。
+    /// 四段存储容量条，按类别语义着色。
     @ViewBuilder
     private func storageBar(snapshot: StorageSnapshot?) -> some View {
         let tempBytes = (snapshot?.measurements[.temporaryFiles]).flatMap { m -> Int64? in
@@ -232,7 +262,7 @@ struct StorageView: View {
         .frame(height: 9)
     }
 
-    /// 规整图例矩阵：纯净数字呈现，避免冗余百分比后缀。
+    /// 仅展示数值图例，不在图例内重复百分比。
     @ViewBuilder
     private func storageLegends(snapshot: StorageSnapshot?) -> some View {
         let tempText = StoragePresentation.localizedMeasurementText(snapshot?.measurements[.temporaryFiles])
@@ -584,7 +614,7 @@ struct StorageView: View {
         )
     }
 
-    // MARK: - 全量单机数据迁移箱 (.neiro 本地无损备份与归档) (F4.1)
+    // MARK: - 备份恢复
 
     private var backupMigrationCard: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -608,9 +638,8 @@ struct StorageView: View {
                 } label: {
                     HStack(spacing: 4) {
                         if isExportingBackup {
-                            ProgressView()
-                                .tint(.white)
-                                .scaleEffect(0.8)
+                            NeiroSkeletonBlock(cornerRadius: 4)
+                                .frame(width: 10, height: 10)
                         } else {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.system(size: 11, weight: .bold))
@@ -634,9 +663,8 @@ struct StorageView: View {
                 } label: {
                     HStack(spacing: 4) {
                         if isRestoringBackup {
-                            ProgressView()
-                                .tint(NeiroTheme.textPrimary)
-                                .scaleEffect(0.8)
+                            NeiroSkeletonBlock(cornerRadius: 4)
+                                .frame(width: 10, height: 10)
                         } else {
                             Image(systemName: "square.and.arrow.down")
                                 .font(.system(size: 11, weight: .bold))
@@ -695,10 +723,18 @@ struct StorageView: View {
                     restoreResult.restoredHistories
                 )
                 await refresh()
+                await loadHistoryMetrics()
             } catch {
                 self.isRestoringBackup = false
                 self.backupFeedbackMessage = NeiroLocalization.string("导入恢复失败，文件可能已损坏")
             }
+        }
+    }
+
+    private func discardPendingBackupImport() {
+        if let pending = pendingBackupImportURL {
+            pendingBackupImportURL = nil
+            try? FileManager.default.removeItem(at: pending)
         }
     }
 
@@ -1154,7 +1190,7 @@ internal enum AudioCacheSettingsPresentation {
         }
     }
 
-    /// 界面用：按应用内语言解析保留期文案。原函数保持 `String`。
+    /// 按应用内语言解析保留期显示文案。
     static func localizedRetentionText(_ option: AudioCacheRetention) -> String {
         switch option {
         case .unlimited:
@@ -1231,13 +1267,17 @@ private struct BackupShareSheet: UIViewControllerRepresentable {
     let items: [Any]
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        controller.view.tintColor = .systemBlue
+        return controller
     }
 
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {
+        controller.view.tintColor = .systemBlue
+    }
 }
 
-// MARK: - 备份文档导入选择器 (基于 UIDocumentPicker asCopy 机制，放行所有通用文件)
+// MARK: - 备份文档导入选择器
 
 private struct BackupDocumentPicker: UIViewControllerRepresentable {
     let onPick: (URL) -> Void
@@ -1247,11 +1287,13 @@ private struct BackupDocumentPicker: UIViewControllerRepresentable {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
+        picker.view.tintColor = .systemBlue
         picker.delegate = context.coordinator
         return picker
     }
 
     func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {
+        picker.view.tintColor = .systemBlue
         context.coordinator.onPick = onPick
         context.coordinator.onCancel = onCancel
     }

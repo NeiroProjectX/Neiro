@@ -27,11 +27,13 @@ struct SubtitleArchivePicker: UIViewControllerRepresentable {
         picker.directoryURL = options.initialDirectoryURL
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
+        picker.view.tintColor = .systemBlue
         picker.delegate = context.coordinator
         return picker
     }
 
     func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {
+        picker.view.tintColor = .systemBlue
         context.coordinator.onPick = onPick
         context.coordinator.onCancel = onCancel
     }

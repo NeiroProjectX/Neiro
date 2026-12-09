@@ -28,11 +28,17 @@ struct MyProgressView: View {
     @State private var showSelectionMenu = false
     @State private var showProgressMenu = false
     @State private var batchFailures: [Int: String] = [:]
+    @State private var scrollTracker = NeiroScrollOffsetTracker()
 
     private let filters: [ReviewProgress] = ReviewProgress.allCases
 
     var body: some View {
-        PagedScrollView(page: [page, pageSize]) {
+        PagedScrollView(
+            page: [page, pageSize],
+            showsQuickScrollButtons: true,
+            topOverscrollPolicy: .bounded(maxDistance: 52),
+            scrollTracker: scrollTracker
+        ) {
             VStack(spacing: 0) {
                 Color.clear.frame(height: (TransparentHeaderStyle.secondary.slotHeight
                                            + TransparentHeaderStyle.secondary.contentHeight) / 2)
@@ -40,7 +46,9 @@ struct MyProgressView: View {
                     notAuthenticatedView
                 } else {
                     filterBar
+                        .modifier(NeiroScrollFadeOutModifier(tracker: scrollTracker, fadeStart: 6, fadeEnd: 26))
                     sortBar
+                        .modifier(NeiroScrollFadeOutModifier(tracker: scrollTracker, fadeStart: 30, fadeEnd: 50))
                     if isManaging { managementBar }
                     Color.clear.frame(height: 10)
                     contentList
@@ -49,20 +57,23 @@ struct MyProgressView: View {
             .miniPlayerContentPadding()
         }
         .scrollIndicators(.hidden)
-        .neiroRefreshable {
-            if auth.state == .authenticated, !managementBusy {
-                page = 1
-                await review.loadMyProgress(filter: filter, page: 1, pageSize: pageSize, order: order, sort: sort)
-            }
-        }
         .transparentHeader(.secondary, NeiroLocalization.string("我的进度"), onBack: { dismiss() }) {
             if auth.state == .authenticated {
-                Button(isManaging ? "完成" : "管理") {
+                TransparentHeaderManageButton(isManaging: isManaging) {
                     isManaging.toggle()
                     if !isManaging { resetManagement() }
                 }
-                .buttonStyle(NeiroTextActionStyle())
                 .disabled(managementBusy)
+            }
+        } subbar: {
+            if auth.state == .authenticated {
+                NeiroDockedTransitionHost(
+                    tracker: scrollTracker,
+                    dockStart: 28,
+                    dockEnd: 46
+                ) {
+                    stickyCompactBar
+                }
             }
         }
         .background(NeiroTheme.background)
@@ -230,27 +241,98 @@ struct MyProgressView: View {
         }
     }
 
+    private var stickyCompactBar: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(filters) { f in
+                        let selected = f == filter
+                        Button {
+                            guard !selected else { return }
+                            filter = f
+                        } label: {
+                            Text(f.localizedKey)
+                                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? .white : NeiroTheme.textSecondary)
+                                .padding(.horizontal, 7.5)
+                                .padding(.vertical, 3)
+                                .background(
+                                    selected ? NeiroTheme.accentCrimson : NeiroTheme.controlFill,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(managementBusy)
+                    }
+                }
+            }
+
+            NeiroCompactMenu(minHitWidth: 0, minHitHeight: 28) {
+                ForEach(ReviewOrder.allCases) { option in
+                    NeiroMenuButton(LocalizedStringKey(option.label), isSelected: order == option) {
+                        sort = option.sortOnSelection(from: sort)
+                        order = option
+                    }
+                    if option != ReviewOrder.allCases.last {
+                        Divider().padding(.horizontal, 14)
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(LocalizedStringKey(order.label))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .padding(.horizontal, 4)
+                .frame(height: 28)
+                .contentShape(Rectangle())
+            }
+            .fixedSize()
+            .layoutPriority(1)
+            .disabled(managementBusy)
+
+            Button {
+                sort = sort == .desc ? .asc : .desc
+                if order.isAgeOrder { order = sort == .desc ? .r18 : .allAges }
+            } label: {
+                Image(systemName: sort == .asc ? "arrow.up" : "arrow.down")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .frame(width: 26, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(managementBusy)
+        }
+        .frame(height: 28)
+        .padding(.horizontal, 14)
+        .padding(.top, -14)
+        .padding(.bottom, 4)
+    }
+
     @ViewBuilder
     private var contentList: some View {
         let coverURLs = buildCoverURLs()
         let s = review.myListState
         let isEmpty = review.myWorks.isEmpty
-        if isEmpty, case .loading = s {
-            LoadingView(text: "加载我的进度…", fillsSpace: true)
-                .frame(minHeight: 300)
+        if case .loading = s {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 300, alignment: .top)
         } else if isEmpty, case .idle = s {
-            LoadingView(text: "加载我的进度…", fillsSpace: true)
-                .frame(minHeight: 300)
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 300, alignment: .top)
         } else if isEmpty, case .error(let msg) = s {
             errorRetryView(message: msg)
         } else if isEmpty, case .loaded = s {
             emptyStateView
         } else {
-            if case .loading = s, !isEmpty {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-            }
             if isManaging {
                 ProgressManagementGrid(works: review.myWorks, coverURLs: coverURLs,
                                        selectedIDs: selection.ids, onToggle: { selection.toggle($0) })
@@ -286,7 +368,7 @@ struct MyProgressView: View {
     private var managementBar: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Button(isSelectingAll ? "取消加载" : "选择") {
+                Button(NeiroLocalization.string(isSelectingAll ? "取消加载" : "选择")) {
                     if isSelectingAll { managementTask?.cancel() }
                     else { showSelectionMenu = true }
                 }
@@ -392,12 +474,12 @@ struct MyProgressView: View {
         guard !managementBusy, selection.count > 0 else { return }
         let revision = auth.sessionRevision
         let generation = managementGeneration
-        floatingPanel.present(AddToPlaylistSheet(workIDs: selection.ids.sorted(), onCompleted: { ids in
+        floatingPanel.presentSheet(AddToPlaylistSheet(workIDs: selection.ids.sorted(), onCompleted: { ids in
             guard revision == auth.sessionRevision, generation == managementGeneration, auth.state == .authenticated else { return }
             selection.remove(Set(ids))
             for id in ids { batchFailures[id] = nil }
             managementError = nil
-        }))
+        }), detents: [.medium, .large])
     }
 
     private var taskKey: String {
@@ -431,38 +513,22 @@ struct MyProgressView: View {
     }
 
     private var emptyStateView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "checkmark.circle")
-                .font(.system(size: 44))
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Text("该状态下暂无作品")
-                .font(.headline)
-                .foregroundStyle(NeiroTheme.textPrimary)
-            Text("切换其他筛选条件试试")
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
-        }
-        .frame(maxWidth: .infinity, minHeight: 260)
+        EmptyStateView(
+            title: "暂无进度记录",
+            systemImage: "checkmark.circle",
+            message: "标记作品进度后即可查看"
+        )
+        .frame(minHeight: 320)
     }
 
     private func errorRetryView(message: String) -> some View {
-        VStack(spacing: 14) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 44))
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Text(LocalizedStringKey(message))
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .multilineTextAlignment(.center)
-            Button("重试") {
-                Task { await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort) }
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 22)
-            .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(NeiroTheme.accentCrimson))
-        }
-        .frame(maxWidth: .infinity, minHeight: 240)
+        EmptyStateView(
+            title: "加载失败",
+            systemImage: "wifi.exclamationmark",
+            message: LocalizedStringKey(message),
+            actionTitle: "重试",
+            action: { Task { await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort) } }
+        )
+        .frame(minHeight: 280)
     }
 }

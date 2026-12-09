@@ -16,7 +16,6 @@ struct RelatedWorksSection: View {
     @ScaledMetric(relativeTo: .footnote) private var preferredCardWidth: CGFloat = 184
     /// 本地化键字符串。供无障碍文本拼接与本地化转换使用。
     let titleKey: String
-    /// 查表用的键。
     private var title: LocalizedStringKey { LocalizedStringKey(titleKey) }
     /// 无障碍标签需要拼字符串，单独取译好的文本。
     private var localizedTitle: String { NeiroLocalization.string(titleKey) }
@@ -64,28 +63,57 @@ struct RelatedWorksSection: View {
     var body: some View {
         if state == .loaded && works.isEmpty {
             EmptyView()
-        } else if works.isEmpty && (state == .idle || state == .loading) {
+        } else if works.isEmpty && state == .idle {
             EmptyView()
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 titleLabel
                 titleDecoration
                     .padding(.top, 5)
-                content
-                    .padding(.top, 10)
+                if works.isEmpty && state == .loading {
+                    RelatedWorksRowSkeleton()
+                        .padding(.top, 7)
+                } else {
+                    content
+                        .padding(.top, 7)
+                }
             }
-            .padding(.top, 20)
-            .padding(.bottom, 8)
+            .padding(.top, 14)
+            .padding(.bottom, 4)
         }
     }
 
     // MARK: - 标题
 
     private var titleLabel: some View {
-        Text(title)
-            .font(.system(size: 17, weight: .bold))
-            .foregroundStyle(NeiroTheme.textPrimary)
-            .padding(.horizontal, 20)
+        let unblockedCount = blocklist.filter(works).count
+        let hiddenCount = works.count - unblockedCount
+        let isRevealed = blocklist.temporarilyRevealsBlocked
+        let displayTotal = (totalCount ?? 0) > 0 ? totalCount : (works.isEmpty ? nil : works.count)
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+            Spacer(minLength: 4)
+            if displayTotal != nil || hiddenCount > 0 {
+                HStack(spacing: 4) {
+                    if let displayTotal, displayTotal > 0 {
+                        Text("\(displayTotal) 部")
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                    }
+                    if let displayTotal, displayTotal > 0, hiddenCount > 0 {
+                        Text("·")
+                    }
+                    if hiddenCount > 0 {
+                        Text(isRevealed ? "已显示 \(hiddenCount) 部" : "已隐藏 \(hiddenCount) 部")
+                    }
+                }
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(NeiroTheme.textTertiary)
+                .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 20)
     }
 
     // MARK: - 标题装饰
@@ -111,22 +139,25 @@ struct RelatedWorksSection: View {
 
     @ViewBuilder
     private var content: some View {
-        let visibleWorks = blocklist.filter(works)
+        let unblockedWorks = blocklist.filter(works)
+        let visibleWorks = blocklist.visibleWorks(in: works)
         let previewWorks = Array(visibleWorks.prefix(8))
         let hasWorks = !previewWorks.isEmpty
         let shouldShowMore = computeHasMore(previewCount: previewWorks.count)
 
-        BlockedWorksNotice(hiddenCount: works.count - visibleWorks.count, allHidden: visibleWorks.isEmpty)
-            .padding(.horizontal, 20)
         if hasWorks {
             cardsRow(previewWorks: previewWorks, hasMore: shouldShowMore)
-            if state == .loading {
-                loadingSpinner
-            }
             if case .error(let msg) = state {
                 errorBanner(msg)
             }
         } else {
+            if !works.isEmpty, unblockedWorks.isEmpty, !blocklist.temporarilyRevealsBlocked {
+                Text("当前作品均已被屏蔽")
+                    .font(.system(size: 11))
+                    .foregroundStyle(NeiroTheme.textTertiary)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 6)
+            }
             if shouldShowMore, onMore != nil { moreButton }
             switch state {
             case .error(let msg):
@@ -160,7 +191,8 @@ struct RelatedWorksSection: View {
                         density: .compact,
                         onTap: { onTap?(work) },
                         onContextAction: onContextAction,
-                        favouriteLabel: favouriteLabel
+                        favouriteLabel: favouriteLabel,
+                        appliesBlocklistBadge: true
                     )
                     .containerRelativeFrame(.horizontal) { width, _ in
                         min(preferredCardWidth, max(0, width - 40))
@@ -198,42 +230,21 @@ struct RelatedWorksSection: View {
         .accessibilityLabel(String(format: NeiroLocalization.string("查看更多 %@"), localizedTitle))
     }
 
-    // MARK: - 刷新状态
-
-    private var loadingSpinner: some View {
-        HStack(spacing: 6) {
-            ProgressView()
-                .controlSize(.small)
-            Text("加载中…")
-                .font(.caption)
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 20)
-    }
-
     // MARK: - 错误状态
 
     private func errorBanner(_ msg: String) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.caption)
-            Text(msg)
-                .font(.caption)
+            Text(LocalizedStringKey(msg))
+                .font(.footnote)
+                .foregroundStyle(NeiroTheme.textTertiary)
                 .lineLimit(1)
             Spacer(minLength: 4)
             Button("重试") {
                 onRetry?()
             }
-            .buttonStyle(NeiroTextActionStyle())
+            .buttonStyle(NeiroTextActionStyle(font: .footnote.weight(.semibold)))
             .disabled(onRetry == nil)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(NeiroTheme.controlFill)
-        )
         .padding(.horizontal, 20)
     }
 }

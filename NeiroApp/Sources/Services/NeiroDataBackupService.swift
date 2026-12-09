@@ -318,6 +318,10 @@ final class NeiroDataBackupService {
         AppearanceSettings.modeKey,
         AppearanceSettings.accentKey,
         AppearanceSettings.customRGBKey,
+        AppearanceSettings.pipFollowsAppearanceKey,
+        AppearanceSettings.pipBackgroundRGBKey,
+        AppearanceSettings.pipTextRGBKey,
+        AppearanceSettings.savedColorSwatchesKey,
         AudioCacheSettings.capacityKey,
         AudioCacheSettings.retentionKey,
         "neiro.relatedWorks.showSimilar",
@@ -343,6 +347,7 @@ final class NeiroDataBackupService {
         LanguagePreference.storageKey,
         AppearanceSettings.modeKey,
         AppearanceSettings.accentKey,
+        AppearanceSettings.savedColorSwatchesKey,
         PlayerPreferencesKeys.pageOrder,
         PlayerPreferencesKeys.disabledPages,
         "neiro.privacy.disguiseTitle",
@@ -358,6 +363,7 @@ final class NeiroDataBackupService {
         "blurContentInAppSwitcher",
         "neiro.player.showInlineSubtitle",
         "mergeWorkMultiEditions",
+        AppearanceSettings.pipFollowsAppearanceKey,
         "neiro.relatedWorks.showSimilar",
         "neiro.relatedWorks.showCircle",
         "neiro.relatedWorks.showVoiceActor",
@@ -517,21 +523,7 @@ final class NeiroDataBackupService {
 
     /// 还原偏好后同步刷新已常驻内存的单例设置状态。
     private static func reloadInMemorySettings(from defaults: UserDefaults = .standard) {
-        if let modeRaw = defaults.string(forKey: AppearanceSettings.modeKey),
-           let mode = AppColorMode(rawValue: modeRaw) {
-            AppearanceSettings.shared.setMode(mode)
-        }
-        if let number = defaults.object(forKey: AppearanceSettings.customRGBKey) as? NSNumber,
-           CFGetTypeID(number) != CFBooleanGetTypeID() {
-            let value = number.int64Value
-            if value >= 0 && value <= 0xFFFFFF {
-                AppearanceSettings.shared.setCustomRGB(UInt32(value))
-            }
-        }
-        if let accentRaw = defaults.string(forKey: AppearanceSettings.accentKey),
-           let accent = AppAccent.restored(from: accentRaw) {
-            AppearanceSettings.shared.setAccent(accent)
-        }
+        AppearanceSettings.shared.reloadFromDefaults(defaults)
         if let langRaw = defaults.string(forKey: LanguagePreference.storageKey),
            let choice = LanguagePreference.Choice(rawValue: langRaw) {
             LanguagePreference.shared.choice = choice
@@ -683,12 +675,11 @@ final class NeiroDataBackupService {
 
     // MARK: - 导出备份包 (.neiro)
 
-    /// 生成全量高压缩无损单机备份包，返回目标文件 URL。
+    /// 收集书签胶囊、收听历史/会话/断点、自定义封面、音效预设、屏蔽名单、试听足迹与强类型偏好设置，
+    /// 编码为带 SHA-256 校验的 JSON 信封后经 `.zlib` 压缩写入临时 `.neiro` 文件。
     func createBackup(persistenceStore: PlaybackPersistenceStore?) async throws -> NeiroBackupResult {
-        // 1. 胶囊打点库
         let bookmarks = SoundBookmarkStore.shared.bookmarks
 
-        // 2. 历史收听记录与会话
         let sessions: [BackupSessionRecord]
         let histories: [BackupHistoryRecord]
         let checkpoints: [BackupCheckpointRecord]
@@ -707,19 +698,14 @@ final class NeiroDataBackupService {
             checkpoints = []
         }
 
-        // 3. 自定义伪装封面
         let customCoverData = DisguiseCoverStore.loadCustomCover()?.jpegData(compressionQuality: 0.9)
 
-        // 4. 音效预设数据 (AudioEffectsSettingsStore)
         let audioEffectsData = UserDefaults.standard.data(forKey: AudioEffectsSettingsStore.defaultKey)
 
-        // 5. 屏蔽名单数据 (BlocklistStore)
         let blocklistData = UserDefaults.standard.data(forKey: BlocklistStore.defaultKey)
 
-        // 6. 试听历史足迹 (FootprintsStore)
         let footprints = FootprintsStore.shared.footprints
 
-        // 7. 个性化设置与偏好（强类型无损序列化 + 旧版字符串兼容表）
         let collectedPrefs = Self.collectPreferences(from: .standard)
 
         let payload = NeiroBackupPayload(
@@ -735,7 +721,6 @@ final class NeiroDataBackupService {
             typedPreferences: collectedPrefs.typed
         )
 
-        // 8. 编码有效负载并计算 SHA-256 校验和
         let payloadData = try jsonEncoder.encode(payload)
         let checksumSHA256 = Self.sha256Hex(of: payloadData)
 
@@ -754,12 +739,10 @@ final class NeiroDataBackupService {
         let envelope = NeiroBackupEnvelope(manifest: manifest, payload: payload)
         let envelopeData = try jsonEncoder.encode(envelope)
 
-        // 9. 轻量高压缩 (.zlib)
         guard let compressed = try? (envelopeData as NSData).compressed(using: .zlib) as Data else {
             throw NeiroBackupError.exportFailed("数据压缩失败")
         }
 
-        // 10. 保存为 .neiro 单文件
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyyyMMdd_HHmmss"
         let timestamp = dateFormatter.string(from: manifest.createdAt)
@@ -775,8 +758,12 @@ final class NeiroDataBackupService {
 
     // MARK: - 无损恢复与导入
 
-    /// 从本地 .neiro 文件中解码并还原单机备份数据。
-    func restore(from fileURL: URL, persistenceStore: PlaybackPersistenceStore?) async throws -> NeiroRestoreResult {
+    /// 校验并还原本地 `.neiro` 备份文件（含体积上限、版本及 payload SHA-256 校验），同时热更新各内存单实例状态。
+    func restore(
+        from fileURL: URL,
+        persistenceStore: PlaybackPersistenceStore?,
+        overwriteExisting: Bool = true
+    ) async throws -> NeiroRestoreResult {
         if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
            let size = attrs[.size] as? NSNumber,
            size.intValue > Self.maxCompressedBytes {
@@ -787,16 +774,14 @@ final class NeiroDataBackupService {
             throw NeiroBackupError.dataCorrupted("备份文件体积超过安全上限")
         }
 
-        // 1. 流式解压缩（带体积上限保护）
         let decompressedData = try Self.decompressZlib(rawData, maxBytes: Self.maxDecompressedBytes)
 
-        // 2. 解码信封
         let envelope = try jsonDecoder.decode(NeiroBackupEnvelope.self, from: decompressedData)
         guard envelope.manifest.version <= 2 else {
             throw NeiroBackupError.unsupportedVersion(envelope.manifest.version)
         }
 
-        // 3. 校验 SHA-256 完整性（优先校验原始 payload 字节切片，再回落重编码校验以兼容格式化差异）
+        // 优先校验原始 payload 字节切片，再回落重编码校验以兼容 JSON 格式化差异。
         let expectedChecksum = envelope.manifest.checksumSHA256
         let rawPayloadMatches: Bool
         if let rawPayloadData = Self.extractTopLevelJSONValue(named: "payload", from: decompressedData) {
@@ -807,38 +792,43 @@ final class NeiroDataBackupService {
         if !rawPayloadMatches {
             let reencodedPayload = try jsonEncoder.encode(envelope.payload)
             guard Self.sha256Hex(of: reencodedPayload) == expectedChecksum else {
+                NeiroLogger(category: "Backup").error("备份恢复校验失败：SHA-256 不匹配")
                 throw NeiroBackupError.checksumMismatch
             }
         }
 
         let payload = envelope.payload
 
-        // 4. 批量还原打点胶囊库（单次落盘）
+        // 校验与解压全部通过后再清理现有账号数据，避免损坏备份误删本机记录。
+        if overwriteExisting {
+            SoundBookmarkStore.shared.clearAll()
+            WorkMetadataSnapshotStore.shared.clearAll()
+            FootprintsStore.shared.clear()
+            if let store = persistenceStore {
+                await store.wipeAllDataForBackupRestore()
+            }
+        }
+
         let restoredBookmarksCount = SoundBookmarkStore.shared.mergeRestored(payload.bookmarks)
 
-        // 5. 还原音效设置并通知音频管线热更新
         if let fxData = payload.audioEffectsData {
             UserDefaults.standard.set(fxData, forKey: AudioEffectsSettingsStore.defaultKey)
             AudioPlayerService.shared.audioEffects.reloadFromStore()
         }
 
-        // 6. 还原屏蔽名单并热更新
         if let blData = payload.blocklistData {
             UserDefaults.standard.set(blData, forKey: BlocklistStore.defaultKey)
             BlocklistStore.shared.reloadFromDefaults()
         }
 
-        // 7. 还原试听历史并热更新
         if let fp = payload.footprints, !fp.isEmpty {
             FootprintsStore.shared.restoreFootprints(fp)
         }
 
-        // 8. 还原自定义封面
         if let coverData = payload.customCoverJPEGData, let img = UIImage(data: coverData) {
             DisguiseCoverStore.saveCustomCover(img)
         }
 
-        // 9. 还原偏好设置并热更新内存单例
         let restoredPrefsCount = Self.applyRestoredPreferences(
             typed: payload.typedPreferences,
             legacy: payload.preferences,
@@ -846,7 +836,7 @@ final class NeiroDataBackupService {
         )
         Self.reloadInMemorySettings(from: .standard)
 
-        // 10. 批量还原收听历史、会话与精确播放断点（绕过旧墓碑，按实际提交量计数）
+        // 绕过旧墓碑批量还原持久化数据，按实际写入条数计数。
         var restoredSessionsCount = 0
         var restoredHistoriesCount = 0
         var restoredCheckpointsCount = 0
@@ -879,6 +869,8 @@ final class NeiroDataBackupService {
         }
 
         NotificationCenter.default.post(name: .workTagsChanged, object: nil)
+        NotificationCenter.default.post(name: AccountStorageScope.didSwitchNotification, object: nil)
+        NeiroLogger(category: "Backup").info("备份恢复完成 (打点 \(restoredBookmarksCount), 历史 \(restoredHistoriesCount))")
 
         return NeiroRestoreResult(
             restoredBookmarks: restoredBookmarksCount,

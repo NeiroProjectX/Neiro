@@ -4,13 +4,14 @@ import OSLog
 /// 独立只读挂载；站点日文元数据、目录版本与轨道 ID 均保留来源语义。
 struct AsmrHentaiSourceProvider: ExternalSourceProvider {
     let descriptor: ExternalSourceDescriptor
+    private let session: URLSession
     private let client: AsmrHentaiClient
     private let catalog: ExternalDLsiteMetadataClient
     private let pager = FixedPageSourcePager<Work>()
     private static let metadataConcurrency = 4
     private static let logger = Logger(subsystem: "Neiro", category: "AsmrHentaiMetadata")
 
-    init(session: URLSession = ExternalSourceRequestFactory.makeSession()) {
+    init(session: URLSession? = nil) {
         var capabilities = SourceCapabilities.readOnlyExternal
         capabilities.requiresCustomMediaHeaders = true
         capabilities.supportsAudioEffects = true
@@ -19,22 +20,61 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
             instanceID: ExternalSourceID.asmrHentaiInstance,
             displayName: "ASMRHentai", badgeName: "ASMRHentai",
             baseURL: URL(string: "https://asmrhentai.net")!, capabilities: capabilities)
-        client = AsmrHentaiClient(session: session)
-        catalog = ExternalDLsiteMetadataClient(session: session)
+        let resolved = session ?? ExternalSourceRequestFactory.makeSession()
+        self.session = resolved
+        client = AsmrHentaiClient(session: resolved)
+        catalog = session == nil
+            ? ExternalDLsiteMetadataClient.shared
+            : ExternalDLsiteMetadataClient(session: resolved)
+    }
+
+    func list(_ request: ExternalSourceListRequest) async throws -> ExternalSourcePage<Work> {
+        guard request.page > 0, (1...100).contains(request.pageSize),
+              request.directory == nil else {
+            throw ExternalSourceError.invalidResponse
+        }
+        guard request.category == nil, request.entity == nil else {
+            throw ExternalSourceError.unsupportedFilter
+        }
+        let supportedSorts: Set<ExternalSourceSortOrder> = [.latest, .latestRelease, .latestUpload]
+        guard supportedSorts.contains(request.sortOrder) else {
+            throw ExternalSourceError.unsupportedFilter
+        }
+        let trimmed = request.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return try await searchPage(keyword: trimmed, direction: request.sortDirection,
+                                        page: request.page, pageSize: request.pageSize)
+        }
+        let sort: AsmrHentaiDiscoverSort = (request.sortOrder == .latestUpload) ? .latestUpload : .latestRelease
+        return try await browsePage(sort: sort, direction: request.sortDirection,
+                                    page: request.page, pageSize: request.pageSize)
     }
 
     func browse(page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
+        try await browsePage(sort: .latestUpload, direction: .desc, page: page, pageSize: pageSize)
+    }
+
+    func search(keyword: String, page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
+        try await searchPage(keyword: keyword, direction: .desc, page: page, pageSize: pageSize)
+    }
+
+    private func browsePage(sort: AsmrHentaiDiscoverSort,
+                            direction: ExternalSourceSortDirection,
+                            page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
         try validatePagination(page: page, pageSize: pageSize)
-        let result = try await pager.page(key: "browse", page: page, pageSize: pageSize,
-                                          sourcePageSize: AsmrHentaiClient.browsePageSize) { sourcePage in
-            let response = try await client.browse(page: sourcePage)
+        let key = sort == .latestUpload ? "browse" : "browse:release"
+        let result = try await directedPage(key: key, page: page, pageSize: pageSize,
+                                            sourcePageSize: AsmrHentaiClient.browsePageSize,
+                                            direction: direction) { sourcePage in
+            let response = try await client.browse(page: sourcePage, sort: sort)
             return try workPage(response.works, page: sourcePage, pageSize: AsmrHentaiClient.browsePageSize,
                                 totalPages: response.totalPages)
         }
         return try await enrichPage(result)
     }
 
-    func search(keyword: String, page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
+    private func searchPage(keyword: String, direction: ExternalSourceSortDirection,
+                            page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
         try validatePagination(page: page, pageSize: pageSize)
         let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty, query.utf8.count <= 2_048,
@@ -52,8 +92,9 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
             }
             return ExternalSourcePage(items: works, page: page, pageSize: pageSize, totalCount: works.count)
         }
-        let result = try await pager.page(key: "search:\(query)", page: page, pageSize: pageSize,
-                                          sourcePageSize: AsmrHentaiClient.searchPageSize) { sourcePage in
+        let result = try await directedPage(key: "search:\(query)", page: page, pageSize: pageSize,
+                                            sourcePageSize: AsmrHentaiClient.searchPageSize,
+                                            direction: direction) { sourcePage in
             let response = try await client.search(keyword: query, page: sourcePage)
             return try workPage(response.works, page: sourcePage, pageSize: AsmrHentaiClient.searchPageSize,
                                 totalPages: response.totalPages)
@@ -61,18 +102,88 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
         return try await enrichPage(result)
     }
 
+    /// 正序复用降序分页器与缓存：按总条数反算降序页段并局部倒排，避免倒置底层页码破坏末页计数。
+    private func directedPage(
+        key: String, page: Int, pageSize: Int, sourcePageSize: Int,
+        direction: ExternalSourceSortDirection,
+        load: @escaping @Sendable (Int) async throws -> ExternalSourcePage<Work>
+    ) async throws -> ExternalSourcePage<Work> {
+        if direction == .desc {
+            return try await pager.page(key: key, page: page, pageSize: pageSize,
+                                          sourcePageSize: sourcePageSize, load: load)
+        }
+        let first = try await pager.page(key: key, page: 1, pageSize: pageSize,
+                                         sourcePageSize: sourcePageSize, load: load)
+        guard let total = first.totalCount else { throw ExternalSourceError.invalidResponse }
+        if total == 0 {
+            return ExternalSourcePage(items: [], page: page, pageSize: pageSize, totalCount: 0)
+        }
+        let totalPages = Pagination.pageCount(totalCount: total, pageSize: pageSize)
+        guard page <= totalPages else { throw ExternalSourceError.invalidResponse }
+
+        let start = (page - 1) * pageSize
+        let end = min(total, page * pageSize)
+        let revStart = max(0, total - end)
+        let revEnd = max(0, total - start)
+        let firstDescPage = revStart / pageSize + 1
+        let lastDescPage = max(firstDescPage, (revEnd - 1) / pageSize + 1)
+
+        var combined: [Work] = []
+        for descPage in firstDescPage...lastDescPage {
+            let chunk = descPage == 1
+                ? first
+                : try await pager.page(key: key, page: descPage, pageSize: pageSize,
+                                       sourcePageSize: sourcePageSize, load: load)
+            combined.append(contentsOf: chunk.items)
+        }
+        let chunkOrigin = (firstDescPage - 1) * pageSize
+        let sliceLower = min(combined.count, max(0, revStart - chunkOrigin))
+        let sliceUpper = min(combined.count, max(sliceLower, revEnd - chunkOrigin))
+        let reversed = Array(combined[sliceLower..<sliceUpper].reversed())
+        return ExternalSourcePage(items: reversed, page: page, pageSize: pageSize, totalCount: total)
+    }
+
     func fetchWork(ref: SourceWorkRef) async throws -> Work {
         try validate(ref)
         let info = try await client.info(for: ref.rawWorkKey)
-        let products = try await catalogProducts(for: [info.key])
+        async let productsTask = catalogProducts(for: [info.key])
+        async let richTask = richProduct(for: info.key)
+        let products = try await productsTask
+        let rich = try await richTask
         return try makeWork(key: info.key, title: info.title, circle: info.circle,
-                            info: info, product: products[info.key])
+                            info: info, product: products[info.key], rich: rich)
     }
 
     func fetchTracks(ref: SourceWorkRef) async throws -> [TrackNode] {
         try validate(ref)
         let info = try await client.info(for: ref.rawWorkKey)
         return try fileTree(info)
+    }
+
+    func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode] {
+        guard (try? validate(ref)) != nil, !tracks.isEmpty else { return tracks }
+        let trackKeys = Array(Set(tracks.flatMap { $0.flattenAudio() }
+            .compactMap { $0.size == nil ? $0.sourceTrackMount?.rawTrackKey : nil }))
+        guard !trackKeys.isEmpty else { return tracks }
+
+        let sizesByKey: [String: Int] = await withTaskGroup(of: (String, Int?).self) { group in
+            var iterator = trackKeys.makeIterator()
+            for _ in 0..<Self.metadataConcurrency {
+                if let key = iterator.next() {
+                    group.addTask { (key, await fetchTrackByteSize(workKey: ref.rawWorkKey, trackKey: key)) }
+                }
+            }
+            var result: [String: Int] = [:]
+            for await (key, size) in group {
+                if let size { result[key] = size }
+                if let next = iterator.next() {
+                    group.addTask { (next, await fetchTrackByteSize(workKey: ref.rawWorkKey, trackKey: next)) }
+                }
+            }
+            return result
+        }
+        guard !sizesByKey.isEmpty else { return tracks }
+        return Self.applyingSizes(sizesByKey, to: tracks)
     }
 
     func resolveMedia(track: SourceTrackRef) async throws -> ResolvedExternalMedia {
@@ -93,7 +204,9 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
     func invalidateDirectoryCache() async {
         await pager.invalidate()
         await client.invalidateCache()
-        await catalog.invalidateCache()
+        if catalog !== ExternalDLsiteMetadataClient.shared {
+            await catalog.invalidateCache()
+        }
     }
 
     private func validate(_ ref: SourceWorkRef) throws {
@@ -130,12 +243,14 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
             return mount.rawWorkKey
         }
         async let productsRequest = catalogProducts(for: keys)
+        async let richRequest = richProducts(for: keys)
         let infos = try await listInfos(for: keys)
         let products = try await productsRequest
+        let richMap = try await richRequest
         try Task.checkCancellation()
         let works = try zip(keys, page.items).map { key, work in
             try makeWork(key: key, title: work.title, circle: work.circleName,
-                         info: infos[key], product: products[key])
+                         info: infos[key], product: products[key], rich: richMap[key])
         }
         guard let totalCount = page.totalCount else { throw ExternalSourceError.invalidResponse }
         return ExternalSourcePage(items: works, page: page.page, pageSize: page.pageSize, totalCount: totalCount)
@@ -178,6 +293,35 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
         }
     }
 
+    private func richProducts(for keys: [String]) async throws -> [String: ExternalDLsiteRichProduct] {
+        try await withThrowingTaskGroup(of: (String, ExternalDLsiteRichProduct?).self) { group in
+            var iterator = keys.makeIterator()
+            for _ in 0..<6 {
+                if let key = iterator.next() {
+                    group.addTask { (key, try await richProduct(for: key)) }
+                }
+            }
+            var result: [String: ExternalDLsiteRichProduct] = [:]
+            for try await (key, rich) in group {
+                if let rich { result[key] = rich }
+                if let next = iterator.next() {
+                    group.addTask { (next, try await richProduct(for: next)) }
+                }
+            }
+            return result
+        }
+    }
+
+    private func richProduct(for key: String) async throws -> ExternalDLsiteRichProduct? {
+        do {
+            try Task.checkCancellation()
+            return try await catalog.richProduct(for: key)
+        } catch {
+            try Self.rethrowCancellation(error)
+            return nil
+        }
+    }
+
     private static func rethrowCancellation(_ error: Error) throws {
         if error is CancellationError || (error as? URLError)?.code == .cancelled {
             throw CancellationError()
@@ -186,21 +330,23 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
     }
 
     private func makeWork(key: String, title: String, circle: String?,
-                          info: AsmrHentaiInfo? = nil, product: ExternalDLsiteProduct? = nil) throws -> Work {
+                          info: AsmrHentaiInfo? = nil, product: ExternalDLsiteProduct? = nil,
+                          rich: ExternalDLsiteRichProduct? = nil) throws -> Work {
         try AsmrHentaiClient.validateWorkKey(key)
         guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ExternalSourceError.invalidResponse
         }
-        let displayTitle = product?.name ?? info?.title ?? title
+        let displayTitle = rich?.normalizedTitle ?? product?.name ?? info?.title ?? title
+        let resolvedCircle = rich?.normalizedCircleName ?? info?.circle ?? circle
         let pageURL = descriptor.baseURL.appendingPathComponent(key)
         var work = try Work(id: 0, title: displayTitle, sourceId: key, sourceUrl: pageURL.absoluteString,
-                        circleName: info?.circle ?? circle,
+                        circleName: resolvedCircle,
                         sourceMount: SourceMountIdentity(
                             providerID: descriptor.providerID, instanceID: descriptor.instanceID,
                             rawWorkKey: key, catalogRJ: key, sourcePageURL: pageURL,
                             coverURL: ExternalDLsiteArtwork.coverURL(catalogRJ: key),
                             displayTitle: displayTitle, sourceBadge: descriptor.badgeName))
-        if info != nil || product != nil {
+        if info != nil || product != nil || rich != nil {
             let publishedDate: String?
             if let timestamp = info?.publishedAt {
                 let formatter = ISO8601DateFormatter()
@@ -210,11 +356,27 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
             } else {
                 publishedDate = nil
             }
+            let fallbackGenres = info?.genres.map { Self.japaneseGenres[$0] ?? $0 } ?? []
+            let resolvedGenres = (rich?.genreNames.isEmpty == false) ? (rich?.genreNames ?? []) : fallbackGenres
+            let resolvedAge = rich?.normalizedAgeRating ?? Self.normalizedAgeRating(info?.ageRating)
+            let totalDuration = info.flatMap { Self.totalAudioDurationSeconds(in: $0.directories) }
             work.externalMetadata = ExternalWorkMetadata(
-                price: product?.price, officialPrice: product?.officialPrice, isOnSale: product?.isSale ?? false,
-                discountRate: product?.discountRate, rating: product?.rateAverage2dp ?? product?.rateAverage,
-                ratingCount: product?.rateCount, salesCount: product?.dlCount, releaseDate: product?.registDate,
-                publishedDate: publishedDate, genres: info?.genres.map { Self.japaneseGenres[$0] ?? $0 } ?? [])
+                price: product?.price ?? rich?.price,
+                officialPrice: product?.officialPrice ?? rich?.officialPrice,
+                isOnSale: product?.isSale ?? rich?.isSale ?? false,
+                discountRate: product?.discountRate ?? rich?.discountRate,
+                rating: product?.rateAverage2dp ?? product?.rateAverage,
+                ratingCount: product?.rateCount,
+                salesCount: product?.dlCount,
+                releaseDate: product?.registDate ?? rich?.registDate,
+                publishedDate: publishedDate,
+                genres: resolvedGenres,
+                circleName: resolvedCircle,
+                voiceActors: rich?.voiceActorNames ?? [],
+                ageRating: resolvedAge,
+                totalDurationSeconds: totalDuration,
+                hasCatalogEnrichment: product != nil || rich != nil || info != nil
+            )
         }
         return work
     }
@@ -251,6 +413,82 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
     private func mediaURL(workKey: String, file: String) -> URL {
         AsmrHentaiClient.apiURL.appendingPathComponent("storage")
             .appendingPathComponent(workKey).appendingPathComponent(file)
+    }
+
+    private func fetchTrackByteSize(workKey: String, trackKey: String) async -> Int? {
+        guard (try? AsmrHentaiClient.validateTrackKey(trackKey)) != nil else { return nil }
+        let url = mediaURL(workKey: workKey, file: "\(trackKey).opus")
+        guard var request = try? ExternalSourceRequestFactory.makeGET(url) else { return nil }
+        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        for (name, value) in AsmrHentaiClient.mediaHeaders { request.setValue(value, forHTTPHeaderField: name) }
+        guard let (_, response) = try? await AppNetworkSessions.shared.current(session).bytes(for: request),
+              let status = ExternalHTTPValidator.statusCode(response) else {
+            return nil
+        }
+        if status == 206, let range = ExternalHTTPValidator.header(response, name: "Content-Range"),
+           let slash = range.lastIndex(of: "/"),
+           let total = Int(range[range.index(after: slash)...].trimmingCharacters(in: .whitespacesAndNewlines)),
+           total > 0 {
+            return total
+        }
+        if status == 200,
+           response.expectedContentLength > 0,
+           response.expectedContentLength <= Int64(Int.max) {
+            return Int(response.expectedContentLength)
+        }
+        return nil
+    }
+
+    private static func applyingSizes(_ sizesByKey: [String: Int], to nodes: [TrackNode]) -> [TrackNode] {
+        nodes.map { node in
+            if node.isFolder, let children = node.children {
+                let updatedChildren = applyingSizes(sizesByKey, to: children)
+                return (try? TrackNode(
+                    type: node.type, title: node.title, hash: node.hash, work: node.work,
+                    workTitle: node.workTitle, mediaStreamUrl: node.mediaStreamUrl,
+                    mediaDownloadUrl: node.mediaDownloadUrl, size: node.size, duration: node.duration,
+                    children: updatedChildren, sourceTrackMount: node.sourceTrackMount,
+                    sourceModifiedAt: node.sourceModifiedAt
+                )) ?? node
+            }
+            guard node.isAudio, let key = node.sourceTrackMount?.rawTrackKey,
+                  let size = sizesByKey[key] else { return node }
+            return (try? TrackNode(
+                type: node.type, title: node.title, hash: node.hash, work: node.work,
+                workTitle: node.workTitle, mediaStreamUrl: node.mediaStreamUrl,
+                mediaDownloadUrl: node.mediaDownloadUrl, size: size, duration: node.duration,
+                children: node.children, sourceTrackMount: node.sourceTrackMount,
+                sourceModifiedAt: node.sourceModifiedAt
+            )) ?? node
+        }
+    }
+
+    private static func normalizedAgeRating(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower == "safe" || lower == "general" || lower == "all" { return "全年龄" }
+        if lower == "r15" { return "R15" }
+        if lower == "adult" || lower == "r18" { return "R18" }
+        return raw
+    }
+
+    private static func totalAudioDurationSeconds(in directories: [AsmrHentaiInfo.Directory]) -> Int? {
+        let total = primaryBranchDuration(directories)
+        let rounded = Int(total.rounded())
+        return rounded > 0 ? rounded : nil
+    }
+
+    private static func primaryBranchDuration(_ directories: [AsmrHentaiInfo.Directory]) -> Double {
+        let candidates = directories.map { branchDuration(of: $0) }.filter { $0 > 0 }
+        return candidates.max() ?? 0
+    }
+
+    private static func branchDuration(of directory: AsmrHentaiInfo.Directory) -> Double {
+        let direct = directory.tracks.reduce(0.0) { $0 + max(0, $1.duration) }
+        let nested = primaryBranchDuration(directory.children ?? [])
+        return direct + nested
     }
 
     /// 源站日文 UI 的标签词典；未收录的新标签与源站一样保留原值。

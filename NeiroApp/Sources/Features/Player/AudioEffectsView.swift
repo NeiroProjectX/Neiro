@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 页面身份使用稳定的 ASCII rawValue，显示文案单独提供，便于后续接入其它语言。
+/// 页面身份使用稳定的 ASCII rawValue，界面展示文案由 `localizedKey` 查表提供。
 enum AudioEffectsPage: String, CaseIterable {
     case basic
     case dynamics
@@ -33,6 +33,7 @@ enum AudioEffectsPage: String, CaseIterable {
 struct AudioEffectsView: View {
     private let player: AudioPlayerService
     private let defaults = AudioEffectSettings()
+    private let openedFromSettings: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -40,19 +41,39 @@ struct AudioEffectsView: View {
     @State private var selectedBand = 0
     @State private var showsResetConfirmation = false
     @State private var showsSavePreset = false
+    @State private var showPrimaryEffectsFromSettings = false
     @State private var floatingPanel = FloatingPanelCoordinator()
 
-    init(player: AudioPlayerService? = nil, initialPage: AudioEffectsPage = .basic) {
+    init(player: AudioPlayerService? = nil, initialPage: AudioEffectsPage = .basic,
+         openedFromSettings: Bool = false) {
         self.player = player ?? .shared
+        self.openedFromSettings = openedFromSettings
         _page = State(initialValue: initialPage)
     }
 
     private var effects: AudioEffectGraph { player.audioEffects }
 
+    private var isUnsupportedExternalTrack: Bool {
+        if case .unsupported = effects.availability, !player.canPrepareExternalAudioEffects {
+            return true
+        }
+        return false
+    }
+
+    private var showsSpeedOnlyMode: Bool {
+        isUnsupportedExternalTrack && !(openedFromSettings && showPrimaryEffectsFromSettings)
+    }
+
     var body: some View {
-        NavigationStack {
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 18) {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 12) {
+                if showsSpeedOnlyMode {
+                    if openedFromSettings {
+                        primaryEffectsShortcutCard
+                    }
+                    speedCard
+                    externalSpeedOnlyFootnote
+                } else {
                     pagePicker
                     statusCard
                     if let error = configurationWarning {
@@ -67,10 +88,11 @@ struct AudioEffectsView: View {
                             gainCard
                         case .dynamics:
                             thresholdCard
+                            protectionCard
                         case .scene:
-                            channelCard
-                            stereoCard
                             sceneCard
+                            spatialCard
+                            enhancementCard
                         case .equalizer:
                             equalizerCard
                             detailCard
@@ -79,29 +101,20 @@ struct AudioEffectsView: View {
                     .opacity(effects.settings.isEnabled ? 1.0 : 0.48)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: effects.settings.isEnabled)
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-                .padding(.bottom, NeiroLayout.pageBottomSpacing)
-                .frame(maxWidth: 620)
-                .frame(maxWidth: .infinity)
             }
-            .scrollIndicators(.hidden)
-            .scrollBounceBehavior(.basedOnSize)
-            .background(NeiroTheme.background)
-            .navigationTitle("音效调节")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { resetButton }
-                    .neiroToolbarActionBackground()
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .buttonStyle(NeiroTextActionStyle())
-                        .accessibilityLabel("完成音效调节")
-                }
-                .neiroToolbarActionBackground()
-            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, NeiroLayout.pageBottomSpacing)
+            .frame(maxWidth: 620)
+            .frame(maxWidth: .infinity)
         }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            sheetGradientHeader
+        }
+        .background(NeiroTheme.background)
+        .toolbar(.hidden, for: .navigationBar)
         .allowsHitTesting(!floatingPanel.isPresented)
         .accessibilityHidden(floatingPanel.isPresented)
         .floatingConfirmation(NeiroLocalization.string("重置音效设置？"), isPresented: $showsResetConfirmation,
@@ -119,7 +132,7 @@ struct AudioEffectsView: View {
             if floatingPanel.isPresented { showsResetConfirmation = false }
             else { dismiss() }
         }
-        // 呈现保存预设命名面板。
+        // 通过触发态向宿主浮层提交命名面板并立即复位，避免视图重算重复弹出。
         .onChange(of: showsSavePreset, initial: true) { _, visible in
             guard visible else { return }
             floatingPanel.present(
@@ -128,6 +141,31 @@ struct AudioEffectsView: View {
                 })
             showsSavePreset = false
         }
+    }
+
+    private var sheetGradientHeader: some View {
+        CenteredHeaderRow(sideWidth: 72, height: 44) {
+            if !showsSpeedOnlyMode {
+                resetButton
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 4)
+            }
+        } title: {
+            TransparentHeaderTitle(
+                style: .compact,
+                title: showsSpeedOnlyMode && !openedFromSettings ? "播放速度" : "音效调节"
+            )
+        } trailing: {
+            Button("完成") { dismiss() }
+                .buttonStyle(NeiroTextActionStyle())
+                .accessibilityLabel("完成音效调节")
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.trailing, 4)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        .background(NeiroTopFadeGradient(tailPadding: 12))
     }
 
     /// 根据当前选中的出厂预设生成推荐预设名称。
@@ -168,7 +206,8 @@ struct AudioEffectsView: View {
     private var statusCard: some View {
         AudioEffectCard(footer: statusDetail) {
             Toggle("启用音效", isOn: Binding(get: { effects.settings.isEnabled }, set: player.setAudioEffectsEnabled))
-                .font(.headline)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textPrimary)
                 .accessibilityHint("关闭后保留设置，播放速度不受影响")
             switch player.externalEffectsPreparation {
             case .preparing(let progress):
@@ -185,8 +224,8 @@ struct AudioEffectsView: View {
                         Text(ByteCountFormatter.string(fromByteCount: progress.downloadedBytes, countStyle: .file))
                             .foregroundStyle(NeiroTheme.textSecondary)
                         Spacer(minLength: 8)
-                        Button("取消准备") { player.setAudioEffectsEnabled(false) }
-                            .buttonStyle(NeiroTextActionStyle())
+                        Button("取消") { player.setAudioEffectsEnabled(false) }
+                            .buttonStyle(NeiroTextActionStyle(font: .subheadline.weight(.medium)))
                     }
                 }
                 .font(.subheadline)
@@ -196,8 +235,8 @@ struct AudioEffectsView: View {
                     Text("缓存完成，正在准备音效")
                         .font(.subheadline)
                     Spacer(minLength: 8)
-                    Button("取消准备") { player.setAudioEffectsEnabled(false) }
-                        .buttonStyle(NeiroTextActionStyle())
+                    Button("取消") { player.setAudioEffectsEnabled(false) }
+                        .buttonStyle(NeiroTextActionStyle(font: .subheadline.weight(.medium)))
                 }
             case .failed:
                 Button("重试准备音效", action: player.retryExternalAudioEffectsPreparation)
@@ -230,10 +269,23 @@ struct AudioEffectsView: View {
     }
 
     private var speedCard: some View {
-        AudioEffectCard(title: "播放速度") {
+        AudioEffectCard {
+            HStack(alignment: .firstTextBaseline) {
+                Text("播放速度")
+                    .font(.headline)
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Text(player.speed.rounded() == player.speed
+                     ? String(format: "%.1fx", player.speed)
+                     : AudioEffectsFormatting.speed(player.speed))
+                    .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(NeiroTheme.accentText)
+            }
             AudioPlaybackSpeedSlider(
                 speed: Binding(get: { player.speed }, set: player.setSpeed),
-                speeds: AudioPlayerService.availableSpeeds
+                speeds: AudioPlayerService.availableSpeeds,
+                showsValueHeader: false
             )
             HStack(spacing: 6) {
                 ForEach(PlaybackPitchMode.allCases, id: \.self) { mode in
@@ -242,31 +294,6 @@ struct AudioEffectsView: View {
                     }
                 }
             }
-        }
-    }
-
-    private var channelCard: some View {
-        AudioEffectCard(title: "声道模式") {
-            VStack(spacing: 5) {
-                HStack(spacing: 5) {
-                    channelChoice(.normal)
-                    channelChoice(.swap)
-                    channelChoice(.mono)
-                }
-                HStack(spacing: 5) {
-                    channelChoice(.leftOnly)
-                    channelChoice(.rightOnly)
-                }
-            }
-            Divider()
-            AudioEffectAdjustment(
-                title: "左右平衡", showsTitle: false,
-                value: Binding(get: { effects.settings.balance }, set: { effects.setBalance($0) }),
-                range: -1...1, step: 0.01,
-                valueLabel: AudioEffectsFormatting.balance(effects.settings.balance),
-                lowerLabel: "左", upperLabel: "右", detents: [-1, -0.5, defaults.balance, 0.5, 1],
-                onValueChanged: { value, persist in effects.setBalance(value, persist: persist) }
-            )
         }
     }
 
@@ -279,10 +306,19 @@ struct AudioEffectsView: View {
     }
 
     private var gainCard: some View {
-        AudioEffectCard(title: "应用增益",
-                        footer: effects.pendingPositiveGainConfirmation ? "请先调低设备音量 重启后需重新确认" : nil) {
+        AudioEffectCard(footer: effects.pendingPositiveGainConfirmation ? "请先调低设备音量 重启后需重新确认" : nil) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("应用增益")
+                    .font(.headline)
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Text(AudioEffectsFormatting.decibels(effects.settings.gainDB))
+                    .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+            }
             AudioEffectAdjustment(
-                title: "增益", showsTitle: false,
+                title: "增益", showsTitle: false, showsHeader: false,
                 value: Binding(get: { effects.settings.gainDB }, set: { _ = effects.setGainDB($0) }),
                 range: -24...12, step: 0.5,
                 valueLabel: AudioEffectsFormatting.decibels(effects.settings.gainDB),
@@ -334,18 +370,12 @@ struct AudioEffectsView: View {
                     .accessibilityHint(preset.detail)
                 }
             }
-            if effects.userPresets.isEmpty {
-                Text("还没有自定义预设")
-                    .font(.subheadline)
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
+            if !effects.userPresets.isEmpty {
                 Divider()
                 Text("自定义预设")
                     .font(.caption)
                     .foregroundStyle(NeiroTheme.textSecondary)
                 ForEach(effects.userPresets) { preset in
-                    // 选中项文字与描边应用强调色。
                     let isSelected = currentUserPresetName == preset.name
                     SwipeDeleteRow(
                         deleteButtonSize: 44,
@@ -367,14 +397,12 @@ struct AudioEffectsView: View {
                                     .foregroundStyle(NeiroTheme.accentText)
                             }
                         }
-                        // 预设列表项布局。
                         .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
                         .background(NeiroTheme.controlFill,
                                     in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius,
                                                          style: .continuous))
                         .overlay {
-                            // 选中边框描边。
                             RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius,
                                              style: .continuous)
                                 .strokeBorder(NeiroTheme.accentText, lineWidth: isSelected ? 1.5 : 0)
@@ -386,15 +414,14 @@ struct AudioEffectsView: View {
                     }
                 }
             }
-            // 底部居中保存预设按钮。
             HStack {
                 Spacer(minLength: 0)
                 Button { showsSavePreset = true } label: {
                     Text("保存为预设")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .frame(minHeight: 36)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
                         .background(NeiroTheme.accentCrimson,
                                     in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius,
                                                          style: .continuous))
@@ -405,11 +432,6 @@ struct AudioEffectsView: View {
                 Spacer(minLength: 0)
             }
         }
-    }
-
-    /// 选中出厂预设时说明它对听感做了什么；已改动过参数则退回通用说明。
-    private var presetFooter: LocalizedStringKey {
-        effects.selectedFactoryPreset?.detail ?? "预设保存当前全部音效设置 切换后仍可继续微调"
     }
 
     /// 当前设置完全匹配的用户预设名称，用于高亮选中项。
@@ -435,13 +457,30 @@ struct AudioEffectsView: View {
     }
 
 
+    private var hasModifiedEQBand: Bool {
+        effects.settings.eqGains.contains { abs($0) >= 0.05 }
+    }
+
     private var equalizerCard: some View {
-        AudioEffectCard(title: "十段均衡器",
-                        footer: effects.isEQBandAvailable(selectedBand) ? nil : "此音源不支持该频段 设置已保留") {
-            Toggle("启用均衡器", isOn: Binding(get: { effects.settings.eqEnabled }, set: effects.setEQEnabled))
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(NeiroTheme.textPrimary)
-                .accessibilityHint("关闭后保留各频段设置")
+        AudioEffectCard(footer: effects.isEQBandAvailable(selectedBand) ? nil : "此音源不支持该频段 设置已保留") {
+            HStack(alignment: .center, spacing: 8) {
+                Text("十段均衡器")
+                    .font(.headline)
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                if hasModifiedEQBand {
+                    AudioEffectInlineActionButton(title: "归零") {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                            effects.zeroEQBands()
+                        }
+                    }
+                }
+                Spacer(minLength: 4)
+                Toggle("启用均衡器", isOn: Binding(get: { effects.settings.eqEnabled }, set: effects.setEQEnabled))
+                    .labelsHidden()
+                    .accessibilityLabel("启用均衡器")
+                    .accessibilityHint("关闭后保留各频段设置")
+            }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 5), spacing: 5) {
                 ForEach(AudioEQBand.frequencies.indices, id: \.self) { index in
                     AudioEQBandChoice(
@@ -474,22 +513,23 @@ struct AudioEffectsView: View {
     private var detailCard: some View {
         AudioEffectCard(title: "细节处理") {
             Toggle("低切滤波", isOn: Binding(get: { effects.settings.lowCutEnabled }, set: effects.setLowCutEnabled))
-                .font(.system(size: 14, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textPrimary)
                 .accessibilityHint("滤除 45 赫兹以下的次声与直流漂移 不受均衡器开关影响")
+            Divider()
             Toggle("消齿音", isOn: Binding(get: { effects.settings.deEsserEnabled }, set: effects.setDeEsserEnabled))
-                .font(.system(size: 14, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textPrimary)
                 .accessibilityHint("只压低刺耳的齿音与气声 元音音色保持不变")
         }
     }
 
     private var thresholdCard: some View {
-        AudioEffectCard(title: "音量阈值") {
+        AudioEffectCard {
             Toggle("自动调节音量", isOn: Binding(
                 get: { effects.settings.volumeThresholdEnabled }, set: effects.setVolumeThresholdEnabled
             ))
-            .font(.system(size: 14, weight: .semibold))
+            .font(.headline)
             .foregroundStyle(NeiroTheme.textPrimary)
             HStack(spacing: 6) {
                 ForEach(VolumeThresholdMode.allCases, id: \.self) { mode in
@@ -536,16 +576,20 @@ struct AudioEffectsView: View {
                 lowerLabel: "不提升", upperLabel: "+12 dB", detents: [0, 3, defaults.volumeMaxBoostDB, 9, 12],
                 onValueChanged: { value, persist in effects.setVolumeThresholdMaxBoostDB(value, persist: persist) }
             )
-            Divider()
+        }
+    }
+
+    private var protectionCard: some View {
+        AudioEffectCard(title: "保护与降噪") {
             Toggle("峰值限制器", isOn: Binding(get: { effects.settings.limiterEnabled },
                                             set: effects.setLimiterEnabled))
-                .font(.system(size: 14, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textPrimary)
                 .accessibilityHint("把超出天花板的瞬态压回 避免爆音 有 5 毫秒前瞻")
             Divider()
             Toggle("底噪门", isOn: Binding(get: { effects.settings.expanderEnabled },
                                           set: effects.setExpanderEnabled))
-                .font(.system(size: 14, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textPrimary)
                 .accessibilityHint("人声停顿处再压低底噪 带迟滞平滑 不会忽有忽无")
         }
@@ -573,22 +617,51 @@ struct AudioEffectsView: View {
         }
     }
 
-    /// 场景说明是界面文案，用 `LocalizedStringKey` 才会查语言表。
-    private var sceneDescription: LocalizedStringKey {
-        switch effects.settings.sceneMode {
-        case .off: return "保留原始声场"
-        case .bathroom: return "短促回声 营造浴室空间感"
-        case .underBlanket: return "柔化高频 营造近距离听感"
-        case .telephone: return "收窄频段 模拟电话听感"
-        }
+    private var isSpatialModified: Bool {
+        effects.settings.channelMode != .normal
+            || abs(effects.settings.balance) >= 0.005
+            || abs(effects.settings.stereoWidth - 1) >= 0.005
     }
 
-    private var stereoCard: some View {
-        AudioEffectCard(title: "立体声") {
+    private var spatialCard: some View {
+        AudioEffectCard {
+            HStack(alignment: .center, spacing: 8) {
+                Text("声像与声道定位")
+                    .font(.headline)
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                if isSpatialModified {
+                    AudioEffectInlineActionButton(title: "回正") {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                            effects.resetSoundstage()
+                        }
+                    }
+                }
+            }
+            VStack(spacing: 5) {
+                HStack(spacing: 5) {
+                    channelChoice(.normal)
+                    channelChoice(.swap)
+                    channelChoice(.mono)
+                }
+                HStack(spacing: 5) {
+                    channelChoice(.leftOnly)
+                    channelChoice(.rightOnly)
+                }
+            }
             if showsSoundstageJoystick {
                 SoundstageJoystickView(effects: effects)
-                Divider()
             }
+            Divider()
+            AudioEffectAdjustment(
+                title: "左右平衡",
+                value: Binding(get: { effects.settings.balance }, set: { effects.setBalance($0) }),
+                range: -1...1, step: 0.01,
+                valueLabel: AudioEffectsFormatting.balance(effects.settings.balance),
+                lowerLabel: "左", upperLabel: "右", detents: [-1, -0.5, defaults.balance, 0.5, 1],
+                onValueChanged: { value, persist in effects.setBalance(value, persist: persist) }
+            )
             AudioEffectAdjustment(
                 title: "声场宽度",
                 value: Binding(get: { effects.settings.stereoWidth }, set: { effects.setStereoWidth($0) }),
@@ -599,9 +672,13 @@ struct AudioEffectsView: View {
                 lowerLabel: "单声道", upperLabel: "200%", detents: [0, 0.5, defaults.stereoWidth, 1.5, 2],
                 onValueChanged: { value, persist in effects.setStereoWidth(value, persist: persist) }
             )
-            Divider()
+        }
+    }
+
+    private var enhancementCard: some View {
+        AudioEffectCard(title: "听感增强") {
             Toggle("自动左右移动", isOn: Binding(get: { effects.settings.orbitEnabled }, set: effects.setOrbitEnabled))
-                .font(.system(size: 14, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textPrimary)
             if effects.settings.orbitEnabled {
                 AudioEffectAdjustment(
@@ -627,10 +704,48 @@ struct AudioEffectsView: View {
             Divider()
             Toggle("交叉馈送", isOn: Binding(get: { effects.settings.crossfeedEnabled },
                                             set: effects.setCrossfeedEnabled))
-                .font(.system(size: 14, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textPrimary)
                 .accessibilityHint("把对侧低频轻微混入本侧 减轻长时间戴耳机的疲劳 仅耳机有效")
         }
+    }
+
+    private var primaryEffectsShortcutCard: some View {
+        HStack(spacing: 12) {
+            Text("主站音效预设")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+            Spacer()
+            Button {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                    showPrimaryEffectsFromSettings = true
+                }
+            } label: {
+                Text("调整")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(NeiroTheme.accentCrimson)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .neiroCardSurface(cornerRadius: 12)
+    }
+
+    private var externalSpeedOnlyFootnote: some View {
+        Text("当前音源仅支持调速与音调")
+            .font(.caption)
+            .foregroundStyle(NeiroTheme.textTertiary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, alignment: .center)
     }
 
     private var resetButton: some View {
@@ -640,14 +755,9 @@ struct AudioEffectsView: View {
             .accessibilityHint("恢复音效默认值，播放速度不变")
     }
 
-    /// 主站门禁：外部源音轨隐藏声像摇杆。
+    /// 仅当前界面实际展示完整音效（含从设置进入主站预设）时显示声像摇杆。
     private var showsSoundstageJoystick: Bool {
-        guard let track = player.currentTrack else { return true }
-        return !track.mediaRoute.isExternal && track.sourceMount == nil
-    }
-
-    private var choiceColumns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 8), count: dynamicTypeSize.isAccessibilitySize ? 2 : 3)
+        !showsSpeedOnlyMode
     }
 
     private var channelColumns: [GridItem] {

@@ -15,19 +15,21 @@ struct EmptyStateView: View {
     var body: some View {
         VStack(spacing: 14) {
             Image(systemName: systemImage)
-                .font(.system(size: 44, weight: .light))
+                .font(.system(size: 48, weight: .light))
                 .foregroundStyle(NeiroTheme.textTertiary)
 
-            Text(title)
-                .font(.headline)
-                .foregroundStyle(NeiroTheme.textPrimary)
+            VStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 16.5, weight: .semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
 
-            if let message {
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
+                if let message {
+                    Text(message)
+                        .font(.subheadline)
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                }
             }
 
             if let actionTitle, let action {
@@ -36,7 +38,8 @@ struct EmptyStateView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding()
+        .padding(.horizontal, 24)
+        .padding(.vertical, 32)
     }
 }
 
@@ -46,15 +49,15 @@ struct InlineEmptyState: View {
     var systemImage: String = "tray"
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             Image(systemName: systemImage)
-                .font(.title2)
+                .font(.system(size: 26, weight: .light))
                 .foregroundStyle(NeiroTheme.textTertiary)
             Text(title)
-                .font(.footnote)
+                .font(.subheadline)
                 .foregroundStyle(NeiroTheme.textSecondary)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
+        .padding(.vertical, 30)
     }
 }

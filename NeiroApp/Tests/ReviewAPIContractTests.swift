@@ -131,6 +131,40 @@ final class ReviewAPIContractTests: XCTestCase {
         XCTAssertNil(ReviewContractURLProtocol.request(host: host))
     }
 
+    @MainActor
+    func testEnsureCompleteReviewReusesExhaustedSessionIndexAndRefreshesOnForce() async throws {
+        let (api, host, session) = makeAPI()
+        defer { session.invalidateAndCancel(); ReviewContractURLProtocol.remove(host: host) }
+        let auth = AuthSession(api: ReviewBatchAuthAPI(client: api.client), keychain: ReviewBatchKeychain())
+        await auth.login(name: "owner", password: "test")
+        let service = UserReviewService(api: api, auth: auth)
+        await service.ensureSynced()
+
+        ReviewContractURLProtocol.respond(host: host, responses: [
+            (200, #"{"works":[{"id":1,"title":"marked","progress":"marked","userRating":5,"review_text":"keep"}],"pagination":{"currentPage":1,"pageSize":100,"totalCount":101}}"#),
+            (200, #"{"works":[{"id":2,"title":"listened","progress":"listened"}],"pagination":{"currentPage":2,"pageSize":100,"totalCount":101}}"#),
+            (200, #"{"works":[{"id":1,"title":"marked","progress":"marked","userRating":5,"review_text":"keep"},{"id":99,"title":"remote","progress":"listening"}],"pagination":{"currentPage":1,"pageSize":100,"totalCount":2}}"#)
+        ])
+
+        await service.ensureCompleteReview(for: 50)
+        XCTAssertEqual(service.snapshot(for: 50)?.completeness, .complete)
+        XCTAssertNil(service.snapshot(for: 50)?.progress)
+        XCTAssertEqual(service.snapshot(for: 1)?.reviewText, "keep")
+        XCTAssertEqual(service.snapshot(for: 2)?.progress, .listened)
+        XCTAssertEqual(ReviewContractURLProtocol.requestCount(host: host), 2)
+
+        // 同一会话内再次进入其他未标记作品时直接命中已耗尽的全量索引，不重复请求 `/api/review`。
+        await service.ensureCompleteReview(for: 99)
+        XCTAssertEqual(service.snapshot(for: 99)?.completeness, .complete)
+        XCTAssertNil(service.snapshot(for: 99)?.progress)
+        XCTAssertEqual(ReviewContractURLProtocol.requestCount(host: host), 2)
+
+        // 显式强制刷新时绕过索引缓存，回源拉取远端新增标记。
+        await service.ensureCompleteReview(for: 99, forceRefresh: true)
+        XCTAssertEqual(service.snapshot(for: 99)?.progress, .listening)
+        XCTAssertEqual(ReviewContractURLProtocol.requestCount(host: host), 3)
+    }
+
     func testPageSelectionAccumulatesAndDeduplicates() throws {
         let one = try JSONDecoder().decode(Work.self, from: Data(#"{"id":1,"title":"one"}"#.utf8))
         let two = try JSONDecoder().decode(Work.self, from: Data(#"{"id":2,"title":"two"}"#.utf8))
@@ -168,6 +202,7 @@ final class ReviewAPIContractTests: XCTestCase {
 private final class ReviewContractURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var requests: [String: URLRequest] = [:]
+    private static var counts: [String: Int] = [:]
     private static var responses: [String: [(Int, String)]] = [:]
     static func respond(host: String, responses values: [(Int, String)]) {
         lock.lock(); defer { lock.unlock() }
@@ -178,9 +213,14 @@ private final class ReviewContractURLProtocol: URLProtocol {
         lock.lock(); defer { lock.unlock() }
         return requests[host]
     }
+    static func requestCount(host: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return counts[host] ?? 0
+    }
     static func remove(host: String) {
         lock.lock(); defer { lock.unlock() }
         requests.removeValue(forKey: host)
+        counts.removeValue(forKey: host)
         responses.removeValue(forKey: host)
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -206,6 +246,7 @@ private final class ReviewContractURLProtocol: URLProtocol {
         Self.lock.lock()
         let host = request.url!.host!
         Self.requests[host] = captured
+        Self.counts[host, default: 0] += 1
         let configured = Self.responses[host]?.isEmpty == false ? Self.responses[host]?.removeFirst() : nil
         Self.lock.unlock()
         let response = HTTPURLResponse(url: request.url!, statusCode: configured?.0 ?? 200, httpVersion: nil, headerFields: nil)!

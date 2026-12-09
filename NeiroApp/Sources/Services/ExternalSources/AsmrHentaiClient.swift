@@ -19,8 +19,8 @@ actor AsmrHentaiClient {
 
     init(session: URLSession) { self.session = session }
 
-    func browse(page: Int) async throws -> AsmrHentaiDiscoverPage {
-        try await request("Discover", body: DiscoverRequest(b: page - 1))
+    func browse(page: Int, sort: AsmrHentaiDiscoverSort = .latestUpload) async throws -> AsmrHentaiDiscoverPage {
+        try await request("Discover", body: DiscoverRequest(b: page - 1, c: sort.rawValue))
     }
 
     func search(keyword: String, page: Int) async throws -> AsmrHentaiSearchPage {
@@ -150,7 +150,7 @@ actor AsmrHentaiClient {
     private struct DiscoverRequest: Encodable {
         let a = "ja"
         let b: Int
-        let c = 0
+        let c: Int
         let d: [String] = []
     }
 
@@ -187,15 +187,23 @@ struct AsmrHentaiSearchPage: Decodable, Sendable {
     enum CodingKeys: String, CodingKey { case works = "a", totalPages = "b" }
 }
 
+enum AsmrHentaiDiscoverSort: Int, Sendable {
+    /// 站点主页：`最新上传`
+    case latestUpload = 0
+    /// 站点 `/release/`：`最新发布`
+    case latestRelease = 1
+}
+
 struct AsmrHentaiInfo: Decodable, Sendable {
     let key: String
     let title: String
     let circle: String?
+    let ageRating: String?
     let publishedAt: Double?
     let genres: [String]
     let directories: [Directory]
     enum CodingKeys: String, CodingKey {
-        case key = "a", title = "b", circle = "c", publishedAt = "e", genres = "f", directories = "h"
+        case key = "a", title = "b", circle = "c", ageRating = "d", publishedAt = "e", genres = "f", directories = "h"
     }
 
     struct Directory: Decodable, Sendable {

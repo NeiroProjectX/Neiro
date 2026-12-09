@@ -24,12 +24,13 @@ struct SynchronizedLyricsView: View {
     @State private var resumeToken = 0
 
     var body: some View {
+        let currentEntryID = document.index(at: player.position).map { document.entries[$0].id }
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: spacing) {
                     Color.clear.frame(height: topPadding)
                     ForEach(document.entries) { entry in
-                        lyricRow(entry, isCurrent: isCurrent(entry))
+                        lyricRow(entry, isCurrent: entry.id == currentEntryID)
                             .id(entry.id)
                             .onTapGesture {
                                 player.seek(to: entry.start)
@@ -108,12 +109,5 @@ struct SynchronizedLyricsView: View {
         lastScrollIndex = nil  // 重置以强制下一次 autoScroll 滚动
         resumeToken += 1
         autoScroll(proxy: proxy, at: time)
-    }
-
-    // MARK: - 辅助
-
-    private func isCurrent(_ entry: TimedSubtitle) -> Bool {
-        guard let idx = document.index(at: player.position) else { return false }
-        return document.entries[idx].id == entry.id
     }
 }

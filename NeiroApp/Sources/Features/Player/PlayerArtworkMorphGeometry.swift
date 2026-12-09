@@ -10,9 +10,9 @@ struct PlayerArtworkMorphGeometry: Equatable {
     /// 形变进度 0...1；0 为纯大封面态，1 为已贴合槽位。
     let progress: CGFloat
 
-    /// 大封面起始圆角（与 `artwork(metrics:morph:)` 的 12 一致）。
+    /// 大封面起始圆角（与全屏播放器封面圆角 12 一致）。
     static let heroCornerRadius: CGFloat = 12
-    /// 迷你头栏槽位圆角（与 `miniArtworkHeader` 的 8 一致）。
+    /// 迷你头栏槽位目标圆角（8pt；当前 `miniArtworkHeader` 裁剪圆角为 7pt）。
     static let slotCornerRadius: CGFloat = 8
     /// 头栏整体滑入量：大封面的横向插值终点与它对齐，保证硬交接点 x 完全一致。
     static let headerSlideIn: CGFloat = 16

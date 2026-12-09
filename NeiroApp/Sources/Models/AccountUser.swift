@@ -2,7 +2,7 @@ import Foundation
 
 /// 账户资料，兼容官方与自建服务的可选字段差异。
 /// 登录与恢复完成后通过 `isValid` 校验用户名，避免将不完整响应视为有效账户。
-struct AccountUser: Codable, Equatable {
+struct AccountUser: Codable, Equatable, Sendable {
     let loggedIn: Bool
     let name: String
     let email: String?

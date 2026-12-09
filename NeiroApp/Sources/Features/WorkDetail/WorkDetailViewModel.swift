@@ -75,10 +75,10 @@ final class WorkDetailViewModel {
     }
     private var lastSeriesTimelineKey: SeriesTimelineCacheKey?
     private var seriesTimelineGeneration: UInt64 = 0
+    @ObservationIgnored private var trackEnrichmentTask: Task<Void, Never>?
     private let api: AsmrAPI
     private let externalSources: ExternalSourceRegistry?
     /// 文件树路径与该路径对应的播放轨道。
-    /// 对测试可见：外源队列构造依赖真实 provider，需要直接驱动这段逻辑。
     struct LocatedAudioTrack {
         let path: [Int]
         var track: AudioTrack
@@ -332,6 +332,8 @@ final class WorkDetailViewModel {
     /// 捕获本次加载的 base URL，防止测速刷新改变封面、音频和字幕的回退地址。
     /// 外源作品改由 provider 提供详情与文件树，不发起任何 asmr.one 请求。
     func load(refreshSource: Bool = false) async {
+        trackEnrichmentTask?.cancel()
+        trackEnrichmentTask = nil
         loadingTargetWorkID = nil
         loadGeneration &+= 1
         directoryLoadStates.removeAll()
@@ -393,8 +395,15 @@ final class WorkDetailViewModel {
         await switchWork(to: id, isSeriesSwitch: true)
     }
 
+    func cancelBackgroundEnrichment() {
+        trackEnrichmentTask?.cancel()
+        trackEnrichmentTask = nil
+    }
+
     private func switchWork(to id: Int, isSeriesSwitch: Bool) async -> Bool {
         guard activeWorkID != id, loadingTargetWorkID != id else { return false }
+        trackEnrichmentTask?.cancel()
+        trackEnrichmentTask = nil
         loadingTargetWorkID = id
         loadGeneration &+= 1
         didAttemptLoad = true
@@ -461,7 +470,12 @@ final class WorkDetailViewModel {
             reportError(ExternalSourceError.providerUnavailable, from: .load)
             return
         }
-        if refreshSource { await provider.invalidateDirectoryCache() }
+        if refreshSource {
+            await provider.invalidateDirectoryCache()
+            if let rj = mount.catalogRJ {
+                await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: [rj])
+            }
+        }
         guard isCurrentLoad(generation) else { return }
         let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
         async let workResp = provider.fetchWork(ref: ref)
@@ -483,6 +497,15 @@ final class WorkDetailViewModel {
             self.directoryLoadStates = Self.initialDirectoryStates(in: nodes, lazy: true)
             self.locatedAudioTracks = batch.tracks
             if let failure = batch.firstFailure { reportError(failure, from: .load) }
+            let needsTrackEnrichment = Self.audioNodesWithPaths(in: nodes)
+                .contains { $0.node.size == nil || $0.node.duration == nil }
+            if needsTrackEnrichment {
+                launchTrackEnrichment(nodes: nodes, ref: ref, mount: mount,
+                                      descriptor: provider.descriptor, provider: provider,
+                                      generation: generation)
+            } else {
+                self.work = Self.withSummedDuration(from: nodes, onto: stampedWork)
+            }
         } catch {
             guard isCurrentLoad(generation) else { return }
             reportError(error, from: .load)
@@ -495,11 +518,95 @@ final class WorkDetailViewModel {
             guard let stampedWork = registry.stampLocalID(fetchedWork, mount: mount) else {
                 throw ExternalSourceError.identityAllocationFailed
             }
-            self.work = stampedWork
+            self.work = Self.withSummedDuration(from: self.tracks, onto: stampedWork)
         } catch {
             guard isCurrentLoad(generation), loadFailure == nil else { return }
             reportError(error, from: .load)
         }
+    }
+
+    private func launchTrackEnrichment(nodes: [TrackNode],
+                                       ref: SourceWorkRef,
+                                       mount: SourceMountIdentity,
+                                       descriptor: ExternalSourceDescriptor,
+                                       provider: any ExternalSourceProvider,
+                                       generation: UInt64) {
+        trackEnrichmentTask?.cancel()
+        trackEnrichmentTask = Task { [weak self] in
+            let enrichedNodes = await provider.enrichTracks(nodes, ref: ref)
+            guard !Task.isCancelled, let self, self.isCurrentLoad(generation) else { return }
+            let mergedNodes = Self.preservingLoadedDirectories(from: self.tracks, into: enrichedNodes)
+            self.tracks = mergedNodes
+            let baseWork = self.work ?? self.initialWork
+            let updatedWork = Self.withSummedDuration(from: mergedNodes, onto: baseWork)
+            self.work = updatedWork
+            self.locatedAudioTracks = self.buildExternalAudioTracks(
+                from: mergedNodes, work: updatedWork, mount: mount, descriptor: descriptor
+            ).tracks
+        }
+    }
+
+    private static func preservingLoadedDirectories(from current: [TrackNode], into enriched: [TrackNode]) -> [TrackNode] {
+        guard current.count == enriched.count else { return enriched }
+        return zip(current, enriched).map { existing, updated in
+            guard existing.isFolder, updated.isFolder,
+                  let existingChildren = existing.children, !existingChildren.isEmpty else {
+                return updated
+            }
+            if updated.children?.isEmpty != false {
+                return (try? TrackNode(
+                    type: updated.type, title: updated.title, hash: updated.hash, work: updated.work,
+                    workTitle: updated.workTitle, mediaStreamUrl: updated.mediaStreamUrl,
+                    mediaDownloadUrl: updated.mediaDownloadUrl, size: updated.size, duration: updated.duration,
+                    children: existingChildren, sourceTrackMount: updated.sourceTrackMount,
+                    sourceModifiedAt: updated.sourceModifiedAt, formatHint: updated.formatHint
+                )) ?? updated
+            }
+            let mergedChildren = preservingLoadedDirectories(from: existingChildren, into: updated.children ?? [])
+            return (try? TrackNode(
+                type: updated.type, title: updated.title, hash: updated.hash, work: updated.work,
+                workTitle: updated.workTitle, mediaStreamUrl: updated.mediaStreamUrl,
+                mediaDownloadUrl: updated.mediaDownloadUrl, size: updated.size, duration: updated.duration,
+                children: mergedChildren, sourceTrackMount: updated.sourceTrackMount,
+                sourceModifiedAt: updated.sourceModifiedAt, formatHint: updated.formatHint
+            )) ?? updated
+        }
+    }
+
+    private static func withSummedDuration(from nodes: [TrackNode], onto work: Work) -> Work {
+        if let existingDuration = work.externalMetadata?.totalDurationSeconds, existingDuration > 0 {
+            return work
+        }
+        let durations = audioNodesWithPaths(in: nodes).compactMap(\.node.duration).filter { $0 > 0 }
+        guard !durations.isEmpty else { return work }
+        let summed = Int(durations.reduce(0, +).rounded())
+        guard summed > 0 else { return work }
+        var copy = work
+        let existing = work.externalMetadata ?? ExternalWorkMetadata()
+        copy.externalMetadata = ExternalWorkMetadata(
+            price: existing.price,
+            officialPrice: existing.officialPrice,
+            isOnSale: existing.isOnSale,
+            discountRate: existing.discountRate,
+            rating: existing.rating,
+            ratingCount: existing.ratingCount,
+            salesCount: existing.salesCount,
+            releaseDate: existing.releaseDate,
+            publishedDate: existing.publishedDate,
+            updatedDate: existing.updatedDate,
+            sourceModifiedAt: existing.sourceModifiedAt,
+            genres: existing.genres,
+            audioChapters: existing.audioChapters,
+            categories: existing.categories,
+            creators: existing.creators,
+            circleName: existing.circleName,
+            voiceActors: existing.voiceActors,
+            ageRating: existing.ageRating,
+            totalDurationSeconds: summed,
+            hasCatalogEnrichment: existing.hasCatalogEnrichment,
+            localizedVariants: existing.localizedVariants
+        )
+        return copy
     }
 
     private struct ExternalTrackBatch {
@@ -577,7 +684,7 @@ final class WorkDetailViewModel {
         return playbackQueue(at: located.path, requested: requested, formatOrder: formatOrder)
     }
 
-    /// 有目录身份时优先精确定位；旧快照仅允许唯一 hash，绝不根据标题猜测版本。
+    /// 有目录身份时优先精确定位；旧快照仅允许唯一 hash，不根据标题猜测版本。
     func resumePlaybackQueue(track: AudioTrack, formatOrder: [String]) -> (tracks: [AudioTrack], startIndex: Int)? {
         guard let context = track.subtitleContext else {
             guard let hash = track.hash, !hash.isEmpty else { return nil }

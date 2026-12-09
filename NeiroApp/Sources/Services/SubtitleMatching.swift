@@ -63,8 +63,11 @@ enum SubtitleGrouping {
             guard fileIDs.isEmpty || fileIDs == ids else {
                 return unresolved(path: path, scope: path, reason: "字幕文件名与最近作品目录的 RJ 冲突，需手动关联。")
             }
+            // 仅保留位于作品 RJ 目录外层的显式版本/分碟/语言/角色目录，跳过纯整合包或分类包装层。
             let inheritedDirectories = ancestors.prefix(scopeIndex).filter {
-                SubtitleRJ.extract(from: $0).isEmpty && SubtitleRJ.removingArchiveExtension($0) == $0
+                SubtitleRJ.extract(from: $0).isEmpty
+                    && SubtitleRJ.removingArchiveExtension($0) == $0
+                    && SubtitleMatching.isInheritedWorkBoundaryDirectory($0)
             }
             var relative = Array(inheritedDirectories)
             // 即使与 RJ 同目录，也不能丢弃版本或分碟信息。
@@ -101,26 +104,133 @@ struct SubtitlePathCandidate: Hashable, Sendable {
     var scopeID: String?
 }
 
+struct SubtitleMatchLookupIndex: Sendable {
+    private struct WorkKey: Hashable, Sendable {
+        let catalogueID: String
+        let workID: Int
+    }
+
+    private let groupsByWork: [WorkKey: [SubtitleWorkGroup]]
+    private let groupsByRJ: [String: [SubtitleWorkGroup]]
+    private let externalConflictRJs: Set<String>
+    private let entriesByGroupID: [String: [SubtitleLibraryEntry]]
+    let assetsByID: [String: SubtitleLibraryAsset]
+    let packageNames: [String: String]
+
+    init(snapshot: SubtitleLibrarySnapshot) {
+        var byWork: [WorkKey: [SubtitleWorkGroup]] = [:]
+        var byRJ: [String: [SubtitleWorkGroup]] = [:]
+        for group in snapshot.groups {
+            if let work = group.resolvedWork {
+                byWork[WorkKey(catalogueID: work.catalogueID, workID: work.workID), default: []].append(group)
+            }
+            if group.recognitionIssue == nil, !group.isManuallyAssociated, let rj = group.detectedSourceID {
+                byRJ[rj, default: []].append(group)
+            }
+        }
+        groupsByWork = byWork
+        groupsByRJ = byRJ
+        externalConflictRJs = Set(snapshot.verifiedWorks.compactMap { work in
+            guard work.catalogueID != "asmr.one" else { return nil }
+            return SubtitleRJ.normalized(work.sourceID)
+        })
+        entriesByGroupID = Dictionary(grouping: snapshot.entries, by: \.groupID)
+        assetsByID = Dictionary(snapshot.assets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        packageNames = Dictionary(snapshot.packages.map { ($0.id, $0.fileName) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func candidateGroups(for context: SubtitleTrackContext) -> [SubtitleWorkGroup] {
+        if let exact = groupsByWork[WorkKey(catalogueID: context.catalogueID, workID: context.workID)],
+           !exact.isEmpty {
+            return exact
+        }
+        guard context.catalogueID == "asmr.one",
+              let normalizedRJ = SubtitleRJ.normalized(context.sourceID),
+              !externalConflictRJs.contains(normalizedRJ) else { return [] }
+        return (groupsByRJ[normalizedRJ] ?? []).filter { group in
+            if group.resolvedWork == nil { return true }
+            return group.resolvedWork?.catalogueID == "asmr.one"
+                && SubtitleRJ.normalized(group.resolvedWork?.sourceID) == normalizedRJ
+        }
+    }
+
+    func entries(for groups: [SubtitleWorkGroup]) -> [SubtitleLibraryEntry] {
+        var result: [SubtitleLibraryEntry] = []
+        for group in groups {
+            if let list = entriesByGroupID[group.id] {
+                result.append(contentsOf: list)
+            }
+        }
+        return result
+    }
+}
+
 /// 远程和本地字幕共用此规则；相似度不能单独触发自动选择。
 enum SubtitleMatching {
-    static let ruleVersion = 4
+    static let ruleVersion = 5
     private static let subtitleExtensions = Set(["lrc", "srt", "vtt", "txt"])
     private static let audioExtensions = Set(["mp3", "wav", "flac", "m4a", "aac", "opus", "ogg", "aiff", "aif", "wma"])
+    private static let subtitleWrapperDirectories = Set([
+        "字幕", "subtitles", "subtitle", "lyrics", "lrc", "srt", "vtt", "ass",
+        "字幕文件", "台本", "台詞", "台词", "脚本", "歌词"
+    ])
+    private static let neutralAudioContainerDirectories = Set([
+        "本編", "本编", "音声", "ボイス", "voice", "tracks", "track"
+    ])
     private static let discExpression = try! NSRegularExpression(pattern: #"^(?:cd|disc|disk)[\s_-]*([0-9]+)$"#)
+    private static let bundleCountExpression = try! NSRegularExpression(pattern: #"\[[0-9]+\s*部\]"#)
+    private static let pureDateExpression = try! NSRegularExpression(pattern: #"^20[0-9]{2}(?:[-_.]?[0-9]{2}){1,2}$"#)
+    private static let archiveBundleKeywords = ["整合包", "前置包", "补丁包", "合集", "字幕包"]
+    private static let workBoundaryTokens = Set([
+        "se", "nose", "secut", "seあり", "seなし", "se有り", "se無し",
+        "ja", "jp", "zh", "cn", "en", "ko", "kr",
+        "中文", "汉化", "简中", "繁中", "日文", "原版", "双语", "cd", "disc", "disk"
+    ])
+    private static let seWithTokens = Set(["se", "seあり", "se有り", "效果音", "音效"])
+    private static let seWithoutTokens = Set(["nose", "seなし", "se無し", "无音效", "無効果音"])
+    private static let languageGroups: [String: String] = [
+        "ja": "ja", "jp": "ja", "日文": "ja", "日本語": "ja", "日语": "ja",
+        "zh": "zh", "cn": "zh", "中文": "zh", "汉化": "zh", "简中": "zh", "繁中": "zh", "简体": "zh", "繁体": "zh",
+        "en": "en", "english": "en", "ko": "ko", "kr": "ko"
+    ]
+    private static let videoBoundaryKeywords = ["動画", "video", "mp4"]
+    private static let talkRoleKeywords = [
+        "フリートーク", "フリト", "キャストトーク", "ボーナストーク", "アフタートーク",
+        "freetalk", "free talk", "free-talk", "free_talk", "aftertalk", "after talk", "cast talk",
+        "自由访谈", "声优访谈", "访谈", "闲聊", "あとがき", "挨拶", "あいさつ", "感言", "感想"
+    ]
+    private static let bonusRoleKeywords = [
+        "omake", "おまけ", "オマケ", "特典", "bonus", "番外"
+    ]
+    private static let previewRoleKeywords = [
+        "trailer", "preview", "teaser", "予告", "试听", "試し聴き", "サンプル", "sample"
+    ]
+
+    private enum TrackRole: Hashable {
+        case talk, bonus, preview
+    }
+
     private static let formatDirectoryExpression: NSRegularExpression = {
         let formats = audioExtensions.sorted().joined(separator: "|")
         let ordinal = #"(?:[0-9]+[\s._:-]+|\[[0-9]+\][\s._:-]*)?"#
         let separators = #"[\s_.:()\[\]-]"#
-        // 只有质量标签中的明确编码信息可以忽略。
-        let quality = #"(?:[0-9]+(?:\.[0-9]+)?\s*(?:bits?|k?hz|kbps)|[0-9]+k(?:[0-9]+b)?|vbr)"#
-        return try! NSRegularExpression(pattern: "^\(ordinal)(?:\(formats))(?:\(separators)+\(quality))*\(separators)*$")
+        let prefixQualifiers = #"(?:高音質|高音质|無損|无损|音源|音声|音質|音质|lossless|hi[\s-]?res|binaural|バイノーラル)"#
+        let suffixQualifiers = #"(?:[0-9]+(?:\.[0-9]+)?\s*(?:bits?|b|k?hz|kbps)|[0-9]+k(?:[0-9]+b)?|vbr|高音質|高音质|無損|无损|音源|音声|音質|音质|lossless|hi[\s-]?res|binaural|バイノーラル|asmr)"#
+        return try! NSRegularExpression(
+            pattern: "^\(ordinal)(?:\(prefixQualifiers)\(separators)+)?(?:\(formats))(?:\(separators)+\(suffixQualifiers))*\(separators)*$"
+        )
     }()
 
     static func automaticMatch(audioPath: [String], candidates: [SubtitlePathCandidate], audioScopeID: String? = nil) -> String? {
         let matches = matchingCandidateIDs(audioPath: audioPath, candidates: candidates, audioScopeID: audioScopeID)
         if matches.count == 1 { return matches.first }
         guard matches.isEmpty else { return nil }
-        return ordinalFallbackMatch(audioPath: audioPath, candidates: candidates, audioScopeID: audioScopeID)
+        if let ordinalMatch = ordinalFallbackMatch(audioPath: audioPath, candidates: candidates, audioScopeID: audioScopeID) {
+            return ordinalMatch
+        }
+        guard audioScopeID == nil else { return nil }
+        let uniqueScope = workScopeUniqueMatch(audioPath: audioPath, candidates: candidates).ids
+        return uniqueScope.count == 1 ? uniqueScope.first : nil
     }
 
     private static func matchingCandidateIDs(audioPath: [String], candidates: [SubtitlePathCandidate], audioScopeID: String? = nil) -> Set<String> {
@@ -136,24 +246,69 @@ enum SubtitleMatching {
                 && (candidate.path.explicitFormat == nil || candidate.path.explicitFormat == audio.explicitFormat)
                 ? candidate.id : nil
         })
-        guard exact.isEmpty, audio.explicitFormat != nil else { return exact }
-        // 只消去明确的格式包装；排序编号和音质可不同，内容、分碟与版本目录必须一致。
-        let contentDirectories = audio.contentDirectories
+        guard exact.isEmpty else { return exact }
+        if audio.explicitFormat != nil {
+            // 只消去纯格式目录；排序编号和音质标签可不同，版本、分碟与语言目录须保持一致。
+            let contentDirectories = audio.contentDirectories
+            let formatRelaxed = Set(comparable.compactMap { candidate in
+                candidate.path.contentDirectories == contentDirectories ? candidate.id : nil
+            })
+            if !formatRelaxed.isEmpty { return formatRelaxed }
+        }
+        // 兼容字幕包装、整合包顶层归档与「RJ + 标题」外壳目录，保留分碟、语言、音效与角色边界。
+        let packagedDirectories = audio.packagingDirectories
+        let packaged = Set(comparable.compactMap { candidate in
+            candidate.path.packagingDirectories == packagedDirectories ? candidate.id : nil
+        })
+        if !packaged.isEmpty { return packaged }
+        // 无目录结构可比时（如单轨文件名），仅在角色一致下做同名收口。
+        guard audioPath.count == 1 else { return [] }
+        let audioRoles = audio.trackRoles
         return Set(comparable.compactMap { candidate in
-            candidate.path.contentDirectories == contentDirectories ? candidate.id : nil
+            candidate.path.trackRoles == audioRoles ? candidate.id : nil
         })
     }
 
-    /// 轨道序号回退：路径匹配无果时，音轨与字幕的显式序号（track N / 第N话 / 前导编号）
-    /// 唯一一致才返回候选；歧义一律交还手动，不自动绑定。
+    /// 跨多格式/外层包装目录的作品级唯一收口：无分碟、版本、语言、格式修饰词和角色冲突时，
+    /// 若整个作品下仅有一条唯一同名或唯一同序号字幕，则直接自动绑定。
+    private static func workScopeUniqueMatch(audioPath: [String], candidates: [SubtitlePathCandidate])
+        -> (ids: Set<String>, ordinalMatched: Bool) {
+        guard let audio = comparisonPath(audioPath, subtitle: false) else { return ([], false) }
+        guard !audio.hasUnstrippedFormatModifier, !audio.hasVideoBoundary else { return ([], false) }
+        let candidatePaths = candidates.compactMap { candidate -> (id: String, path: ComparisonPath)? in
+            guard let parsed = comparisonPath(candidate.path, subtitle: true),
+                  !parsed.hasUnstrippedFormatModifier,
+                  !parsed.hasVideoBoundary else { return nil }
+            return (candidate.id, parsed)
+        }
+        let allDiscs = Set(candidatePaths.compactMap(\.path.discNumber))
+        let compatible = candidatePaths.filter { item in
+            isScopeCompatible(audio: audio, subtitle: item.path, multiDiscWork: allDiscs.count > 1)
+        }
+        let stemMatches = Set(compatible.compactMap { item -> String? in
+            if item.path.stem == audio.stem { return item.id }
+            return nil
+        })
+        if !stemMatches.isEmpty { return (stemMatches, false) }
+        guard let audioOrdinal = trackOrdinal(in: audio.stem) else { return ([], false) }
+        let ordinalMatches = Set(compatible.compactMap { item in
+            trackOrdinal(in: item.path.stem) == audioOrdinal ? item.id : nil
+        })
+        return (ordinalMatches, true)
+    }
+
+    /// 轨道序号回退：仅当目录层、音轨角色一致且序号唯一对应时生效。
     private static func ordinalFallbackMatch(audioPath: [String], candidates: [SubtitlePathCandidate],
                                              audioScopeID: String? = nil) -> String? {
         guard let audio = comparisonPath(audioPath, subtitle: false),
               let audioOrdinal = trackOrdinal(in: audio.stem) else { return nil }
+        let audioRoles = audio.trackRoles
+        let audioDirs = audio.ordinalDirectories
         let matches = Set(candidates.compactMap { candidate -> String? in
             if let audioScopeID, candidate.scopeID != audioScopeID { return nil }
             guard let subtitle = comparisonPath(candidate.path, subtitle: true),
-                  subtitle.ordinalDirectories == audio.ordinalDirectories,
+                  subtitle.ordinalDirectories == audioDirs,
+                  subtitle.trackRoles == audioRoles,
                   let ordinal = trackOrdinal(in: subtitle.stem), ordinal == audioOrdinal else { return nil }
             return candidate.id
         })
@@ -183,29 +338,34 @@ enum SubtitleMatching {
         return nil
     }
 
-    /// 时长守门：同步字幕末行与音轨时长偏差超过 35% 视为可疑错配；
-    /// 任一数据缺失或音轨过短时放行，维持既有行为。
+    /// 仅当时长有效且同步字幕末行未显著短于音轨（误差 ≤ 35%）时放行；缺少任一时长的旧记录直接放行。
     static func passesDurationGate(ending: Double, duration: Double?) -> Bool {
         guard let duration, duration.isFinite, duration >= 90, ending.isFinite, ending >= 30 else { return true }
         return abs(ending - duration) / max(duration, ending) <= 0.35
     }
 
-    static func resolve(context: SubtitleTrackContext, snapshot: SubtitleLibrarySnapshot) -> SubtitleMatchResolution {
-        let groups = Set(snapshot.groups.filter {
-            $0.resolvedWork?.catalogueID == context.catalogueID && $0.resolvedWork?.workID == context.workID
-        }.map(\.id))
-        let entries = snapshot.entries.filter { groups.contains($0.groupID) }
-        let packageNames = Dictionary(uniqueKeysWithValues: snapshot.packages.map { ($0.id, $0.fileName) })
-        let groupsByID = Dictionary(uniqueKeysWithValues: snapshot.groups.map { ($0.id, $0) })
+    static func resolve(context: SubtitleTrackContext, snapshot: SubtitleLibrarySnapshot,
+                        lookup: SubtitleMatchLookupIndex? = nil) -> SubtitleMatchResolution {
+        let index = lookup ?? SubtitleMatchLookupIndex(snapshot: snapshot)
+        let matchedGroups = index.candidateGroups(for: context)
+        let entries = index.entries(for: matchedGroups)
+        let packageNames = index.packageNames
+        let groupsByID = Dictionary(uniqueKeysWithValues: matchedGroups.map { ($0.id, $0) })
         let unconfirmedEntries = Set(entries.filter { entry in
             groupsByID[entry.groupID]?.scopePath.isEmpty == true
                 && SubtitleGrouping.inheritsUnconfirmedPackageScope(packageNames[entry.packageID] ?? "")
         }.map(\.id))
-        let pathCandidates = entries.filter { !unconfirmedEntries.contains($0.id) }.map {
+        let pathCandidates = entries.map {
             SubtitlePathCandidate(id: $0.id, path: $0.relativeTrackPath.split(separator: "/").map(String.init))
         }
         var matchedEntries = context.scopeDisambiguator == nil
             ? matchingCandidateIDs(audioPath: context.relativePath, candidates: pathCandidates) : []
+        if context.scopeDisambiguator == nil, context.relativePath.count == 1, matchedEntries.count > 1 {
+            // 无目录上下文时：多目录命中同内容（相同 assetID）视为同一份字幕；不同内容才交由用户选择。
+            let entriesByID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
+            let distinctAssets = Set(matchedEntries.compactMap { entriesByID[$0]?.assetID })
+            if distinctAssets.count > 1 { matchedEntries.removeAll() }
+        }
         var ordinalMatched = false
         if context.scopeDisambiguator == nil {
             if matchedEntries.count > 1 {
@@ -219,15 +379,27 @@ enum SubtitleMatching {
                       let ordinalCandidate = ordinalFallbackMatch(audioPath: context.relativePath, candidates: pathCandidates) {
                 matchedEntries = [ordinalCandidate]
                 ordinalMatched = true
+            } else if matchedEntries.isEmpty {
+                let fallback: (ids: Set<String>, ordinalMatched: Bool) = workScopeUniqueMatch(
+                    audioPath: context.relativePath, candidates: pathCandidates)
+                if !fallback.ids.isEmpty {
+                    let entriesByID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
+                    let distinctAssets = Set(fallback.ids.compactMap { entriesByID[$0]?.assetID })
+                    if distinctAssets.count == 1 {
+                        matchedEntries = fallback.ids
+                        ordinalMatched = fallback.ordinalMatched
+                    }
+                }
             }
         }
-        // 时长守门：自动绑定的唯一候选若末行与音轨时长严重不符，降级为手动确认，防错配。
+        // 外层压缩包仍带版本或来源后缀时保留人工确认，禁止随同内容或编号继承直接自动绑定。
+        matchedEntries.subtract(unconfirmedEntries)
+        // 时长守门：自动绑定的唯一候选若末行与音轨时长偏差过大，降级为手动确认，防错配。
         var durationRejected = false
         if !matchedEntries.isEmpty {
-            let assetsByID = Dictionary(uniqueKeysWithValues: snapshot.assets.map { ($0.id, $0) })
             let entriesByID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
             matchedEntries = matchedEntries.filter { entryID in
-                guard let entry = entriesByID[entryID], let asset = assetsByID[entry.assetID],
+                guard let entry = entriesByID[entryID], let asset = index.assetsByID[entry.assetID],
                       let ending = asset.endingSeconds else { return true }
                 let passes = passesDurationGate(ending: ending, duration: context.duration)
                 if !passes { durationRejected = true }
@@ -271,6 +443,28 @@ enum SubtitleMatching {
                                        candidates: candidates, diagnostic: diagnostic)
     }
 
+    static func candidateGroups(for context: SubtitleTrackContext, in snapshot: SubtitleLibrarySnapshot) -> [SubtitleWorkGroup] {
+        let exact = snapshot.groups.filter {
+            $0.resolvedWork?.catalogueID == context.catalogueID && $0.resolvedWork?.workID == context.workID
+        }
+        if !exact.isEmpty { return exact }
+        guard context.catalogueID == "asmr.one",
+              let normalizedRJ = SubtitleRJ.normalized(context.sourceID) else { return [] }
+        // 仅主站在未关联或多版本同 RJ 时按标准化 RJ 实时兜底定位组，外源目录不跨站借用。
+        let hasExternalCatalogueConflict = snapshot.verifiedWorks.contains {
+            $0.catalogueID != "asmr.one" && SubtitleRJ.normalized($0.sourceID) == normalizedRJ
+        }
+        guard !hasExternalCatalogueConflict else { return [] }
+        return snapshot.groups.filter { group in
+            guard group.recognitionIssue == nil,
+                  !group.isManuallyAssociated,
+                  group.detectedSourceID == normalizedRJ else { return false }
+            if group.resolvedWork == nil { return true }
+            return group.resolvedWork?.catalogueID == "asmr.one"
+                && SubtitleRJ.normalized(group.resolvedWork?.sourceID) == normalizedRJ
+        }
+    }
+
     private struct ComparisonPath {
         let directories: [String]
         let stem: String
@@ -278,10 +472,128 @@ enum SubtitleMatching {
 
         var contentDirectories: [String] { directories.filter { !SubtitleMatching.isFormatDirectory($0) } }
 
-        // 只消去明确的字幕包装，保留分碟、语言、音效与内容版本边界。
-        var ordinalDirectories: [String] {
-            contentDirectories.filter { !["字幕", "subtitles", "subtitle", "lyrics"].contains($0) }
+        /// 剥离字幕容器、纯归档批次、中性音频外壳及无版本后缀的「RJ + 标题」目录，保留分碟、语言、音效与角色边界。
+        var packagingDirectories: [String] {
+            var result = contentDirectories.filter {
+                !SubtitleMatching.isSubtitleWrapperDirectory($0)
+                    && !SubtitleMatching.isNeutralAudioContainerDirectory($0)
+            }
+            while let first = result.first,
+                  SubtitleMatching.isArchiveBundleWrapper(first) || SubtitleMatching.isWorkRJTitleWrapper(first) {
+                result.removeFirst()
+            }
+            return result
         }
+
+        var ordinalDirectories: [String] { packagingDirectories }
+
+        var trackRoles: Set<TrackRole> {
+            SubtitleMatching.detectTrackRoles(in: directories + [stem])
+        }
+
+        var discNumber: Int? {
+            for component in directories {
+                if component.hasPrefix("disc:"), let number = Int(component.dropFirst(5)) { return number }
+            }
+            return nil
+        }
+
+        var seMarkers: Set<String> {
+            var markers: Set<String> = []
+            for token in boundaryTokens {
+                if SubtitleMatching.seWithTokens.contains(token) { markers.insert("se") }
+                else if token == "secut" { markers.insert("secut") }
+                else if SubtitleMatching.seWithoutTokens.contains(token) { markers.insert("nose") }
+            }
+            return markers
+        }
+
+        var languageMarkers: Set<String> {
+            Set(boundaryTokens.compactMap { SubtitleMatching.languageGroups[$0] })
+        }
+
+        var hasVideoBoundary: Bool {
+            directories.contains { dir in
+                SubtitleMatching.videoBoundaryKeywords.contains { dir.contains($0) }
+            }
+        }
+
+        var hasUnstrippedFormatModifier: Bool {
+            directories.contains { component in
+                guard !SubtitleMatching.isFormatDirectory(component) else { return false }
+                let tokens = component.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+                return tokens.contains { SubtitleMatching.audioExtensions.contains($0) }
+            }
+        }
+
+        private var boundaryTokens: [String] {
+            (directories + [stem]).flatMap { $0.split { !$0.isLetter && !$0.isNumber }.map(String.init) }
+        }
+    }
+
+    static func isInheritedWorkBoundaryDirectory(_ value: String) -> Bool {
+        let lower = normalized(value)
+        if isArchiveBundleWrapper(lower) { return false }
+        let tokens = lower.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        if tokens.contains(where: { workBoundaryTokens.contains($0) || seWithTokens.contains($0) || seWithoutTokens.contains($0) }) {
+            return true
+        }
+        return !detectTrackRoles(in: [lower]).isEmpty
+            || discExpression.firstMatch(in: lower, range: NSRange(lower.startIndex..<lower.endIndex, in: lower)) != nil
+    }
+
+    private static func isSubtitleWrapperDirectory(_ value: String) -> Bool {
+        subtitleWrapperDirectories.contains(value)
+    }
+
+    private static func isNeutralAudioContainerDirectory(_ value: String) -> Bool {
+        neutralAudioContainerDirectories.contains(value)
+    }
+
+    private static func isArchiveBundleWrapper(_ value: String) -> Bool {
+        if archiveBundleKeywords.contains(where: { value.contains($0) }) { return true }
+        let range = NSRange(value.startIndex..<value.endIndex, in: value)
+        if bundleCountExpression.firstMatch(in: value, range: range) != nil { return true }
+        return pureDateExpression.firstMatch(in: value, range: range) != nil
+    }
+
+    private static func isScopeCompatible(audio: ComparisonPath, subtitle: ComparisonPath, multiDiscWork: Bool) -> Bool {
+        guard audio.trackRoles == subtitle.trackRoles else { return false }
+        if let subFormat = subtitle.explicitFormat, subFormat != audio.explicitFormat { return false }
+        if let aDisc = audio.discNumber, let sDisc = subtitle.discNumber {
+            if aDisc != sDisc { return false }
+        } else if multiDiscWork && (audio.discNumber != nil || subtitle.discNumber != nil) {
+            return false
+        }
+        let aSE = audio.seMarkers, sSE = subtitle.seMarkers
+        if !aSE.isEmpty && !sSE.isEmpty && aSE != sSE { return false }
+        guard aSE.contains("secut") == sSE.contains("secut") else { return false }
+        let aLang = audio.languageMarkers, sLang = subtitle.languageMarkers
+        if !aLang.isEmpty && !sLang.isEmpty && aLang != sLang { return false }
+        return true
+    }
+
+    private static func isWorkRJTitleWrapper(_ value: String) -> Bool {
+        guard SubtitleRJ.extract(from: value).count == 1 else { return false }
+        let tokens = value.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        for token in tokens {
+            if workBoundaryTokens.contains(token) { return false }
+            if discExpression.firstMatch(in: token, range: NSRange(token.startIndex..<token.endIndex, in: token)) != nil {
+                return false
+            }
+        }
+        return detectTrackRoles(in: [value]).isEmpty
+    }
+
+    private static func detectTrackRoles(in components: [String]) -> Set<TrackRole> {
+        var roles: Set<TrackRole> = []
+        for raw in components {
+            let lowered = raw.lowercased()
+            if talkRoleKeywords.contains(where: { lowered.contains($0) }) { roles.insert(.talk) }
+            if bonusRoleKeywords.contains(where: { lowered.contains($0) }) { roles.insert(.bonus) }
+            if previewRoleKeywords.contains(where: { lowered.contains($0) }) { roles.insert(.preview) }
+        }
+        return roles
     }
 
     private static func isFormatDirectory(_ value: String) -> Bool {

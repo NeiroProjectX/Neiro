@@ -8,6 +8,8 @@ struct ContinueListeningSection: View {
     @Environment(\.playbackPersistenceStore) private var store
     @Environment(AuthSession.self) private var auth
     @Environment(UserLibraryService.self) private var library
+    @Environment(UserReviewService.self) private var review: UserReviewService?
+    @Environment(BlocklistStore.self) private var blocklist: BlocklistStore?
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
     @Environment(\.asmrAPI) private var api
     @State private var status: ContinueLoadStatus = .loading
@@ -15,9 +17,12 @@ struct ContinueListeningSection: View {
     @State private var loadGeneration = 0
     @State private var menuLoader = SnapshotWorkMenuLoader()
     @State private var showLogin = false
+    @State private var hasStartedPlaybackInScope = false
+    @State private var blockError: String?
+    private let player = AudioPlayerService.shared
 
     enum ContinueLoadStatus {
-        case loading       // 加载中（不占位，避免闪烁）
+        case loading       // 加载中展示专用骨架，避免内容突然弹出
         case hiddenEmpty   // 无可恢复记录（隐藏整行）
         case content       // 有记录显示
         case error         // 数据库错误 / store 未注入，显示紧凑错误+重试
@@ -26,24 +31,73 @@ struct ContinueListeningSection: View {
     var body: some View {
         Group {
             switch status {
-            case .loading, .hiddenEmpty:
+            case .loading:
+                ContinueListeningSkeleton()
+            case .hiddenEmpty:
                 EmptyView()
             case .content:
-                sectionContent(records)
+                if !visibleRecords.isEmpty {
+                    sectionContent(visibleRecords)
+                }
             case .error:
                 errorRow
             }
         }
         .task { await load() }
+        .onChange(of: player.isPlaybackSessionActive) { _, isActive in
+            guard isActive else { return }
+            hasStartedPlaybackInScope = true
+            status = .hiddenEmpty
+        }
+        .onChange(of: player.currentTrack?.id) { oldID, newID in
+            if newID == nil {
+                hasStartedPlaybackInScope = false
+                Task { await load() }
+            } else if oldID != nil, oldID != newID {
+                hasStartedPlaybackInScope = true
+                status = .hiddenEmpty
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .playbackDataCleared)) { _ in
+            hasStartedPlaybackInScope = false
+            Task { await load() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
+            hasStartedPlaybackInScope = false
             Task { await load() }
         }
         .sheet(isPresented: $showLogin) {
             LoginView()
         }
+        .floatingConfirmation(
+            "屏蔽失败",
+            isPresented: Binding(
+                get: { blockError != nil },
+                set: { if !$0 { blockError = nil } }
+            ),
+            message: blockError ?? "",
+            confirmTitle: "好",
+            cancelTitle: ""
+        ) {}
     }
 
     // MARK: - 作品菜单
+
+    private var resolvedBlocklist: BlocklistStore { blocklist ?? .shared }
+
+    private var visibleRecords: [WorkPlaybackHistoryRecord] {
+        if resolvedBlocklist.temporarilyRevealsBlocked { return records }
+        return records.filter { record in
+            if let cachedWork = menuLoader.cachedWork(for: record.workID) {
+                return !resolvedBlocklist.isBlocked(cachedWork)
+            }
+            return !resolvedBlocklist.isBlocked(
+                workID: record.workID,
+                sourceID: record.sourceID,
+                circleName: record.circleName
+            )
+        }
+    }
 
     private var contextRouter: WorkContextActionRouter {
         WorkContextActionRouter(
@@ -73,19 +127,36 @@ struct ContinueListeningSection: View {
         )
     }
 
+    private func handleRefresh(_ record: WorkPlaybackHistoryRecord) {
+        menuLoader.refreshWork(
+            record: record,
+            api: api,
+            auth: auth,
+            library: library,
+            review: review
+        )
+    }
+
+    private func handleBlock(_ record: WorkPlaybackHistoryRecord) {
+        menuLoader.blockWork(
+            record: record,
+            blocklist: resolvedBlocklist,
+            onSuccess: {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            },
+            onError: { message in
+                blockError = message
+            }
+        )
+    }
+
     @ViewBuilder
     private func sectionContent(_ records: [WorkPlaybackHistoryRecord]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("继续收听")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                Spacer()
-                Text("仅保存在本机")
-                    .font(.caption2)
-                    .foregroundStyle(NeiroTheme.textTertiary)
-            }
-            .padding(.horizontal, 4)
+            Text("继续收听")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .padding(.horizontal, 4)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
@@ -93,10 +164,15 @@ struct ContinueListeningSection: View {
                         ContinueListeningCard(
                             record: record,
                             artworkURL: api?.coverURL(workId: record.workID, type: "240x240"),
+                            largeArtworkURL: api?.coverURL(workId: record.workID, type: "main"),
+                            cachedWork: menuLoader.cachedWork(for: record.workID),
+                            coverReloadToken: menuLoader.coverReloadToken(for: record.workID),
                             favouriteLabel: favouriteLabel,
                             isMenuLoading: menuLoader.isLoading(record.workID),
                             menuErrorMessage: menuLoader.errorMessage(for: record.workID),
-                            onMenuAction: { handleMenuAction(record, $0) }
+                            onMenuAction: { handleMenuAction(record, $0) },
+                            onRefresh: { handleRefresh(record) },
+                            onBlock: { handleBlock(record) }
                         )
                     }
                 }
@@ -124,14 +200,51 @@ struct ContinueListeningSection: View {
         .accessibilityLabel("继续收听读取失败，点按重试")
     }
 
+    /// 播放已起播或用户切换音轨后自动让位于迷你播放器；仅在未起播或切号重置时展示未完续播。
+    static func shouldHideForActivePlayback(
+        isPlaybackSessionActive: Bool,
+        hasStartedPlaybackInScope: Bool
+    ) -> Bool {
+        isPlaybackSessionActive || hasStartedPlaybackInScope
+    }
+
+    nonisolated static func formattedSourceCode(workID: Int, sourceID: String) -> String {
+        let trimmed = sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let upper = trimmed.uppercased()
+            if upper.hasPrefix("RJ") || upper.hasPrefix("VJ") || upper.hasPrefix("BJ") {
+                return upper
+            }
+            return trimmed
+        }
+        return String(format: "RJ%06d", abs(workID))
+    }
+
     // MARK: - 加载
 
     private func load() async {
+        if player.isPlaybackSessionActive {
+            hasStartedPlaybackInScope = true
+        }
+        if Self.shouldHideForActivePlayback(
+            isPlaybackSessionActive: player.isPlaybackSessionActive,
+            hasStartedPlaybackInScope: hasStartedPlaybackInScope
+        ) {
+            status = .hiddenEmpty
+            return
+        }
         guard let store else { status = .error; return }
         loadGeneration += 1
         let gen = loadGeneration
         let result = await store.fetchContinueListening(limit: 4)
         guard gen == loadGeneration else { return }
+        if Self.shouldHideForActivePlayback(
+            isPlaybackSessionActive: player.isPlaybackSessionActive,
+            hasStartedPlaybackInScope: hasStartedPlaybackInScope
+        ) {
+            status = .hiddenEmpty
+            return
+        }
         switch result {
         case .success(let r):
             if r.isEmpty {
@@ -139,6 +252,7 @@ struct ContinueListeningSection: View {
             } else {
                 records = r
                 status = .content
+                menuLoader.prefetchWorks(r, api: api, review: review)
             }
         case .failure:
             status = .error
@@ -150,61 +264,83 @@ struct ContinueListeningSection: View {
 private struct ContinueListeningCard: View {
     let record: WorkPlaybackHistoryRecord
     let artworkURL: URL?
+    let largeArtworkURL: URL?
+    let cachedWork: Work?
+    let coverReloadToken: Int
     let favouriteLabel: (Int) -> (title: String, image: String, disabled: Bool)
     let isMenuLoading: Bool
     let menuErrorMessage: String?
     let onMenuAction: (WorkContextAction) -> Void
+    let onRefresh: () -> Void
+    let onBlock: () -> Void
+    @Environment(UserReviewService.self) private var review: UserReviewService?
+    @Environment(BlocklistStore.self) private var blocklist: BlocklistStore?
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showsDetail = false
+    @State private var isMenuPresented = false
 
     var body: some View {
         cardLabel
-        .neiroCompactContextMenu(onOpen: { showsDetail = true }) {
-            snapshotWorkMenuButtons(
-                workID: record.workID,
-                sourceID: record.sourceID,
-                favouriteLabel: favouriteLabel,
-                onAction: { onMenuAction($0) }
-            )
-        } preview: {
-            menuPreview
-        }
-        .navigationDestination(isPresented: $showsDetail) {
-            PlaybackHistoryWorkDestination(
-                workID: record.workID,
-                snapshot: PlaybackWorkSnapshot(workID: record.workID, title: record.workTitle)
-            )
-        }
-        .accessibilityLabel(String(format: NeiroLocalization.string("继续收听：%@"),
-                                   record.workTitle.isEmpty ? NeiroLocalization.string("未知作品") : record.workTitle))
+            .neiroContextActivation(onOpen: { showsDetail = true }) { isMenuPresented = true }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(.default) { showsDetail = true }
+            .accessibilityAction(named: Text("更多操作")) { isMenuPresented = true }
+            .neiroCompactPopover(
+                isPresented: $isMenuPresented,
+                preview: AnyView(menuPreview),
+                presentationStyle: .work,
+                appearance: .compactActions
+            ) {
+                snapshotWorkMenuButtons(
+                    workID: record.workID,
+                    sourceID: record.sourceID,
+                    favouriteLabel: favouriteLabel,
+                    trailingImage: true,
+                    showsDividers: true,
+                    onRefresh: onRefresh,
+                    onBlock: onBlock,
+                    onAction: { onMenuAction($0) }
+                )
+            }
+            .navigationDestination(isPresented: $showsDetail) {
+                PlaybackHistoryWorkDestination(
+                    workID: record.workID,
+                    snapshot: PlaybackWorkSnapshot(workID: record.workID, title: record.workTitle)
+                )
+            }
+            .accessibilityLabel(String(format: NeiroLocalization.string("继续收听：%@"),
+                                       ContinueListeningSection.formattedSourceCode(workID: record.workID, sourceID: record.sourceID)))
     }
 
     private var cardLabel: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text((record.workTitle.isEmpty ? "未知作品" : record.workTitle).neiroLocalized)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                if !record.lastTrackTitle.isEmpty {
-                    Text(record.lastTrackTitle)
-                        .font(.caption)
-                        .foregroundStyle(NeiroTheme.textTertiary)
-                        .lineLimit(1)
-                }
-                Text("\(formatPlaybackTime(seconds: record.lastPosition)) / \(formatPlaybackTime(seconds: record.lastDuration))")
-                    .font(.caption2)
-                    .foregroundStyle(NeiroTheme.accentText)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "play.circle.fill")
-                .font(.system(size: 20))
-                .foregroundStyle(NeiroTheme.accentText)
-                .accessibilityHidden(true)
+        let sourceCode = ContinueListeningSection.formattedSourceCode(workID: record.workID, sourceID: record.sourceID)
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(verbatim: sourceCode)
+                .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .lineLimit(1)
+            Text(verbatim: formatRelativeDate(record.lastPlayedAt))
+                .font(.caption2)
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .lineLimit(1)
         }
-        .frame(width: 184, alignment: .leading)
-        .padding(12)
-        .neiroCardSurface(cornerRadius: 12)
+        .padding(.leading, 66)
+        .padding(.trailing, 10)
+        .frame(width: 176, height: 66, alignment: .leading)
+        .background(alignment: .leading) {
+            NeiroInsetGradientArtworkLayer(
+                url: artworkURL,
+                targetPointSize: CGSize(width: 164, height: 112),
+                inset: 6,
+                cornerRadius: 5,
+                maxArtworkWidth: 82,
+                widthRatio: 0.46,
+                reloadToken: coverReloadToken
+            )
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .neiroCardSurface(cornerRadius: 13)
         // 反馈浮层不拦截长按和导航点击。
         .overlay(alignment: .bottomTrailing) {
             menuFeedbackBadge
@@ -214,8 +350,9 @@ private struct ContinueListeningCard: View {
     @ViewBuilder
     private var menuFeedbackBadge: some View {
         if isMenuLoading {
-            HStack(spacing: 4) {
-                ProgressView().scaleEffect(0.6)
+            HStack(spacing: 5) {
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(width: 10, height: 10)
                 Text("加载中…")
                     .font(.caption2)
                     .foregroundStyle(NeiroTheme.textTertiary)
@@ -243,24 +380,111 @@ private struct ContinueListeningCard: View {
 
     @ViewBuilder
     private var menuPreview: some View {
-        VStack(spacing: 8) {
-            RemoteImage(url: artworkURL, targetPointSize: CGSize(width: 120, height: 120))
-                .frame(width: 120, height: 120)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            Text((record.workTitle.isEmpty ? "未知作品" : record.workTitle).neiroLocalized)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(NeiroTheme.textPrimary)
-                .lineLimit(2)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 160)
-            if !record.circleName.isEmpty {
-                Text(record.circleName)
-                    .font(.caption)
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                    .lineLimit(1)
-            }
+        let resolvedCoverURL = largeArtworkURL ?? artworkURL
+        if let cachedWork {
+            WorkCardContent(
+                work: cachedWork,
+                coverURL: resolvedCoverURL,
+                density: .detail,
+                showsFullTitle: true,
+                coverReloadToken: coverReloadToken,
+                isMenuPreview: true,
+                appliesBlocklistBadge: true
+            )
+            .padding(10)
+            .frame(maxWidth: 320, alignment: .leading)
+        } else {
+            offlineMenuPreview(coverURL: resolvedCoverURL)
         }
-        .padding(12)
+    }
+
+    @ViewBuilder
+    private func offlineMenuPreview(coverURL: URL?) -> some View {
+        let sourceCode = ContinueListeningSection.formattedSourceCode(workID: record.workID, sourceID: record.sourceID)
+        let isRevealedBlocked = (blocklist?.temporarilyRevealsBlocked ?? false)
+            && (blocklist?.isBlocked(
+                workID: record.workID,
+                sourceID: record.sourceID,
+                circleName: record.circleName
+            ) ?? false)
+        let snapshotMetadata = WorkMetadataSnapshotStore.shared.metadata(forWorkID: record.workID)
+        let circleText = record.circleName.isEmpty ? (snapshotMetadata?.circleName ?? "") : record.circleName
+        let vaNames = (snapshotMetadata?.vas ?? []).map(\.name)
+
+        VStack(alignment: .leading, spacing: NeiroLayout.informationSpacing) {
+            Color(.secondarySystemBackground)
+                .overlay {
+                    RemoteImage(url: coverURL, contentMode: .fill, reloadToken: coverReloadToken)
+                }
+                .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                .fixedSize(horizontal: false, vertical: true)
+                .overlay(alignment: .top) {
+                    WorkCardTopBadges(
+                        displayID: sourceCode,
+                        progress: review?.progress(for: record.workID)
+                    )
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if isRevealedBlocked {
+                        Text("已屏蔽")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(NeiroTheme.mediaPrimary)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(NeiroTheme.mediaScrim, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .padding(8)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.04), radius: 6, y: 2)
+
+            Text((record.workTitle.isEmpty ? "未知作品" : record.workTitle).neiroLocalized)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .lineLimit(nil)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !circleText.isEmpty || !vaNames.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 0) {
+                        if !circleText.isEmpty {
+                            Text(circleText)
+                                .foregroundStyle(NeiroTheme.infoText)
+                            if !vaNames.isEmpty {
+                                Text(" ｜ ")
+                                    .foregroundStyle(NeiroTheme.textTertiary)
+                            }
+                        }
+                        ForEach(Array(vaNames.enumerated()), id: \.offset) { idx, vaName in
+                            if idx > 0 {
+                                Text(" ∙ ")
+                                    .foregroundStyle(NeiroTheme.textTertiary)
+                            }
+                            Text(vaName)
+                                .foregroundStyle(NeiroTheme.accentText)
+                        }
+                    }
+                    .font(.caption2)
+                    .lineLimit(1)
+                }
+            }
+
+            HStack(spacing: 4) {
+                Image(systemName: "clock")
+                    .font(.system(size: 9))
+                Text(verbatim: formatRelativeDate(record.lastPlayedAt))
+                    .font(.caption2.monospacedDigit())
+            }
+            .foregroundStyle(NeiroTheme.textSecondary)
+            .frame(maxWidth: .infinity, minHeight: 14, alignment: .leading)
+        }
+        .padding(10)
+        .frame(maxWidth: 320, alignment: .leading)
     }
 }
 
@@ -343,6 +567,45 @@ struct PlaybackHistoryWorkDestination: View {
 
     var body: some View {
         Group {
+            if let api {
+                // 直接进入详情骨架页，由详情页一次性并发拉取详情与音轨树，省去中转等待页与重复请求。
+                WorkDetailView(work: directSeedWork, api: api)
+            } else {
+                fallbackDestinationBody
+            }
+        }
+    }
+
+    /// 优先合并调用方快照与本地元数据快照库，让详情首帧即展示真标题、社团、声优与标签。
+    @MainActor
+    private var directSeedWork: Work {
+        let cached = WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: [workID]).first
+        let snapTitle = snapshot?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cachedTitle = cached?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTitle = !snapTitle.isEmpty ? snapTitle : cachedTitle
+
+        let snapCircle = snapshot?.circle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cachedCircle = cached?.circleName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedCircle = !snapCircle.isEmpty ? snapCircle : (cachedCircle.isEmpty ? nil : cachedCircle)
+
+        let resolvedSourceID = cached?.sourceID.isEmpty == false ? cached?.sourceID : nil
+        let resolvedVAs = cached?.vas.map { Va(id: $0.id, name: $0.name) }
+        let resolvedTags = cached?.tags.map { Tag(id: $0.id, name: $0.name) }
+
+        return Work.seedPlaceholder(
+            id: workID,
+            title: resolvedTitle,
+            sourceId: resolvedSourceID,
+            circleId: cached?.circleID,
+            circleName: resolvedCircle,
+            vas: resolvedVAs?.isEmpty == true ? nil : resolvedVAs,
+            tags: resolvedTags?.isEmpty == true ? nil : resolvedTags
+        )
+    }
+
+    @ViewBuilder
+    private var fallbackDestinationBody: some View {
+        Group {
             switch status {
             case .loading:
                 loadingView
@@ -368,7 +631,71 @@ struct PlaybackHistoryWorkDestination: View {
     // MARK: - 加载与失败占位
 
     private var loadingView: some View {
-        snapshotContainer { loadingFooter }
+        let proj = Self.cardProjection(snapshot: snapshot, derivedArtworkURL: derivedArtworkURL)
+        let hasKnownTitle = !(snapshot?.title ?? "").isEmpty
+        return ScrollView {
+            VStack(spacing: 18) {
+                Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight + 8)
+
+                VStack(spacing: 12) {
+                    RemoteImage(
+                        url: proj.artworkURL,
+                        contentMode: .fill,
+                        targetPointSize: CGSize(width: 264, height: 264)
+                    )
+                    .frame(width: 132, height: 132)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(NeiroTheme.hairline, lineWidth: 0.6)
+                    }
+
+                    if hasKnownTitle {
+                        Text(proj.cardTitle.neiroLocalized)
+                            .font(.headline)
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    } else {
+                        VStack(spacing: 8) {
+                            NeiroSkeletonBlock(cornerRadius: 6)
+                                .frame(width: 220, height: 18)
+                            NeiroSkeletonBlock(cornerRadius: 5)
+                                .frame(width: 150, height: 14)
+                        }
+                        .padding(.top, 2)
+                    }
+
+                    if let circle = proj.cardCircle {
+                        Text(circle)
+                            .font(.subheadline)
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 24)
+                    } else {
+                        NeiroSkeletonBlock(cornerRadius: 5)
+                            .frame(width: 110, height: 13)
+                    }
+
+                    HStack(spacing: 8) {
+                        NeiroSkeletonBlock(cornerRadius: 8).frame(width: 64, height: 26)
+                        NeiroSkeletonBlock(cornerRadius: 8).frame(width: 78, height: 26)
+                        NeiroSkeletonBlock(cornerRadius: 8).frame(width: 56, height: 26)
+                    }
+                    .padding(.top, 6)
+                }
+
+                DirectoryRowsSkeleton(count: 4, horizontalPadding: 20)
+                    .padding(.top, 6)
+            }
+            .miniPlayerContentPadding()
+            .frame(maxWidth: .infinity)
+        }
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(NeiroLocalization.string("加载中…"))
     }
 
     private var errorView: some View {
@@ -411,15 +738,6 @@ struct PlaybackHistoryWorkDestination: View {
                     .lineLimit(1)
                     .padding(.horizontal, 24)
             }
-        }
-    }
-
-    private var loadingFooter: some View {
-        HStack(spacing: 6) {
-            ProgressView().tint(NeiroTheme.accentText)
-            Text("正在加载作品详情…")
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textTertiary)
         }
     }
 
@@ -507,10 +825,19 @@ enum SnapshotWorkMenu {
         isVerifyingAccount: Bool
     ) -> (title: String, image: String, disabled: Bool) {
         let isFav = isFavourite == true
-        let title = isFav ? "取消收藏" : "收藏"
+        let title = isFav ? "取消收藏" : "收藏作品"
         let image = isFav ? "heart.fill" : "heart"
         let disabled = inProgress || isVerifyingAccount
         return (title, image, disabled)
+    }
+
+    /// 优先使用菜单加载器缓存的完整作品，其次复用播放器已加载的内存缓存。
+    static func effectiveCachedWork(
+        workID: Int,
+        loadedCache: [Int: Work],
+        playerCached: Work?
+    ) -> Work? {
+        loadedCache[workID] ?? playerCached
     }
 }
 
@@ -522,14 +849,143 @@ final class SnapshotWorkMenuLoader {
     private(set) var workCache: [Int: Work] = [:]
     private(set) var loadingWorkID: Int?
     private(set) var errorWorkID: Int?
+    private(set) var coverReloadTokens: [Int: Int] = [:]
+    private(set) var refreshingWorkIDs: Set<Int> = []
     private var generation = 0
     private(set) var actionTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchTasks: [Int: Task<Void, Never>] = [:]
+    @ObservationIgnored private var refreshTasks: [Int: Task<Void, Never>] = [:]
+    @ObservationIgnored private let playerCachedWork: @MainActor (Int) -> Work?
+    @ObservationIgnored private let cachePlayerWork: @MainActor (Work) -> Void
+    @ObservationIgnored private let recordSnapshotWork: @MainActor (Work) -> Void
+
+    init(
+        playerCachedWork: (@MainActor (Int) -> Work?)? = nil,
+        cachePlayerWork: (@MainActor (Work) -> Void)? = nil,
+        recordSnapshotWork: (@MainActor (Work) -> Void)? = nil
+    ) {
+        self.playerCachedWork = playerCachedWork ?? { AudioPlayerService.shared.cachedWork(for: $0) }
+        self.cachePlayerWork = cachePlayerWork ?? { AudioPlayerService.shared.cacheWork($0) }
+        self.recordSnapshotWork = recordSnapshotWork ?? { WorkMetadataSnapshotStore.shared.record(mainSiteWork: $0) }
+    }
 
     func isLoading(_ workID: Int) -> Bool { loadingWorkID == workID }
     func hasError(_ workID: Int) -> Bool { errorWorkID == workID }
     func errorMessage(for workID: Int) -> String? {
         guard errorWorkID == workID else { return nil }
         return "作品信息加载失败"
+    }
+
+    func cachedWork(for workID: Int) -> Work? {
+        SnapshotWorkMenu.effectiveCachedWork(
+            workID: workID,
+            loadedCache: workCache,
+            playerCached: playerCachedWork(workID)
+        )
+    }
+
+    func coverReloadToken(for workID: Int) -> Int {
+        coverReloadTokens[workID, default: 0]
+    }
+
+    /// 预热续播栏完整作品缓存，确保长按预览优先命中共用卡片形态，离线或失败时保持静默。
+    func prefetchWorks(
+        _ records: [WorkPlaybackHistoryRecord],
+        api: AsmrAPI?,
+        review: UserReviewService?
+    ) {
+        let activeIDs = Set(records.map(\.workID))
+        for (id, task) in prefetchTasks where !activeIDs.contains(id) {
+            task.cancel()
+            prefetchTasks.removeValue(forKey: id)
+        }
+        for record in records {
+            let workID = record.workID
+            if workCache[workID] != nil { continue }
+            if let playerCached = playerCachedWork(workID) {
+                workCache[workID] = playerCached
+                recordSnapshotWork(playerCached)
+                review?.hydrate(from: playerCached)
+                continue
+            }
+            guard let api, prefetchTasks[workID] == nil else { continue }
+            prefetchTasks[workID] = Task { @MainActor [weak self] in
+                defer { self?.prefetchTasks.removeValue(forKey: workID) }
+                guard let work = try? await api.getWork(id: workID), !Task.isCancelled else { return }
+                self?.workCache[workID] = work
+                self?.cachePlayerWork(work)
+                self?.recordSnapshotWork(work)
+                review?.hydrate(from: work)
+            }
+        }
+    }
+
+    /// 刷新续播作品封面磁盘缓存与完整详情；与主站作品卡片「刷新作品」保持一致。
+    func refreshWork(
+        record: WorkPlaybackHistoryRecord,
+        api: AsmrAPI?,
+        auth: AuthSession,
+        library: UserLibraryService,
+        review: UserReviewService?
+    ) {
+        let targetID = record.workID
+        guard !refreshingWorkIDs.contains(targetID) else { return }
+        coverReloadTokens[targetID, default: 0] &+= 1
+        errorWorkID = nil
+        guard let api else { return }
+        refreshingWorkIDs.insert(targetID)
+        refreshTasks[targetID]?.cancel()
+        refreshTasks[targetID] = Task { @MainActor [weak self] in
+            defer {
+                self?.refreshingWorkIDs.remove(targetID)
+                self?.refreshTasks.removeValue(forKey: targetID)
+            }
+            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "main"), sourceContext: .asmrOne)
+            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: .asmrOne)
+            let sessionRevision = auth.sessionRevision
+            if let fresh = try? await api.getWork(id: targetID), !Task.isCancelled {
+                self?.workCache[targetID] = fresh
+                self?.cachePlayerWork(fresh)
+                if auth.state == .authenticated, auth.sessionRevision == sessionRevision {
+                    self?.recordSnapshotWork(fresh)
+                }
+                review?.hydrate(from: fresh)
+            }
+            if auth.state == .authenticated, !Task.isCancelled {
+                await library.loadFavouriteStatus(workID: targetID)
+                await review?.ensureCompleteReview(for: targetID, forceRefresh: true)
+            }
+        }
+    }
+
+    /// 屏蔽续播作品：优先使用已缓存完整作品，离线时回退本地快照字段，无需联网阻塞。
+    func blockWork(
+        record: WorkPlaybackHistoryRecord,
+        blocklist: BlocklistStore,
+        onSuccess: () -> Void,
+        onError: (String) -> Void
+    ) {
+        let targetWork: Work
+        if let cached = cachedWork(for: record.workID) {
+            targetWork = cached
+        } else {
+            let title = record.workTitle.isEmpty
+                ? ContinueListeningSection.formattedSourceCode(workID: record.workID, sourceID: record.sourceID)
+                : record.workTitle
+            let sourceID = SnapshotWorkMenu.hasRealRJ(record.sourceID) ? record.sourceID.uppercased() : nil
+            targetWork = Work.seedPlaceholder(
+                id: record.workID,
+                title: title,
+                sourceId: sourceID,
+                circleName: record.circleName.isEmpty ? nil : record.circleName
+            )
+        }
+        do {
+            try BlockTarget.work(targetWork).block(in: blocklist)
+            onSuccess()
+        } catch {
+            onError(NetworkErrorText.message(for: error))
+        }
     }
 
     /// 执行快照菜单动作；复制无需登录，账户动作要求登录并取得完整作品。
@@ -577,7 +1033,8 @@ final class SnapshotWorkMenuLoader {
             break
         }
         let sessionRevision = router.auth.sessionRevision
-        if let cached = workCache[record.workID] {
+        if let cached = cachedWork(for: record.workID) {
+            workCache[record.workID] = cached
             router.handle(cached, action)
             return
         }
@@ -594,10 +1051,12 @@ final class SnapshotWorkMenuLoader {
                 guard SnapshotWorkMenu.shouldApplyLoadResult(
                     generation: gen, currentGeneration: self.generation, isCancelled: Task.isCancelled) else { return }
                 self.workCache[record.workID] = work
+                self.cachePlayerWork(work)
                 self.loadingWorkID = nil
-                // 元数据可跨账户缓存，延迟业务意图只能属于发起时的会话。
+                // 元数据可跨账户缓存；账户画像快照与延迟业务动作只能属于发起时的同一已登录会话。
                 guard router.auth.state == .authenticated,
                       router.auth.sessionRevision == sessionRevision else { return }
+                self.recordSnapshotWork(work)
                 router.handle(work, action)
             } catch {
                 guard SnapshotWorkMenu.shouldApplyLoadResult(
@@ -623,21 +1082,38 @@ func snapshotWorkMenuButtons(
     workID: Int,
     sourceID: String?,
     favouriteLabel: @escaping (Int) -> (title: String, image: String, disabled: Bool),
+    trailingImage: Bool = false,
+    showsDividers: Bool = false,
+    onRefresh: (() -> Void)? = nil,
+    onBlock: (() -> Void)? = nil,
     onAction: @escaping (WorkContextAction) -> Void
 ) -> some View {
-    ForEach(WorkContextAction.allCases, id: \.self) { action in
+    let actions = WorkContextAction.allCases
+    ForEach(actions, id: \.self) { action in
         if action == .favourite {
             let state = favouriteLabel(workID)
-            NeiroMenuButton(LocalizedStringKey(state.title), systemImage: state.image) {
+            NeiroMenuButton(LocalizedStringKey(state.title), systemImage: state.image, trailingImage: trailingImage) {
                 onAction(action)
             }
             .disabled(state.disabled)
         } else {
-            NeiroMenuButton(LocalizedStringKey(action.title), systemImage: action.systemImage) {
+            NeiroMenuButton(LocalizedStringKey(action.title), systemImage: action.systemImage, trailingImage: trailingImage) {
                 onAction(action)
             }
             .disabled(action == .copyRJ && !SnapshotWorkMenu.hasRealRJ(sourceID))
         }
+        if showsDividers && (action != actions.last || onRefresh != nil || onBlock != nil) {
+            Divider()
+        }
+    }
+    if let onRefresh {
+        NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath", trailingImage: trailingImage, action: onRefresh)
+        if showsDividers && onBlock != nil {
+            Divider()
+        }
+    }
+    if let onBlock {
+        NeiroMenuButton("屏蔽作品", systemImage: "eye.slash", trailingImage: trailingImage, action: onBlock)
     }
 }
 

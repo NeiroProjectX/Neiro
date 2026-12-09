@@ -27,7 +27,7 @@ struct PlaylistDetailView: View {
     @ScaledMetric(relativeTo: .subheadline) private var standaloneActionWidth = 74.0
 
     var body: some View {
-        PagedScrollView(page: [page, pageSize]) {
+        PagedScrollView(page: [page, pageSize], showsQuickScrollButtons: true, topOverscrollPolicy: .native) {
             VStack(spacing: 0) {
                 Color.clear.frame(height: TransparentHeaderStyle.playlistDetail.slotHeight)
                 VStack(spacing: 16) {
@@ -105,7 +105,7 @@ struct PlaylistDetailView: View {
             get: { shareURL != nil },
             set: { if !$0 { shareURL = nil } }
         )) {
-            if let shareURL { NeiroLinkShareSheet(url: shareURL) }
+            if let shareURL { NeiroLinkShareSheet(url: shareURL).tint(.blue) }
         }
     }
 
@@ -246,8 +246,10 @@ struct PlaylistDetailView: View {
 
     private var editButton: some View {
         Button {
-            EditPlaylistMetadataView.present(playlist: effectiveSummary,
-                                             accountKey: auth.authenticatedSessionKey, in: floatingPanel)
+            floatingPanel.presentSheet(
+                EditPlaylistMetadataView(playlist: effectiveSummary, accountKeyAtPresentation: auth.authenticatedSessionKey),
+                detents: [.height(340)]
+            )
         } label: {
             Text("编辑")
         }
@@ -277,10 +279,10 @@ struct PlaylistDetailView: View {
         Button {
             withAnimation(.easeInOut(duration: 0.2)) { isManageMode.toggle() }
         } label: {
-            Text(isManageMode ? "完成" : "管理")
+            Text(NeiroLocalization.string(isManageMode ? "完成" : "管理"))
         }
         .buttonStyle(PlaylistActionStyle(isActive: isManageMode, compact: true))
-        .accessibilityLabel(isManageMode ? "完成管理" : "管理曲目")
+        .accessibilityLabel(NeiroLocalization.string(isManageMode ? "完成管理" : "管理曲目"))
         .accessibilityAddTraits(isManageMode ? .isSelected : [])
     }
 
@@ -327,20 +329,20 @@ struct PlaylistDetailView: View {
         let loadError = playlists.mutationError(op: "likeQuery", playlistID: playlist.id)
         if loading || toggling || (liked == nil && loadError == nil) {
             Button {} label: {
-                ProgressView()
-                    .frame(width: 16, height: 16)
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(width: 28, height: 12)
             }
             .buttonStyle(PlaylistActionStyle(compact: true))
             .disabled(true)
-            .accessibilityLabel(toggling ? "正在更新关注状态" : "正在加载关注状态")
+            .accessibilityLabel(NeiroLocalization.string(toggling ? "正在更新关注状态" : "正在加载关注状态"))
         } else if let isLiked = liked {
             Button {
                 Task { await playlists.toggleLike(playlistID: playlist.id) }
             } label: {
-                Text(isLiked ? "已关注" : "关注")
+                Text(NeiroLocalization.string(isLiked ? "已关注" : "关注"))
             }
             .buttonStyle(PlaylistActionStyle(isActive: isLiked, compact: true))
-            .accessibilityLabel(isLiked ? "取消关注" : "关注")
+            .accessibilityLabel(NeiroLocalization.string(isLiked ? "取消关注" : "关注"))
         } else if loadError != nil {
             Button {
                 Task { await playlists.loadLikedStatus(playlistID: playlist.id) }
@@ -357,8 +359,9 @@ struct PlaylistDetailView: View {
         let coverURLs = buildCoverURLs()
         if detail.works.isEmpty {
             if case .loading = detail.state {
-                LoadingView(text: "加载作品…", fillsSpace: true)
-                    .frame(minHeight: 160)
+                WorkGridSkeleton()
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 260, alignment: .top)
             } else if case .error(let msg) = detail.state {
                 errorRetryView(message: msg)
             } else {
@@ -369,24 +372,24 @@ struct PlaylistDetailView: View {
             }
         } else {
             if case .loading = detail.state {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                WorkGridSkeleton(itemCount: 4)
+                    .padding(.horizontal, 16)
+            } else {
+                PaginatedWorkListContent(
+                    works: detail.works,
+                    coverURLs: coverURLs,
+                    page: $page,
+                    totalPages: detail.totalPages,
+                    pageSize: $pageSize,
+                    totalCount: detail.totalCount,
+                    onTapWork: { work in selectedWork = work },
+                    onContextAction: contextRouter.handle,
+                    favouriteLabel: favouriteLabel,
+                    onApply: { Task { await playlists.loadDetail(playlistID: playlist.id, page: page, pageSize: pageSize) } },
+                    showsEmptyState: false,
+                    appliesBlocklist: false
+                )
             }
-            PaginatedWorkListContent(
-                works: detail.works,
-                coverURLs: coverURLs,
-                page: $page,
-                totalPages: detail.totalPages,
-                pageSize: $pageSize,
-                totalCount: detail.totalCount,
-                onTapWork: { work in selectedWork = work },
-                onContextAction: contextRouter.handle,
-                favouriteLabel: favouriteLabel,
-                onApply: { Task { await playlists.loadDetail(playlistID: playlist.id, page: page, pageSize: pageSize) } },
-                showsEmptyState: false,
-                appliesBlocklist: false
-            )
         }
     }
 
@@ -410,16 +413,13 @@ struct PlaylistDetailView: View {
     private func manageRow(_ work: Work) -> some View {
         let inFlight = playlists.inFlightMutations.contains("\(playlist.id)|\(work.id)|remove")
         return HStack(spacing: 12) {
-            if let coverURL = coverURL(for: work.id) {
-                RemoteImage(url: coverURL, targetPointSize: CGSize(width: 80, height: 60))
-                    .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            } else {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(NeiroTheme.cardBackground)
-                    .frame(width: 44, height: 44)
-                    .overlay(Image(systemName: "music.note").foregroundStyle(NeiroTheme.textTertiary))
-            }
+            RemoteImage(
+                url: coverURL(for: work.id),
+                contentMode: .fill,
+                targetPointSize: CGSize(width: 88, height: 88)
+            )
+            .frame(width: 44, height: 44)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             Text(work.title)
                 .font(.body.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textPrimary)
@@ -461,24 +461,14 @@ struct PlaylistDetailView: View {
 
 
     private func errorRetryView(message: String) -> some View {
-        VStack(spacing: 14) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 44))
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Text(LocalizedStringKey(message))
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .multilineTextAlignment(.center)
-            Button("重试") {
-                Task { await playlists.loadDetail(playlistID: playlist.id, page: page, pageSize: pageSize) }
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 22)
-            .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(NeiroTheme.accentCrimson))
-        }
-        .frame(maxWidth: .infinity, minHeight: 240)
+        EmptyStateView(
+            title: "加载失败",
+            systemImage: "wifi.exclamationmark",
+            message: LocalizedStringKey(message),
+            actionTitle: "重试",
+            action: { Task { await playlists.loadDetail(playlistID: playlist.id, page: page, pageSize: pageSize) } }
+        )
+        .frame(minHeight: 280)
     }
 }
 

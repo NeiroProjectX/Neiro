@@ -191,6 +191,48 @@ final class AListSourceProviderTests: XCTestCase {
         XCTAssertEqual(fixture.server.requests.count, 4)
     }
 
+    func testInlineDirectoryBrowseLoadsTracksInPlaceAndBuildsQueueWithCover() async throws {
+        let fixture = AListFixture(directories: [
+            "": [AListFixtureEntry("中文音声", isDirectory: true)],
+            "中文音声": [AListFixtureEntry("7 鳐鱼", isDirectory: true)],
+            "中文音声/7 鳐鱼": [
+                AListFixtureEntry("track01.mp3"),
+                AListFixtureEntry("notes.woff2")
+            ]
+        ])
+        defer { fixture.close() }
+        let suiteName = "AListSourceProviderTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = ExternalSourcesSettings(defaults: defaults)
+        settings.setEnabled(true)
+        settings.setSelectedProviderID(fixture.provider.descriptor.identityKey)
+        let registry = ExternalSourceRegistry(settings: settings)
+        registry.register(fixture.provider)
+        let vm = ExternalSourcesViewModel(registry: registry, settings: settings)
+
+        await vm.loadInitialContent()
+        XCTAssertTrue(vm.showsDirectoryBreadcrumb)
+        XCTAssertEqual(vm.directoryRootLabel, "ASMRMOON")
+        XCTAssertEqual(vm.works.map(\.title), ["中文音声"])
+
+        await vm.openDirectoryInline("中文音声/7 鳐鱼")
+        // 内联目录加载由异步子任务触发，等待队列解析任务落盘。
+        for _ in 0..<120 where vm.isLoadingDirectoryNodes || vm.inlineDirectoryFiles.isEmpty {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertFalse(vm.isLoadingDirectoryNodes)
+        XCTAssertEqual(vm.directoryPath, ["中文音声", "中文音声/7 鳐鱼"])
+        let audioNode = try XCTUnwrap(vm.inlineDirectoryFiles.first(where: \.isAudio))
+        let otherNode = try XCTUnwrap(vm.inlineDirectoryFiles.first(where: { !$0.isAudio }))
+        XCTAssertEqual(audioNode.title, "track01.mp3")
+        XCTAssertEqual(otherNode.title, "notes.woff2")
+        let queue = try XCTUnwrap(vm.inlinePlaybackQueue(for: audioNode))
+        XCTAssertEqual(queue.startIndex, 0)
+        XCTAssertEqual(queue.tracks.count, 1)
+        XCTAssertEqual(queue.tracks[0].artworkUrl, "https://asmrmoon.com/img/cover.jpeg")
+    }
+
     func testConcurrentDetailReadsShareOneDirectoryRequest() async throws {
         let fixture = AListFixture(directories: [
             "mixed": [AListFixtureEntry("01.mp3"), AListFixtureEntry("child", isDirectory: true)]
@@ -220,7 +262,7 @@ final class AListSourceProviderTests: XCTestCase {
         let fixture = AListFixture(directories: [
             "": [AListFixtureEntry("普通目录", isDirectory: true),
                  AListFixtureEntry("RJ123456", isDirectory: true),
-                 AListFixtureEntry("RJ01728295", isDirectory: true)],
+                 AListFixtureEntry("RJ01910002", isDirectory: true)],
             "普通目录": [AListFixtureEntry("01.mp3")]
         ])
         defer { fixture.close() }

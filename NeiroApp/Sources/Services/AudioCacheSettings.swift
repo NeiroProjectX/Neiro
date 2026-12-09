@@ -26,11 +26,8 @@ final class AudioCacheSettings {
         self.retention = Self.loadRetention(from: defaults)
     }
 
-    /// 设置容量并持久化；仅接受 `optionsBytes` 中的档位之一（`isOptionBytes`）；遗留或其他值拒绝
-    /// （返回 false、不持久化、不触发回调）。相同值跳过。返回是否实际变更。
-    ///
-    /// Store 不变量：`capacity.bytes` 始终为 `optionsBytes` 档位。遗留值仅由 `loadCapacity`
-    /// 在加载时识别并 `nearestOption` 迁移，迁移后状态必为档位；运行时不应再持有遗留值。
+    /// 设置并持久化缓存容量；仅接受 `optionsBytes` 中的标准档位，相同值或遗留/非法值直接返回 false 且不写盘或触发回调。
+    /// 运行时 `capacity.bytes` 恒为标准档位，遗留 256 MiB 步进值仅在启动加载时迁移。
     @discardableResult
     func setCapacity(_ value: AudioCacheCapacity) -> Bool {
         // 仅允许新档位；遗留 256MiB 值或其他值一律拒绝，避免大数字显示 268MB 但 Slider 回退。
@@ -65,9 +62,8 @@ final class AudioCacheSettings {
         }
     }
 
-    /// 从 UserDefaults 加载容量；新档位直接使用，旧 256 MiB 步进遗留值迁移到最近新档位
-    /// （平局取低）并回写稳定值；缺失/类型不匹配/非档非遗留 → 默认 2000 MB 并清脏 key。
-    /// 用 NSNumber/int64Value 读取，避免 `as? Int` 对 Int64 bridge 不稳定。
+    /// 从 UserDefaults 读取缓存容量：新档位直接使用；旧 256 MiB 步进遗留值按最近档位（等距取低）迁移并回写；
+    /// 缺失、类型不匹配或非法值清除脏键并回退默认 2000 MB。经 `NSNumber.int64Value` 读取以规避 `Int` 桥接截断。
     private static func loadCapacity(from defaults: UserDefaults) -> AudioCacheCapacity {
         guard let num = defaults.object(forKey: capacityKey) as? NSNumber else {
             return .defaultCapacity
@@ -87,9 +83,8 @@ final class AudioCacheSettings {
         return cap
     }
 
-    /// 从 UserDefaults 加载保留期；缺失/类型不匹配/越界 → 默认 3 天。
-    /// 用 NSNumber/int64Value 读取。
-    /// 0 → unlimited；正整数须在白名单 {1,3,7,14,30,90}，否则回退默认并清脏 key。
+    /// 从 UserDefaults 读取缓存保留期：`0` 映射为 `.unlimited`，正整数须在 `{1, 3, 7, 14, 30, 90}` 白名单内；
+    /// 缺失、类型不匹配或越界时清除脏键并回退默认 3 天。经 `NSNumber.int64Value` 读取以兼容整数桥接。
     private static func loadRetention(from defaults: UserDefaults) -> AudioCacheRetention {
         guard let num = defaults.object(forKey: retentionKey) as? NSNumber else {
             return .defaultOption

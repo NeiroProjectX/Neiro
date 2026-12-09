@@ -8,9 +8,6 @@ final class SubtitleLibraryTouchTests: XCTestCase {
         let app = launch()
         defer { app.terminate() }
         expectLabel(app.staticTexts["subtitle-ui.library-state"], "works=2;entries=4;assets=4")
-        let management = app.buttons["subtitles.manage-files"]
-        XCTAssertTrue(management.waitForExistence(timeout: 5))
-        management.tap()
         let folders = app.buttons.matching(NSPredicate(
             format: "identifier BEGINSWITH %@ AND NOT (identifier BEGINSWITH %@)",
             "subtitles.work.", "subtitles.work.match."))
@@ -173,9 +170,6 @@ final class SubtitleLibraryTouchTests: XCTestCase {
     @MainActor
     private func openFolders(_ app: XCUIApplication) {
         expectLabel(app.staticTexts["subtitle-ui.library-state"], "works=2;entries=14;assets=14")
-        let management = app.buttons["subtitles.manage-files"]
-        XCTAssertTrue(management.waitForExistence(timeout: 5))
-        management.tap()
         XCTAssertTrue(primaryWorkTitle(app).waitForExistence(timeout: 5))
     }
 
@@ -217,7 +211,8 @@ final class SubtitleLibraryTouchTests: XCTestCase {
     private func confirmDeletion(_ app: XCUIApplication, title: String) {
         XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 4))
         let button = app.buttons.matching(NSPredicate(
-            format: "label == %@ AND identifier != %@", "删除", "subtitles.files.delete-selected")).firstMatch
+            format: "label == %@ AND identifier != %@ AND identifier != %@",
+            "删除", "subtitles.files.delete-selected", "subtitles.works.delete-selected")).firstMatch
         XCTAssertTrue(button.isHittable)
         button.tap()
     }

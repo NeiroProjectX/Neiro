@@ -21,7 +21,7 @@ struct SourceRequestContext: Hashable, Sendable {
         referer: nil,
         additionalHeaders: [:])
 
-    /// 应用请求头；`additionalHeaders` 只补充未显式指定的键。
+    /// 将来源上下文写入请求头；若 `additionalHeaders` 包含同名键会覆盖既有字段。
     func apply(to request: inout URLRequest) {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(referer, forHTTPHeaderField: "Referer")

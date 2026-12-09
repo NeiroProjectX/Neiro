@@ -360,7 +360,7 @@ final class OfflineAndCacheRepairTests: XCTestCase {
         let (maintenance, cache, _) = try makeMaintenanceStack()
         let key = try XCTUnwrap(AudioCacheKey(workId: 201, hash: "201/fileA"))
         let fullRange = try XCTUnwrap(ByteRange(lower: 0, upper: 1023))
-        // 写入全零损坏文件并置保留标记：清单已声明全覆盖，旧逻辑会因为 missingRanges 为空跳过修复。
+        // 写入全零损坏文件并置保留标记：即使清单声明范围已全覆盖，完整性修复仍须重置并重下损坏段。
         try cache.writeRange(key: key,
                              contentLength: 1024,
                              range: fullRange,

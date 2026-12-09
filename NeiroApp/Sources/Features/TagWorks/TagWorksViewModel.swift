@@ -67,7 +67,6 @@ final class TagWorksViewModel {
 
     func previousPage() async { await goToPage(currentPage - 1) }
 
-    /// 应用筛选条件并重新加载第一页。
     func applyFilters() async { await loadFirst() }
 
     private func cacheCovers(for works: [Work]) {

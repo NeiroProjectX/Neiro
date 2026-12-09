@@ -1,7 +1,7 @@
 import SwiftUI
 
 
-/// 镜像源设置页。
+/// 纯离线模式、网络代理、主站镜像与外部音源连通性设置页。
 struct EndpointSettingsView: View {
     @Environment(EndpointSettingsStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -30,7 +30,9 @@ struct EndpointSettingsView: View {
             }
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
+        .neiroSoftTopOverscroll()
         .transparentHeader(.secondary, NeiroLocalization.string("网络代理")) { dismiss() }
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         .onAppear {

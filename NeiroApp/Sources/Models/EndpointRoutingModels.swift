@@ -4,11 +4,8 @@ import Foundation
 
 // MARK: - APIEndpoint
 
-/// 一个可路由的镜像端点。纯值类型，不持有 URLSession 或运行时状态。
-///
-/// 以规范化根 URL 为稳定身份，统一协议、主机、默认端口与根尾斜杠。
-/// `displayName` 与 `kind` 为展示/分类元数据，不参与相等与哈希，
-/// 因此展示名变更不影响 `EndpointID.id(for:)` 反查。
+/// 可路由的镜像端点值类型，以规范化根 URL（协议、主机、默认端口、根尾斜杠）为唯一相等/哈希身份。
+/// `displayName` 与 `kind` 不参与相等判定，展示名变更不影响 `EndpointID.id(for:)` 反查。
 struct APIEndpoint: Sendable, Equatable, Hashable, Identifiable {
     let baseURL: URL
     let displayName: String
@@ -117,12 +114,8 @@ extension EndpointID {
 
 // MARK: - EndpointSelectionMode
 
-/// 端点选择模式。决定 UI 与路由层如何确定当前生效端点。
-///
-/// 通过 `EndpointID` 引用端点，使偏好可 Codable 持久化。
-/// 采用**显式、版本稳定的编码协议**：`{"mode":"auto"}` 或
-/// `{"mode":"manual","endpointID":"mirror-100"}`，不依赖自动合成结构。
-/// 未知 `mode` 或未知 `endpointID` 解码失败（抛错），避免静默降级掩盖损坏数据。
+/// 端点选择模式，采用显式 Codable 协议（`{"mode":"auto"}` 或 `{"mode":"manual","endpointID":...}`）持久化。
+/// 未知 `mode` 或 `endpointID` 直接解码抛错，避免静默降级掩盖损坏数据。
 enum EndpointSelectionMode: Sendable, Equatable, Hashable, Codable {
     /// 自动：由测速结果选择业务验证通过的最快端点。
     case auto
@@ -265,11 +258,7 @@ enum EndpointFailureCategory: Sendable, Equatable, Hashable {
 }
 
 extension EndpointFailureCategory {
-    /// 依据 HTTP 状态码与业务有效性判定失败类别。
-    ///
-    /// - Parameters:
-    ///   - httpStatus: HTTP 状态码；0 或负数视为无 HTTP 响应（连通失败）。
-    ///   - businessValid: HTTP 2xx 时业务是否可解析可用。
+    /// 依据 HTTP 状态码（`<= 0` 视为无响应连通失败）与 2xx 业务有效性判定失败类别。
     init(httpStatus: Int, businessValid: Bool) {
         switch httpStatus {
         case 200..<300:
@@ -348,13 +337,11 @@ extension EndpointFailureCategory {
 
 // MARK: - EndpointHealthSnapshot
 
-/// 端点健康快照，记录分层探测结果、延迟和有效期，供路由选择使用。
-///
-/// 工厂方法分别确定失败阶段与基础连通性，错误类别独立保留。
-/// 因此业务探针超时仍可保留基础连通成功的结果；取消与鉴权失败不生成故障快照。
+/// 端点健康快照，独立记录基础连通性、业务可用性、延迟及有效期。
+/// 业务探针超时仍可保留基础连通成功态；取消与鉴权失败不生成故障快照。
 struct EndpointHealthSnapshot: Sendable, Equatable, Hashable {
     let endpoint: APIEndpoint
-    /// 基础连通：/api/health 可达且 HTTP < 500。
+    /// 基础连通：/api/health 返回 HTTP 2xx。
     let connectivityOK: Bool
     /// 业务可解析：业务探针（如 /api/works 非空）通过。
     let businessOK: Bool

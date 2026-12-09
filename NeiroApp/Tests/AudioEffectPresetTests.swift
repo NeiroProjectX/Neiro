@@ -92,10 +92,7 @@ final class AudioEffectPresetTests: XCTestCase {
         XCTAssertNil(graph.selectedFactoryPreset, "改过参数后不该再显示某个预设被选中")
     }
 
-    /// "重置"必须回到默认参数，但**不能删掉用户自建的预设**。
-    ///
-    /// 之前 `resetEffects()` 直接 `AudioEffectSettings()` 整份替换，连 `userPresets`
-    /// 一起归零——用户点一次重置，自己攒的预设就没了。
+    /// 重置必须还原默认参数，但保留用户自建的预设。
     func testResetEffectsKeepsUserPresetsAndRestoresDefaults() {
         let graph = AudioEffectGraph(settingsStore: AudioEffectsSettingsStore())
         graph.setEnabled(true)
@@ -117,9 +114,8 @@ final class AudioEffectPresetTests: XCTestCase {
     /// 用户预设的选中态必须能命中。
     ///
     /// `AudioEffectPreset.snapshot` 捕获时把 `userPresets` 清空（防递归），而
-    /// `settings.userPresets` 里存着这条预设本身；视图若直接比
-    /// `preset.snapshot == settings` 就永远不相等，选中样式从不出现。
-    /// 这条断言就是钉住那个 bug。
+    /// `settings.userPresets` 里存着这条预设本身；视图若直接比对
+    /// `preset.snapshot == settings` 会误判不相等而丢失选中态。
     func testSelectedUserPresetMatchesTheAppliedPreset() throws {
         let graph = AudioEffectGraph(settingsStore: AudioEffectsSettingsStore())
         graph.setEnabled(true)

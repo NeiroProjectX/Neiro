@@ -1,3 +1,5 @@
+import AVFoundation
+import UIKit
 import XCTest
 @testable import Neiro
 
@@ -150,34 +152,175 @@ final class LyricsPresentationTests: XCTestCase {
         XCTAssertEqual(negative.clearHeight, 0)
     }
 
-    // MARK: - 后台悬浮模式开启策略
+    // MARK: - 悬浮歌词开启策略
 
     /// 重试成功后同轨 URL 可能不触发重新配置；开启悬浮前须从 store 取得已加载的非空文档。
-    func testBackgroundModeStartupResolvesLoadedNonEmpty() {
+    func testFloatingLyricsStartupResolvesLoadedNonEmpty() {
         let doc = SubtitleDocument(entries: [TimedSubtitle(id: 0, index: 0, start: 0, end: 1, text: "x")])
-        let resolved = LyricsBackgroundModeStartupPolicy.resolvedDocument(
+        let resolved = FloatingLyricsStartupPolicy.resolvedDocument(
             state: .loaded(doc), hasTrack: true, hasSource: true)
         XCTAssertEqual(resolved?.entries.count, 1)
     }
 
-    func testBackgroundModeStartupRejectsFailedLoadingIdleLoadedEmpty() {
-        XCTAssertNil(LyricsBackgroundModeStartupPolicy.resolvedDocument(
+    func testFloatingLyricsStartupRejectsFailedLoadingIdleLoadedEmpty() {
+        XCTAssertNil(FloatingLyricsStartupPolicy.resolvedDocument(
             state: .failed("err"), hasTrack: true, hasSource: true))
-        XCTAssertNil(LyricsBackgroundModeStartupPolicy.resolvedDocument(
+        XCTAssertNil(FloatingLyricsStartupPolicy.resolvedDocument(
             state: .loading, hasTrack: true, hasSource: true))
-        XCTAssertNil(LyricsBackgroundModeStartupPolicy.resolvedDocument(
+        XCTAssertNil(FloatingLyricsStartupPolicy.resolvedDocument(
             state: .idle, hasTrack: true, hasSource: true))
-        XCTAssertNil(LyricsBackgroundModeStartupPolicy.resolvedDocument(
+        XCTAssertNil(FloatingLyricsStartupPolicy.resolvedDocument(
             state: .loaded(.empty), hasTrack: true, hasSource: true))
     }
 
-    func testBackgroundModeStartupRejectsMissingTrackOrURL() {
+    func testFloatingLyricsStartupRejectsMissingTrackOrURL() {
         let doc = SubtitleDocument(entries: [TimedSubtitle(id: 0, index: 0, start: 0, end: 1, text: "x")])
         // 无 track
-        XCTAssertNil(LyricsBackgroundModeStartupPolicy.resolvedDocument(
+        XCTAssertNil(FloatingLyricsStartupPolicy.resolvedDocument(
             state: .loaded(doc), hasTrack: false, hasSource: true))
         // 无 URL
-        XCTAssertNil(LyricsBackgroundModeStartupPolicy.resolvedDocument(
+        XCTAssertNil(FloatingLyricsStartupPolicy.resolvedDocument(
             state: .loaded(doc), hasTrack: true, hasSource: false))
+    }
+
+    // MARK: - 悬浮歌词配色渲染与切轨热更新
+
+    func testPiPRendererDrawsCustomPaletteAndSteadyFrames() {
+        let renderer = LyricsPiPRenderer(backgroundRGB: 0xFFFFFF)
+        XCTAssertNotNil(renderer.displayLayer.controlTimebase)
+        XCTAssertTrue(renderer.timelineTimeProvider().seconds.isFinite)
+        renderer.syncTimeline(position: 45, duration: 120, rate: 1.0)
+        let syncedSeconds = renderer.timelineTimeProvider().seconds
+        XCTAssertGreaterThanOrEqual(syncedSeconds, 44.5)
+        XCTAssertLessThan(syncedSeconds, 47.0)
+
+        renderer.syncTimeline(position: 200, duration: 120, rate: 0.0)
+        XCTAssertLessThanOrEqual(renderer.timelineTimeProvider().seconds, 120.0)
+
+        XCTAssertTrue(renderer.renderAndEnqueue(PiPRenderContent(
+            text: "Test lyric",
+            backgroundRGB: 0xFFFFFF,
+            textRGB: 0x000000
+        )))
+        let steadyContent = PiPRenderContent(
+            text: "Test lyric",
+            backgroundRGB: 0x161D29,
+            textRGB: 0xF2DFB4
+        )
+        XCTAssertTrue(renderer.renderAndEnqueue(steadyContent))
+        XCTAssertTrue(renderer.renderAndEnqueue(steadyContent))
+        renderer.flush()
+        XCTAssertNotNil(renderer.displayLayer.controlTimebase)
+        renderer.tearDown()
+    }
+
+    func testPiPPlaybackDelegateTimeRangePrefersFiniteTrackDuration() {
+        let finite = LyricsPiPPlaybackDelegate.resolvedTimeRange(duration: 185.5)
+        XCTAssertEqual(finite.start.seconds, 0, accuracy: 0.001)
+        XCTAssertEqual(finite.duration.seconds, 185.5, accuracy: 0.001)
+        XCTAssertNotEqual(finite.duration, .positiveInfinity)
+
+        XCTAssertEqual(LyricsPiPPlaybackDelegate.resolvedTimeRange(duration: nil).duration, .positiveInfinity)
+        XCTAssertEqual(LyricsPiPPlaybackDelegate.resolvedTimeRange(duration: 0).duration, .positiveInfinity)
+        XCTAssertEqual(LyricsPiPPlaybackDelegate.resolvedTimeRange(duration: .nan).duration, .positiveInfinity)
+        XCTAssertEqual(LyricsPiPPlaybackDelegate.resolvedTimeRange(duration: .infinity).duration, .positiveInfinity)
+    }
+
+    func testSystemPlaybackSnapshotInterpolatedPositionClampsBounds() {
+        let paused = SystemPlaybackSnapshot(duration: 120, isPlaying: false, position: 45, hostTime: 10, speed: 1.5)
+        XCTAssertEqual(paused.interpolatedPosition, 45)
+        XCTAssertFalse(paused.isSessionActive)
+
+        let buffering = SystemPlaybackSnapshot(duration: 120, isPlaying: false, isSessionActive: true, position: 45)
+        XCTAssertTrue(buffering.isSessionActive)
+
+        let overflow = SystemPlaybackSnapshot(duration: 120, isPlaying: false, position: 180, hostTime: 10, speed: 1.0)
+        XCTAssertEqual(overflow.interpolatedPosition, 120)
+
+        let negative = SystemPlaybackSnapshot(duration: 120, isPlaying: false, position: -5, hostTime: 10, speed: 1.0)
+        XCTAssertEqual(negative.interpolatedPosition, 0)
+    }
+
+    @MainActor
+    func testPiPManagerHotSwapsTrackSubtitlesAndShutsDownWhenNextTrackHasNoLyrics() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PiPManagerHotSwap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        if AudioPlayerService.shared.currentTrack != nil {
+            AudioPlayerService.shared.stopPlayback()
+        }
+        let library = SubtitleLibraryStore(directory: directory)
+        let store = LyricsStore()
+        let manager = LyricsPiPManager()
+        defer { manager.tearDown() }
+        manager.bindSubtitleServices(library: library, store: store)
+
+        let doc1 = SubtitleDocument(entries: [
+            TimedSubtitle(id: 0, index: 0, start: 0, end: 5, text: "Track 1 Line")
+        ])
+        let doc2 = SubtitleDocument(entries: [
+            TimedSubtitle(id: 0, index: 0, start: 0, end: 5, text: "Track 2 Line")
+        ])
+        let track1 = AudioTrack(id: "t1", title: "01.mp3", streamUrl: "https://audio.example/1",
+                                lyricUrl: "https://lyrics.example/1.lrc", mediaRoute: .asmrOne)
+        let track2 = AudioTrack(id: "t2", title: "02.mp3", streamUrl: "https://audio.example/2",
+                                lyricUrl: "https://lyrics.example/2.lrc", mediaRoute: .asmrOne)
+        let key2 = SubtitlePlaybackRequest(track: track2, library: library).key
+
+        manager.configure(document: doc1, track: track1)
+        manager.enableFloatingLyrics()
+        manager.handleScenePhase(.inactive)
+        manager.handlePlaybackStateChanged()
+        XCTAssertTrue(manager.modeEnabled)
+        XCTAssertTrue(manager.lyricsAvailable)
+
+        manager.beginSourceTransition(track: track2, sourceKey: key2)
+        XCTAssertTrue(manager.modeEnabled, "切轨等待新字幕期间不得熄灭悬浮模式")
+        XCTAssertFalse(manager.lyricsAvailable)
+
+        manager.configure(document: doc2, track: track2, sourceKey: key2)
+        XCTAssertTrue(manager.modeEnabled)
+        XCTAssertTrue(manager.lyricsAvailable)
+
+        // 重复通知同一轨与同 sourceKey 不应回退清除已加载文档
+        manager.beginSourceTransition(track: track2, sourceKey: key2)
+        XCTAssertTrue(manager.lyricsAvailable)
+
+        // 确认下一轨无字幕时应关闭模式
+        let track3 = AudioTrack(id: "t3", title: "03.mp3", streamUrl: "https://audio.example/3",
+                                mediaRoute: .asmrOne)
+        manager.configure(document: nil, track: track3)
+        XCTAssertFalse(manager.modeEnabled)
+
+        // 退后台阶段不得从非活跃状态拉起画中画，保持系统退桌面动画。
+        manager.handleScenePhase(.background)
+        XCTAssertEqual(manager.state, .inactive)
+    }
+
+    @MainActor
+    func testPiPHostPlayerViewIsInertSampleBufferHostAndHiddenByDefault() {
+        let host = PiPHostPlayerView(frame: CGRect(origin: .zero, size: LyricsPiPManager.hostPointSize))
+        XCTAssertEqual(host.alpha, 1.0, accuracy: 0.001)
+        XCTAssertFalse(host.isUserInteractionEnabled)
+        XCTAssertTrue(host.accessibilityElementsHidden)
+        XCTAssertTrue(host.layer is AVSampleBufferDisplayLayer)
+        XCTAssertEqual(host.layer.cornerRadius, LyricsPiPManager.hostCornerRadius, accuracy: 0.001)
+        XCTAssertEqual(host.displayLayer.opacity, 1.0, accuracy: 0.001)
+        XCTAssertEqual(host.displayLayer.videoGravity, .resizeAspect)
+
+        let customRenderer = LyricsPiPRenderer(backgroundRGB: 0x000000, displayLayer: host.displayLayer)
+        XCTAssertTrue(customRenderer.displayLayer === host.displayLayer)
+
+        let manager = LyricsPiPManager()
+        defer { manager.tearDown() }
+        manager.bindHostPlayerView(host)
+        XCTAssertEqual(manager.hostOverlayZIndex, -100)
+        XCTAssertEqual(manager.hostTopOffset, 2.0, accuracy: 0.001)
+        XCTAssertEqual(LyricsPiPManager.preferredHostTopOffset(topInset: 59, isPhone: true), 20.5, accuracy: 0.001)
+        XCTAssertEqual(LyricsPiPManager.preferredHostTopOffset(topInset: 47, isPhone: true), 14.5, accuracy: 0.001)
+        XCTAssertEqual(manager.state, .inactive)
+        XCTAssertFalse(manager.modeEnabled)
     }
 }

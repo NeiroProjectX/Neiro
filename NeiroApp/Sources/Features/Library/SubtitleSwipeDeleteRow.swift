@@ -107,13 +107,14 @@ struct SubtitleSwipeDeleteRow<Content: View>: View {
             guard DeleteHitDecision.resolve(isSwipeOpen: isSwipeOpen && dragStartOffset == nil).shouldFireDelete else { return }
             requestDelete()
         } label: {
-            Image(systemName: "trash.fill")
-                .font(.system(size: 17, weight: .semibold))
+            Image(systemName: "trash")
+                .font(.system(size: 14.5, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: TimelineSwipeLayout.buttonWidth,
-                       height: TimelineSwipeLayout.buttonWidth)
-                .background(NeiroTheme.destructiveAccent)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(width: 36, height: 36)
+                .background(NeiroTheme.destructiveAccent,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .frame(width: TimelineSwipeLayout.buttonWidth, height: 42)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel)

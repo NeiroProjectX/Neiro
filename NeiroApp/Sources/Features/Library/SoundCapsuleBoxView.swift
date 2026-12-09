@@ -129,7 +129,7 @@ struct SoundCapsuleBoxView: View {
         }
     }
 
-    /// 顶部 16 种双字分类筛选条（TagChip / 方形倒角）
+    /// 顶部分类筛选条，支持按 `SoundBookmarkCategory` 过滤列表。
     private var categoryFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
@@ -475,7 +475,6 @@ struct SoundCapsuleBoxView: View {
                 }
             }
 
-            // 音轨标题
             if !capsule.trackTitle.isEmpty {
                 Text(capsule.trackTitle)
                     .font(.system(size: 12, weight: .semibold))
@@ -529,6 +528,14 @@ struct SoundCapsuleBoxView: View {
             .appendingPathComponent(String(parts[0]))
             .appendingPathComponent(String(parts[1]))
         let coverPath = api.coverURL(workId: capsule.workID, type: "main").absoluteString
+        let trackDuration = capsule.trackDuration > 0 ? capsule.trackDuration : nil
+        let context = capsule.trackTitle.isEmpty
+            ? nil
+            : SubtitleTrackContext(workID: capsule.workID,
+                                   sourceID: capsule.sourceID,
+                                   relativePath: [capsule.trackTitle],
+                                   trackHash: capsule.trackHash,
+                                   duration: trackDuration)
 
         let track = AudioTrack(
             id: "\(capsule.workID)-\(capsule.trackHash)",
@@ -537,7 +544,7 @@ struct SoundCapsuleBoxView: View {
             artist: capsule.circleName,
             album: capsule.workTitle,
             artworkUrl: coverPath,
-            duration: capsule.trackDuration > 0 ? capsule.trackDuration : nil,
+            duration: trackDuration,
             lyricUrl: nil,
             workId: capsule.workID,
             sourceId: capsule.sourceID,
@@ -547,7 +554,7 @@ struct SoundCapsuleBoxView: View {
             sourceMount: nil,
             mediaRoute: .asmrOne,
             sourceTrackRef: nil,
-            subtitleContext: nil
+            subtitleContext: context
         )
 
         player.playQueue([track], from: 0, seekTo: capsule.startSeconds, abLoopSlice: capsule.validatedSlice)
@@ -572,9 +579,8 @@ private struct CapsuleNoteEditSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        ScrollView {
             VStack(spacing: 14) {
-                // 16 个双字分类横向滑动栏（每个药丸紧凑利落，支持自由横滑）
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
                         ForEach(SoundBookmarkCategory.allCases) { cat in
@@ -587,9 +593,13 @@ private struct CapsuleNoteEditSheet: View {
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
                                     .background(
-                                        isSelected ? NeiroTheme.accentCrimson : NeiroTheme.controlFill,
-                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
                                     )
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 0.8)
+                                    }
                                     .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
                             }
                             .buttonStyle(.plain)
@@ -597,9 +607,8 @@ private struct CapsuleNoteEditSheet: View {
                     }
                     .padding(.horizontal, 20)
                 }
-                .padding(.top, 14)
+                .padding(.top, 8)
 
-                // 备注输入框
                 VStack(alignment: .leading, spacing: 6) {
                     Text(NeiroLocalization.string("感想备注"))
                         .font(.caption.weight(.semibold))
@@ -610,35 +619,37 @@ private struct CapsuleNoteEditSheet: View {
                         .lineLimit(2...3)
                         .padding(10)
                         .background(
-                            NeiroTheme.controlFill,
+                            NeiroTheme.surface,
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
+                        }
                 }
                 .padding(.horizontal, 20)
-
-                Spacer(minLength: 0)
             }
-            .background(NeiroTheme.background)
-            .navigationTitle(NeiroLocalization.string("编辑备注"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(NeiroLocalization.string("取消")) { dismiss() }
-                        .buttonStyle(NeiroTextActionStyle())
-                }
-                .neiroToolbarActionBackground()
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(NeiroLocalization.string("保存")) {
-                        onSave(selectedCategory, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
-                        dismiss()
-                    }
-                    .buttonStyle(NeiroTextActionStyle())
-                }
-                .neiroToolbarActionBackground()
-            }
+            .padding(.bottom, 12)
         }
-        .presentationDetents([.height(310)])
-        .presentationCornerRadius(NeiroLayout.sheetCornerRadius)
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(
+            title: NeiroLocalization.string("编辑备注"),
+            leading: {
+                Button(NeiroLocalization.string("取消")) { dismiss() }
+                    .buttonStyle(NeiroTextActionStyle())
+            },
+            trailing: {
+                Button(NeiroLocalization.string("保存")) {
+                    onSave(selectedCategory, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    dismiss()
+                }
+                .buttonStyle(NeiroTextActionStyle())
+            }
+        )
+        .neiroSheetSurface()
+        .presentationDetents([.height(225)])
         .presentationDragIndicator(.visible)
     }
 }

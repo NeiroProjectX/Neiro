@@ -14,6 +14,7 @@ struct PlayerPreferencesView: View {
             }
             .miniPlayerContentPadding()
         }
+        .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
         .transparentHeader(.secondary, NeiroLocalization.string("播放器")) { dismiss() }
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)

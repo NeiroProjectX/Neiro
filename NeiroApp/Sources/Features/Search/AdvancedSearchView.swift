@@ -13,27 +13,53 @@ struct AdvancedSearchView: View {
     @State private var valueDraft: String = ""
 
     @State private var entitySelection = AdvancedSearchEntitySelection()
+    @State private var workingTokens: [SearchToken] = []
+    @State private var restoredPlainToken: SearchToken? = nil
+    @State private var didInitializeState = false
     @State private var isSubmitting = false
 
     var body: some View {
-        AdvancedSearchPanel(
-            title: "高级搜索",
-            onClose: { floatingPanel.dismiss() }
-        ) {
+        ScrollView {
             stageContent
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+                .padding(.bottom, 24)
                 .disabled(isSubmitting)
                 .transaction {
                     $0.disablesAnimations = true
                     $0.animation = nil
                 }
-        } footer: {
-            actionBar
         }
-        // 不同类型的实体 ID 可能相同，切换类型时清除未提交选择。
-        .onChange(of: selectedNamespace) { _, _ in
-            valueDraft = ""
-            negated = false
-            entitySelection.removeAll()
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .background(NeiroTheme.background)
+        .neiroSheetHeader(
+            title: NeiroLocalization.string("高级搜索"),
+            trailing: {
+                Button(NeiroLocalization.string(isSubmitting ? "搜索中…" : "搜索")) {
+                    commit(dismissAfterSearch: true)
+                }
+                .buttonStyle(NeiroTextActionStyle())
+                .disabled(isSubmitting || !canStartNewSearch)
+            }
+        )
+        .onAppear {
+            restoreInitialStateIfNeeded()
+        }
+        .onChange(of: searchVM.candidateIndex.tagsState) { _, state in
+            if case .loaded = state {
+                upgradeRestoredEntitiesIfNeeded(for: .tag)
+            }
+        }
+        .onChange(of: searchVM.candidateIndex.vasState) { _, state in
+            if case .loaded = state {
+                upgradeRestoredEntitiesIfNeeded(for: .va)
+            }
+        }
+        .onChange(of: searchVM.candidateIndex.circlesState) { _, state in
+            if case .loaded = state {
+                upgradeRestoredEntitiesIfNeeded(for: .circle)
+            }
         }
     }
 
@@ -41,35 +67,15 @@ struct AdvancedSearchView: View {
 
     @ViewBuilder
     private var stageContent: some View {
-        VStack(spacing: 14) {
-            currentConditionsSummary
+        VStack(spacing: 16) {
             typeGrid
+            if !workingTokens.isEmpty {
+                activeTokensSection
+            }
             if let ns = selectedNamespace {
                 Divider().frame(height: 0.5)
                 inlineEditor(ns)
-            } else {
-                emptyHint
             }
-        }
-    }
-
-    // MARK: - 当前条件摘要
-
-    @ViewBuilder
-    private var currentConditionsSummary: some View {
-        if !searchVM.tokens.isEmpty {
-            HStack(spacing: 8) {
-                Image(systemName: "list.bullet.rectangle.portrait")
-                    .font(.caption)
-                    .foregroundStyle(FloatingPanelTheme.secondaryText)
-                Text("当前 \(searchVM.tokens.count) 个条件")
-                    .font(.caption)
-                    .foregroundStyle(FloatingPanelTheme.secondaryText)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(FloatingPanelTheme.secondaryButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
 
@@ -118,15 +124,13 @@ struct AdvancedSearchView: View {
 
     private func namespaceCell(_ ns: AdvancedNamespace) -> some View {
         let isSelected = selectedNamespace == ns
+        let hasActiveTokens = !isSelected && hasWorkingTokens(for: ns)
         return Button {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                selectedNamespace = ns
-            }
+            selectNamespace(ns)
         } label: {
             VStack(spacing: 6) {
                 Image(systemName: ns.icon)
+                    .symbolVariant(.none)
                     .font(.system(size: 16, weight: .semibold))
                     .frame(height: 20)
                 Text(ns.displayName)
@@ -135,14 +139,29 @@ struct AdvancedSearchView: View {
                     .minimumScaleFactor(0.75)
                     .allowsTightening(true)
             }
-            .foregroundStyle(NeiroTheme.selectionForeground(isSelected))
+            .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
             .padding(.horizontal, 4)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, minHeight: 54)
             .background(
-                NeiroTheme.selectionFill(isSelected),
-                in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                    .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? NeiroTheme.accentCrimson : (hasActiveTokens ? NeiroTheme.accentCrimson.opacity(0.45) : NeiroTheme.hairline),
+                        lineWidth: 1
+                    )
+            )
+            .overlay(alignment: .topTrailing) {
+                if hasActiveTokens {
+                    Circle()
+                        .fill(NeiroTheme.accentCrimson)
+                        .frame(width: 6, height: 6)
+                        .padding(6)
+                }
+            }
             .compositingGroup()
         }
         .buttonStyle(.plain)
@@ -154,15 +173,66 @@ struct AdvancedSearchView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    // MARK: - 选择提示
+    private var activeTokensSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("已选择")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(FloatingPanelTheme.secondaryText)
+                Spacer(minLength: 8)
+                Button("清空") {
+                    workingTokens.removeAll()
+                    restoredPlainToken = nil
+                    valueDraft = ""
+                    negated = false
+                    entitySelection.removeAll()
+                }
+                .font(.caption)
+                .foregroundStyle(NeiroTheme.accentText)
+            }
+            FlowLayout(spacing: 6) {
+                ForEach(workingTokens, id: \.self) { token in
+                    activeTokenChip(token)
+                }
+            }
+        }
+    }
 
-    @ViewBuilder
-    private var emptyHint: some View {
-        Text("点击上方类型以添加条件")
-            .font(.caption)
-            .foregroundStyle(FloatingPanelTheme.tertiaryText)
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.vertical, 6)
+    private func activeTokenChip(_ token: SearchToken) -> some View {
+        HStack(spacing: 5) {
+            Button {
+                focusNamespace(for: token)
+            } label: {
+                Text(tokenDisplayText(token))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                removeWorkingToken(token)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除筛选")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+        .frame(minHeight: 30)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(NeiroTheme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(NeiroTheme.hairline, lineWidth: 1)
+        )
     }
 
     // MARK: - 条件编辑
@@ -175,11 +245,7 @@ struct AdvancedSearchView: View {
                 Text(ns.displayName).font(.subheadline.weight(.semibold))
                 Spacer(minLength: 0)
                 Button("取消") {
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        selectedNamespace = nil
-                    }
+                    closeInlineEditor()
                 }
                 .buttonStyle(NeiroTextActionStyle(font: .footnote.weight(.medium)))
                 .accessibilityLabel("取消选择")
@@ -188,6 +254,8 @@ struct AdvancedSearchView: View {
 
             matchModePicker
             valueSection(ns)
+            actionBar
+                .padding(.top, 4)
         }
     }
 
@@ -226,14 +294,25 @@ struct AdvancedSearchView: View {
 
     /// `title` 用 `LocalizedStringKey`：`Text(String)` 是原样显示的重载，不会查语言表。
     private func matchModeButton(_ title: LocalizedStringKey, isNegated: Bool) -> some View {
-        Button { negated = isNegated } label: {
+        let isSelected = negated == isNegated
+        return Button { switchPolarity(to: isNegated) } label: {
             Text(title)
-                .neiroSelection(isSelected: negated == isNegated)
-                .frame(minHeight: 44)
+                .font(.subheadline.weight(isSelected ? .bold : .semibold))
+                .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 1)
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(negated == isNegated ? .isSelected : [])
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var plainValueField: some View {
@@ -245,10 +324,10 @@ struct AdvancedSearchView: View {
                 .font(.subheadline)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .background(FloatingPanelTheme.secondaryButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(NeiroTheme.hairline, lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(NeiroTheme.hairline, lineWidth: 1)
                 )
                 .submitLabel(.done)
 
@@ -265,10 +344,10 @@ struct AdvancedSearchView: View {
                 .font(.subheadline)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .background(FloatingPanelTheme.secondaryButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(NeiroTheme.hairline, lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(NeiroTheme.hairline, lineWidth: 1)
                 )
                 .submitLabel(.done)
 
@@ -277,7 +356,10 @@ struct AdvancedSearchView: View {
                     Text("已选 \(entitySelection.entities.count) 项")
                         .font(.caption.weight(.semibold))
                     Spacer(minLength: 8)
-                    Button("清空选择") { entitySelection.removeAll() }
+                    Button("清空选择") {
+                        entitySelection.removeAll()
+                        syncCurrentEditorToWorkingTokens()
+                    }
                         .font(.caption)
                         .foregroundStyle(NeiroTheme.accentText)
                 }
@@ -336,21 +418,37 @@ struct AdvancedSearchView: View {
 
     private func entityChip(_ e: SearchEntity) -> some View {
         let isSelected = entitySelection.contains(e)
-        return HStack(spacing: 4) {
-            if isSelected {
-                Image(systemName: "checkmark")
-                    .font(.caption2.weight(.semibold))
+        return HStack(spacing: 5) {
+            Text(e.name)
+                .font(.caption.weight(isSelected ? .bold : .semibold))
+                .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
+                .lineLimit(1)
+            if e.count > 0 {
+                Text("\(e.count)")
+                    .font(.caption2.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.86) : NeiroTheme.textTertiary)
             }
-            Text(e.name).lineLimit(1)
-            Text("·\(e.count)").font(.caption2.weight(.semibold))
         }
-        .neiroSelection(isSelected: isSelected, compact: true)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .frame(minHeight: 34)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 1)
+        )
         .contentShape(Rectangle())
         .accessibilityLabel("\(e.name)，\(e.count) 部作品")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .blockContextMenu(target: BlockTarget.entity(e, namespace: selectedNamespace?.searchNamespace),
-                          onOpen: { entitySelection.toggle(e) })
+                          onOpen: {
+            entitySelection.toggle(e)
+            syncCurrentEditorToWorkingTokens()
+        })
     }
 
     /// 展示友好标签，提交时保留接口候选原值。
@@ -371,12 +469,21 @@ struct AdvancedSearchView: View {
     private func fixedValueCell(_ opt: FixedOption) -> some View {
         let isSelected = valueDraft == opt.value
         return Button {
-            valueDraft = opt.value
+            valueDraft = isSelected ? "" : opt.value
+            syncCurrentEditorToWorkingTokens()
         } label: {
-            Text(opt.label)
-                .frame(maxWidth: .infinity)
-                .neiroSelection(isSelected: isSelected)
-                .frame(minHeight: 44)
+            Text(NeiroLocalization.string(opt.label))
+                .font(.subheadline.weight(isSelected ? .bold : .medium).monospacedDigit())
+                .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 1)
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -391,24 +498,339 @@ struct AdvancedSearchView: View {
     }
 
     private var canStartNewSearch: Bool {
-        canCommit || !searchVM.tokens.isEmpty
+        !finalWorkingTokens().isEmpty || !searchVM.tokens.isEmpty
     }
 
     private var actionBar: some View {
-        HStack(spacing: 12) {
-            Button(entitySelection.entities.isEmpty ? "添加条件" : "添加 \(entitySelection.entities.count) 项") {
+        HStack(spacing: 10) {
+            Button {
                 commit(dismissAfterSearch: false)
+            } label: {
+                Text(entitySelection.entities.isEmpty ? "添加条件" : "添加 \(entitySelection.entities.count) 项")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity)
             }
-                .buttonStyle(CompactSecondaryActionStyle())
-                .disabled(isSubmitting || !canCommit)
-            Button(isSubmitting ? "搜索中…" : "开始新搜索") { commit(dismissAfterSearch: true) }
-                .buttonStyle(CompactPrimaryActionStyle())
-                .disabled(isSubmitting || !canStartNewSearch)
+            .buttonStyle(CompactSecondaryActionStyle())
+            .disabled(isSubmitting || !canCommit)
+            Button {
+                commit(dismissAfterSearch: true)
+            } label: {
+                Text(isSubmitting ? "搜索中…" : "开始新搜索")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(CompactPrimaryActionStyle())
+            .disabled(isSubmitting || !canStartNewSearch)
         }
-        .frame(maxWidth: .infinity, alignment: .center)
+        .frame(maxWidth: .infinity)
     }
 
-    // MARK: - Token 构造与提交
+    // MARK: - Token 构造、状态恢复与提交
+
+    private func restoreInitialStateIfNeeded() {
+        guard !didInitializeState else { return }
+        didInitializeState = true
+        workingTokens = deduplicatedTokens(searchVM.tokens)
+        guard let targetToken = workingTokens.last,
+              let ns = advancedNamespace(for: targetToken) else {
+            return
+        }
+        selectedNamespace = ns
+        resetDraftFields()
+        hydrateInlineEditor(for: ns, preferredNegated: tokenNegated(targetToken))
+    }
+
+    private func selectNamespace(_ ns: AdvancedNamespace) {
+        guard selectedNamespace != ns else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if let oldNs = selectedNamespace {
+                workingTokens = buildSyncedTokens(editing: oldNs, into: workingTokens)
+            }
+            selectedNamespace = ns
+            resetDraftFields()
+            hydrateInlineEditor(for: ns)
+        }
+    }
+
+    private func closeInlineEditor() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if let oldNs = selectedNamespace {
+                workingTokens = buildSyncedTokens(editing: oldNs, into: workingTokens)
+            }
+            resetDraftFields()
+            selectedNamespace = nil
+        }
+    }
+
+    private func switchPolarity(to newNeg: Bool) {
+        guard negated != newNeg, let ns = selectedNamespace else { return }
+        let oldNeg = negated
+        negated = newNeg
+        handlePolarityChange(for: ns, from: oldNeg, to: newNeg)
+    }
+
+    private func resetDraftFields() {
+        valueDraft = ""
+        negated = false
+        entitySelection.removeAll()
+        restoredPlainToken = nil
+    }
+
+    private func hydrateInlineEditor(for ns: AdvancedNamespace, preferredNegated: Bool? = nil) {
+        switch ns.kind {
+        case .plain:
+            if let existing = workingTokens.last(where: {
+                switch $0 {
+                case .plainText, .excludeText: return true
+                case .structured: return false
+                }
+            }) {
+                restoredPlainToken = existing
+                switch existing {
+                case .plainText(let text):
+                    valueDraft = text
+                    negated = false
+                case .excludeText(let text):
+                    valueDraft = text
+                    negated = true
+                case .structured:
+                    break
+                }
+            }
+        case .fixed:
+            guard let searchNs = ns.searchNamespace,
+                  let existing = workingTokens.last(where: {
+                      if case .structured(let tNs, _, _) = $0 { return tNs == searchNs }
+                      return false
+                  }),
+                  case .structured(_, let val, let isNeg) = existing else { return }
+            valueDraft = val
+            negated = ns.supportsNegation ? isNeg : false
+        case .entity(let kind):
+            guard let searchNs = ns.searchNamespace else { return }
+            let matching = workingTokens.compactMap { token -> (String, Bool)? in
+                if case .structured(let tNs, let val, let isNeg) = token, tNs == searchNs {
+                    return (val, isNeg)
+                }
+                return nil
+            }
+            guard !matching.isEmpty else { return }
+            let targetNeg = preferredNegated ?? matching.last?.1 ?? false
+            negated = ns.supportsNegation ? targetNeg : false
+            for (val, isNeg) in matching where isNeg == targetNeg {
+                let entity = searchVM.candidateIndex.findEntity(kind, matchingExpressionValue: val)
+                    ?? SearchEntity(id: "token:\(val)", name: val, count: 0)
+                if !entitySelection.contains(entity) {
+                    entitySelection.toggle(entity)
+                }
+            }
+        }
+    }
+
+    private func handlePolarityChange(for ns: AdvancedNamespace, from oldNeg: Bool, to newNeg: Bool) {
+        switch ns.kind {
+        case .entity(let kind):
+            // 切到新极性前先保留旧极性已选列表，再载入目标极性的已选条件。
+            workingTokens = buildSyncedTokens(editing: ns, negatedPolarity: oldNeg, into: workingTokens)
+            entitySelection.removeAll()
+            guard let searchNs = ns.searchNamespace else { return }
+            for token in workingTokens {
+                if case .structured(let tNs, let val, let isNeg) = token, tNs == searchNs, isNeg == newNeg {
+                    let entity = searchVM.candidateIndex.findEntity(kind, matchingExpressionValue: val)
+                        ?? SearchEntity(id: "token:\(val)", name: val, count: 0)
+                    if !entitySelection.contains(entity) {
+                        entitySelection.toggle(entity)
+                    }
+                }
+            }
+        case .fixed:
+            workingTokens = buildSyncedTokens(editing: ns, negatedPolarity: newNeg, into: workingTokens)
+        case .plain:
+            workingTokens = buildSyncedTokens(editing: ns, negatedPolarity: newNeg, into: workingTokens)
+            let trimmed = valueDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            restoredPlainToken = trimmed.isEmpty ? nil : (newNeg ? .excludeText(trimmed) : .plainText(trimmed))
+        }
+    }
+
+    private func upgradeRestoredEntitiesIfNeeded(for kind: SearchCandidateIndex.Kind) {
+        guard let ns = selectedNamespace, case .entity(let activeKind) = ns.kind, activeKind == kind else {
+            return
+        }
+        let currentEntities = entitySelection.entities
+        guard currentEntities.contains(where: { $0.id.hasPrefix("token:") }) else { return }
+        var upgraded = AdvancedSearchEntitySelection()
+        for existing in currentEntities {
+            if existing.id.hasPrefix("token:"),
+               let resolved = searchVM.candidateIndex.findEntity(kind, matchingExpressionValue: existing.expressionValue) {
+                upgraded.toggle(resolved)
+            } else {
+                upgraded.toggle(existing)
+            }
+        }
+        entitySelection = upgraded
+    }
+
+    private func syncCurrentEditorToWorkingTokens() {
+        guard let ns = selectedNamespace else { return }
+        workingTokens = buildSyncedTokens(editing: ns, negatedPolarity: negated, into: workingTokens)
+    }
+
+    private func finalWorkingTokens() -> [SearchToken] {
+        guard let ns = selectedNamespace else { return workingTokens }
+        return buildSyncedTokens(editing: ns, negatedPolarity: negated, into: workingTokens)
+    }
+
+    private func buildSyncedTokens(
+        editing ns: AdvancedNamespace,
+        negatedPolarity: Bool? = nil,
+        into base: [SearchToken]
+    ) -> [SearchToken] {
+        let effectiveNegated = (negatedPolarity ?? negated) && ns.supportsNegation
+        var updated = base
+        switch ns.kind {
+        case .plain:
+            let trimmed = valueDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let replacement = trimmed.isEmpty ? nil : (effectiveNegated ? SearchToken.excludeText(trimmed) : .plainText(trimmed))
+            if let oldPlain = restoredPlainToken, let idx = updated.firstIndex(of: oldPlain) {
+                if let replacement {
+                    updated[idx] = replacement
+                } else {
+                    updated.remove(at: idx)
+                }
+            } else if let replacement, !updated.contains(replacement) {
+                updated.append(replacement)
+            }
+            return deduplicatedTokens(updated)
+        case .fixed:
+            guard let searchNs = ns.searchNamespace else { return updated }
+            updated.removeAll { token in
+                if case .structured(let tNs, _, _) = token { return tNs == searchNs }
+                return false
+            }
+            let trimmed = valueDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                updated.append(.structured(namespace: searchNs, value: trimmed, negated: effectiveNegated))
+            }
+            return deduplicatedTokens(updated)
+        case .entity:
+            guard let searchNs = ns.searchNamespace else { return updated }
+            let selectedValues = Set(entitySelection.entities.map { $0.expressionValue.lowercased() })
+            // 替换当前类型+极性的全部选择，同时清理与新选值互斥的反极性同名项。
+            updated.removeAll { token in
+                if case .structured(let tNs, let val, let isNeg) = token, tNs == searchNs {
+                    return isNeg == effectiveNegated || selectedValues.contains(val.lowercased())
+                }
+                return false
+            }
+            let appended = entitySelection.tokens(namespace: searchNs, negated: effectiveNegated)
+            updated.append(contentsOf: appended)
+            return deduplicatedTokens(updated)
+        }
+    }
+
+    private func deduplicatedTokens(_ tokens: [SearchToken]) -> [SearchToken] {
+        var result: [SearchToken] = []
+        for token in tokens where !result.contains(token) {
+            result.append(token)
+        }
+        return result
+    }
+
+    private func focusNamespace(for token: SearchToken) {
+        guard let ns = advancedNamespace(for: token) else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if let oldNs = selectedNamespace, oldNs != ns {
+                workingTokens = buildSyncedTokens(editing: oldNs, into: workingTokens)
+            }
+            selectedNamespace = ns
+            resetDraftFields()
+            hydrateInlineEditor(for: ns, preferredNegated: tokenNegated(token))
+            if case .plainText(let t) = token {
+                restoredPlainToken = token
+                valueDraft = t
+                negated = false
+            } else if case .excludeText(let t) = token {
+                restoredPlainToken = token
+                valueDraft = t
+                negated = true
+            }
+        }
+    }
+
+    private func removeWorkingToken(_ token: SearchToken) {
+        workingTokens.removeAll { $0 == token }
+        if restoredPlainToken == token {
+            restoredPlainToken = nil
+            if selectedNamespace == .plain {
+                valueDraft = ""
+            }
+        }
+        guard let ns = selectedNamespace, advancedNamespace(for: token) == ns else { return }
+        switch ns.kind {
+        case .plain:
+            if token == .plainText(valueDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                || token == .excludeText(valueDraft.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                valueDraft = ""
+            }
+        case .fixed:
+            if case .structured(_, let val, _) = token, valueDraft == val {
+                valueDraft = ""
+            }
+        case .entity:
+            if case .structured(_, let val, let isNeg) = token, isNeg == negated,
+               let match = entitySelection.entities.first(where: { $0.expressionValue.caseInsensitiveCompare(val) == .orderedSame }) {
+                entitySelection.toggle(match)
+            }
+        }
+    }
+
+    private func hasWorkingTokens(for ns: AdvancedNamespace) -> Bool {
+        workingTokens.contains { advancedNamespace(for: $0) == ns }
+    }
+
+    private func advancedNamespace(for token: SearchToken) -> AdvancedNamespace? {
+        switch token {
+        case .plainText, .excludeText:
+            return .plain
+        case .structured(let searchNs, _, _):
+            return AdvancedNamespace.allCases.first { $0.searchNamespace == searchNs }
+        }
+    }
+
+    private func tokenNegated(_ token: SearchToken) -> Bool {
+        switch token {
+        case .plainText:                    return false
+        case .excludeText:                  return true
+        case .structured(_, _, let neg):    return neg
+        }
+    }
+
+    private func tokenDisplayText(_ token: SearchToken) -> String {
+        switch token {
+        case .plainText(let text):
+            return text
+        case .excludeText(let text):
+            return "-\(text)"
+        case .structured(let searchNs, let value, let isNegated):
+            let nsLabel = NeiroLocalization.string(searchNs.displayName)
+            let optionLabel: String
+            if let advNs = AdvancedNamespace.allCases.first(where: { $0.searchNamespace == searchNs }),
+               let matched = advNs.fixedOptions.first(where: { $0.value == value }) {
+                optionLabel = NeiroLocalization.string(matched.label)
+            } else {
+                optionLabel = value
+            }
+            return "\(isNegated ? "-" : "")\(nsLabel)：\(optionLabel)"
+        }
+    }
 
     /// 实体批次只来自已选候选，筛选文本不会生成未经选择的条件。
     private func buildTokens() -> [SearchToken] {
@@ -428,28 +850,24 @@ struct AdvancedSearchView: View {
         }
     }
 
-    /// 每批只发起一次搜索；请求期间锁定草稿，完成后只更新原面板。
+    /// 统一同步当前编辑草稿后提交搜索；`添加条件`保留工作副本供继续补充其他条件。
     private func commit(dismissAfterSearch: Bool) {
         guard !isSubmitting else { return }
-        let tokens = buildTokens()
-        guard !tokens.isEmpty || (dismissAfterSearch && !searchVM.tokens.isEmpty) else { return }
+        let updatedTokens = finalWorkingTokens()
+        guard !updatedTokens.isEmpty || (dismissAfterSearch && !searchVM.tokens.isEmpty) else { return }
         guard let presentationID = floatingPanel.currentPresentationID else { return }
+        workingTokens = updatedTokens
         isSubmitting = true
         Task {
             guard floatingPanel.currentPresentationID == presentationID else { return }
-            if tokens.isEmpty {
-                await searchVM.submit()
-            } else {
-                await searchVM.addTokensToActiveSearch(tokens)
-            }
+            await searchVM.replaceTokensAndSearch(updatedTokens)
             guard floatingPanel.currentPresentationID == presentationID else { return }
             isSubmitting = false
             if dismissAfterSearch {
                 floatingPanel.dismiss(ifCurrent: presentationID)
             } else {
-                valueDraft = ""
-                negated = false
-                entitySelection.removeAll()
+                resetDraftFields()
+                selectedNamespace = nil
             }
         }
     }
@@ -514,7 +932,7 @@ enum AdvancedNamespace: String, CaseIterable, Identifiable {
         case .tag:      return "tag"
         case .tagw:     return "tag.slash"
         case .circle:   return "person.3"
-        case .va:       return "person.crop.circle"
+        case .va:       return "mic"
         case .rate:     return "star"
         case .price:    return "yensign"
         case .sell:     return "cart"

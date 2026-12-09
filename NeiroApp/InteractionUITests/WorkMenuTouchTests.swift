@@ -81,7 +81,7 @@ final class WorkMenuTouchTests: XCTestCase {
     func testWorkMenuOpensExistingFloatingPanelAndCardWorksAfterClosingIt() {
         let app = launchFixture()
         defer { app.terminate() }
-        tapMenuAction(app, identifier: "work-card-101", action: "标记")
+        tapMenuAction(app, identifier: "work-card-101", action: "标记进度")
         XCTAssertTrue(app.staticTexts["需要登录"].waitForExistence(timeout: 3))
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.8)).tap()
         expectAbsent(app.staticTexts["需要登录"])
@@ -150,7 +150,7 @@ final class WorkMenuTouchTests: XCTestCase {
         let card = app.buttons["work-card-103"]
         XCTAssertTrue(card.waitForExistence(timeout: 5))
         card.press(forDuration: 0.7)
-        let favourite = app.buttons["收藏"].firstMatch
+        let favourite = app.buttons["收藏作品"].firstMatch
         XCTAssertTrue(favourite.waitForExistence(timeout: 3))
         XCTAssertFalse(favourite.isEnabled)
         favourite.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()

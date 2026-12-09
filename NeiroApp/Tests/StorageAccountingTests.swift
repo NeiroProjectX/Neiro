@@ -255,7 +255,7 @@ final class StorageAccountingTests: XCTestCase {
         XCTAssertEqual(service.clearability(of: .subtitleUserData), .readOnly)
     }
 
-    /// clear(.audioCache) 无 seam 时抛 `ClearError.coordination`，绝不返回伪 `.cleared(0)`。
+    /// clear(.audioCache) 无 seam 时抛 `ClearError.coordination`，不得返回伪 `.cleared(0)`。
     @MainActor
     func testClearAudioCacheNoSeamThrowsCoordination() async throws {
         let root = try makeTempDir()
@@ -660,6 +660,18 @@ final class StorageAccountingTests: XCTestCase {
         let resolver: @Sendable () -> URL? = { store }
         let m = try await StorageAccountingService.defaultMeasureSwiftData(resolver)
         XCTAssertEqual(m, .missing)
+    }
+
+    func testDefaultMeasureSwiftDataSumsMultiAccountScopedStores() async throws {
+        let root = try makeTempDir()
+        let accountDB = AccountStorageScope.playbackStoreURL(forAccountKey: "alice", base: root)!
+        let guestDB = AccountStorageScope.playbackStoreURL(forAccountKey: nil, base: root)!
+        try writeFile(at: accountDB, size: 2048)
+        try writeFile(at: URL(fileURLWithPath: accountDB.path + "-wal"), size: 512)
+        try writeFile(at: guestDB, size: 1024)
+        let defaultRoot = root.appendingPathComponent("default.store", isDirectory: false)
+        let m = try await StorageAccountingService.defaultMeasureSwiftData({ defaultRoot })
+        XCTAssertEqual(m, .value(2048 + 512 + 1024))
     }
 
     // MARK: - 服务：refresh / single-flight / 取消 / lastSuccessfulSnapshot

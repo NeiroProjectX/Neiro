@@ -228,7 +228,7 @@ enum AudioSceneMode: Int, CaseIterable, Codable, Sendable {
 enum AudioEQBand {
     /// 与 `AudioDSPCore.c` 的 `kEQFrequencies` 必须逐项一致（下标即 C 侧 section 编号）。
     static let frequencies: [Double] = [31, 60, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000]
-    /// 六段时代的频点，仅用于迁移断言与文档。
+    /// 旧版六段 EQ 频点，仅用于历史配置迁移与测试断言。
     static let legacyFrequencies: [Double] = [60, 250, 1_000, 4_000, 8_000, 16_000]
 }
 
@@ -236,8 +236,7 @@ enum AudioEQPreset: String, CaseIterable, Identifiable, Sendable {
     case flat, bassBoost, vocalEnhance, treble, sleepSoft, custom
 
     var id: String { rawValue }
-    /// 界面文案：消费点为 `NeiroMenuButton`、`Text` 与 `.accessibilityValue`，
-    /// 均可用 `Text(key)` 渲染，因此改类型后可跟随应用内语言。
+    /// 使用 `LocalizedStringKey` 以便随应用内语言动态查表渲染。
     var title: LocalizedStringKey {
         switch self {
         case .flat: return "平直"

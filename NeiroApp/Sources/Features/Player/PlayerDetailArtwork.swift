@@ -1,10 +1,27 @@
 import SwiftUI
 import UIKit
 
+/// 统一无远端封面时的站内兜底图选择（ASMRGay 展示裁剪居中的站点图标，其余回退 NeiroLogo）。
+enum ExternalFallbackArtwork {
+    static func assetName(for mount: SourceMountIdentity?) -> String {
+        guard let mount,
+              mount.providerID == ExternalSourceID.alistProvider,
+              mount.instanceID == ExternalSourceID.alistGayInstance else {
+            return "NeiroLogo"
+        }
+        return "AsmrGayLogo"
+    }
+
+    static func image(for mount: SourceMountIdentity?) -> UIImage? {
+        UIImage(named: assetName(for: mount)) ?? UIImage(named: "NeiroLogo")
+    }
+}
+
 /// 详情与播放器共用裁剪策略，避免外源封面在两个界面中留白不同。
 struct WorkArtworkImage: View {
     let url: URL?
     let isExternal: Bool
+    var fallbackSourceMount: SourceMountIdentity? = nil
     var initialImage: RemoteImageSeed? = nil
     var onLoadedImage: (@MainActor (URL, UIImage) -> Void)? = nil
 
@@ -12,7 +29,7 @@ struct WorkArtworkImage: View {
         if url == nil {
             GeometryReader { geo in
                 ZStack {
-                    if let logo = UIImage(named: "NeiroLogo") {
+                    if let logo = ExternalFallbackArtwork.image(for: fallbackSourceMount) {
                         Image(uiImage: logo)
                             .resizable()
                             .interpolation(.high)
@@ -40,7 +57,9 @@ struct WorkArtworkImage: View {
             .clipped()
         } else {
             RemoteImage(url: url, contentMode: isExternal ? .fill : .fit,
-                        initialImage: initialImage, onLoadedImage: onLoadedImage)
+                        initialImage: initialImage,
+                        fallbackImage: isExternal ? ExternalFallbackArtwork.image(for: fallbackSourceMount) : nil,
+                        onLoadedImage: onLoadedImage)
         }
     }
 }

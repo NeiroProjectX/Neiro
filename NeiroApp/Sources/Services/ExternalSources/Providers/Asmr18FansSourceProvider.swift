@@ -3,9 +3,15 @@ import Foundation
 /// WordPress 元数据与主题播放器共同组成一个独立来源；不把 WP 实体 ID 写入主站模型。
 struct Asmr18FansSourceProvider: ExternalSourceProvider {
     let descriptor: ExternalSourceDescriptor
-    private let client: Asmr18FansClient
+    var requiresListMetadataEnrichment: Bool { true }
+    var supportsBatchMetadataEnrichment: Bool { true }
 
-    init(session: URLSession = ExternalSourceRequestFactory.makeSession()) {
+    private let session: URLSession
+    private let client: Asmr18FansClient
+    private let catalog: ExternalDLsiteMetadataClient
+    private let durationCache = Asmr18FansDurationCache()
+
+    init(session: URLSession? = nil) {
         var capabilities = SourceCapabilities.readOnlyExternal
         capabilities.supportsProgressiveDownload = false
         capabilities.canNavigateEntities = true
@@ -14,7 +20,12 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
             instanceID: ExternalSourceID.asmr18FansInstance,
             displayName: "ASMR18Fans", badgeName: "ASMR18Fans",
             baseURL: Asmr18FansClient.baseURL, capabilities: capabilities)
-        client = Asmr18FansClient(session: session)
+        let resolved = session ?? ExternalSourceRequestFactory.makeSession()
+        self.session = resolved
+        client = Asmr18FansClient(session: resolved)
+        catalog = session == nil
+            ? ExternalDLsiteMetadataClient.shared
+            : ExternalDLsiteMetadataClient(session: resolved)
     }
 
     func browse(page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
@@ -62,15 +73,78 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
     }
 
     func fetchWork(ref: SourceWorkRef) async throws -> Work {
-        let detail = try await client.detail(postID: validate(ref))
-        return try makeWork(detail.work, playback: detail.playback)
+        let postID = try validate(ref)
+        let detail = try await client.detail(postID: postID)
+        var work = try makeWork(detail.work, playback: detail.playback)
+        guard let rj = work.sourceMount?.catalogRJ,
+              ExternalRJPattern.normalized(rj) == rj,
+              Int(rj.dropFirst(2)) != nil else {
+            return work
+        }
+        async let ajaxTask = try? catalog.products(for: [rj])
+        async let richTask = try? catalog.richProduct(for: rj)
+        let ajax = (await ajaxTask)?[rj]
+        let rich = await richTask
+        let resolvedDuration = await resolvedTrackDurationSeconds(media: detail.playback.media)
+        work = mergeDLsiteMetadata(into: work, ajax: ajax, rich: rich, durationSeconds: resolvedDuration)
+        return work
+    }
+
+    func enrichWorks(_ works: [Work]) async -> [Work] {
+        let rjs = Array(Set(works.compactMap { work -> String? in
+            guard let rj = work.sourceMount?.catalogRJ,
+                  ExternalRJPattern.normalized(rj) == rj,
+                  Int(rj.dropFirst(2)) != nil else { return nil }
+            return rj
+        })).sorted()
+        guard !rjs.isEmpty else { return works }
+        let ajaxMap = (try? await catalog.products(for: Array(rjs.prefix(100)))) ?? [:]
+        let richMap = await fetchRichProducts(for: rjs)
+        let isCooldownActive = await catalog.isCooldownActive
+        return works.map { work in
+            guard let rj = work.sourceMount?.catalogRJ else { return work }
+            return mergeDLsiteMetadata(
+                into: work,
+                ajax: ajaxMap[rj],
+                rich: richMap[rj],
+                durationSeconds: nil,
+                deferEnrichmentCompletion: richMap[rj] == nil && isCooldownActive
+            )
+        }
     }
 
     func fetchTracks(ref: SourceWorkRef) async throws -> [TrackNode] {
         let detail = try await client.detail(postID: validate(ref))
         return try detail.playback.media.map { media in
             try TrackNode(type: .audio, title: media.title, hash: media.rawTrackKey, duration: media.duration,
-                          sourceTrackMount: SourceTrackMount(rawTrackKey: media.rawTrackKey))
+                          sourceTrackMount: SourceTrackMount(rawTrackKey: media.rawTrackKey),
+                          formatHint: "aac")
+        }
+    }
+
+    func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode] {
+        guard let postID = try? validate(ref), !tracks.isEmpty else { return tracks }
+        let needsDuration = tracks.contains { $0.isAudio && ($0.duration ?? 0) <= 0 }
+        guard needsDuration, let detail = try? await client.detail(postID: postID) else { return tracks }
+        var durationsByKey: [String: Double] = [:]
+        for media in detail.playback.media {
+            if let existing = media.duration, existing > 0 {
+                durationsByKey[media.rawTrackKey] = existing
+            } else if let fetched = await fetchHLSDuration(for: media.url, rawTrackKey: media.rawTrackKey) {
+                durationsByKey[media.rawTrackKey] = fetched
+            }
+        }
+        guard !durationsByKey.isEmpty else { return tracks }
+        return tracks.map { node in
+            guard let key = node.sourceTrackMount?.rawTrackKey,
+                  let dur = durationsByKey[key] else { return node }
+            return (try? TrackNode(
+                type: node.type, title: node.title, hash: node.hash, work: node.work,
+                workTitle: node.workTitle, mediaStreamUrl: node.mediaStreamUrl,
+                mediaDownloadUrl: node.mediaDownloadUrl, size: node.size, duration: dur,
+                children: node.children, sourceTrackMount: node.sourceTrackMount,
+                sourceModifiedAt: node.sourceModifiedAt, formatHint: node.formatHint ?? "aac"
+            )) ?? node
         }
     }
 
@@ -86,7 +160,13 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
                                      supportsByteRangeCache: false, supportsAudioEffects: false, expiresAt: nil)
     }
 
-    func invalidateDirectoryCache() async { await client.invalidateCache() }
+    func invalidateDirectoryCache() async {
+        await client.invalidateCache()
+        if catalog !== ExternalDLsiteMetadataClient.shared {
+            await catalog.invalidateCache()
+        }
+        await durationCache.invalidateAll()
+    }
 
     private func validate(_ ref: SourceWorkRef) throws -> Int {
         guard ref.descriptor == descriptor else { throw ExternalSourceError.providerUnavailable }
@@ -135,4 +215,151 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
             categories: categories, creators: voices + circles)
         return work
     }
+
+    private func fetchRichProducts(for rjs: [String]) async -> [String: ExternalDLsiteRichProduct] {
+        await withTaskGroup(of: (String, ExternalDLsiteRichProduct?).self) { group in
+            var iterator = rjs.makeIterator()
+            for _ in 0..<3 {
+                if let rj = iterator.next() {
+                    group.addTask { [catalog] in (rj, try? await catalog.richProduct(for: rj)) }
+                }
+            }
+            var result: [String: ExternalDLsiteRichProduct] = [:]
+            for await (rj, rich) in group {
+                if let rich { result[rj] = rich }
+                if let next = iterator.next() {
+                    group.addTask { [catalog] in (next, try? await catalog.richProduct(for: next)) }
+                }
+            }
+            return result
+        }
+    }
+
+    private func mergeDLsiteMetadata(into work: Work,
+                                     ajax: ExternalDLsiteProduct?,
+                                     rich: ExternalDLsiteRichProduct?,
+                                     durationSeconds: Int?,
+                                     deferEnrichmentCompletion: Bool = false) -> Work {
+        let existing = work.externalMetadata
+        let resolvedTitle = rich?.normalizedTitle ?? ajax?.name ?? work.title
+        let circleNames = existing?.creators.filter { $0.taxonomy == .circle }.map(\.name) ?? []
+        let vaNames = existing?.creators.filter { $0.taxonomy == .cv }.map(\.name) ?? []
+        let resolvedCircle = rich?.normalizedCircleName ?? (circleNames.isEmpty ? work.circleName : circleNames.joined(separator: " / "))
+        let resolvedVAs = (rich?.voiceActorNames.isEmpty == false) ? (rich?.voiceActorNames ?? []) : vaNames
+        let resolvedGenres = (rich?.genreNames.isEmpty == false) ? (rich?.genreNames ?? []) : (existing?.genres ?? [])
+        let fallbackAge: String? = (existing?.categories.contains(where: { $0.slug == "allages" }) == true) ? "全年龄" : nil
+        let resolvedAge = rich?.normalizedAgeRating ?? existing?.ageRating ?? fallbackAge
+        let merged = ExternalWorkMetadata(
+            price: ajax?.price ?? rich?.price ?? existing?.price,
+            officialPrice: ajax?.officialPrice ?? rich?.officialPrice ?? existing?.officialPrice,
+            isOnSale: ajax?.isSale ?? rich?.isSale ?? existing?.isOnSale ?? false,
+            discountRate: ajax?.discountRate ?? rich?.discountRate ?? existing?.discountRate,
+            rating: ajax?.rateAverage2dp ?? ajax?.rateAverage ?? existing?.rating,
+            ratingCount: ajax?.rateCount ?? existing?.ratingCount,
+            salesCount: ajax?.dlCount ?? existing?.salesCount,
+            releaseDate: ajax?.registDate ?? rich?.registDate ?? existing?.releaseDate,
+            publishedDate: existing?.publishedDate,
+            updatedDate: existing?.updatedDate,
+            sourceModifiedAt: existing?.sourceModifiedAt,
+            genres: resolvedGenres,
+            audioChapters: existing?.audioChapters ?? [],
+            categories: existing?.categories ?? [],
+            creators: existing?.creators ?? [],
+            circleName: resolvedCircle,
+            voiceActors: resolvedVAs,
+            ageRating: resolvedAge,
+            totalDurationSeconds: durationSeconds ?? existing?.totalDurationSeconds,
+            hasCatalogEnrichment: deferEnrichmentCompletion
+                ? (rich != nil || existing?.hasCatalogEnrichment == true)
+                : (ajax != nil || rich != nil || existing?.hasCatalogEnrichment == true)
+        )
+        let mount = work.sourceMount.map {
+            SourceMountIdentity(
+                providerID: $0.providerID,
+                instanceID: $0.instanceID,
+                rawWorkKey: $0.rawWorkKey,
+                catalogRJ: $0.catalogRJ,
+                sourcePageURL: $0.sourcePageURL,
+                coverURL: $0.coverURL,
+                displayTitle: resolvedTitle.isEmpty ? $0.displayTitle : resolvedTitle,
+                sourceBadge: $0.sourceBadge
+            )
+        }
+        guard var updated = try? Work(
+            id: work.id,
+            title: resolvedTitle,
+            sourceId: work.sourceId,
+            sourceType: work.sourceType,
+            sourceUrl: work.sourceUrl,
+            duration: work.duration.map(Double.init),
+            otherLanguageEditions: work.otherLanguageEditions,
+            circleName: resolvedCircle,
+            sourceMount: mount
+        ) else {
+            var copy = work
+            copy.externalMetadata = merged.hasContent ? merged : nil
+            return copy
+        }
+        updated.isSourceDirectory = work.isSourceDirectory
+        updated.externalMetadata = merged.hasContent ? merged : nil
+        return updated
+    }
+
+    private func resolvedTrackDurationSeconds(media: [Asmr18FansParsedMedia]) async -> Int? {
+        var total = 0.0
+        for item in media {
+            if let existing = item.duration, existing > 0 {
+                total += existing
+            } else if let fetched = await fetchHLSDuration(for: item.url, rawTrackKey: item.rawTrackKey) {
+                total += fetched
+            }
+        }
+        let rounded = Int(total.rounded())
+        return rounded > 0 ? rounded : nil
+    }
+
+    private func fetchHLSDuration(for url: URL, rawTrackKey: String) async -> Double? {
+        if let cached = await durationCache.duration(for: rawTrackKey) {
+            return cached
+        }
+        guard let request = try? ExternalSourceRequestFactory.makeGET(url),
+              let (data, response) = try? await AppNetworkSessions.shared.current(session).data(for: request),
+              let status = ExternalHTTPValidator.statusCode(response),
+              (200..<300).contains(status),
+              data.count <= ExternalHTTPValidator.maximumBodyBytes,
+              let duration = Self.parseHLSDuration(from: data) else {
+            return nil
+        }
+        await durationCache.store(duration, for: rawTrackKey)
+        return duration
+    }
+
+    static func parseHLSDuration(from data: Data) -> Double? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var total = 0.0
+        var hasSegment = false
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("#EXTINF:"),
+                  let rawValue = line.dropFirst(8).split(separator: ",", omittingEmptySubsequences: false).first,
+                  let seconds = Double(rawValue),
+                  seconds.isFinite, seconds > 0 else { continue }
+            total += seconds
+            hasSegment = true
+        }
+        return (hasSegment && total.isFinite && total > 0) ? total : nil
+    }
+}
+
+private actor Asmr18FansDurationCache {
+    private var durations: [String: Double] = [:]
+
+    func duration(for key: String) -> Double? { durations[key] }
+
+    func store(_ duration: Double, for key: String) {
+        if durations.count > 128 { durations.removeAll() }
+        durations[key] = duration
+    }
+
+    func invalidateAll() { durations.removeAll() }
 }

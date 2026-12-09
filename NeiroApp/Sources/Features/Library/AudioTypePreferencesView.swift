@@ -58,6 +58,8 @@ struct AudioTypePreferencesView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 4)
                     .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(.dragPreview, RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
@@ -74,15 +76,20 @@ struct AudioTypePreferencesView: View {
         .listStyle(.plain)
         .listSectionSpacing(12)
         .scrollContentBackground(.hidden)
+        .scrollIndicators(.hidden)
         .contentMargins(.top, TransparentHeaderStyle.secondary.slotHeight, for: .scrollContent)
         .contentMargins(.bottom, miniPlayerBottomSpacing, for: .scrollContent)
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         .environment(\.editMode, $editMode)
         .transparentHeader(.secondary, NeiroLocalization.string("音频偏好"), onBack: { dismiss() }) {
-            Button(editMode == .active ? "完成" : "排序") {
+            TransparentHeaderManageButton(
+                isManaging: editMode == .active,
+                systemImage: "arrow.up.and.down.text.horizontal",
+                inactiveLabel: "排序",
+                activeLabel: "完成"
+            ) {
                 editMode = editMode == .active ? .inactive : .active
             }
-            .buttonStyle(NeiroTextActionStyle())
             .accessibilityHint("进入编辑模式后拖动右侧手柄调整优先级")
         }
     }

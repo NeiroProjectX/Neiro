@@ -147,16 +147,10 @@ static void test_eq_boost_and_gain_are_absolute(void) {
            boosted / reference, attenuated / reference);
 }
 
-/* 关闭音效时的透传语义与坏帧处理。
- *
- * 这条用例以前叫 `test_soft_clip_and_bad_frames`，断言的还是 |x|>0.9 的**即时软限幅**
- * 产生的具体压缩值（0.95、1-0.01/9.2）与 `limitedFrames == 3`。那套软限幅已经被
- * 前瞻砖墙限制器取代（两层同时压会过度压缩，而软限幅在混音后期才动作、瞬态早就漏了），
- * 于是这条断言必然失败——改测试不是把断言改松，而是换成现在的真实契约：
- *   1. 未启用限制器时不做任何限幅，只钳位到 ±1；
+/* 关闭限制器时的硬钳位契约与坏帧处理：
+ *   1. 未启用限制器时不做动态压缩，仅硬钳位到 ±1 且 limitedFrames 为 0；
  *   2. NaN / Infinity 帧清零并计入 invalidSampleCount；
- *   3. 限制器必须有独立用例证明它真的在动作（见 test_limiter_engages_on_hot_signal），
- *      否则"删掉软限幅"可能被误读成"没有任何峰值保护"。 */
+ *   3. 限制器限幅行为由 test_limiter_engages_on_hot_signal 独立验证。 */
 static void test_bypass_passthrough_and_bad_frames(void) {
     NeiroDSPSettings settings = NeiroDSPDefaultSettings();
     NeiroDSPContext *context = make_context(settings, 44100);
@@ -934,7 +928,7 @@ static void test_low_cut_response_and_placement(void) {
            (unsigned)(sizeof(rates) / sizeof(rates[0])));
 }
 
-/* 新增 section 不得破坏原有 6 段 EQ 的索引与旁路语义。 */
+/* 第 10 槽位低切不得影响 0–9 段 EQ 索引及各自独立旁路语义。 */
 static void test_low_cut_slot_leaves_eq_bands_intact(void) {
     NeiroDSPSettings settings = NeiroDSPDefaultSettings();
     settings.eqEnabled = true;
@@ -994,9 +988,8 @@ static void test_low_cut_history_clears_on_discontinuity(void) {
     close_context(context);
 }
 
-/* 消齿音：先验证最关键的不变量——分带是互补的，因此"不触发"时必须逐样本透传。
- * 这条不变量来自 LR4 的 `H_lp² + H_hp² = 1`；一旦有人把分带改成两条互不相干的
- * 幅频掩码（我们研究阶段踩过），这条断言会立刻失败。 */
+/* 消齿音：验证 LR4 分带的互补平坦不变量（|H_lp² + H_hp²| = 1），
+ * 侧链未触发时稳态 RMS 与峰值幅值必须保持无衰减透传。 */
 static void test_de_esser_is_transparent_when_not_triggered(void) {
     NeiroDSPSettings settings = NeiroDSPDefaultSettings();
     settings.deEsserEnabled = true;
@@ -1459,7 +1452,7 @@ static double measure_phase2_toggle_step(unsigned effectKind) {
     return maxDelta;
 }
 
-/* 阶段二四项效果开关必须走 20 ms 干湿交叉淡化，不得出现硬切换跳变。 */
+/* 交叉馈送、消齿音、底噪门与限制器开关必须走 20 ms 干湿交叉淡化，不得出现硬切换跳变。 */
 static void test_phase2_effect_toggle_crossfade_smoothness(void) {
     const double crossfeedDelta = measure_phase2_toggle_step(0);
     const double deEsserDelta = measure_phase2_toggle_step(1);

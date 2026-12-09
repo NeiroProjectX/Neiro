@@ -24,7 +24,9 @@ final class AvatarStore {
     }
 
     private(set) var currentAvatar: UIImage?
+    private(set) var avatarRevision: UInt64 = 0
 
+    @ObservationIgnored private var cachedAvatarsByKey: [String: UIImage] = [:]
     private var currentAccountKey: String?
 
     private let auth: AuthSession
@@ -44,6 +46,58 @@ final class AvatarStore {
         if key == currentAccountKey { return }
         currentAccountKey = key
         currentAvatar = key.flatMap { loadAvatar(forKey: $0) }
+    }
+
+    /// 读取或缓存指定账号键对应的自定义头像（供多账号管理列表展示与单独配置）。
+    func avatar(forAccountKey key: String) -> UIImage? {
+        if key == currentAccountKey, let currentAvatar {
+            return currentAvatar
+        }
+        if let cached = cachedAvatarsByKey[key] {
+            return cached
+        }
+        guard let loaded = loadAvatar(forKey: key) else { return nil }
+        cachedAvatarsByKey[key] = loaded
+        return loaded
+    }
+
+    /// 为多账号列表中的任意指定账号保存裁剪后的头像。
+    @discardableResult
+    func saveAvatar(_ image: UIImage, forAccountKey key: String) -> SaveResult {
+        guard !key.isEmpty else { return .staleAccount }
+        guard let processed = processImage(image) else { return .failure }
+        guard let data = processed.jpegData(compressionQuality: compressionQuality) else {
+            return .failure
+        }
+        do {
+            try writeAtomically(data, forKey: key)
+            cachedAvatarsByKey[key] = processed
+            if key == currentAccountKey {
+                currentAvatar = processed
+            }
+            avatarRevision &+= 1
+            return .success
+        } catch {
+            return .failure
+        }
+    }
+
+    /// 移除多账号列表中指定账号的自定义头像，恢复默认图标。
+    @discardableResult
+    func removeAvatar(forAccountKey key: String) -> RemoveResult {
+        guard !key.isEmpty else { return .noAccount }
+        let result = deleteFile(forKey: key)
+        switch result {
+        case .success, .notFound:
+            cachedAvatarsByKey.removeValue(forKey: key)
+            if key == currentAccountKey {
+                currentAvatar = nil
+            }
+            avatarRevision &+= 1
+            return .success
+        case .failure:
+            return .failure
+        }
     }
 
     // MARK: - 账户 token（摘要，供 View 在选图开始时捕获）
@@ -72,7 +126,9 @@ final class AvatarStore {
                   expected == postKey else {
                 return .staleAccount
             }
+            cachedAvatarsByKey[expected] = processed
             currentAvatar = processed
+            avatarRevision &+= 1
             return .success
         } catch {
             return .failure
@@ -85,7 +141,9 @@ final class AvatarStore {
         let result = deleteFile(forKey: key)
         switch result {
         case .success, .notFound:
+            cachedAvatarsByKey.removeValue(forKey: key)
             currentAvatar = nil
+            avatarRevision &+= 1
             return .success
         case .failure:
             return .failure
@@ -94,16 +152,8 @@ final class AvatarStore {
 
     // MARK: - 账户键
 
-    // 账户名保留大小写以免合并不同账户；当前存储命名空间固定为官方服务器。
     private func accountKey(for user: AccountUser) -> String? {
-        let name = user.name
-            .precomposedStringWithCanonicalMapping
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return nil }
-        let serverKind = ServerKind.officialAsmrOne.rawValue
-        let raw = "\(serverKind)|\(name)"
-        let digest = SHA256.hash(data: Data(raw.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        AccountStorageScope.accountKey(for: user)
     }
 
     // MARK: - 图片处理（避免完整原图位图中间副本）

@@ -1,8 +1,7 @@
 import XCTest
 @testable import Neiro
 
-/// 本轮新增的五个开关：低切、消齿音、底噪门、交叉馈送、限制器。
-/// 每个都要满足三件事：能写进原生快照、能持久化、能被 C 边界接受。
+/// 五个音效扩展开关（低切、消齿音、底噪门、交叉馈送、限制器）的快照、持久化与 C 边界契约测试。
 @MainActor
 final class AudioEffectFeatureToggleTests: XCTestCase {
     /// 五个开关的读写入口，逐项验证 graph → settings → 原生参数 → 持久化。

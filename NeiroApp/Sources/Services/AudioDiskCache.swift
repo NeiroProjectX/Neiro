@@ -595,9 +595,9 @@ final class AudioDiskCache: @unchecked Sendable {
                     let freed = try clearEntryLocked(for: m.key)
                     let (s, overflow) = total.subtractingReportingOverflow(freed)
                     total = overflow ? 0 : s
-                    return false  // 已删除，从列表移除
+                    return false
                 }
-                return true  // 保留
+                return true
             }
         }
 

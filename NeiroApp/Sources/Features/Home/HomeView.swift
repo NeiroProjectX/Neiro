@@ -35,6 +35,10 @@ struct HomeView: View {
     @State private var showRanking = false
     @State private var rankingService: RankingService
     @State private var settingsPresentation = SettingsPresentation()
+    @State private var scrollTracker = NeiroScrollOffsetTracker()
+    @State private var scrollTopTrigger: Int = 0
+    @State private var logTitleTapCount: Int = 0
+    @State private var lastLogTitleTapAt: Date = .distantPast
     @Environment(ClipboardWorkCoordinator.self) private var clipboardCoordinator
 
     /// 包含会话代次，覆盖同一账户重新登录及离线恢复重试。
@@ -82,10 +86,27 @@ struct HomeView: View {
                 let searchRect = proxy[anchor]
                 let geometry = candidatePanelGeometry(for: searchRect)
                 if geometry.width > 32 {
-                    candidatePanel
-                        .frame(width: geometry.width, alignment: .topLeading)
-                        .padding(.top, searchRect.maxY + 8)
-                        .padding(.leading, geometry.x)
+                    ZStack(alignment: .topLeading) {
+                        Color.black.opacity(0.001)
+                            .padding(.top, max(0, searchRect.maxY))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                candidatePanelPresented = false
+                                searchFocused = false
+                            }
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 6).onChanged { _ in
+                                    candidatePanelPresented = false
+                                    searchFocused = false
+                                }
+                            )
+                            .accessibilityHidden(true)
+
+                        candidatePanel
+                            .frame(width: geometry.width, alignment: .topLeading)
+                            .padding(.top, searchRect.maxY + 8)
+                            .padding(.leading, geometry.x)
+                    }
                 }
             }
             .transition(.opacity)
@@ -138,7 +159,13 @@ struct HomeView: View {
     }
 
     var body: some View {
-        PagedScrollView(page: [vm.currentPage, vm.pageSize, personalizedPage, personalizedPageSize, publicPage, publicPageSize, searchPage, searchPageSize]) {
+        PagedScrollView(
+            page: [vm.currentPage, vm.pageSize, personalizedPage, personalizedPageSize, publicPage, publicPageSize, searchPage, searchPageSize],
+            showsQuickScrollButtons: true,
+            topOverscrollPolicy: .native,
+            scrollToTopTrigger: scrollTopTrigger,
+            scrollTracker: scrollTracker
+        ) {
             VStack(spacing: 0) {
                 headerSection
                 searchSection
@@ -165,7 +192,17 @@ struct HomeView: View {
                     searchResultsSection
                 } else {
                     feedSelector
+                        .modifier(NeiroScrollFadeOutModifier(
+                            tracker: scrollTracker,
+                            fadeStart: 118 + stickyExtraOffset,
+                            fadeEnd: 144 + stickyExtraOffset
+                        ))
                     filterRow
+                        .modifier(NeiroScrollFadeOutModifier(
+                            tracker: scrollTracker,
+                            fadeStart: 152 + stickyExtraOffset,
+                            fadeEnd: 172 + stickyExtraOffset
+                        ))
                     if vm.feed == .personalized {
                         recommendationListSection
                     } else {
@@ -175,23 +212,34 @@ struct HomeView: View {
             }
             .miniPlayerContentPadding()
         }
+        .scrollDismissesKeyboard(.immediately)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 6).onChanged { _ in
+                if candidatePanelPresented {
+                    candidatePanelPresented = false
+                    searchFocused = false
+                }
+            }
+        )
         // 用搜索框锚点定位覆盖层，避免候选面板挤压作品列表或随滚动坐标漂移。
         // 宽度按可用空间收缩，过窄时不渲染，防止过渡帧出现非法尺寸。
         .overlayPreferenceValue(SearchFieldBoundsKey.self) { anchor in
             candidateOverlay(anchor: anchor)
         }
+        .overlay(alignment: .top) {
+            if !candidatePanelPresented && !searchFocused {
+                NeiroDockedTransitionHost(
+                    tracker: scrollTracker,
+                    dockStart: (hasActiveSearch ? 80 : 156) + stickyExtraOffset,
+                    dockEnd: (hasActiveSearch ? 110 : 176) + stickyExtraOffset
+                ) {
+                    compactStickyHeader
+                }
+            }
+        }
         .scrollIndicators(.hidden)
         .background(NeiroTheme.background)
         .toolbar(.hidden, for: .navigationBar)
-        .neiroRefreshable {
-            if hasActiveSearch {
-                await searchVM.reloadActive()
-            } else if vm.feed == .personalized {
-                await reloadRecommendation()
-            } else {
-                await vm.loadFirst()
-            }
-        }
         .settingsSheet(settingsPresentation)
         .onChange(of: searchVM.draftText) { _, newValue in
             if searchFocused {
@@ -252,11 +300,13 @@ struct HomeView: View {
             if publicPageSize != newPageSize { publicPageSize = newPageSize }
         }
         // 等榜单完成关闭后再导航登录，避免同时修改呈现状态与根路径。
-        .navigationDestination(isPresented: $showRanking) {
-            RankingView(rankingService: rankingService,
-                        api: api,
-                        density: vm.density,
-                        onLogin: { settingsPresentation.present() })
+        .sheet(isPresented: $showRanking) {
+            RankingSheetHost(
+                rankingService: rankingService,
+                api: api,
+                density: vm.density,
+                onLogin: { settingsPresentation.present() }
+            )
         }
     }
 
@@ -267,6 +317,10 @@ struct HomeView: View {
             Text("Neiro")
                 .font(.system(size: 30, weight: .bold))
                 .foregroundStyle(NeiroTheme.textPrimary)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    handleHeaderBrandTap()
+                }
             Spacer()
             if showBlindBoxEntryOnHome {
                 Button {
@@ -310,15 +364,24 @@ struct HomeView: View {
                 searchFocused = false
                 settingsPresentation.present()
             } label: {
-                AvatarView(
-                    image: avatarStore.currentAvatar,
-                    size: 40,
-                    strokeWidth: 0.5,
-                    strokeColor: NeiroTheme.hairline,
-                    shadowColor: .black.opacity(0.04),
-                    shadowRadius: 2,
-                    shadowY: 1
-                )
+                Group {
+                    if let avatar = avatarStore.currentAvatar {
+                        AvatarView(
+                            image: avatar,
+                            size: 40,
+                            strokeWidth: 0.5,
+                            strokeColor: NeiroTheme.hairline,
+                            shadowColor: .black.opacity(0.04),
+                            shadowRadius: 2,
+                            shadowY: 1
+                        )
+                    } else {
+                        Image(systemName: "person")
+                            .symbolVariant(.none)
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                    }
+                }
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
             }
@@ -328,6 +391,199 @@ struct HomeView: View {
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 12)
+    }
+
+    /// 首页标题静默 5 连击切换设置中的运行日志入口，不渲染次数角标或按压闪动。
+    private func handleHeaderBrandTap() {
+        let now = Date()
+        if now.timeIntervalSince(lastLogTitleTapAt) > 0.9 {
+            logTitleTapCount = 0
+        }
+        lastLogTitleTapAt = now
+        logTitleTapCount += 1
+        guard logTitleTapCount >= 5 else { return }
+        logTitleTapCount = 0
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let enabled = NeiroLogCenter.shared.toggleEntryVisibility()
+        ClipboardFeedback.showToast(message: enabled ? "已启用运行日志" : "已隐藏运行日志入口")
+    }
+
+    private var stickyExtraOffset: CGFloat {
+        let clipboardOffset: CGFloat = (clipboardCoordinator.isBannerVisible && clipboardCoordinator.detectedMatch != nil) ? 52 : 0
+        let chipsOffset: CGFloat = searchVM.tokens.isEmpty ? 0 : 46
+        return clipboardOffset + chipsOffset
+    }
+
+    /// 上滑浏览作品时在顶部显现的单行渐变吸顶栏：左 Neiro + 频道/排序，右纯图标筛选、放大镜与头像。
+    private var compactStickyHeader: some View {
+        HStack(spacing: 8) {
+            Text("Neiro")
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(NeiroTheme.accentCrimson,
+                            in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+
+            if !hasActiveSearch {
+                NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                    ForEach(availableFeeds) { feed in
+                        NeiroMenuButton(feed.label, isSelected: vm.feed == feed) {
+                            guard vm.feed != feed else { return }
+                            if feed == .personalized {
+                                vm.beginFeedSwitch(.personalized)
+                            } else {
+                                vm.beginFeedSwitch(feed)
+                                Task { await vm.loadFirst() }
+                            }
+                        }
+                        if feed != availableFeeds.last {
+                            Divider().padding(.horizontal, 14)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(vm.feed.label)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if vm.feed == .latest {
+                    NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                        ForEach(WorkOrder.displayCases) { o in
+                            NeiroMenuButton(LocalizedStringKey(o.menuLabel), isSelected: vm.order == o) {
+                                Task { await vm.selectOrder(o) }
+                            }
+                            .disabled(o.requiresAccount && auth.state != .authenticated)
+                            if o != WorkOrder.displayCases.last {
+                                Divider().padding(.horizontal, 14)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(LocalizedStringKey(vm.order.displayLabel(sort: vm.sort)))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 2) {
+                if !hasActiveSearch {
+                    if vm.feed == .latest {
+                        compactOrderDirectionButton
+                    }
+                    compactSubtitleButton
+                    compactDensityButton
+                }
+                Button {
+                    scrollTopTrigger &+= 1
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        searchFocused = true
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .frame(width: 30, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("搜索")
+
+                Button {
+                    searchFocused = false
+                    settingsPresentation.present()
+                } label: {
+                    Group {
+                        if let avatar = avatarStore.currentAvatar {
+                            AvatarView(
+                                image: avatar,
+                                size: 28,
+                                strokeWidth: 0.5,
+                                strokeColor: NeiroTheme.hairline,
+                                shadowColor: .black.opacity(0.04),
+                                shadowRadius: 2,
+                                shadowY: 1
+                            )
+                        } else {
+                            Image(systemName: "person")
+                                .symbolVariant(.none)
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(NeiroTheme.textPrimary)
+                        }
+                    }
+                    .frame(width: 32, height: 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("我的")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 16)
+        .background(NeiroTopFadeGradient())
+    }
+
+    private var compactOrderDirectionButton: some View {
+        Button {
+            if vm.order.supportsDirection {
+                vm.sort = (vm.sort == .desc ? .asc : .desc)
+            }
+            Task { await vm.applyFilters() }
+        } label: {
+            Image(systemName: vm.order.supportsDirection ? "arrow.up.arrow.down" : "shuffle")
+                .font(.system(size: 13))
+                .foregroundStyle(vm.order.supportsDirection && vm.sort == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .frame(width: 28, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var compactSubtitleButton: some View {
+        Button {
+            vm.subtitle.toggle()
+            if vm.feed != .personalized {
+                Task { await vm.applyFilters() }
+            }
+        } label: {
+            Image(systemName: vm.subtitle ? "captions.bubble.fill" : "captions.bubble")
+                .font(.system(size: 13))
+                .foregroundStyle(vm.subtitle ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .frame(width: 28, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var compactDensityButton: some View {
+        Button {
+            vm.density = vm.density == .detail ? .compact : .detail
+        } label: {
+            Image(systemName: vm.density == .detail ? "rectangle.grid.1x2" : "square.grid.2x2")
+                .font(.system(size: 13))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .frame(width: 28, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 常驻搜索框
@@ -373,7 +629,7 @@ struct HomeView: View {
             }
             Button {
                 searchFocused = false
-                floatingPanel.present(AdvancedSearchView(searchVM: searchVM))
+                floatingPanel.presentSheet(AdvancedSearchView(searchVM: searchVM), detents: [.medium, .large])
             } label: {
                 HStack(spacing: 4) {
                     Text("高级")
@@ -467,7 +723,7 @@ struct HomeView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(isDraftEmpty ? "搜索历史" : "候选")
+                Text(NeiroLocalization.string(isDraftEmpty ? "搜索历史" : "候选"))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(FloatingPanelTheme.secondaryText)
                 Spacer()
@@ -653,7 +909,7 @@ struct HomeView: View {
             switch ns {
             case .tag:     return "tag"
             case .tagw:    return "tag.slash"
-            case .va:     return "person.crop.circle"
+            case .va:     return "mic"
             case .circle: return "person.3"
             case .rate:   return "star"
             case .price:  return "yensign"
@@ -701,9 +957,10 @@ struct HomeView: View {
             if hasActiveSearch { searchVM.reset() }
             guard vm.feed != feed else { return }
             if feed == .personalized {
-                vm.feed = .personalized
+                vm.beginFeedSwitch(.personalized)
             } else {
-                Task { await vm.changeFeed(feed) }
+                vm.beginFeedSwitch(feed)
+                Task { await vm.loadFirst() }
             }
         } label: {
             Text(feed.label)
@@ -719,20 +976,29 @@ struct HomeView: View {
 
     // MARK: - 筛选
 
+    private var currentFilterTargetWorks: [Work] {
+        if isPersonalizedFeed { return recommendation.works }
+        if isPublicRecommendFeed { return publicRecommendation.works }
+        return vm.works
+    }
+
+    private var currentFilterTotalCount: Int {
+        if isPersonalizedFeed { return recommendation.totalCount }
+        if isPublicRecommendFeed { return publicRecommendation.totalCount }
+        return vm.totalCount
+    }
+
     private var filterRow: some View {
-        let count: Int
-        if isPersonalizedFeed {
-            count = recommendation.totalCount
-        } else if isPublicRecommendFeed {
-            count = publicRecommendation.totalCount
-        } else {
-            count = vm.totalCount
-        }
+        let count = currentFilterTotalCount
+        let targetWorks = currentFilterTargetWorks
+        let hasHidden = targetWorks.count > blocklist.filter(targetWorks).count
         return HStack(spacing: 8) {
-            Text("\(count) 部")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .fixedSize()
+            if !hasHidden {
+                Text("\(count) 部")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .fixedSize()
+            }
 
             // 热门与推荐使用固定排序，仅最新频道提供排序控件。
             if vm.feed == .latest {
@@ -815,7 +1081,7 @@ struct HomeView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("字幕筛选")
-        .accessibilityHint(vm.subtitle ? "当前仅显示有字幕作品，点击关闭" : "点击仅显示有字幕作品")
+        .accessibilityHint(NeiroLocalization.string(vm.subtitle ? "当前仅显示有字幕作品，点击关闭" : "点击仅显示有字幕作品"))
     }
 
     private var densityButton: some View {
@@ -829,7 +1095,7 @@ struct HomeView: View {
         }
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: vm.density)
-        .accessibilityLabel(vm.density == .detail ? "切换为紧凑布局" : "切换为详细布局")
+        .accessibilityLabel(NeiroLocalization.string(vm.density == .detail ? "切换为紧凑布局" : "切换为详细布局"))
     }
 
     /// `key` 用 `LocalizedStringKey`：`Text(String)` 是原样显示的重载，不会查语言表。
@@ -848,8 +1114,9 @@ struct HomeView: View {
     private var feedListSection: some View {
         VStack(spacing: 0) {
             if !vm.hasLoadedOnce || (vm.isLoading && vm.works.isEmpty) {
-                LoadingView(text: "加载作品中…")
-                    .frame(minHeight: 260)
+                WorkGridSkeleton()
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 260, alignment: .top)
             } else if let error = vm.error, vm.works.isEmpty {
                 EmptyStateView(
                     title: "加载失败",
@@ -866,7 +1133,8 @@ struct HomeView: View {
                     density: vm.density,
                     onTapWork: { work in path.append(.work(work)) },
                     onContextAction: handleContextAction,
-                    favouriteLabel: favouriteLabel
+                    favouriteLabel: favouriteLabel,
+                    blockedNoticeTotalCount: vm.totalCount
                 )
                 .padding(.horizontal, 16)
 
@@ -898,8 +1166,9 @@ struct HomeView: View {
                     )
                     .frame(minHeight: 260)
                 } else {
-                    LoadingView(text: "加载推荐中…")
-                        .frame(minHeight: 260)
+                    WorkGridSkeleton()
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 260, alignment: .top)
                 }
             } else if usePersonalizedRecommend {
                 personalizedListSection
@@ -914,14 +1183,15 @@ struct HomeView: View {
     }
 
     /// 个性化推荐内容，分页由推荐服务驱动。
-    /// 刷新时保留旧作品；失败后允许重试或显式切换至公开推荐。
+    /// 加载中展示网格骨架占位；失败后在无旧作品时展示错误态并允许重试或切至公开推荐。
     private var personalizedListSection: some View {
         let sub = recommendSubtitle
         return VStack(spacing: 0) {
             switch recommendation.state {
             case .idle:
-                LoadingView(text: "为你推荐中…")
-                    .frame(minHeight: 260)
+                WorkGridSkeleton()
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 260, alignment: .top)
             case .unavailable:
                 EmptyStateView(
                     title: "推荐不可用",
@@ -932,17 +1202,14 @@ struct HomeView: View {
                 )
                 .frame(minHeight: 260)
             case .loading:
-                if recommendation.works.isEmpty {
-                    LoadingView(text: "为你推荐中…")
-                        .frame(minHeight: 260)
-                } else {
-                    personalizedWorksContent(sub: sub, topLoading: true, errorBanner: nil)
-                }
+                WorkGridSkeleton()
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 260, alignment: .top)
             case .error(let msg):
                 if recommendation.works.isEmpty {
                     personalizedErrorView(msg, sub: sub)
                 } else {
-                    personalizedWorksContent(sub: sub, topLoading: false, errorBanner: msg)
+                    personalizedWorksContent(sub: sub, errorBanner: msg)
                 }
             case .loaded:
                 if recommendation.works.isEmpty {
@@ -953,19 +1220,15 @@ struct HomeView: View {
                     )
                     .frame(minHeight: 260)
                 } else {
-                    personalizedWorksContent(sub: sub, topLoading: false, errorBanner: nil)
+                    personalizedWorksContent(sub: sub, errorBanner: nil)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func personalizedWorksContent(sub: Int, topLoading: Bool, errorBanner: String?) -> some View {
+    private func personalizedWorksContent(sub: Int, errorBanner: String?) -> some View {
         VStack(spacing: 0) {
-            if topLoading {
-                ProgressView()
-                    .padding(.vertical, 8)
-            }
             if let banner = errorBanner {
                 personalizedErrorBanner(banner, sub: sub)
             }
@@ -975,7 +1238,8 @@ struct HomeView: View {
                 density: vm.density,
                 onTapWork: { work in path.append(.work(work)) },
                 onContextAction: handleContextAction,
-                favouriteLabel: favouriteLabel
+                favouriteLabel: favouriteLabel,
+                blockedNoticeTotalCount: recommendation.totalCount
             )
             .padding(.horizontal, 16)
 
@@ -995,7 +1259,6 @@ struct HomeView: View {
             )
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .disabled(topLoading)
         }
     }
 
@@ -1058,20 +1321,18 @@ struct HomeView: View {
         return VStack(spacing: 0) {
             switch publicRecommendation.state {
             case .idle:
-                LoadingView(text: "推荐加载中…")
-                    .frame(minHeight: 260)
+                WorkGridSkeleton()
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 260, alignment: .top)
             case .loading:
-                if publicRecommendation.works.isEmpty {
-                    LoadingView(text: "推荐加载中…")
-                        .frame(minHeight: 260)
-                } else {
-                    publicRecommendationWorksContent(sub: sub, topLoading: true, errorBanner: nil)
-                }
+                WorkGridSkeleton()
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 260, alignment: .top)
             case .error(let msg):
                 if publicRecommendation.works.isEmpty {
                     publicRecommendationErrorView(msg, sub: sub)
                 } else {
-                    publicRecommendationWorksContent(sub: sub, topLoading: false, errorBanner: msg)
+                    publicRecommendationWorksContent(sub: sub, errorBanner: msg)
                 }
             case .loaded:
                 if publicRecommendation.works.isEmpty {
@@ -1082,19 +1343,15 @@ struct HomeView: View {
                     )
                     .frame(minHeight: 260)
                 } else {
-                    publicRecommendationWorksContent(sub: sub, topLoading: false, errorBanner: nil)
+                    publicRecommendationWorksContent(sub: sub, errorBanner: nil)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func publicRecommendationWorksContent(sub: Int, topLoading: Bool, errorBanner: String?) -> some View {
+    private func publicRecommendationWorksContent(sub: Int, errorBanner: String?) -> some View {
         VStack(spacing: 0) {
-            if topLoading {
-                ProgressView()
-                    .padding(.vertical, 8)
-            }
             if let banner = errorBanner {
                 publicRecommendationErrorBanner(banner, sub: sub)
             }
@@ -1104,7 +1361,8 @@ struct HomeView: View {
                 density: vm.density,
                 onTapWork: { work in path.append(.work(work)) },
                 onContextAction: handleContextAction,
-                favouriteLabel: favouriteLabel
+                favouriteLabel: favouriteLabel,
+                blockedNoticeTotalCount: publicRecommendation.totalCount
             )
             .padding(.horizontal, 16)
 
@@ -1124,7 +1382,6 @@ struct HomeView: View {
             )
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .disabled(topLoading)
         }
     }
 
@@ -1174,9 +1431,10 @@ struct HomeView: View {
 
     private var searchResultsSection: some View {
         VStack(spacing: 0) {
-            if searchVM.isLoading && searchVM.results.isEmpty {
-                LoadingView(text: "搜索中…")
-                    .frame(minHeight: 260)
+            if searchVM.isLoading {
+                WorkGridSkeleton()
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 260, alignment: .top)
             } else if searchVM.results.isEmpty && searchVM.error == nil {
                 EmptyStateView(
                     title: "没有找到作品",
@@ -1221,7 +1479,8 @@ struct HomeView: View {
                     density: vm.density,
                     onTapWork: { work in path.append(.work(work)) },
                     onContextAction: handleContextAction,
-                    favouriteLabel: favouriteLabel
+                    favouriteLabel: favouriteLabel,
+                    blockedNoticeTotalCount: searchVM.totalCount
                 )
                 .padding(.horizontal, 16)
 
@@ -1243,7 +1502,7 @@ struct HomeView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .onAppear {
-                    // 重新进入结果区时清除上次查询遗留的分页值。
+                    // 进入结果区时同步视图分页状态与搜索结果当前页。
                     searchPage = searchVM.currentPage
                     searchPageSize = searchVM.pageSize
                 }

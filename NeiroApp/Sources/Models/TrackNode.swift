@@ -24,6 +24,8 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
     let sourceTrackMount: SourceTrackMount?
     /// 外源直接返回的修改时间；缺失时不以加载时间或子文件日期替代。
     let sourceModifiedAt: Date?
+    /// 扩展名未落在标题或流 URL 中时的显式格式提示（如 HLS AAC 分片标记 `"aac"`）。
+    let formatHint: String?
 
     enum CodingKeys: String, CodingKey {
         case type, title, hash, work
@@ -33,6 +35,7 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
         case size, duration, children
         case sourceTrackMount
         case sourceModifiedAt
+        case formatHint
     }
 
     init(from decoder: Decoder) throws {
@@ -49,11 +52,11 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
         children = try c.decodeIfPresent([TrackNode].self, forKey: .children)
         sourceTrackMount = (try? c.decodeIfPresent(SourceTrackMount.self, forKey: .sourceTrackMount)) ?? nil
         sourceModifiedAt = try c.decodeIfPresent(Date.self, forKey: .sourceModifiedAt)
+        formatHint = (try? c.decodeIfPresent(String.self, forKey: .formatHint)) ?? nil
     }
 
-    /// 外源节点的显式构造入口：外站文件树不经 JSON 解码。
-    /// `hash` 由调用方写入稳定轨道键，避免 `id` 退化为标题而重复。
-    /// 时长沿用与解码一致的数值范围校验，非法值抛错而不是静默丢弃。
+    /// 外源节点的显式构造入口；调用方须提供稳定轨道键作 `hash` 以免 `id` 退化为标题冲突。
+    /// 时长沿用与解码一致的范围校验，非法值抛错而非静默丢弃。
     init(type: NodeType?,
          title: String,
          hash: String?,
@@ -65,7 +68,8 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
          duration: Double? = nil,
          children: [TrackNode]? = nil,
          sourceTrackMount: SourceTrackMount? = nil,
-         sourceModifiedAt: Date? = nil) throws {
+         sourceModifiedAt: Date? = nil,
+         formatHint: String? = nil) throws {
         let validatedDuration = try Self.validateDuration(duration)
         self.type = type
         self.title = title
@@ -79,6 +83,7 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
         self.children = children
         self.sourceTrackMount = sourceTrackMount
         self.sourceModifiedAt = sourceModifiedAt
+        self.formatHint = formatHint
     }
 
     /// 与 `APINumericBounds` 相同的接受范围：有限且落在 0...Int.max 内，否则抛错。
@@ -103,8 +108,41 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
         }
     }
 
+    static let supportedAudioExtensions: Set<String> = [
+        "mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma", "alac", "aiff", "aif"
+    ]
+
+    /// 判断文件名是否带有明确的非音频文件扩展名（排除纯版本号后缀如 `1.2` 或 `v1.5)`）。
+    static func isExplicitNonAudioExtension(_ ext: String) -> Bool {
+        let lower = ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard (2...8).contains(lower.count),
+              lower.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              lower.contains(where: { $0.isASCII && $0.isLetter }) else {
+            return false
+        }
+        return !supportedAudioExtensions.contains(lower)
+    }
+
+    /// 供离线展柜或外部条目判断音轨标题是否属于可播放的纯音频格式。
+    static func isPlayableAudioTitle(_ title: String) -> Bool {
+        let ext = URL(fileURLWithPath: title).pathExtension.lowercased()
+        if ["mp4", "m4v", "mov", "webm", "mkv", "avi", "flv", "wmv", "ts",
+            "jpg", "jpeg", "png", "gif", "webp", "bmp",
+            "txt", "md", "markdown", "lrc", "vtt", "srt", "log", "csv", "json", "pdf"].contains(ext) {
+            return false
+        }
+        if ext == "m3u8" || supportedAudioExtensions.contains(ext) { return true }
+        return !isExplicitNonAudioExtension(ext)
+    }
+
     var isFolder: Bool { type == .folder }
-    var isAudio: Bool { type == .audio }
+    var isAudio: Bool {
+        guard type == .audio else { return false }
+        guard !isVideoFile && !isImageFile && !isTextFile else { return false }
+        let ext = fileExtension
+        if ext == "m3u8" || Self.supportedAudioExtensions.contains(ext) { return true }
+        return !Self.isExplicitNonAudioExtension(ext)
+    }
     var isText: Bool { type == .text }
     var isImage: Bool { type == .image }
 
@@ -151,8 +189,21 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
         return rebased
     }
 
+    /// 格式解析优先级：`formatHint` → 流/下载 URL 扩展名 → 标题后缀。
+    /// 显式提示与真实链接优先，避免标题中的 `feat.Aoi`、`Vol.2b` 等点号文本误判格式。
     var fileExtension: String {
-        URL(fileURLWithPath: title).pathExtension.lowercased()
+        if let hint = formatHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !hint.isEmpty {
+            return hint
+        }
+        if let raw = mediaStreamUrl ?? mediaDownloadUrl,
+           let url = URL(string: raw) {
+            let urlExt = url.pathExtension.lowercased()
+            if !urlExt.isEmpty { return urlExt }
+        }
+        let titleExt = URL(fileURLWithPath: title).pathExtension.lowercased()
+        if !titleExt.isEmpty { return titleExt }
+        return ""
     }
 
     var isSubtitleFile: Bool {
@@ -160,55 +211,40 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
     }
 
     var isTextFile: Bool {
-        type == .text || ["txt", "lrc", "vtt", "srt"].contains(fileExtension)
+        type == .text || ["txt", "md", "markdown", "lrc", "vtt", "srt", "log", "csv", "json", "pdf"].contains(fileExtension)
     }
 
     var isVideoFile: Bool {
-        type == .video || ["mp4", "m4v", "mov", "webm"].contains(fileExtension)
+        type == .video || ["mp4", "m4v", "mov", "webm", "mkv", "avi", "flv", "wmv", "ts"].contains(fileExtension)
     }
 
     var isImageFile: Bool {
         type == .image || ["jpg", "jpeg", "png", "gif", "webp", "bmp"].contains(fileExtension)
     }
 
-    /// 按深度优先顺序收集音频节点，跳过未知类型。
+    /// 按深度优先顺序收集纯音频节点，跳过视频、图片、PDF 及非音频文件。
     func flattenAudio() -> [TrackNode] {
-        guard let type else { return [] }
-        switch type {
-        case .audio:
-            return [self]
-        case .folder:
+        if isFolder {
             return children?.flatMap { $0.flattenAudio() } ?? []
-        default:
-            return []
         }
+        return isAudio ? [self] : []
     }
 
-    /// 子树内是否存在音频节点；空文件夹与未知类型均为 false。
+    /// 子树内是否存在纯音频节点；空文件夹与非音频条目均为 false。
     var containsAudio: Bool {
-        guard let type else { return false }
-        switch type {
-        case .audio:
-            return true
-        case .folder:
+        if isFolder {
             return children?.contains { $0.containsAudio } ?? false
-        default:
-            return false
         }
+        return isAudio
     }
 
-    /// 子树内是否存在可缓存的音频节点：音频且 hash 非空。
+    /// 子树内是否存在可缓存的纯音频节点：通过音频格式校验且 hash 非空。
     var containsSelectableAudio: Bool {
-        guard let type else { return false }
-        switch type {
-        case .audio:
-            guard let hash, !hash.isEmpty else { return false }
-            return true
-        case .folder:
+        if isFolder {
             return children?.contains { $0.containsSelectableAudio } ?? false
-        default:
-            return false
         }
+        guard isAudio, let hash, !hash.isEmpty else { return false }
+        return true
     }
 
     /// 按深度优先顺序收集所有非文件夹节点，包括未知类型。

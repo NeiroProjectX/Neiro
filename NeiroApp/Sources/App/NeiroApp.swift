@@ -10,6 +10,7 @@ struct NeiroApp: App {
     @State private var apiClient: APIClient
     @State private var api: AsmrAPI
     @State private var keychain: KeychainStore
+    @State private var accountRegistry: AccountRegistryStore
     @State private var auth: AuthSession
     @State private var library: UserLibraryService
     @State private var review: UserReviewService
@@ -36,6 +37,7 @@ struct NeiroApp: App {
     @State private var didTriggerAppLaunchMaintenance = false
 
     init() {
+        _ = LanguagePreference.shared
         TemporaryStorageCleaner.markApplicationStarted()
         let routingPolicy = EndpointRoutingPolicy()
         let endpointStore = EndpointSettingsStore(policy: routingPolicy)
@@ -45,21 +47,31 @@ struct NeiroApp: App {
         })
         let asmrAPI = AsmrAPI(client: client)
         let keychain = KeychainStore()
-        let authSession = AuthSession(api: asmrAPI, keychain: keychain)
-        // 初始化失败时禁用持久化，但不阻断启动或删除已有数据库。
-        // 走 `PlaybackContainerBootstrap`：schema 已版本化并接入迁移计划，
-        // 且失败原因会被保留下来（不再静默成 nil 让用户以为数据被删）。
-        let bootstrap = PlaybackContainerBootstrap.make()
+        let registry = AccountRegistryStore()
+        if registry.activeAccountKey == nil,
+           !keychain.hasLegacyToken(),
+           !AccountStorageScope.isLegacyStorageMigrated() {
+            AccountStorageScope.migrateLegacyStorageIfNeeded(toAccountKey: nil)
+        }
+        let initialScopeKey = registry.activeAccountKey
+        let authSession = AuthSession(api: asmrAPI, keychain: keychain, registry: registry)
+        // 初始化失败时保留诊断信息并禁用持久化，但不阻断启动或删除既有数据库。
+        let storeURL = AccountStorageScope.playbackStoreURL(forAccountKey: initialScopeKey)
+        let bootstrap = PlaybackContainerBootstrap.make(url: storeURL)
         let container = bootstrap.container
         let persistenceStore = PlaybackPersistenceStore(container: container)
         persistenceStore.reportContainerFailure(bootstrap.failureDiagnostic)
         let checkpoint = PlaybackCheckpointStore(container: container, writer: persistenceStore)
+        SoundBookmarkStore.shared.switchDirectory(AccountStorageScope.bookmarksDirectory(forAccountKey: initialScopeKey))
+        WorkMetadataSnapshotStore.shared.switchDirectory(AccountStorageScope.workMetadataDirectory(forAccountKey: initialScopeKey))
+        FootprintsStore.shared.switchDirectory(AccountStorageScope.footprintsDirectory(forAccountKey: initialScopeKey))
         let avatarStore = AvatarStore(auth: authSession)
         let membershipService = WorkPlaylistMembershipService(api: asmrAPI, auth: authSession)
         let library = UserLibraryService(api: asmrAPI, auth: authSession, membership: membershipService)
         _apiClient = State(initialValue: client)
         _api = State(initialValue: asmrAPI)
         _keychain = State(initialValue: keychain)
+        _accountRegistry = State(initialValue: registry)
         _auth = State(initialValue: authSession)
         _library = State(initialValue: library)
         _review = State(initialValue: UserReviewService(api: asmrAPI, auth: authSession))
@@ -106,10 +118,11 @@ struct NeiroApp: App {
         for profile in AListInstanceProfile.all {
             sourceRegistry.register(AListSourceProvider(profile: profile))
         }
-        sourceRegistry.register(HentaiAsmrSourceProvider())
-        sourceRegistry.register(JapaneseAsmrSourceProvider())
+        sourceRegistry.register(JasmrSourceProvider())
         sourceRegistry.register(AsmrHentaiSourceProvider())
         sourceRegistry.register(Asmr18FansSourceProvider())
+        sourceRegistry.register(HentaiAsmrSourceProvider())
+        sourceRegistry.register(JapaneseAsmrSourceProvider())
         AudioPlayerService.shared.configureExternalMediaResolver { reference in
             try await sourceRegistry.resolveMedia(for: reference)
         }
@@ -118,11 +131,14 @@ struct NeiroApp: App {
         // 启动时仅配置 playback 类别以兼容静音开关，不提前激活音频会话。
         AudioPlayerService.shared.setupAudioSession()
         AudioPlayerService.shared.checkpointStore = checkpoint
+        AudioPlayerService.shared.configureInitialStandbyDirectory(
+            AccountStorageScope.standbyDirectory(forAccountKey: initialScopeKey)
+        )
     }
 
     var body: some Scene {
         WindowGroup {
-            RootView(api: api, auth: auth, library: library, review: review,
+            RootView(api: api, auth: auth, accountRegistry: accountRegistry, library: library, review: review,
                      playlists: playlists, recommendation: recommendation,
                      playlistMembership: playlistMembership,
                      resumeSettings: resumeSettings,
@@ -136,6 +152,7 @@ struct NeiroApp: App {
                      externalSources: externalSources)
                 .environment(\.asmrAPI, api)
                 .environment(\.checkpointStore, checkpointStore)
+                .environment(accountRegistry)
                 .environment(endpointSettings)
                 .environment(appearance)
                 .environment(languagePreference)
@@ -143,13 +160,13 @@ struct NeiroApp: App {
                 .environment(externalSources)
                 .modifier(AppAppearanceModifier(appearance: appearance))
                 .modifier(AppPrivacyModifier())
-                .tint(NeiroTheme.accentText)
                 .environment(audioCacheSettings)
                 .environment(\.audioCacheClearing, audioCacheClearing)
                 .environment(\.audioCacheMaintenance, audioCacheMaintenance)
                 .environment(\.audioPrefetchCoordinator, prefetchCoordinator)
                 .environment(\.audioDiskCache, audioDiskCache)
                 .environment(\.audioCacheProgressStore, cacheProgressStore)
+                .scrollIndicators(.hidden)
                 // 在主执行器任务中启动维护，避免依赖 struct 初始化时的执行器隔离。
                 .task {
                     await endpointSettings.refreshForRoutingIfNeeded()

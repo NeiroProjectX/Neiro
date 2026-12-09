@@ -100,4 +100,22 @@ final class TasteRadarLayoutTests: XCTestCase {
         XCTAssertTrue(TasteRadarView.waffleAllocation(weights: [1, 1, 1, 1, 1], totalBlocks: 0).isEmpty)
         XCTAssertEqual(TasteRadarView.waffleAllocation(weights: [1, 1, 1, 1, 1], totalBlocks: 3), [1, 1, 1, 1, 1])
     }
+
+    // MARK: - 入口卡 Top 3 进度条留白比例
+
+    /// 低占比（如 18%）与高占比均需留出合理未填满空隙，禁止被拉伸成 100% 满条，并保持降序与下限边界。
+    func testEntryBarFractionNeverFillsTrackAndPreservesOrdering() {
+        let top18 = TasteDimension.entryBarFraction(0.18, topIntensity: 0.18)
+        let second14 = TasteDimension.entryBarFraction(0.14, topIntensity: 0.18)
+        let third11 = TasteDimension.entryBarFraction(0.11, topIntensity: 0.18)
+        XCTAssertLessThan(top18, 0.70, "18% 不得占满进度条")
+        XCTAssertGreaterThan(top18, second14)
+        XCTAssertGreaterThan(second14, third11)
+        XCTAssertGreaterThan(third11, 0.08)
+
+        let dominant55 = TasteDimension.entryBarFraction(0.55, topIntensity: 0.55)
+        XCTAssertLessThan(dominant55, 0.85, "主维度同样保留尾部留白")
+        XCTAssertEqual(TasteDimension.entryBarFraction(0, topIntensity: 0.18), 0, accuracy: 1e-9)
+        XCTAssertEqual(TasteDimension.entryBarFraction(.nan, topIntensity: 0.18), 0, accuracy: 1e-9)
+    }
 }

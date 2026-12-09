@@ -191,8 +191,7 @@ final class SleepTimerIntegrationTests: XCTestCase {
         harness.service.checkSleepDeadline()
         XCTAssertTrue(harness.service.sleepTimerState.isWaitingForTrackEnd)
         harness.service.setSleepTimerFinishCurrentTrack(false)
-        // 取消曲末宽限与普通到点同语义：结算这一段收听并暂停，但不拆掉播放器。
-        // 旧实现走 `stopPlayback()`，队列与曲目被清空，与 9839ba4 声称的行为自相矛盾。
+        // 取消曲末宽限与普通到点同语义：结算这一段收听并暂停，保留队列与播放器供续播。
         XCTAssertEqual(harness.service.currentTrack?.id, "first")
         XCTAssertEqual(harness.service.queue.map(\.id), ["first", "second", "third"])
         XCTAssertEqual(harness.service.sleepTimerState, .inactive)
@@ -307,10 +306,7 @@ final class SleepTimerIntegrationTests: XCTestCase {
         XCTAssertNil(harness.service.currentTrack)
     }
 
-    /// 到期这一刻的 `play()` 被到期处理吞掉（不能出声），但**播放器不被拆掉**：
-    /// 定时睡眠的语义只是"停在这里"，曲目与位置要留给人接着听。
-    /// 旧实现走整场停止，会清空队列与曲目（迷你播放器随之消失），用户想接着听只能
-    /// 从头再找一遍——那不是定时睡眠该有的样子。
+    /// 到期时刻 `play()` 应被到期处理拦截而不出声，但保留播放器、队列与进度以便用户续听。
     func testExpiredImmediateTimerStopsSoundButKeepsPlayerResumable() async {
         let harness = Harness()
         defer { harness.service.stopPlayback() }

@@ -13,7 +13,7 @@ final class ExternalFilePreviewTests: XCTestCase {
                             userInfo: [NSUnderlyingErrorKey: cause])
         let failure = VideoPreviewFailure(error: error, isExternalHLS: true,
             comments: ["Unable to load https://media.example.test/segment.ts?sign=private-signature"])
-        XCTAssertTrue(failure.message.contains("播放清单"))
+        XCTAssertEqual(failure.message, NeiroLocalization.string("格式或清单地址不兼容"))
         XCTAssertTrue(failure.error === error)
         XCTAssertTrue(failure.diagnostics.contains("AVFoundationErrorDomain (-11800)"))
         XCTAssertTrue(failure.diagnostics.contains("NSURLErrorDomain (-1008)"))
@@ -129,6 +129,60 @@ final class ExternalFilePreviewTests: XCTestCase {
             try await assertRenderedText("PRIMARYATTACHMENT", in: window)
             if case .idle = state.phase {} else { XCTFail("官方附件不应进入外源解析状态") }
         }
+    }
+
+    func testTrackNodeFileStyleStripsKnownExtensionsAndSharesMainSiteColors() throws {
+        let mp4 = try TrackNode(type: .video, title: "[PV] 演示片段.mp4", hash: "v1")
+        let txt = try TrackNode(type: .text, title: "readme.txt", hash: "t1")
+        let md = try TrackNode(type: .other, title: "说明文档.md", hash: "m1")
+        let jpg = try TrackNode(type: .image, title: "壁纸 1.jpg", hash: "i1")
+        let compound = try TrackNode(type: .text, title: "Track01.wav.vtt", hash: "s1")
+        let folder = try TrackNode(type: .folder, title: "Vol.1", hash: "f1")
+
+        XCTAssertEqual(TrackNodeFileStyle.displayTitle(for: mp4), "[PV] 演示片段")
+        XCTAssertEqual(TrackNodeFileStyle.displayTitle(for: txt), "readme")
+        XCTAssertEqual(TrackNodeFileStyle.displayTitle(for: md), "说明文档")
+        XCTAssertEqual(TrackNodeFileStyle.displayTitle(for: jpg), "壁纸 1")
+        XCTAssertEqual(TrackNodeFileStyle.displayTitle(for: compound), "Track01")
+        XCTAssertEqual(TrackNodeFileStyle.displayTitle(for: folder), "Vol.1")
+        XCTAssertTrue(md.isTextFile, "Markdown 扩展名应视为可文本预览节点")
+        XCTAssertEqual(TrackNodeFileStyle.iconName(for: md), "doc.text")
+        XCTAssertNotEqual(
+            TrackNodeFileStyle.iconColor(for: mp4, colorScheme: .dark),
+            NeiroTheme.textSecondary
+        )
+        XCTAssertNotEqual(
+            TrackNodeFileStyle.iconColor(for: jpg, colorScheme: .dark),
+            TrackNodeFileStyle.iconColor(for: txt, colorScheme: .dark)
+        )
+    }
+
+    func testMarkdownBlockParserHandlesHeadingsListsQuotesAndCodeBlocks() {
+        let sample = """
+        # 主标题
+
+        包含 **加粗** 与 `code` 的段落。
+
+        - 项目一
+        2. 第二步
+        > 引用内容
+
+        ```swift
+        let x = 1
+        ```
+
+        ---
+        """
+        let blocks = MarkdownBlockParser.parse(sample)
+        XCTAssertEqual(blocks, [
+            .heading(level: 1, text: "主标题"),
+            .paragraph("包含 **加粗** 与 `code` 的段落。"),
+            .bulletListItem(indent: 0, text: "项目一"),
+            .orderedListItem(indent: 0, ordinal: "2", text: "第二步"),
+            .blockquote("引用内容"),
+            .codeBlock(language: "swift", code: "let x = 1"),
+            .thematicBreak,
+        ])
     }
 
     private func attachment(key: String) throws -> TrackNode {

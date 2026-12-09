@@ -35,16 +35,19 @@ struct PlayerHalfSheetPanel: View {
         return ""
     }
 
-    private var coverURL: URL? {
-        if let raw = track?.artworkUrl, let url = URL(string: raw) {
-            return url
-        }
-        return nil
+    private var fallbackArtwork: UIImage? {
+        let mount = track?.sourceMount ?? work?.sourceMount
+        guard mount != nil || track?.mediaRoute.isExternal == true else { return nil }
+        return ExternalFallbackArtwork.image(for: mount)
+    }
+
+    private var imageContext: SourceRequestContext {
+        if let track { return track.imageRequestContext }
+        return work?.sourceMount != nil ? .external : .asmrOne
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // 1. 作品头部信息（封面 + 标题 + 副标题）
             workMiniHeader
                 .padding(.horizontal, 20)
                 .padding(.top, 18)
@@ -54,7 +57,6 @@ struct PlayerHalfSheetPanel: View {
                 .fill(NeiroTheme.hairline)
                 .frame(height: 0.5)
 
-            // 2. 操作卡片列表
             ScrollView {
                 VStack(spacing: 0) {
                     if let error = snapshot.detailLoadError {
@@ -68,24 +70,33 @@ struct PlayerHalfSheetPanel: View {
                         .padding(.bottom, 20)
                 }
             }
+            .scrollIndicators(.hidden)
             .scrollBounceBehavior(.basedOnSize)
         }
         .background(NeiroTheme.background)
+        .neiroSheetSurface()
         .presentationDetents([.fraction(0.58), .medium, .large])
-        .presentationCornerRadius(NeiroLayout.sheetCornerRadius)
         .presentationDragIndicator(.visible)
-        .presentationBackground(NeiroTheme.background)
     }
 
     // MARK: - 头部区域
+
+    private var coverURL: URL? {
+        if let raw = track?.artworkUrl, let url = URL(string: raw) {
+            return url
+        }
+        return nil
+    }
 
     private var workMiniHeader: some View {
         HStack(spacing: 12) {
             RemoteImage(
                 url: coverURL,
                 contentMode: .fill,
-                targetPointSize: CGSize(width: 144, height: 144)
+                targetPointSize: CGSize(width: 144, height: 144),
+                fallbackImage: fallbackArtwork
             )
+            .environment(\.sourceRequestContext, imageContext)
             .frame(width: 48, height: 48)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
@@ -236,7 +247,6 @@ struct PlayerHalfSheetPanel: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 14) {
-                // 线性图标采用 semibold 字重与自适应前景色。
                 Image(systemName: systemImage)
                     .symbolVariant(.none)
                     .font(.system(size: 18, weight: .semibold))

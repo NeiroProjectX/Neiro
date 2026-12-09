@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 播放队列，支持切换、排序与删除；删除和拖柄仅在编辑态显示。
+/// 播放队列，支持点击切换、左滑或编辑删除及拖拽排序（编辑按钮与拖柄在编辑态显示）。
 struct QueueView: View {
     private let player = AudioPlayerService.shared
     @Environment(\.dismiss) private var dismiss
@@ -8,37 +8,35 @@ struct QueueView: View {
     @State private var editMode: EditMode = .inactive
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if player.queue.isEmpty {
-                    EmptyStateView(
-                        title: "播放队列为空",
-                        systemImage: "list.bullet",
-                        message: "从作品详情页添加音频到队列"
-                    )
-                } else {
-                    queueList
-                }
-            }
-            .navigationTitle("播放队列")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if !player.queue.isEmpty {
-                        Button(editMode == .active ? "完成" : "编辑") {
-                            editMode = (editMode == .active) ? .inactive : .active
-                        }
-                        .buttonStyle(NeiroTextActionStyle())
-                    }
-                }
-                .neiroToolbarActionBackground()
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .buttonStyle(NeiroTextActionStyle())
-                }
-                .neiroToolbarActionBackground()
+        Group {
+            if player.queue.isEmpty {
+                EmptyStateView(
+                    title: "播放队列为空",
+                    systemImage: "list.bullet",
+                    message: "从作品详情页添加音频到队列"
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.top, 54)
+            } else {
+                queueList
             }
         }
+        .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+        .neiroSheetHeader(
+            title: NeiroLocalization.string("播放队列"),
+            leading: {
+                if !player.queue.isEmpty {
+                    Button(NeiroLocalization.string(editMode == .active ? "完成" : "编辑")) {
+                        editMode = (editMode == .active) ? .inactive : .active
+                    }
+                    .buttonStyle(NeiroTextActionStyle())
+                }
+            },
+            trailing: {
+                Button("完成") { dismiss() }
+                    .buttonStyle(NeiroTextActionStyle())
+            }
+        )
         .neiroSheetSurface()
         .task {
             if player.queue.count <= 1, player.currentTrack?.workId != nil {
@@ -92,6 +90,7 @@ struct QueueView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .scrollIndicators(.hidden)
         .contentMargins(.bottom, NeiroLayout.pageBottomSpacing, for: .scrollContent)
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         .environment(\.editMode, $editMode)
@@ -141,8 +140,12 @@ private struct QueueRow: View {
                 RemoteImage(
                     url: URL(string: track.artworkUrl ?? ""),
                     contentMode: .fill,
-                    targetPointSize: CGSize(width: 156, height: 156)
+                    targetPointSize: CGSize(width: 156, height: 156),
+                    fallbackImage: (track.mediaRoute.isExternal || track.sourceMount != nil)
+                        ? ExternalFallbackArtwork.image(for: track.sourceMount)
+                        : nil
                 )
+                .environment(\.sourceRequestContext, track.imageRequestContext)
                 .frame(width: 52, height: 52)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 

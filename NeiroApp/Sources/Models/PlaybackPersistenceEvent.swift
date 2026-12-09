@@ -1,9 +1,7 @@
 import Foundation
 
-/// 可跨 actor 传递的播放持久化事件，仅携带不可变值。
-///
-/// revision 由同一全局递增序列分配；增量和快照分别门禁，可共享一次采样的 revision。
-/// 删除门禁同时阻止两类迟到写入；收听增量使用单调时钟，事件日期由上层捕获。
+/// 可跨 actor 传递的不可变播放持久化事件；增量与快照独立校验全局 revision 且共用删除门禁。
+/// 收听增量基于单调时钟，事件日期由上层捕获。
 public enum PlaybackPersistenceEvent: Sendable {
     /// 累计收听时长和播放次数，并更新展示元数据，不修改位置快照。
     /// 仅接受大于增量门禁与删除门禁的 revision，避免重放时重复累计。
@@ -97,7 +95,7 @@ public struct PlaybackHistorySnapshot: Sendable, Equatable {
     public let workTitle: String
     public let circleName: String
     public let sourceID: String
-    /// 作品封面 URL（事件管道携带，供新会话写入 artworkURL；空串表示缺失）。
+    /// 作品封面 URL（与事件管线快照字段对齐，空串表示缺失；当前 `WorkPlaybackHistory` 不持久化此字段）。
     public let artworkURL: String
     public let queueIndex: Int
     public let queueCount: Int
@@ -142,10 +140,8 @@ public struct PlaybackHistorySnapshot: Sendable, Equatable {
 
 // MARK: - 播放器侧输入快照与协调器事件
 
-/// 播放器捕获的不可变状态，作为持久化协调器的输入。
-///
-/// 协调器只消费快照，避免读取播放器私有状态。`monotonicUptimeMs` 用于累计真实收听时长，
-/// `wallDate` 用于日期、统计归属及会话切分判定，不用于收听时长增量；播放速率不乘入增量。
+/// 播放器捕获的不可变状态快照，供持久化协调器消费以避免读取播放器私有状态。
+/// `monotonicUptimeMs` 仅用于计算收听增量（不乘播放速率），`wallDate` 用于统计归属与会话切分。
 public struct PlaybackPlayerSnapshot: Sendable, Equatable {
     /// 播放器捕获的代次，用于协调器拒绝过期事件。
     public let generation: Int
@@ -213,10 +209,8 @@ public struct PlaybackPlayerSnapshot: Sendable, Equatable {
     }
 }
 
-/// 将播放器生命周期映射为历史、会话和断点写入的高层事件。
-///
-/// 只有实际播放采样计入单调时钟增量；跳转、暂停及系统中断须重置计时基线。
-/// 会话与断点的提交规则由协调器执行，过期代次不应写入。
+/// 驱动历史、会话与断点写入的播放器生命周期事件；仅实际播放采样计入单调时钟增量。
+/// 跳转、暂停及中断须重置计时基线，过期代次由协调器丢弃。
 public enum PlaybackCoordinatorEvent: Sendable, Equatable {
     case prepared(PlaybackPlayerSnapshot)
     case started(PlaybackPlayerSnapshot)

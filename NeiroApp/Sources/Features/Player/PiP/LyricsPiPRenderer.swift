@@ -1,16 +1,25 @@
 import AVFoundation
 import CoreGraphics
-import CoreImage
-import CoreText
 import CoreVideo
 import UIKit
 
 // MARK: - PiP 渲染内容
 
-/// 画中画采样帧的歌词文本输入。
-/// `text` 为已 trim 的当前歌词；空字符串表示无歌词（纯黑画布）。
+/// 画中画采样帧的歌词文本与配色输入；`text` 为空字符串时仅渲染纯色背景画布。
 struct PiPRenderContent: Equatable {
     let text: String
+    let backgroundRGB: UInt32
+    let textRGB: UInt32
+
+    init(
+        text: String,
+        backgroundRGB: UInt32 = 0x000000,
+        textRGB: UInt32 = 0xFFFFFF
+    ) {
+        self.text = text
+        self.backgroundRGB = backgroundRGB
+        self.textRGB = textRGB
+    }
 }
 
 // MARK: - Renderer 错误枚举
@@ -48,11 +57,62 @@ enum PiPRenderError: CustomStringConvertible {
     }
 }
 
+// MARK: - 主控时间基
+
+/// 维护显示层主控时间基，使系统画中画读取的播放时间始终落在当前音频有效时长区间内。
+private final class PiPTimelineClockBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timebase: CMTimebase?
+
+    func install(on layer: AVSampleBufferDisplayLayer) {
+        var created: CMTimebase?
+        let status = CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &created
+        )
+        guard status == noErr, let tb = created else { return }
+        CMTimebaseSetTime(tb, time: .zero)
+        CMTimebaseSetRate(tb, rate: 1.0)
+        layer.controlTimebase = tb
+        lock.lock()
+        timebase = tb
+        lock.unlock()
+    }
+
+    func sync(position: Double, duration: Double, rate: Double) {
+        lock.lock()
+        let tb = timebase
+        lock.unlock()
+        guard let tb else { return }
+        let clampedSeconds = Self.clampedTime(position: position, duration: duration)
+        CMTimebaseSetTime(tb, time: CMTime(seconds: clampedSeconds, preferredTimescale: 600))
+        CMTimebaseSetRate(tb, rate: rate.isFinite ? max(0, rate) : 0)
+    }
+
+    func currentTime() -> CMTime {
+        lock.lock()
+        let tb = timebase
+        lock.unlock()
+        if let tb {
+            return CMTimebaseGetTime(tb)
+        }
+        return .zero
+    }
+
+    private static func clampedTime(position: Double, duration: Double) -> Double {
+        let safePos = position.isFinite ? max(0, position) : 0
+        if duration.isFinite, duration > 0 {
+            return min(safePos, max(0, duration - 0.1))
+        }
+        return safePos
+    }
+}
+
 // MARK: - Renderer
 
-/// 将歌词绘制为黑底白字的视频采样帧，供画中画显示。
-/// 使用像素缓冲池与单调主机时钟时间戳；调用方须在主线程执行公开操作。
-/// 绘制前显式翻转纵坐标，避免原始 BGRA 上下倒置；字号按真实行高适配画布。
+/// 按当前配色将歌词绘制为视频采样帧，供 `AVSampleBufferDisplayLayer` 画中画显示。
+/// 绘制前显式翻转纵坐标以对齐原始 BGRA 像素方向，字号按真实字体行高适配画布。
 final class LyricsPiPRenderer {
 
     let canvasSize: CGSize
@@ -61,10 +121,25 @@ final class LyricsPiPRenderer {
 
     // MARK: - 私有渲染资源
 
+    private let timelineClock = PiPTimelineClockBox()
     private var pixelBufferPool: CVPixelBufferPool?
     private var formatDescription: CMVideoFormatDescription?
-    /// 上一帧 PTS，确保严格单调递增（host clock 正常递增，仅防御异常回退）。
+    /// 最近一次写入像素缓冲的内容与成品缓冲，供心跳保活直接复用而免去重复绘字。
+    private var cachedSampleContent: PiPRenderContent?
+    private var cachedSampleBufferPixelBuffer: CVPixelBuffer?
+    /// 上一帧 PTS，确保提交采样时间戳严格单调递增。
     private var lastPTS: CMTime = .invalid
+
+    /// 读取显示层主控时间基的当前时间。
+    var timelineTimeProvider: @Sendable () -> CMTime {
+        let clock = timelineClock
+        return { clock.currentTime() }
+    }
+
+    /// 当前已提交采样缓冲的最后一个显示时间戳（秒）。
+    var lastEnqueuedSeconds: Double? {
+        lastPTS.isValid ? lastPTS.seconds : nil
+    }
 
     private var baseFontSize: CGFloat { canvasSize.width / 20.0 }
     private static let singleLineMaxChars = 18
@@ -75,6 +150,8 @@ final class LyricsPiPRenderer {
     /// 绘制与字号适配共用的行内垂直留白。
     private static let verticalPad: CGFloat = 2
     private static let canvasVerticalInset: CGFloat = 16
+    private static let sRGBColorSpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
     /// 行与行之间的附加间距；单行固定为 0。
     private static func interlineGap(fontSize: CGFloat, lineCount: Int) -> CGFloat {
@@ -87,13 +164,35 @@ final class LyricsPiPRenderer {
     /// 最近一次推帧失败的诊断信息，成功后清除。
     private(set) var lastErrorDescription: String?
 
-    init(canvasSize: CGSize = CGSize(width: 1300, height: 200)) {
+    init(
+        canvasSize: CGSize = CGSize(width: 1300, height: 200),
+        backgroundRGB: UInt32 = 0x000000,
+        displayLayer: AVSampleBufferDisplayLayer? = nil
+    ) {
         self.canvasSize = canvasSize
-        let layer = AVSampleBufferDisplayLayer()
+        let layer = displayLayer ?? AVSampleBufferDisplayLayer()
         layer.opacity = 1
-        layer.backgroundColor = UIColor.black.cgColor
+        layer.backgroundColor = Self.cgColor(from: backgroundRGB)
         layer.videoGravity = .resizeAspect
+        timelineClock.install(on: layer)
         self.displayLayer = layer
+    }
+
+    /// 同步更新宿主显示层底色，避免浅色模式或收起缩放边缘闪现黑边。
+    func updateLayerBackground(_ backgroundRGB: UInt32) {
+        let targetColor = Self.cgColor(from: backgroundRGB)
+        if displayLayer.backgroundColor == targetColor { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.backgroundColor = targetColor
+        CATransaction.commit()
+    }
+
+    private static func cgColor(from rgb: UInt32) -> CGColor {
+        let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
+        let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
+        let b = CGFloat(rgb & 0xFF) / 255.0
+        return CGColor(colorSpace: sRGBColorSpace, components: [r, g, b, 1.0]) ?? UIColor.black.cgColor
     }
 
     // MARK: - 诊断查询
@@ -135,33 +234,40 @@ final class LyricsPiPRenderer {
 
     // MARK: - 推帧
 
-    /// 渲染并提交当前帧，确保时间戳严格递增。
-    /// 失败返回 false 并记录原因，调用方决定内容变化和保活时的推帧时机。
+    /// 渲染并推送单帧采样缓冲，确保时间戳严格递增；内容未变时复用已绘制像素缓冲。
     @discardableResult
     func renderAndEnqueue(_ content: PiPRenderContent) -> Bool {
-        ensurePool()
-        guard let pool = pixelBufferPool else {
-            lastErrorDescription = PiPRenderError.poolMissing.description
-            return false
-        }
+        let buffer: CVPixelBuffer
+        if content == cachedSampleContent,
+           let cachedPixelBuffer = cachedSampleBufferPixelBuffer {
+            buffer = cachedPixelBuffer
+        } else {
+            ensurePool()
+            guard let pool = pixelBufferPool else {
+                lastErrorDescription = PiPRenderError.poolMissing.description
+                return false
+            }
 
-        // IOSurface 配置属于缓冲池属性，不能作为辅助分配属性传入。
-        var pixelBuffer: CVPixelBuffer?
-        let createStatus = CVPixelBufferPoolCreatePixelBuffer(
-            kCFAllocatorDefault, pool, &pixelBuffer)
-        guard createStatus == kCVReturnSuccess, let buffer = pixelBuffer else {
-            lastErrorDescription = PiPRenderError.pixelBufferCreate(status: createStatus).description
-            return false
-        }
+            // IOSurface 配置属于缓冲池属性，不能作为辅助分配属性传入。
+            var pixelBuffer: CVPixelBuffer?
+            let createStatus = CVPixelBufferPoolCreatePixelBuffer(
+                kCFAllocatorDefault, pool, &pixelBuffer)
+            guard createStatus == kCVReturnSuccess, let newBuffer = pixelBuffer else {
+                lastErrorDescription = PiPRenderError.pixelBufferCreate(status: createStatus).description
+                return false
+            }
 
-        // 声明 sRGB 与不透明元数据，确保画中画正确识别色彩与透明度。
-        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        CVBufferSetAttachment(buffer, kCVImageBufferCGColorSpaceKey, cs, .shouldPropagate)
-        CVBufferSetAttachment(buffer, kCVImageBufferAlphaChannelIsOpaque, kCFBooleanTrue, .shouldPropagate)
+            // 声明 sRGB 与不透明元数据，确保画中画正确识别色彩与透明度。
+            CVBufferSetAttachment(newBuffer, kCVImageBufferCGColorSpaceKey, Self.sRGBColorSpace, .shouldPropagate)
+            CVBufferSetAttachment(newBuffer, kCVImageBufferAlphaChannelIsOpaque, kCFBooleanTrue, .shouldPropagate)
 
-        guard drawContent(content, into: buffer) else {
-            lastErrorDescription = PiPRenderError.drawFailed.description
-            return false
+            guard drawContent(content, into: newBuffer) else {
+                lastErrorDescription = PiPRenderError.drawFailed.description
+                return false
+            }
+            cachedSampleContent = content
+            cachedSampleBufferPixelBuffer = newBuffer
+            buffer = newBuffer
         }
 
         // 从像素缓冲创建并复用格式描述，避免手工指定编解码参数。
@@ -182,8 +288,8 @@ final class LyricsPiPRenderer {
             return false
         }
 
-        // 保持帧时间戳严格递增，避免同值或回退导致采样排序异常。
-        var pts = CMClockGetTime(CMClockGetHostTimeClock())
+        // 保持帧时间戳严格递增并与显示层 controlTimebase 对齐，避免首帧等待。
+        var pts = timelineClock.currentTime()
         if lastPTS.isValid && CMTimeCompare(pts, lastPTS) <= 0 {
             pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 600))
         }
@@ -214,8 +320,7 @@ final class LyricsPiPRenderer {
             return false
         }
 
-        // 稀疏推帧必须 DisplayImmediately，避免 displayLayer timebase 与 host clock
-        // 不一致导致首帧等待。PTS 仍单调。
+        // 标记立即显示，确保暂停态及离散推帧时采样缓冲即时上屏。
         applyDisplayImmediately(to: sb)
 
         enqueue(sb)
@@ -231,18 +336,30 @@ final class LyricsPiPRenderer {
         return true
     }
 
-    /// flush 显示层并重建时间基准。formatDescription 同尺寸可复用不清零。
-    func flush() {
-        displayLayer.flush()
+    /// 同步显示层主控时间基位置与倍速，并将时间钳制在安全时长区间内。
+    func syncTimeline(position: Double, duration: Double, rate: Double) {
+        timelineClock.sync(position: position, duration: duration, rate: rate)
+    }
+
+    /// flush 显示层并将时间基重置到指定位置，同尺寸 `formatDescription` 保持复用。
+    func flush(to position: Double = 0, duration: Double = 0, rate: Double = 1.0) {
+        if #available(iOS 17.0, *) {
+            displayLayer.sampleBufferRenderer.flush()
+        } else {
+            displayLayer.flush()
+        }
+        timelineClock.sync(position: position, duration: duration, rate: rate)
         lastPTS = .invalid
         lastErrorDescription = nil
     }
 
     // MARK: - 资源管理
 
-    /// 释放缓冲池与格式描述；显示层本身由持有者管理。
+    /// 释放缓冲池与格式描述，显示层由宿主视图持有。
     func tearDown() {
         flush()
+        cachedSampleContent = nil
+        cachedSampleBufferPixelBuffer = nil
         pixelBufferPool = nil
         formatDescription = nil
     }
@@ -275,46 +392,39 @@ final class LyricsPiPRenderer {
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
 
-        // SAFETY: 缓冲池与绘制共用不可变画布尺寸，并读取缓冲的实际行跨度。
-        // 像素地址仅在同步绘制期间借用，函数退出时由 defer 配对解锁。
+        // SAFETY: 缓冲池与绘制共用不可变画布尺寸及实际行跨度；像素地址仅在 defer 解锁前同步借用。
         guard let context = CGContext(
             data: CVPixelBufferGetBaseAddress(buffer),
             width: Int(canvasSize.width),
             height: Int(canvasSize.height),
             bitsPerComponent: 8,
             bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: Self.sRGBColorSpace,
             bitmapInfo: UInt32(CGBitmapInfo.byteOrder32Little.rawValue |
                                CGImageAlphaInfo.premultipliedFirst.rawValue))
         else {
             return false
         }
 
-        context.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        context.setFillColor(Self.cgColor(from: content.backgroundRGB))
         context.fill(CGRect(origin: .zero, size: canvasSize))
 
-        let text = content.text
-        if text.isEmpty {
-            return true
-        }
+        guard !content.text.isEmpty else { return true }
 
-        // 原始 BGRA 上下文须显式翻转纵轴；推入 UIKit 上下文栈不会自动修正坐标。
+        // 原始 BGRA 上下文须显式翻转纵轴，再推入 UIKit 上下文栈绘制文本。
         context.saveGState()
         context.translateBy(x: 0, y: canvasSize.height)
         context.scaleBy(x: 1, y: -1)
         UIGraphicsPushContext(context)
-        defer {
-            UIGraphicsPopContext()
-            context.restoreGState()
-        }
-
-        drawLyrics(text: text)
+        drawLyrics(text: content.text, color: AppearanceSettings.uiColor(from: content.textRGB))
+        UIGraphicsPopContext()
+        context.restoreGState()
         return true
     }
 
     /// 按单行或双行布局歌词，并将字号缩小至画布可容纳的范围。
     /// 绘制与适配共用真实字体行高和留白，避免下伸部裁切。
-    private func drawLyrics(text: String) {
+    private func drawLyrics(text: String, color: UIColor) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -352,7 +462,7 @@ final class LyricsPiPRenderer {
                 height: glyphHeight)
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
-                .foregroundColor: UIColor.white,
+                .foregroundColor: color,
                 .paragraphStyle: style
             ]
             // NSString.draw(in:withAttributes:) 在 UIGraphicsPushContext 的 top-left 坐标绘制。
@@ -372,7 +482,7 @@ final class LyricsPiPRenderer {
             ]
             let widest = lines.map { ($0 as NSString).size(withAttributes: attrs).width }.max() ?? 0
             let glyphHeight = ceil(font.lineHeight)
-            // 与 draw(lines:) 使用完全相同的行距公式，避免适配结果与实际排版不一致。
+            // 与 drawLyrics(text:color:) 使用完全相同的行距公式，避免适配结果与实际排版不一致。
             let linePitch = glyphHeight + Self.interlineGap(fontSize: size, lineCount: lines.count)
             let blockHeight = glyphHeight
                 + CGFloat(lines.count - 1) * linePitch
@@ -396,13 +506,20 @@ final class LyricsPiPRenderer {
 
     // MARK: - DisplayImmediately 附件
 
-    /// 设置 kCMSampleAttachmentKey_DisplayImmediately，使稀疏推帧立即显示，
-    /// 不等待 displayLayer timebase 与 host clock 对齐。
+    /// 设置 kCMSampleAttachmentKey_DisplayImmediately，使离散推送的采样帧即时显示。
     private func applyDisplayImmediately(to sampleBuffer: CMSampleBuffer) {
-        // 经 Foundation 桥接可变附件字典，避免不安全的指针位转换。
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
-            sampleBuffer, createIfNecessary: true) as? [NSMutableDictionary],
-              let dict = attachments.first else { return }
-        dict[kCMSampleAttachmentKey_DisplayImmediately as String] = kCFBooleanTrue
+            sampleBuffer,
+            createIfNecessary: true
+        ), CFArrayGetCount(attachments) > 0 else { return }
+        let dict = unsafeBitCast(
+            CFArrayGetValueAtIndex(attachments, 0),
+            to: CFMutableDictionary.self
+        )
+        CFDictionarySetValue(
+            dict,
+            Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+            Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+        )
     }
 }

@@ -19,8 +19,14 @@ final class AudioCacheProgressStore {
 
     /// 进行中轨按作品分组：`begin`/`finish` 的成员真源，不参与 UI 观察。
     @ObservationIgnored private var inFlightKeys: [Int: Set<String>] = [:]
+    /// 按作品递增的缓存生命周期代次，防止滞后的异步取消清理误伤用户重开的缓存会话。
+    @ObservationIgnored private var workGenerations: [Int: UInt64] = [:]
 
     private init() {}
+
+    func generation(for workID: Int) -> UInt64 {
+        workGenerations[workID] ?? 0
+    }
 
     // MARK: - 读取
 
@@ -87,6 +93,7 @@ final class AudioCacheProgressStore {
 
     /// 批量预登记排队音轨，使其在下载前立即显示 0 进度条，避免多选时仅首轨有反馈。
     func enqueue(keys: [AudioCacheKey], workID: Int) {
+        workGenerations[workID, default: 0] &+= 1
         for key in keys {
             let identifier = key.stableIdentifier
             inFlightKeys[workID, default: []].insert(identifier)
@@ -117,6 +124,9 @@ final class AudioCacheProgressStore {
     func begin(key: AudioCacheKey, workID: Int, initialFraction: Double? = nil) {
         let identifier = key.stableIdentifier
         let isNew = inFlightKeys[workID, default: []].insert(identifier).inserted
+        if isNew {
+            workGenerations[workID, default: 0] &+= 1
+        }
         if fractions[identifier] == nil {
             fractions[identifier] = initialFraction ?? 0
         } else if let initial = initialFraction, (fractions[identifier] ?? 0) < initial {
@@ -149,6 +159,62 @@ final class AudioCacheProgressStore {
             activeWorkIDs.remove(workID)
         } else {
             inFlightKeys[workID] = remaining
+        }
+    }
+
+    /// 取消作品全部在途缓存标记：清理尚未写盘的排队项并移出活跃列表，供 UI 取消按钮即时响应。
+    func cancelWork(workID: Int) {
+        workGenerations[workID, default: 0] &+= 1
+        if let group = inFlightKeys.removeValue(forKey: workID) {
+            for identifier in group where !readyKeys.contains(identifier) {
+                if fractions[identifier] == 0 {
+                    fractions.removeValue(forKey: identifier)
+                }
+            }
+        }
+        activeWorkIDs.remove(workID)
+    }
+
+    /// 取消作品全部在途缓存并修剪尚无已缓存字节的未完成条目，同时给出浅/深色自适应提示。
+    static func cancelCaching(
+        workID: Int,
+        coordinator: AudioPrefetchCoordinator?,
+        diskCache: AudioDiskCache?
+    ) {
+        shared.cancelWork(workID: workID)
+        let cancelGeneration = shared.generation(for: workID)
+        ClipboardFeedback.showToast(message: NeiroLocalization.string("已取消缓存"))
+
+        Task {
+            await coordinator?.cancel(workID: workID)
+            guard shared.generation(for: workID) == cancelGeneration else { return }
+            // 等待在途任务退出后再二次清理活跃状态，防止临界区内的 `begin` 重新入册。
+            shared.cancelWork(workID: workID)
+            let postCleanupGeneration = shared.generation(for: workID)
+            let latestSnapshot = CachedWorkMetadataStore.shared.snapshot(for: workID)
+            let targetHashes = latestSnapshot?.tracks.compactMap { hash, track -> String? in
+                guard !track.isComplete, (track.progress ?? 0) <= 0 else { return nil }
+                return hash
+            } ?? []
+            guard !targetHashes.isEmpty else { return }
+            let emptyHashes: [String]
+            if let diskCache {
+                emptyHashes = await Task.detached(priority: .utility) {
+                    targetHashes.filter { hash in
+                        guard let key = AudioCacheKey(workId: workID, hash: hash),
+                              let manifest = try? diskCache.manifest(for: key) else {
+                            return true
+                        }
+                        return manifest.cachedBytes <= 0 && !manifest.isFullyCached
+                    }
+                }.value
+            } else {
+                emptyHashes = targetHashes
+            }
+            guard shared.generation(for: workID) == postCleanupGeneration else { return }
+            if !emptyHashes.isEmpty {
+                CachedWorkMetadataStore.shared.removeTracks(workID: workID, hashes: emptyHashes)
+            }
         }
     }
 
