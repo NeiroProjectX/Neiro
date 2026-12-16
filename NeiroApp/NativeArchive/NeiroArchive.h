@@ -12,7 +12,8 @@ typedef struct NeiroArchiveJob NeiroArchiveJob;
 typedef struct {
     uint64_t maximum_input_bytes;
     uint64_t maximum_subtitle_bytes;
-    // Only retained subtitle bytes; nested containers use the live staging budget.
+    // Retained output bytes (subtitles in SUBTITLES mode; audio/subtitles/artwork in LOCAL_MEDIA mode);
+    // nested containers use the live staging budget.
     uint64_t maximum_output_bytes;
     // All decoded bytes, including skipped media and nested container payloads.
     uint64_t maximum_decoded_bytes;
@@ -39,6 +40,11 @@ enum NeiroArchiveStatus {
     NEIRO_ARCHIVE_IO = 8
 };
 
+enum NeiroArchiveMode {
+    NEIRO_ARCHIVE_MODE_SUBTITLES = 0,
+    NEIRO_ARCHIVE_MODE_LOCAL_MEDIA = 1
+};
+
 enum NeiroArchiveEventKind {
     NEIRO_ARCHIVE_EVENT_ENTRY = 1,
     NEIRO_ARCHIVE_EVENT_DIAGNOSTIC = 2,
@@ -54,12 +60,15 @@ typedef int (*NeiroArchiveEvent)(void *context, int kind, const char *relative_p
                                  uint32_t entries_processed, uint64_t decoded_bytes);
 
 NeiroArchiveJob *neiro_archive_job_create(NeiroArchiveLimits limits);
+void neiro_archive_job_set_mode(NeiroArchiveJob *job, int mode);
+void neiro_archive_job_set_passphrase(NeiroArchiveJob *job, const char *passphrase);
 void neiro_archive_job_set_preserve_on_cancel(NeiroArchiveJob *job, int preserve);
 void neiro_archive_job_cancel(NeiroArchiveJob *job);
 void neiro_archive_job_destroy(NeiroArchiveJob *job);
 
 // Blocking: call on a worker queue. The destination must be an empty, owned directory.
-// A failed run removes every file it created, including nested containers.
+// A failed run removes every staging file it created, except committed entries kept when
+// preserve_on_cancel is enabled and status is NEIRO_ARCHIVE_CANCELLED.
 int neiro_archive_extract(NeiroArchiveJob *job, const char *archive_path,
                           const char *destination, NeiroArchiveEvent event, void *context);
 const char *neiro_archive_error(const NeiroArchiveJob *job);

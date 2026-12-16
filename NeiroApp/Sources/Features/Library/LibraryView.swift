@@ -39,7 +39,13 @@ struct LibraryView: View {
     @State private var showRuntimeLogs = false
     @State private var showAbout = false
     @State private var logCenter = NeiroLogCenter.shared
+    @State private var selfHostedStore = SelfHostedServerStore.shared
+    @Environment(ExternalSourcesSettings.self) private var externalSettings: ExternalSourcesSettings?
     @State private var photosItem: PhotosPickerItem?
+
+    private var resolvedExternalSettings: ExternalSourcesSettings {
+        externalSettings ?? .shared
+    }
     @State private var showPhotosPicker = false
     @State private var photoPickerDidDismiss = true
     @State private var avatarError: String?
@@ -50,22 +56,24 @@ struct LibraryView: View {
         ScrollView {
             VStack(spacing: 24) {
                 profileHeader
-                ContinueListeningSection()
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("收藏与历史")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(NeiroTheme.textSecondary)
-                        .padding(.horizontal, 4)
-                    VStack(spacing: 0) {
-                        favouritesRow
-                        Divider().padding(.leading, 54)
-                        myProgressRow
-                        Divider().padding(.leading, 54)
-                        playlistsRow
-                        Divider().padding(.leading, 54)
-                        statisticsRow
+                if !resolvedExternalSettings.isHomeExternalActive {
+                    ContinueListeningSection()
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("收藏与历史")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .padding(.horizontal, 4)
+                        VStack(spacing: 0) {
+                            favouritesRow
+                            Divider().padding(.leading, 54)
+                            myProgressRow
+                            Divider().padding(.leading, 54)
+                            playlistsRow
+                            Divider().padding(.leading, 54)
+                            statisticsRow
+                        }
+                        .neiroCardSurface(cornerRadius: 12)
                     }
-                    .neiroCardSurface(cornerRadius: 12)
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Text("播放设置")
@@ -74,8 +82,10 @@ struct LibraryView: View {
                         .padding(.horizontal, 4)
                     VStack(spacing: 0) {
                         preferencesRow
-                        Divider().padding(.leading, 54)
-                        externalSourcesRow
+                        if resolvedExternalSettings.isEnabled && resolvedExternalSettings.entryPlacement == .settings {
+                            Divider().padding(.leading, 54)
+                            externalSourcesRow
+                        }
                         Divider().padding(.leading, 54)
                         cachedWorksRow
                         Divider().padding(.leading, 54)
@@ -182,16 +192,172 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var profileHeader: some View {
-        switch auth.state {
-        case .restoring:
-            restoringHeader
-        case .loggedOut, .expired:
-            loggedOutHeader
-        case .authenticating:
-            authenticatingHeader
-        case .authenticated:
-            authenticatedHeader
+        if let activeServer = selfHostedStore.activeServer {
+            selfHostedHeader(activeServer)
+        } else if resolvedExternalSettings.isHomeExternalActive,
+                  let activeExtID = resolvedExternalSettings.activeHomeProviderID {
+            externalWebsiteHeader(activeExtID)
+        } else {
+            switch auth.state {
+            case .restoring:
+                restoringHeader
+            case .loggedOut, .expired:
+                loggedOutHeader
+            case .authenticating:
+                authenticatingHeader
+            case .authenticated:
+                authenticatedHeader
+            }
         }
+    }
+
+    private func selfHostedHeader(_ server: SelfHostedServerProfile) -> some View {
+        let _ = avatarStore.avatarRevision
+        let serverAvatar = avatarStore.avatar(forSelfHostedServerID: server.id)
+        let ownedPart = playlists.partition(for: .owned)
+        let ownedCount = ownedPart.state == .loaded ? ownedPart.totalCount : selfHostedStore.ownedPlaylistCount(forServerID: server.id)
+        return VStack(spacing: 8) {
+            HStack(spacing: 14) {
+                Button {
+                    presentAvatarMenu()
+                } label: {
+                    if let serverAvatar {
+                        AvatarView(
+                            image: serverAvatar,
+                            size: 52,
+                            shapeKind: .roundedHexagon,
+                            strokeWidth: 0.5,
+                            strokeColor: NeiroTheme.hairline,
+                            shadowColor: .clear,
+                            shadowRadius: 0,
+                            shadowY: 0
+                        )
+                    } else {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 28, weight: .regular))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .frame(width: 52, height: 52)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(NeiroLocalization.string(serverAvatar != nil ? "头像，已自定义" : "头像，默认"))
+                .accessibilityHint("点按管理头像")
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(server.displayName)
+                        .font(.headline)
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .lineLimit(1)
+                    Text(AccountSummaryFormatter.compactSubtitle(
+                        seconds: selfHostedStore.listeningSeconds(forServerID: server.id),
+                        ownedPlaylistCount: ownedCount
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(NeiroTheme.textTertiary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    sheetPresentation.showAccountSwitcher = true
+                } label: {
+                    WeightedHexClusterShape()
+                        .fill(NeiroTheme.accentText)
+                        .frame(width: 20, height: 20)
+                        .frame(width: 32, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换账户")
+            }
+
+            if let err = avatarError {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(NeiroTheme.dangerText)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(16)
+        .neiroCardSurface(cornerRadius: 16)
+    }
+
+    private func externalWebsiteHeader(_ providerID: String) -> some View {
+        let _ = avatarStore.avatarRevision
+        let siteAvatar = avatarStore.exositeAvatar(preferredLegacyProviderID: providerID)
+        let siteName = ExternalSourceID.displayName(for: providerID)
+        let subtitleText: String = {
+            if let siteID = ExternalSourceID.pingSiteID(for: providerID),
+               let ping = NetworkRouteManager.shared.externalLatencies[siteID],
+               ping.isOK {
+                return "\(siteName) · \(EndpointSettingsPresentation.latencyText(ping.latency))"
+            }
+            return siteName
+        }()
+        return VStack(spacing: 8) {
+            HStack(spacing: 14) {
+                Button {
+                    presentAvatarMenu()
+                } label: {
+                    if let siteAvatar {
+                        AvatarView(
+                            image: siteAvatar,
+                            size: 52,
+                            shapeKind: .roundedSquare(14),
+                            strokeWidth: 0.5,
+                            strokeColor: NeiroTheme.hairline,
+                            shadowColor: .clear,
+                            shadowRadius: 0,
+                            shadowY: 0
+                        )
+                    } else {
+                        Image(systemName: SettingsSymbol.externalSources.systemName)
+                            .symbolVariant(.none)
+                            .font(.system(size: 27, weight: .regular))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .frame(width: 52, height: 52)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(NeiroLocalization.string(siteAvatar != nil ? "头像，已自定义" : "头像，默认"))
+                .accessibilityHint("点按管理头像")
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: "Exosite")
+                        .font(.headline)
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .lineLimit(1)
+                    Text(verbatim: subtitleText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    sheetPresentation.showAccountSwitcher = true
+                } label: {
+                    WeightedHexClusterShape()
+                        .fill(NeiroTheme.accentText)
+                        .frame(width: 20, height: 20)
+                        .frame(width: 32, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换账户")
+            }
+
+            if let err = avatarError {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(NeiroTheme.dangerText)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(16)
+        .neiroCardSurface(cornerRadius: 16)
     }
 
     private var restoringHeader: some View {
@@ -387,13 +553,27 @@ struct LibraryView: View {
     }
 
     private func refreshActiveAccountHeaderMetrics() async {
+        if let activeServer = selfHostedStore.activeServer {
+            let seconds = await persistenceStore?.totalListeningSeconds()
+            if playlists.partition(for: .owned).state == .idle {
+                await playlists.ensureSynced()
+                await playlists.loadList(filter: .owned, page: 1, pageSize: 20)
+            }
+            guard selfHostedStore.activeServer?.id == activeServer.id else { return }
+            selfHostedStore.updateListeningSeconds(seconds ?? 0, forServerID: activeServer.id)
+            let ownedPart = playlists.partition(for: .owned)
+            if ownedPart.state == .loaded {
+                selfHostedStore.updateOwnedPlaylistCount(ownedPart.totalCount, forServerID: activeServer.id)
+            }
+            return
+        }
         guard auth.state == .authenticated,
               let key = auth.storageAccountKey else { return }
         let seconds = await persistenceStore?.totalListeningSeconds()
         if playlists.partition(for: .owned).state == .idle {
             await playlists.loadList(filter: .owned, page: 1, pageSize: 20)
         }
-        guard key == auth.storageAccountKey else { return }
+        guard selfHostedStore.activeServer == nil, key == auth.storageAccountKey else { return }
         let ownedPart = playlists.partition(for: .owned)
         let count = ownedPart.state == .loaded ? ownedPart.totalCount : nil
         accountRegistry.updateStats(
@@ -403,16 +583,40 @@ struct LibraryView: View {
         )
     }
 
-    /// 用于失效账户相关临时状态，区分同为已登录状态的不同账户；不删除磁盘头像。
+    private var activeAvatarTargetKey: String? {
+        if let activeServer = selfHostedStore.activeServer {
+            return AvatarStore.selfHostedAccountKey(serverID: activeServer.id)
+        }
+        if resolvedExternalSettings.isHomeExternalActive {
+            return AvatarStore.exositeAccountKey
+        }
+        return avatarStore.accountToken
+    }
+
+    private var hasActiveCustomAvatar: Bool {
+        if let activeServer = selfHostedStore.activeServer {
+            return avatarStore.avatar(forSelfHostedServerID: activeServer.id) != nil
+        }
+        if resolvedExternalSettings.isHomeExternalActive {
+            return avatarStore.exositeAvatar(preferredLegacyProviderID: resolvedExternalSettings.activeHomeProviderID) != nil
+        }
+        return avatarStore.currentAvatar != nil
+    }
+
+    /// 用于失效账户相关临时状态，区分同为已登录状态、自建服务器与外源网站；不删除磁盘头像。
     private var accountIdentity: String {
         let name = auth.user?.name ?? ""
         let uuid = auth.user?.recommenderUuid ?? ""
-        return "\(auth.state)|\(name)|\(uuid)"
+        let serverID = selfHostedStore.activeServer?.id.uuidString ?? ""
+        let extID = resolvedExternalSettings.isHomeExternalActive ? (resolvedExternalSettings.activeHomeProviderID ?? "") : ""
+        return "\(auth.state)|\(name)|\(uuid)|\(serverID)|\(extID)"
     }
 
     /// 开始新一轮选图并清除前次错误与裁切状态。
     private func startPhotoSelection() {
-        guard auth.state == .authenticated else { return }
+        guard selfHostedStore.activeServer != nil
+                || resolvedExternalSettings.isHomeExternalActive
+                || auth.state == .authenticated else { return }
         selectionGeneration += 1
         sheetPresentation.cropCandidate = nil
         photosItem = nil
@@ -426,7 +630,7 @@ struct LibraryView: View {
         floatingPanel.present(
             CompactFormPanel(title: NeiroLocalization.string("头像"), onClose: { floatingPanel.dismiss() }) {
                 HStack(spacing: 10) {
-                    if avatarStore.currentAvatar != nil {
+                    if hasActiveCustomAvatar {
                         Button {
                             floatingPanel.dismiss(onDismiss: {
                                 guard accountIdentity == identity else { return }
@@ -479,8 +683,13 @@ struct LibraryView: View {
         guard let item else { return }
         guard generation == selectionGeneration else { return }
         avatarError = nil
-        // 解码前捕获账户标识，保存时由头像服务核对。
-        let token = avatarStore.accountToken
+        // 解码前捕获账户、自建服或外源网站标识，保存时核对未发生切换。
+        let shapeKind: AvatarShape = {
+            if selfHostedStore.activeServer != nil { return .roundedHexagon }
+            if resolvedExternalSettings.isHomeExternalActive { return .roundedSquare(0) }
+            return .circle
+        }()
+        let token = activeAvatarTargetKey
         do {
             guard let data = try await item.loadTransferable(type: Data.self),
                   let image = UIImage(data: data) else {
@@ -491,7 +700,12 @@ struct LibraryView: View {
             }
             // await 后校验 generation：旧任务不建立裁切候选。
             guard generation == selectionGeneration else { return }
-            sheetPresentation.cropCandidate = CropCandidate(image: image, token: token, generation: generation)
+            sheetPresentation.cropCandidate = CropCandidate(
+                image: image,
+                token: token,
+                generation: generation,
+                shapeKind: shapeKind
+            )
             if photoPickerDidDismiss { sheetPresentation.showCrop = true }
         } catch {
             guard generation == selectionGeneration else { return }
@@ -505,7 +719,23 @@ struct LibraryView: View {
     @MainActor
     private func handleCropped(_ cropped: UIImage, generation: Int, token: String?) {
         guard generation == selectionGeneration else { return }
-        let result = avatarStore.saveAvatar(cropped, expectedToken: token)
+        let result: AvatarStore.SaveResult
+        if let activeServer = selfHostedStore.activeServer {
+            let expectedKey = AvatarStore.selfHostedAccountKey(serverID: activeServer.id)
+            if let token, token == expectedKey {
+                result = avatarStore.saveAvatar(cropped, forSelfHostedServerID: activeServer.id)
+            } else {
+                result = .staleAccount
+            }
+        } else if resolvedExternalSettings.isHomeExternalActive {
+            if let token, token == AvatarStore.exositeAccountKey {
+                result = avatarStore.saveExositeAvatar(cropped)
+            } else {
+                result = .staleAccount
+            }
+        } else {
+            result = avatarStore.saveAvatar(cropped, expectedToken: token)
+        }
         switch result {
         case .success:
             avatarError = nil
@@ -536,7 +766,14 @@ struct LibraryView: View {
     private func removeAvatarWithFeedback() {
         selectionGeneration += 1
         sheetPresentation.cropCandidate = nil
-        let result = avatarStore.removeAvatar()
+        let result: AvatarStore.RemoveResult
+        if let activeServer = selfHostedStore.activeServer {
+            result = avatarStore.removeAvatar(forSelfHostedServerID: activeServer.id)
+        } else if resolvedExternalSettings.isHomeExternalActive {
+            result = avatarStore.removeExositeAvatar()
+        } else {
+            result = avatarStore.removeAvatar()
+        }
         switch result {
         case .success, .noAccount:
             avatarError = nil
@@ -581,7 +818,7 @@ struct LibraryView: View {
                     .font(.system(size: 20))
                     .foregroundStyle(NeiroTheme.accentText)
                     .frame(width: 28)
-                Text(SettingsSymbol.externalSources.title)
+                Text("外源网站")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(NeiroTheme.textPrimary)
                 Spacer()
@@ -596,7 +833,7 @@ struct LibraryView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("settings-external-sources")
-        .accessibilityHint("打开外部音源并自动加载作品")
+        .accessibilityHint("打开外源网站并自动加载作品")
     }
 
     private var subtitlesRow: some View {
@@ -754,16 +991,18 @@ struct LibraryView: View {
         .accessibilityLabel("收听统计")
     }
 
-    /// 仅在账户与系统收藏列表均就绪时允许进入，避免缺少列表标识时发起无效请求。
+    /// 仅在账户或自建服收藏入口就绪时允许进入，避免缺少标识时发起无效请求。
     private var favouritesRow: some View {
-        let enabled = auth.state == .authenticated && library.likedPlaylistId != nil
+        let enabled = auth.isCloudAuthenticated && (selfHostedStore.isSelfHostedActive || library.likedPlaylistId != nil)
         return Button {
-            if auth.state == .authenticated {
-                if library.likedPlaylistId == nil {
+            if auth.isCloudAuthenticated {
+                if !selfHostedStore.isSelfHostedActive && library.likedPlaylistId == nil {
                     Task { await library.ensureSynced() }
                 } else {
                     showFavourites = true
                 }
+            } else if selfHostedStore.isSelfHostedActive {
+                SelfHostedLoginPresenter.presentActiveServerEditor()
             } else {
                 sheetPresentation.showLogin = true
             }
@@ -792,12 +1031,14 @@ struct LibraryView: View {
         .accessibilityValue(NeiroLocalization.string(enabled ? "可进入" : "暂不可用"))
     }
 
-    /// 评价进度由云端同步，独立于本地播放位置。
+    /// 评价进度由云端或当前自建服务器同步，独立于本地播放位置。
     private var myProgressRow: some View {
-        let enabled = auth.state == .authenticated
+        let enabled = auth.isCloudAuthenticated
         return Button {
             if enabled {
                 showMyProgress = true
+            } else if selfHostedStore.isSelfHostedActive {
+                SelfHostedLoginPresenter.presentActiveServerEditor()
             } else {
                 sheetPresentation.showLogin = true
             }
@@ -828,10 +1069,12 @@ struct LibraryView: View {
     }
 
     private var playlistsRow: some View {
-        let enabled = auth.state == .authenticated
+        let enabled = auth.isCloudAuthenticated
         return Button {
             if enabled {
                 showPlaylists = true
+            } else if selfHostedStore.isSelfHostedActive {
+                SelfHostedLoginPresenter.presentActiveServerEditor()
             } else {
                 sheetPresentation.showLogin = true
             }
@@ -891,6 +1134,7 @@ struct LibraryView: View {
         let image: UIImage
         let token: String?
         let generation: Int
+        let shapeKind: AvatarShape
     }
 }
 
@@ -918,6 +1162,7 @@ private struct LibrarySheetsModifier: ViewModifier {
                 if let candidate = presentation.cropCandidate {
                     AvatarCropView(
                         image: candidate.image,
+                        shapeKind: candidate.shapeKind,
                         onCrop: { cropped in
                             onCropped(cropped, candidate.generation, candidate.token)
                         },

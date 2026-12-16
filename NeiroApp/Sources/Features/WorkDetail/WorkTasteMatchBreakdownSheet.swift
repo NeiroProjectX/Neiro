@@ -143,6 +143,7 @@ struct TasteMatchBreakdownSheet: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .neiroCardSurface(cornerRadius: 16)
     }
@@ -198,6 +199,7 @@ struct TasteMatchBreakdownSheet: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .neiroCardSurface(cornerRadius: 16)
     }
@@ -242,6 +244,7 @@ struct TasteMatchBreakdownSheet: View {
             }
             .padding(.vertical, 4)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .neiroCardSurface(cornerRadius: 16)
     }
@@ -276,26 +279,24 @@ struct TasteMatchBreakdownSheet: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4),
                           spacing: 6) {
                     ForEach(workDims) { dim in
-                        HStack(spacing: 3) {
-                            Image(systemName: dim.axisIcon)
-                                .font(.system(size: 10, weight: .bold))
-                            Text(dim.axisTitle)
-                                .font(.system(size: 11, weight: .bold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .foregroundStyle(.white)
-                        .padding(.vertical, 5)
-                        .background(NeiroTheme.accentCrimson, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.15), lineWidth: 0.5)
-                        )
+                        Text(dim.axisTitle)
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .foregroundStyle(.white)
+                            .padding(.vertical, 5)
+                            .padding(.horizontal, 4)
+                            .background(NeiroTheme.accentCrimson, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.15), lineWidth: 0.5)
+                            )
                     }
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .neiroCardSurface(cornerRadius: 16)
     }

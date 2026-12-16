@@ -131,6 +131,19 @@ final class NeiroLogAndUpdateTests: XCTestCase {
         let service = NeiroUpdateService(defaults: defaults)
         XCTAssertEqual(service.cycle, .threeDays)
         XCTAssertTrue(service.isAutoCheckEnabled)
+
+        // 选中「从不」后同步关闭自动检测；切回周期时自动恢复开启。
+        service.cycle = .never
+        XCTAssertFalse(service.isAutoCheckEnabled)
+        service.cycle = .weekly
+        XCTAssertTrue(service.isAutoCheckEnabled)
+
+        // 自动检测周期与开关状态联动；开关关闭时周期归一为「从不」。
+        defaults.set(false, forKey: "neiro.updates.autoCheckEnabled")
+        defaults.set(UpdateCheckCycle.daily.rawValue, forKey: "neiro.updates.checkCycle")
+        let migrated = NeiroUpdateService(defaults: defaults)
+        XCTAssertEqual(migrated.cycle, .never)
+        XCTAssertFalse(migrated.isAutoCheckEnabled)
     }
 
     func testContinueListeningSourceCodeFormattingAndHidePolicy() {
@@ -192,6 +205,9 @@ final class NeiroLogAndUpdateTests: XCTestCase {
         XCTAssertFalse(NeiroUpdateSchedulePolicy.shouldCheckAutomatically(
             isEnabled: false, cycle: .daily, lastCheckDay: nil, now: day4Morning, calendar: calendar
         ))
+        XCTAssertFalse(NeiroUpdateSchedulePolicy.shouldCheckAutomatically(
+            isEnabled: true, cycle: .never, lastCheckDay: nil, now: day4Morning, calendar: calendar
+        ))
     }
 
     func testReleaseNotesStripsInstallAndBuildChecksumFooters() {
@@ -217,4 +233,144 @@ final class NeiroLogAndUpdateTests: XCTestCase {
         XCTAssertEqual(sections.first?.items.count, 2)
         XCTAssertEqual(sections, NeiroReleaseNotesFormatter.parseSections(from: clean))
     }
+
+    @MainActor
+    func testUpdateServiceFallsBackToAtomFeedWhenAPIHitsHTTP403RateLimit() async throws {
+        let host = "update-fallback-\(UUID().uuidString).test"
+        let apiURL = URL(string: "https://\(host)/repos/NeiroProjectX/Neiro/releases/latest")!
+        let feedURL = URL(string: "https://\(host)/NeiroProjectX/Neiro/releases.atom")!
+
+        let atomXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>tag:github.com,2008:Repository/1413175338/v0.8.9-1</id>
+            <link rel="alternate" type="text/html" href="https://github.com/NeiroProjectX/Neiro/releases/tag/v0.8.9-1"/>
+            <title>Neiro v0.8.9-1</title>
+            <content type="html">&lt;h3&gt;新增功能&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;本地字幕&lt;/strong&gt;：自动按需匹配&lt;/li&gt;&lt;/ul&gt;&lt;h3&gt;构建与校验信息&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;SHA-256: abc&lt;/li&gt;&lt;/ul&gt;</content>
+          </entry>
+        </feed>
+        """
+        UpdateFallbackURLProtocol.register(host: host) { request in
+            if request.url == apiURL {
+                return (403, #"{"message":"API rate limit exceeded"}"#)
+            }
+            return (200, atomXML)
+        }
+        defer { UpdateFallbackURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UpdateFallbackURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let suiteName = "neiro.update.fallback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let service = NeiroUpdateService(defaults: defaults, session: session)
+        let release = try await service.fetchLatestRelease(apiURL: apiURL, feedURL: feedURL)
+
+        let resolved = try XCTUnwrap(release)
+        XCTAssertEqual(resolved.tagName, "v0.8.9-1")
+        XCTAssertEqual(resolved.version, NeiroSemanticVersion(parsing: "v0.8.9-1"))
+        XCTAssertEqual(resolved.pageURL.absoluteString, "https://github.com/NeiroProjectX/Neiro/releases/tag/v0.8.9-1")
+        XCTAssertTrue(resolved.releaseNotesMarkdown.contains("本地字幕：自动按需匹配"))
+        XCTAssertFalse(resolved.releaseNotesMarkdown.contains("SHA-256"))
+    }
+
+    func testReleaseNotesSkipsHorizontalRulesAndDecodesAtomEntities() {
+        let sections = NeiroReleaseNotesFormatter.parseSections(from: """
+        ### 更新内容
+        - 支持 & 展示
+        ---
+        ***
+        - 优化交互体验
+        """)
+        XCTAssertEqual(sections.count, 1)
+        XCTAssertEqual(sections.first?.items, ["支持 & 展示", "优化交互体验"])
+
+        let decoded = NeiroReleaseAtomFeedParser.markdownNotes(
+            fromHTML: "<h3>更新内容</h3><ul><li>UI &amp; 动效：修复 &quot;边距&quot; 与 &#39;字体&#39; 问题</li></ul>"
+        )
+        XCTAssertTrue(decoded.contains("UI & 动效：修复 \"边距\" 与 '字体' 问题"))
+
+        let decodedWithAttrs = NeiroReleaseAtomFeedParser.markdownNotes(
+            fromHTML: "<h2 class=\"heading\">更新内容</h2><ul><li data-id=\"1\">修复 Atom 列表解析</li></ul>"
+        )
+        XCTAssertTrue(decodedWithAttrs.contains("修复 Atom 列表解析"))
+    }
+
+    @MainActor
+    func testUpdateServiceSnoozeAndSemanticSkipSuppression() {
+        let suiteName = "neiro.update.snooze.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let service = NeiroUpdateService(defaults: defaults)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        service.snoozeRelease(tagName: "v0.9.0-1", now: now)
+        let beforeExpiry = now.addingTimeInterval(4 * 3600)
+        let afterExpiry = now.addingTimeInterval(8 * 3600 + 1)
+
+        XCTAssertFalse(NeiroUpdateSchedulePolicy.shouldCheckAutomatically(
+            isEnabled: true, cycle: .threeDays, lastCheckDay: now,
+            snoozeUntil: service.activeSnoozeDeadline(), now: beforeExpiry
+        ))
+        XCTAssertTrue(NeiroUpdateSchedulePolicy.shouldCheckAutomatically(
+            isEnabled: true, cycle: .threeDays, lastCheckDay: now,
+            snoozeUntil: service.activeSnoozeDeadline(), now: afterExpiry
+        ))
+
+        service.skipRelease(tagName: "v0.9.0-2")
+        let skippedSame = NeiroReleaseInfo(
+            tagName: "v0.9.0-2",
+            version: NeiroSemanticVersion(parsing: "v0.9.0-2")!,
+            releaseNotesMarkdown: "",
+            pageURL: URL(string: "https://github.com/NeiroProjectX/Neiro/releases")!
+        )
+        let skippedOlder = NeiroReleaseInfo(
+            tagName: "v0.9.0-1",
+            version: NeiroSemanticVersion(parsing: "v0.9.0-1")!,
+            releaseNotesMarkdown: "",
+            pageURL: URL(string: "https://github.com/NeiroProjectX/Neiro/releases")!
+        )
+        let newer = NeiroReleaseInfo(
+            tagName: "v0.9.1-1",
+            version: NeiroSemanticVersion(parsing: "v0.9.1-1")!,
+            releaseNotesMarkdown: "",
+            pageURL: URL(string: "https://github.com/NeiroProjectX/Neiro/releases")!
+        )
+        XCTAssertTrue(service.isReleaseSkipped(skippedSame))
+        XCTAssertTrue(service.isReleaseSkipped(skippedOlder))
+        XCTAssertFalse(service.isReleaseSkipped(newer))
+    }
+}
+
+private final class UpdateFallbackURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handlers: [String: @Sendable (URLRequest) -> (Int, String)] = [:]
+
+    static func register(host: String, handler: @escaping @Sendable (URLRequest) -> (Int, String)) {
+        lock.withLock { handlers[host] = handler }
+    }
+
+    static func unregister(host: String) {
+        lock.withLock { _ = handlers.removeValue(forKey: host) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let handler = Self.lock.withLock { request.url?.host.flatMap { Self.handlers[$0] } }
+        let (status, body) = handler?(request) ?? (500, "")
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

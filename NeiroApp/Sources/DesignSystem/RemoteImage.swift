@@ -23,23 +23,37 @@ struct RemoteImage: View {
     var fallbackImage: UIImage? = nil
     /// 失败态是否展示默认图标；渐变氛围封面背景设为 false 以免裁切图标干扰前景排版。
     var showsFailureSymbol: Bool = true
+    /// 传入过渡时长时，从占位切换为已加载图像执行平滑透明度淡入（例如 0.2s）。
+    var crossfadeDuration: Double? = nil
+    /// 开启后常规/方形封面自动居中裁切铺满，极端竖图或超宽图则铺设柔和虚化氛围底衬并居中完整呈现主体。
+    var adaptiveBackdropForExtremeAspect: Bool = false
     var onLoadedImage: (@MainActor (URL, UIImage) -> Void)? = nil
 
     @StateObject private var loader = ImageLoader()
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 图片所属来源的请求上下文；外源子树不携带 asmr.one 的 Referer。
     @Environment(\.sourceRequestContext) private var sourceRequestContext
 
     /// 区分无 URL 占位（未传入兜底图时以骨架加载呈现）与实际加载失败。
-    var presentationState: RemoteImagePresentationState {
-        .resolve(hasURL: url != nil, hasImage: displayedImage != nil, failed: loader.failed)
+    private func presentationState(for image: UIImage?) -> RemoteImagePresentationState {
+        .resolve(hasURL: url != nil, hasImage: image != nil, failed: loader.failed)
     }
 
-    private var displayedImage: UIImage? {
+    private func displayedImage(in pointSize: CGSize) -> UIImage? {
         let request = SourceImageRequest(url: url, context: sourceRequestContext)
-        return Self.imageForDisplay(url: url,
-                                    loadedURL: loader.imageRequest == request ? loader.imageURL : nil,
-                                    loadedImage: loader.image, initialImage: initialImage)
+        if let live = Self.imageForDisplay(url: url,
+                                           loadedURL: loader.imageRequest == request ? loader.imageURL : nil,
+                                           loadedImage: loader.image, initialImage: initialImage) {
+            return live
+        }
+        // 首帧直接同步命中内存缓存，避免展开播放器或切换视图时在 .task 运行前闪出一帧骨架。
+        guard let url else { return nil }
+        let decodeReq = ImageDecodeRequest(url: url, pointSize: pointSize, scale: displayScale,
+                                           mode: contentMode, sourceContext: sourceRequestContext,
+                                           reloadToken: reloadToken)
+        guard decodeReq.isValid else { return nil }
+        return ImageMemoryCache.shared.object(forKey: decodeReq.cacheKey)
     }
 
     /// URL 切换的首帧可能早于加载任务重启，已加载图像与种子都须匹配当前请求。
@@ -53,9 +67,8 @@ struct RemoteImage: View {
     var body: some View {
         GeometryReader { geometry in
             let pointSize = targetPointSize ?? geometry.size
-            content
-                .frame(width: contentMode == .fill ? geometry.size.width : nil,
-                       height: contentMode == .fill ? geometry.size.height : nil)
+            content(in: geometry.size, pointSize: pointSize)
+                .frame(width: geometry.size.width, height: geometry.size.height)
                 .task(id: ImageDecodeRequest(url: url, pointSize: pointSize, scale: displayScale,
                                             mode: contentMode, sourceContext: sourceRequestContext,
                                             reloadToken: reloadToken)) {
@@ -74,19 +87,19 @@ struct RemoteImage: View {
         }
     }
 
-    private var content: some View {
-        ZStack {
-            switch presentationState {
+    private func content(in containerSize: CGSize, pointSize: CGSize) -> some View {
+        let resolvedImage = displayedImage(in: pointSize)
+        let state = presentationState(for: resolvedImage)
+        return ZStack {
+            switch state {
             case .loaded:
-                if let image = displayedImage {
-                    Image(uiImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .antialiased(true)
-                        .aspectRatio(contentMode: contentMode)
+                if let image = resolvedImage {
+                    renderedLoadedImage(image, in: containerSize)
+                        .transition(.opacity)
                 }
             case .failed:
-                fallbackOrPlaceholder(icon: showsFailureSymbol ? "photo" : nil, tint: NeiroTheme.textTertiary)
+                fallbackOrPlaceholder(icon: showsFailureSymbol ? "photo" : nil, tint: NeiroTheme.textTertiary, in: containerSize)
+                    .transition(.opacity)
             case .staticPlaceholder:
                 if let fallbackImage {
                     Image(uiImage: fallbackImage)
@@ -94,26 +107,77 @@ struct RemoteImage: View {
                         .interpolation(.high)
                         .antialiased(true)
                         .aspectRatio(contentMode: contentMode)
+                        .frame(width: containerSize.width, height: containerSize.height)
+                        .clipped()
+                        .transition(.opacity)
                 } else {
                     NeiroSkeletonBlock(cornerRadius: 0)
                         .accessibilityHidden(true)
+                        .transition(.opacity)
                 }
             case .loading:
                 NeiroSkeletonBlock(cornerRadius: 0)
                     .accessibilityHidden(true)
+                    .transition(.opacity)
             }
         }
+        .animation(
+            (reduceMotion || crossfadeDuration == nil) ? nil : .easeOut(duration: crossfadeDuration ?? 0.2),
+            value: state
+        )
 
     }
 
     @ViewBuilder
-    private func fallbackOrPlaceholder(icon: String?, tint: Color) -> some View {
+    private func renderedLoadedImage(_ image: UIImage, in containerSize: CGSize) -> some View {
+        let ratio = image.size.height > 0 ? image.size.width / image.size.height : 1.0
+        let usesAmbientBackdrop = adaptiveBackdropForExtremeAspect && (ratio < 0.85 || ratio > 1.85)
+        if usesAmbientBackdrop {
+            ZStack {
+                Image(uiImage: image)
+                    .resizable()
+                    .interpolation(.medium)
+                    .scaledToFill()
+                    .frame(width: containerSize.width, height: containerSize.height)
+                    .blur(radius: 22)
+                    .overlay(Color.black.opacity(0.18))
+                    .clipped()
+                    .accessibilityHidden(true)
+                Image(uiImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: containerSize.width, height: containerSize.height)
+            }
+        } else if contentMode == .fill {
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .antialiased(true)
+                .scaledToFill()
+                .frame(width: containerSize.width, height: containerSize.height)
+                .clipped()
+        } else {
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .antialiased(true)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: containerSize.width, height: containerSize.height)
+        }
+    }
+
+    @ViewBuilder
+    private func fallbackOrPlaceholder(icon: String?, tint: Color, in containerSize: CGSize) -> some View {
         if let fallbackImage {
             Image(uiImage: fallbackImage)
                 .resizable()
                 .interpolation(.high)
                 .antialiased(true)
                 .aspectRatio(contentMode: contentMode)
+                .frame(width: containerSize.width, height: containerSize.height)
+                .clipped()
         } else {
             placeholder(icon: icon, tint: tint)
         }
@@ -230,6 +294,29 @@ final class ImageLoader: ObservableObject {
     private var hasLoadedOnce: Bool = false
     private let session: URLSession
 
+    /// 共享默认会话下的短时失败记录，避免迷你条已确认失败并切回兜底 Logo 后，
+    /// 展开全屏播放器时又卡在骨架屏重复等待同一无效图片超时。
+    private static var recentFailures: [SourceImageRequest: Date] = [:]
+    private static let recentFailureTTL: TimeInterval = 15
+
+    static func hasRecentFailure(for request: SourceImageRequest, now: Date = Date()) -> Bool {
+        guard let failedAt = recentFailures[request] else { return false }
+        if now.timeIntervalSince(failedAt) <= recentFailureTTL {
+            return true
+        }
+        recentFailures.removeValue(forKey: request)
+        return false
+    }
+
+    static func recordRecentFailure(for request: SourceImageRequest, now: Date = Date()) {
+        recentFailures = recentFailures.filter { now.timeIntervalSince($0.value) <= recentFailureTTL }
+        recentFailures[request] = now
+    }
+
+    static func clearRecentFailure(for request: SourceImageRequest) {
+        recentFailures.removeValue(forKey: request)
+    }
+
     /// 独立限制图片请求并发，避免列表同时加载过多封面。
     private static var _sharedSession: URLSession?
     static var imageSession: URLSession {
@@ -265,19 +352,28 @@ final class ImageLoader: ObservableObject {
         return request
     }
 
-    /// 界面与锁屏共用数据读取；内置缺省图只允许从应用资源目录加载。
+    /// 界面与锁屏共用数据读取；允许从应用资源目录、本地导入作品库及导入暂存区加载 `file://` 图片。
     static func imageData(for request: URLRequest, session: URLSession) async throws -> Data {
         guard let url = request.url else { throw URLError(.badURL) }
         if url.isFileURL {
-            let resourceRoot = Bundle.main.bundleURL.resolvingSymlinksInPath().path + "/"
-            guard url.resolvingSymlinksInPath().path.hasPrefix(resourceRoot) else {
+            let resolvedPath = url.resolvingSymlinksInPath().path
+            var allowedRoots: [String] = [Bundle.main.bundleURL.resolvingSymlinksInPath().path + "/"]
+            if let localRoot = LocalAudioLibraryStore.defaultRootDirectory() {
+                allowedRoots.append(localRoot.resolvingSymlinksInPath().path + "/")
+            }
+            let stagingRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("NeiroLocalImportStaging", isDirectory: true)
+            allowedRoots.append(stagingRoot.resolvingSymlinksInPath().path + "/")
+            guard allowedRoots.contains(where: { resolvedPath.hasPrefix($0) }) else {
                 throw URLError(.noPermissionsToReadFile)
             }
             return try await Task.detached(priority: .utility) {
                 try Data(contentsOf: url, options: .mappedIfSafe)
             }.value
         }
-        let (data, response) = try await AppNetworkSessions.shared.current(session).data(for: request)
+        let bypassProxy = request.value(forHTTPHeaderField: "User-Agent") == "Neiro"
+            && request.value(forHTTPHeaderField: "Referer") == nil
+        let (data, response) = try await AppNetworkSessions.shared.current(session, bypassProxy: bypassProxy).data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw URLError(.badServerResponse)
         }
@@ -298,17 +394,31 @@ final class ImageLoader: ObservableObject {
         currentRequestKey = key
         lastReloadToken = reloadToken
         hasLoadedOnce = true
-        imageRequest = nil
-        image = nil
+        // 同 URL 仅因布局微调重算目标尺寸时保留旧图继续展示，待新尺寸解码就绪后再静默替换，避免闪出骨架。
+        let nextSourceRequest = url.map { SourceImageRequest(url: $0, context: sourceContext) }
+        let keepCurrentImage = !forceReload && nextSourceRequest != nil
+            && imageRequest == nextSourceRequest && image != nil
+        if !keepCurrentImage {
+            imageRequest = nil
+            image = nil
+        }
         failed = false
 
         guard let url, request.isValid else { return }
 
+        let sourceRequest = SourceImageRequest(url: url, context: sourceContext)
         if forceReload {
+            Self.clearRecentFailure(for: sourceRequest)
             ImageMemoryCache.shared.removeObject(forKey: key)
         } else if let cached = ImageMemoryCache.shared.object(forKey: key) {
-            imageRequest = SourceImageRequest(url: url, context: sourceContext)
+            Self.clearRecentFailure(for: sourceRequest)
+            imageRequest = sourceRequest
             image = cached
+            return
+        } else if reloadToken == 0,
+                  session === Self.imageSession,
+                  Self.hasRecentFailure(for: sourceRequest) {
+            failed = true
             return
         }
 
@@ -316,13 +426,36 @@ final class ImageLoader: ObservableObject {
             guard let self else { return }
             if forceReload {
                 await ImageDiskCache.shared.remove(url, sourceContext: sourceContext)
-            } else if let data = await ImageDiskCache.shared.read(url, sourceContext: sourceContext),
-               let img = await ImageDecoder.shared.decode(data, request: request) {
+            } else if !url.isFileURL,
+                      let data = await ImageDiskCache.shared.read(url, sourceContext: sourceContext),
+                      let img = await ImageDecoder.shared.decode(data, request: request) {
                 if Task.isCancelled { return }
-                ImageMemoryCache.shared.setObject(img, forKey: key,
-                                                  cost: ImageDecoder.decodedCost(img))
-                self.imageRequest = SourceImageRequest(url: url, context: sourceContext)
+                Self.clearRecentFailure(for: sourceRequest)
+                ImageMemoryCache.shared.store(img, forKey: key, url: url,
+                                              cost: ImageDecoder.decodedCost(img))
+                self.imageRequest = sourceRequest
                 self.image = img
+                return
+            }
+            if url.isFileURL {
+                do {
+                    let req = Self.makeImageRequest(url, sourceContext: sourceContext)
+                    let data = try await Self.imageData(for: req, session: session)
+                    if Task.isCancelled { return }
+                    guard let img = await ImageDecoder.shared.decode(data, request: request) else {
+                        guard !Task.isCancelled else { return }
+                        self.failed = true
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    ImageMemoryCache.shared.store(img, forKey: key, url: url,
+                                                  cost: ImageDecoder.decodedCost(img))
+                    self.imageRequest = sourceRequest
+                    self.image = img
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self.failed = true
+                }
                 return
             }
             // 捕获清理代次，防止下载期间清理缓存后被迟到写入重新填充。
@@ -335,16 +468,20 @@ final class ImageLoader: ObservableObject {
                     if Task.isCancelled { return }
                     guard let img = await ImageDecoder.shared.decode(data, request: request) else {
                         guard !Task.isCancelled else { return }
+                        if self.session === Self.imageSession {
+                            Self.recordRecentFailure(for: sourceRequest)
+                        }
                         self.failed = true
                         return
                     }
                     guard !Task.isCancelled else { return }
-                    ImageMemoryCache.shared.setObject(img, forKey: key,
-                                                      cost: ImageDecoder.decodedCost(img))
+                    Self.clearRecentFailure(for: sourceRequest)
+                    ImageMemoryCache.shared.store(img, forKey: key, url: url,
+                                                  cost: ImageDecoder.decodedCost(img))
                     await ImageDiskCache.shared.write(url, data: data, expectedEpoch: writeEpoch,
                                                       sourceContext: sourceContext)
                     if Task.isCancelled { return }
-                    self.imageRequest = SourceImageRequest(url: url, context: sourceContext)
+                    self.imageRequest = sourceRequest
                     self.image = img
                     return
                 } catch {
@@ -353,6 +490,9 @@ final class ImageLoader: ObservableObject {
                 }
             }
             guard !Task.isCancelled else { return }
+            if self.session === Self.imageSession {
+                Self.recordRecentFailure(for: sourceRequest)
+            }
             self.failed = true
         }
     }
@@ -392,7 +532,8 @@ struct ImageDecodeRequest: Equatable {
 
     var cacheKey: NSString {
         let source = SourceImageRequest(url: url, context: sourceContext)
-        return "\(source.cacheIdentity)|\(pixelWidth)x\(pixelHeight)|\(fillsBounds)" as NSString
+        let reloadSuffix = reloadToken > 0 ? "|r\(reloadToken)" : ""
+        return "\(source.cacheIdentity)|\(pixelWidth)x\(pixelHeight)|\(fillsBounds)\(reloadSuffix)" as NSString
     }
 
     func maximumPixelDimension(sourceWidth: CGFloat, sourceHeight: CGFloat) -> Int? {
@@ -445,10 +586,42 @@ actor ImageDecoder {
 /// 按 URL 与解码尺寸缓存图片，避免全屏封面复用低分辨率缩略图。
 final class ImageMemoryCache: NSCache<NSString, UIImage> {
     static let shared = ImageMemoryCache()
+    private let lock = NSLock()
+    private var keysByPath: [String: Set<NSString>] = [:]
+
     private override init() {
         super.init()
         countLimit = 200
         totalCostLimit = 100 * 1024 * 1024
+    }
+
+    func store(_ image: UIImage, forKey key: NSString, url: URL, cost: Int) {
+        setObject(image, forKey: key, cost: cost)
+        let bucket = Self.bucketKey(for: url)
+        lock.lock()
+        keysByPath[bucket, default: []].insert(key)
+        lock.unlock()
+    }
+
+    func removeImages(for url: URL) {
+        let bucket = Self.bucketKey(for: url)
+        lock.lock()
+        let keys = keysByPath.removeValue(forKey: bucket) ?? []
+        lock.unlock()
+        for key in keys {
+            removeObject(forKey: key)
+        }
+    }
+
+    override func removeAllObjects() {
+        lock.lock()
+        keysByPath.removeAll()
+        lock.unlock()
+        super.removeAllObjects()
+    }
+
+    private static func bucketKey(for url: URL) -> String {
+        url.isFileURL ? url.standardizedFileURL.resolvingSymlinksInPath().path : url.absoluteString
     }
 }
 

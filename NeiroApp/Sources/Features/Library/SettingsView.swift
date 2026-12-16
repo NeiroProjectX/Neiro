@@ -49,8 +49,6 @@ struct SettingsView: View {
         .environment(session.floatingPanel)
         .environment(\.transparentHeaderContext, .sheet)
         .presentationBackground(NeiroTheme.background)
-        .neiroSheetScrollStabilizer()
-        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
 }

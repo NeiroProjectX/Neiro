@@ -94,22 +94,28 @@ final class AudioCacheProgressStore {
     /// 批量预登记排队音轨，使其在下载前立即显示 0 进度条，避免多选时仅首轨有反馈。
     func enqueue(keys: [AudioCacheKey], workID: Int) {
         workGenerations[workID, default: 0] &+= 1
+        var hasPending = false
         for key in keys {
             let identifier = key.stableIdentifier
+            guard !readyKeys.contains(identifier) else { continue }
             inFlightKeys[workID, default: []].insert(identifier)
-            if fractions[identifier] == nil, !readyKeys.contains(identifier) {
+            hasPending = true
+            if fractions[identifier] == nil {
                 fractions[identifier] = 0
             }
         }
-        activeWorkIDs.insert(workID)
+        if hasPending {
+            activeWorkIDs.insert(workID)
+        }
     }
 
     /// 清理批次中因中途取消或中止未完成的排队标记，恢复为未在册。
     func cleanupUnfinished(keys: [AudioCacheKey], workID: Int) {
         for key in keys {
             let identifier = key.stableIdentifier
-            guard !readyKeys.contains(identifier) else { continue }
+            // 已就绪键也必须从进行中集合移出，防止部分完成的批次把作品永久卡在 activeWorkIDs。
             inFlightKeys[workID]?.remove(identifier)
+            guard !readyKeys.contains(identifier) else { continue }
             if fractions[identifier] == 0 {
                 fractions.removeValue(forKey: identifier)
             }
@@ -117,6 +123,23 @@ final class AudioCacheProgressStore {
         if inFlightKeys[workID]?.isEmpty == true {
             inFlightKeys.removeValue(forKey: workID)
             activeWorkIDs.remove(workID)
+        }
+    }
+
+    /// 启动时从持久化后台下载队列恢复正在进行中的进度映射，保持 UI 进度条衔接。
+    func restoreActive(fractions restoredFractions: [String: Double], inFlightByWork: [Int: Set<String>]) {
+        for (workID, identifiers) in inFlightByWork where !identifiers.isEmpty {
+            let pending = identifiers.filter { !readyKeys.contains($0) }
+            guard !pending.isEmpty else { continue }
+            inFlightKeys[workID, default: []].formUnion(pending)
+            activeWorkIDs.insert(workID)
+            for identifier in pending {
+                if let fraction = restoredFractions[identifier], fraction.isFinite {
+                    fractions[identifier] = Swift.min(Swift.max(fraction, 0), 1)
+                } else if fractions[identifier] == nil {
+                    fractions[identifier] = 0
+                }
+            }
         }
     }
 

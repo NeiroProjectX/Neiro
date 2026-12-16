@@ -91,7 +91,7 @@ struct HeatMapGrid: View {
                 .aspectRatio(1, contentMode: .fit)
                 .overlay(
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .stroke(HeatPalette.selectionStroke(isDark: isDark), lineWidth: isSelected ? 1.8 : 0)
+                        .strokeBorder(HeatPalette.selectionStroke(isDark: isDark), lineWidth: isSelected ? 1.8 : 0)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
         }

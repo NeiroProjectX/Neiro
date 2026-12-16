@@ -182,15 +182,10 @@ struct SourceAudioChaptersView: View {
 
                 if let mount = work.sourceMount {
                     Text(mount.presentedBadge)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NeiroTheme.infoText)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .tracking(0.4)
+                        .foregroundStyle(NeiroTheme.textTertiary)
                         .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(NeiroTheme.infoText.opacity(0.6), lineWidth: 0.9)
-                        )
                 }
             }
             if tracks.isEmpty || isLoading {
@@ -217,30 +212,49 @@ struct SourceAudioChaptersView: View {
 
     private func chapterRow(_ chapter: ExternalAudioChapter, active: Bool) -> some View {
         Button { onSelect(chapter) } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 Text(SourceAudioChapterPlayback.formattedTime(chapter.startTime))
-                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                    .font(.system(.caption, design: .monospaced).weight(active ? .semibold : .medium))
                     .foregroundStyle(active ? NeiroTheme.accentText : NeiroTheme.textSecondary)
                     .fixedSize()
                 Text(chapter.title)
-                    .font(.subheadline.weight(active ? .bold : .medium))
-                    .foregroundStyle(active ? NeiroTheme.accentText : NeiroTheme.textPrimary)
+                    .font(.subheadline.weight(active ? .bold : .regular))
+                    .foregroundStyle(NeiroTheme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if active {
+                    NowPlayingWaveform(
+                        color: NeiroTheme.accentText,
+                        isPlaying: player.isPlaying,
+                        barWidth: 2.4,
+                        spacing: 2,
+                        minHeight: 4,
+                        maxHeight: 13
+                    )
+                    .frame(width: 18)
+                }
             }
-            .padding(12)
+            .padding(.vertical, 12)
+            .padding(.leading, 14)
+            .padding(.trailing, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                if active {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(NeiroTheme.accentCrimson)
+                        .frame(width: 3)
+                        .padding(.vertical, 10)
+                        .allowsHitTesting(false)
+                }
+            }
             .background {
                 Color.clear
                     .neiroGlassSurface(cornerRadius: 12, interactive: true)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(NeiroTheme.accentCrimson.opacity(active ? 0.4 : 0), lineWidth: 1)
-                    }
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

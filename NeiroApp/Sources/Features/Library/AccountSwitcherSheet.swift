@@ -9,11 +9,13 @@ struct AccountSwitcherSheet: View {
     @Environment(AccountRegistryStore.self) private var registry
     @Environment(AvatarStore.self) private var avatarStore
     @Environment(PlaylistService.self) private var playlists
+    @Environment(ExternalSourcesSettings.self) private var externalSettings: ExternalSourcesSettings?
     @Environment(\.playbackPersistenceStore) private var persistenceStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var sheetFloatingPanel = FloatingPanelCoordinator()
     @State private var avatarPanelPresenter = WindowFloatingConfirmationPresenter()
+    @State private var selfHostedStore = SelfHostedServerStore.shared
     @State private var isManaging = false
     @State private var pendingDeleteAccount: AccountRegistryStore.AccountProfile?
     @State private var showLogoutConfirm = false
@@ -21,6 +23,7 @@ struct AccountSwitcherSheet: View {
     @State private var reauthUsername: String?
 
     @State private var avatarTargetKey: String?
+    @State private var avatarTargetShape: AvatarShape = .circle
     @State private var showPhotosPicker = false
     @State private var photoPickerDidDismiss = true
     @State private var photosItem: PhotosPickerItem?
@@ -29,8 +32,14 @@ struct AccountSwitcherSheet: View {
     @State private var avatarSelectionGeneration: Int = 0
     @State private var avatarError: String?
 
-    // 纯 SwiftUI 拖拽重排状态（避免 UIKit List 拖拽提升时出现方形灰色底框）。
-    @State private var draggingAccountKey: String?
+    private enum ReorderZone: Equatable {
+        case official
+        case selfHosted
+    }
+
+    // 纯 SwiftUI 拖拽重排状态（按分区分隔，避免跨区误换与 UIKit List 灰底框）。
+    @State private var draggingZone: ReorderZone?
+    @State private var draggingItemKey: String?
     @State private var dragStartIndex: Int = 0
     @State private var dragRowStride: CGFloat = 78
     @State private var currentDragTranslationY: CGFloat = 0
@@ -43,15 +52,27 @@ struct AccountSwitcherSheet: View {
         let image: UIImage
         let accountKey: String
         let generation: Int
+        let shapeKind: AvatarShape
+    }
+
+    private var resolvedExternalSettings: ExternalSourcesSettings {
+        externalSettings ?? ExternalSourcesSettings.shared
     }
 
     private var activeKey: String? {
         auth.storageAccountKey ?? registry.activeAccountKey
     }
 
+    private var canShowManageButton: Bool {
+        !registry.accounts.isEmpty
+            || (selfHostedStore.isEnabled && selfHostedStore.servers.count > 1)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            if registry.accounts.isEmpty {
+            if registry.accounts.isEmpty
+                && (!selfHostedStore.isEnabled || selfHostedStore.servers.isEmpty)
+                && !resolvedExternalSettings.isHomeEntryAvailable {
                 emptyContent
             } else {
                 accountListContent
@@ -59,7 +80,7 @@ struct AccountSwitcherSheet: View {
         }
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         .neiroSheetHeader(title: NeiroLocalization.string("切换账户")) {
-            if !registry.accounts.isEmpty {
+            if canShowManageButton {
                 Button(NeiroLocalization.string(isManaging ? "完成" : "管理")) {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         isManaging.toggle()
@@ -135,6 +156,7 @@ struct AccountSwitcherSheet: View {
             if let candidate = cropCandidate {
                 AvatarCropView(
                     image: candidate.image,
+                    shapeKind: candidate.shapeKind,
                     onCrop: { cropped in
                         if candidate.generation == avatarSelectionGeneration {
                             let result = avatarStore.saveAvatar(cropped, forAccountKey: candidate.accountKey)
@@ -169,10 +191,69 @@ struct AccountSwitcherSheet: View {
     }
 
     private var accountListContent: some View {
-        ScrollView {
+        let officialDragIDs = registry.accounts.map { officialDragID($0.accountKey) }
+        let selfHostedDragIDs = selfHostedStore.servers.map { selfHostedDragID($0.id) }
+
+        return ScrollView {
             VStack(spacing: 10) {
-                ForEach(registry.accounts) { profile in
-                    reorderableAccountRow(profile)
+                if !registry.accounts.isEmpty {
+                    Text(NeiroLocalization.string("主站账号"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 2)
+
+                    ForEach(registry.accounts) { profile in
+                        let dragID = officialDragID(profile.accountKey)
+                        let isDragging = draggingZone == .official && draggingItemKey == dragID
+                        reorderableRow(
+                            zone: .official,
+                            dragID: dragID,
+                            orderedIDs: officialDragIDs,
+                            onMove: { from, to in
+                                registry.moveAccounts(fromOffsets: from, toOffset: to)
+                            }
+                        ) {
+                            accountRow(profile, isDragging: isDragging, dragID: dragID)
+                        }
+                    }
+                }
+
+                if resolvedExternalSettings.isHomeEntryAvailable {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(NeiroLocalization.string("外源网站"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .padding(.horizontal, 2)
+                            .padding(.top, registry.accounts.isEmpty ? 0 : 6)
+
+                        exositeAccountCard
+                    }
+                }
+
+                if selfHostedStore.isEnabled && !selfHostedStore.servers.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(NeiroLocalization.string("自建音源"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .padding(.horizontal, 2)
+                            .padding(.top, (!registry.accounts.isEmpty || resolvedExternalSettings.isHomeEntryAvailable) ? 6 : 0)
+
+                        ForEach(selfHostedStore.servers) { server in
+                            let dragID = selfHostedDragID(server.id)
+                            let isDragging = draggingZone == .selfHosted && draggingItemKey == dragID
+                            reorderableRow(
+                                zone: .selfHosted,
+                                dragID: dragID,
+                                orderedIDs: selfHostedDragIDs,
+                                onMove: { from, to in
+                                    selfHostedStore.moveServers(fromOffsets: from, toOffset: to)
+                                }
+                            ) {
+                                selfHostedAccountCard(server, isDragging: isDragging, dragID: dragID)
+                            }
+                        }
+                    }
                 }
 
                 if let avatarError {
@@ -197,7 +278,7 @@ struct AccountSwitcherSheet: View {
         }
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
-        .scrollDisabled(draggingAccountKey != nil)
+        .scrollDisabled(draggingItemKey != nil)
         .onChange(of: isReorderGestureActive) { _, isActive in
             if !isActive {
                 resetDragState()
@@ -213,18 +294,27 @@ struct AccountSwitcherSheet: View {
 
     private static let reorderCoordinateSpace = "neiro.accountSwitcher.reorderArea"
 
-    private func reorderableAccountRow(_ profile: AccountRegistryStore.AccountProfile) -> some View {
-        let isDragging = draggingAccountKey == profile.accountKey
-        let currentIndex = registry.accounts.firstIndex(where: { $0.accountKey == profile.accountKey }) ?? dragStartIndex
+    private func officialDragID(_ accountKey: String) -> String { "acc:\(accountKey)" }
+    private func selfHostedDragID(_ serverID: UUID) -> String { "sh:\(serverID.uuidString)" }
+
+    private func reorderableRow<Content: View>(
+        zone: ReorderZone,
+        dragID: String,
+        orderedIDs: [String],
+        onMove: @escaping (IndexSet, Int) -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let isDragging = draggingZone == zone && draggingItemKey == dragID
+        let currentIndex = orderedIDs.firstIndex(of: dragID) ?? dragStartIndex
         let shiftedSlots = isDragging ? (currentIndex - dragStartIndex) : 0
         let visualOffsetY = isDragging ? (currentDragTranslationY - CGFloat(shiftedSlots) * dragRowStride) : 0
 
-        return accountRow(profile, isDragging: isDragging)
+        return content()
             .background {
                 GeometryReader { proxy in
                     Color.clear.preference(
                         key: AccountRowFramePreferenceKey.self,
-                        value: [profile.accountKey: proxy.frame(in: .named(Self.reorderCoordinateSpace))]
+                        value: [dragID: proxy.frame(in: .named(Self.reorderCoordinateSpace))]
                     )
                 }
             }
@@ -237,85 +327,86 @@ struct AccountSwitcherSheet: View {
             )
             .offset(y: visualOffsetY)
             .zIndex(isDragging ? 100 : 0)
-            .animation(.spring(response: 0.24, dampingFraction: 0.86), value: registry.accounts.map(\.accountKey))
+            .animation(.spring(response: 0.24, dampingFraction: 0.86), value: orderedIDs)
             .animation(.easeOut(duration: 0.16), value: isDragging)
-            .gesture(longPressReorderGesture(for: profile.accountKey))
-    }
-
-    private func longPressReorderGesture(for accountKey: String) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.26)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.reorderCoordinateSpace)))
-            .updating($isReorderGestureActive) { _, active, _ in
-                active = true
-            }
-            .onChanged { value in
-                guard case .second(true, let dragValue) = value else { return }
-                beginDragIfNeeded(for: accountKey)
-                if let dragValue {
-                    updateDragTranslation(dragValue.translation.height, for: accountKey)
+            .scrollSafeLongPressReorder(
+                isEnabled: !isManaging && orderedIDs.count > 1,
+                minimumPressDuration: 0.25,
+                onDragBegan: {
+                    beginDragIfNeeded(zone: zone, dragID: dragID, orderedIDs: orderedIDs)
+                },
+                onDragChanged: { translationY in
+                    updateDragTranslation(translationY, zone: zone, dragID: dragID, orderedIDs: orderedIDs, onMove: onMove)
+                },
+                onDragEnded: {
+                    resetDragState()
                 }
-            }
-            .onEnded { _ in
-                resetDragState()
-            }
+            )
     }
 
-    private func handleDragGesture(for accountKey: String) -> some Gesture {
+    private func handleDragGesture(
+        zone: ReorderZone,
+        dragID: String,
+        orderedIDs: [String],
+        onMove: @escaping (IndexSet, Int) -> Void
+    ) -> some Gesture {
         DragGesture(minimumDistance: 2, coordinateSpace: .named(Self.reorderCoordinateSpace))
             .updating($isReorderGestureActive) { _, active, _ in
                 active = true
             }
             .onChanged { dragValue in
-                beginDragIfNeeded(for: accountKey)
-                updateDragTranslation(dragValue.translation.height, for: accountKey)
+                beginDragIfNeeded(zone: zone, dragID: dragID, orderedIDs: orderedIDs)
+                updateDragTranslation(dragValue.translation.height, zone: zone, dragID: dragID, orderedIDs: orderedIDs, onMove: onMove)
             }
             .onEnded { _ in
                 resetDragState()
             }
     }
 
-    private func beginDragIfNeeded(for accountKey: String) {
-        guard draggingAccountKey != accountKey else { return }
-        guard registry.accounts.count > 1 else { return }
-        guard let startIdx = registry.accounts.firstIndex(where: { $0.accountKey == accountKey }) else { return }
-        draggingAccountKey = accountKey
+    private func beginDragIfNeeded(zone: ReorderZone, dragID: String, orderedIDs: [String]) {
+        guard draggingItemKey != dragID else { return }
+        guard orderedIDs.count > 1 else { return }
+        guard let startIdx = orderedIDs.firstIndex(of: dragID) else { return }
+        draggingZone = zone
+        draggingItemKey = dragID
         dragStartIndex = startIdx
-        let rowHeight = rowFrames[accountKey]?.height ?? 68
+        let rowHeight = rowFrames[dragID]?.height ?? 68
         dragRowStride = rowHeight + 10
         currentDragTranslationY = 0
-        let haptic = UIImpactFeedbackGenerator(style: .medium)
-        haptic.prepare()
-        haptic.impactOccurred()
+        NeiroHaptics.impact(.medium)
     }
 
-    private func updateDragTranslation(_ translationY: CGFloat, for accountKey: String) {
-        guard draggingAccountKey == accountKey else { return }
+    private func updateDragTranslation(
+        _ translationY: CGFloat,
+        zone: ReorderZone,
+        dragID: String,
+        orderedIDs: [String],
+        onMove: (IndexSet, Int) -> Void
+    ) {
+        guard draggingZone == zone, draggingItemKey == dragID else { return }
         currentDragTranslationY = translationY
-        guard let currentIndex = registry.accounts.firstIndex(where: { $0.accountKey == accountKey }) else { return }
+        guard let currentIndex = orderedIDs.firstIndex(of: dragID) else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastSwapTimestamp >= 0.08 else { return }
 
         let desiredOffsetSlots = Int((translationY / max(dragRowStride, 44)).rounded())
-        let targetIndex = min(max(0, dragStartIndex + desiredOffsetSlots), registry.accounts.count - 1)
+        let targetIndex = min(max(0, dragStartIndex + desiredOffsetSlots), orderedIDs.count - 1)
         guard targetIndex != currentIndex else { return }
 
         lastSwapTimestamp = now
         let destinationOffset = targetIndex > currentIndex ? targetIndex + 1 : targetIndex
         withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-            registry.moveAccounts(
-                fromOffsets: IndexSet(integer: currentIndex),
-                toOffset: destinationOffset
-            )
+            onMove(IndexSet(integer: currentIndex), destinationOffset)
         }
-        let tick = UIImpactFeedbackGenerator(style: .light)
-        tick.impactOccurred()
+        NeiroHaptics.impact(.light)
     }
 
     private func resetDragState() {
-        guard draggingAccountKey != nil else { return }
+        guard draggingItemKey != nil || draggingZone != nil else { return }
         withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-            draggingAccountKey = nil
+            draggingZone = nil
+            draggingItemKey = nil
             currentDragTranslationY = 0
             dragStartIndex = 0
         }
@@ -337,10 +428,14 @@ struct AccountSwitcherSheet: View {
         }
     }
 
-    private func accountRow(_ profile: AccountRegistryStore.AccountProfile, isDragging: Bool) -> some View {
+    private func accountRow(_ profile: AccountRegistryStore.AccountProfile, isDragging: Bool, dragID: String) -> some View {
         let _ = avatarStore.avatarRevision
-        let isActive = auth.state == .authenticated && activeKey == profile.accountKey
+        let isActive = !selfHostedStore.isSelfHostedActive
+            && !resolvedExternalSettings.isHomeExternalActive
+            && auth.state == .authenticated
+            && activeKey == profile.accountKey
         let avatarImage = avatarStore.avatar(forAccountKey: profile.accountKey)
+        let officialDragIDs = registry.accounts.map { officialDragID($0.accountKey) }
 
         return HStack(spacing: 12) {
             if isManaging {
@@ -406,7 +501,16 @@ struct AccountSwitcherSheet: View {
                     .foregroundStyle(isDragging ? NeiroTheme.accentText : NeiroTheme.textTertiary)
                     .frame(width: 32, height: 36)
                     .contentShape(Rectangle())
-                    .highPriorityGesture(handleDragGesture(for: profile.accountKey))
+                    .highPriorityGesture(
+                        handleDragGesture(
+                            zone: .official,
+                            dragID: dragID,
+                            orderedIDs: officialDragIDs,
+                            onMove: { from, to in
+                                registry.moveAccounts(fromOffsets: from, toOffset: to)
+                            }
+                        )
+                    )
             } else if !isManaging, isActive {
                 Image(systemName: "checkmark.seal")
                     .font(.system(size: 20, weight: .semibold))
@@ -430,7 +534,7 @@ struct AccountSwitcherSheet: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onTapGesture {
-            guard !isManaging, draggingAccountKey == nil else { return }
+            guard !isManaging, draggingItemKey == nil else { return }
             handleSelectAccount(profile)
         }
     }
@@ -491,7 +595,193 @@ struct AccountSwitcherSheet: View {
         }
     }
 
+    private func selfHostedAccountCard(_ server: SelfHostedServerProfile, isDragging: Bool, dragID: String) -> some View {
+        let _ = avatarStore.avatarRevision
+        let isActive = selfHostedStore.activeServerID == server.id && !resolvedExternalSettings.isHomeExternalActive
+        let avatarImage = avatarStore.avatar(forSelfHostedServerID: server.id)
+        let ownedCount: Int? = {
+            if isActive {
+                let ownedPart = playlists.partition(for: .owned)
+                if ownedPart.state == .loaded { return ownedPart.totalCount }
+            }
+            return selfHostedStore.ownedPlaylistCount(forServerID: server.id)
+        }()
+        let selfHostedDragIDs = selfHostedStore.servers.map { selfHostedDragID($0.id) }
+
+        return HStack(spacing: 12) {
+            Button {
+                presentAvatarOptions(
+                    forAccountKey: AvatarStore.selfHostedAccountKey(serverID: server.id),
+                    shapeKind: .roundedHexagon
+                )
+            } label: {
+                if let avatarImage {
+                    AvatarView(
+                        image: avatarImage,
+                        size: 44,
+                        shapeKind: .roundedHexagon,
+                        strokeWidth: 0.5,
+                        strokeColor: NeiroTheme.hairline,
+                        shadowColor: .clear,
+                        shadowRadius: 0,
+                        shadowY: 0
+                    )
+                } else {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 22, weight: .regular))
+                        .foregroundStyle(isActive ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(format: NeiroLocalization.string("更换%@的头像"), server.displayName))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(server.displayName)
+                    .font(.headline)
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .lineLimit(1)
+                Text(AccountSummaryFormatter.compactSubtitle(
+                    seconds: selfHostedStore.listeningSeconds(forServerID: server.id),
+                    ownedPlaylistCount: ownedCount
+                ))
+                .font(.caption)
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isManaging, selfHostedStore.servers.count > 1 {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(isDragging ? NeiroTheme.accentText : NeiroTheme.textTertiary)
+                    .frame(width: 32, height: 36)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        handleDragGesture(
+                            zone: .selfHosted,
+                            dragID: dragID,
+                            orderedIDs: selfHostedDragIDs,
+                            onMove: { from, to in
+                                selfHostedStore.moveServers(fromOffsets: from, toOffset: to)
+                            }
+                        )
+                    )
+            } else if !isManaging, isActive {
+                Image(systemName: "checkmark.seal")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(NeiroTheme.accentText)
+                    .accessibilityLabel("当前")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .neiroCardSurface(cornerRadius: 14)
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    isDragging
+                        ? NeiroTheme.accentCrimson.opacity(0.65)
+                        : (isActive ? NeiroTheme.accentCrimson.opacity(0.9) : Color.clear),
+                    lineWidth: 1.5
+                )
+                .allowsHitTesting(false)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture {
+            guard !isManaging, draggingItemKey == nil else { return }
+            resolvedExternalSettings.clearHomeSelection()
+            selfHostedStore.selectServer(server.id)
+            dismiss()
+        }
+    }
+
+    private var exositeAccountCard: some View {
+        let _ = avatarStore.avatarRevision
+        let preferredProviderID = [
+            resolvedExternalSettings.activeHomeProviderID,
+            resolvedExternalSettings.selectedProviderID,
+            resolvedExternalSettings.orderedProviderIDs.first
+        ]
+        .compactMap { $0 }
+        .first { ExternalSourceID.allProviderIDs.contains($0) }
+        ?? ExternalSourceID.defaultProviderID
+        let siteDomain = ExternalSourceID.displayName(for: preferredProviderID)
+        let isActive = resolvedExternalSettings.isHomeExternalActive
+        let avatarImage = avatarStore.exositeAvatar(preferredLegacyProviderID: preferredProviderID)
+
+        return HStack(spacing: 12) {
+            Button {
+                presentAvatarOptions(
+                    forAccountKey: AvatarStore.exositeAccountKey,
+                    shapeKind: .roundedSquare(11)
+                )
+            } label: {
+                if let avatarImage {
+                    AvatarView(
+                        image: avatarImage,
+                        size: 44,
+                        cornerRadius: 11,
+                        shapeKind: .roundedSquare(11),
+                        strokeWidth: 0.5,
+                        strokeColor: NeiroTheme.hairline,
+                        shadowColor: .clear,
+                        shadowRadius: 0,
+                        shadowY: 0
+                    )
+                } else {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.system(size: 20, weight: .regular))
+                        .foregroundStyle(isActive ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(format: NeiroLocalization.string("更换%@的头像"), "Exosite"))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "Exosite")
+                    .font(.headline)
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .lineLimit(1)
+                Text(String(format: NeiroLocalization.string("外部音源 · %@"), siteDomain))
+                    .font(.caption)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !isManaging, isActive {
+                Image(systemName: "checkmark.seal")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(NeiroTheme.accentText)
+                    .accessibilityLabel("当前")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .neiroCardSurface(cornerRadius: 14)
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isActive ? NeiroTheme.accentCrimson.opacity(0.9) : Color.clear, lineWidth: 1.5)
+                .allowsHitTesting(false)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture {
+            guard !isManaging, draggingItemKey == nil else { return }
+            selfHostedStore.selectOfficialCluster()
+            resolvedExternalSettings.selectPreferredHomeProvider()
+            dismiss()
+        }
+    }
+
     private func handleSelectAccount(_ profile: AccountRegistryStore.AccountProfile) {
+        resolvedExternalSettings.clearHomeSelection()
+        selfHostedStore.selectOfficialCluster()
         let switched = auth.switchAccount(to: profile.accountKey)
         if switched {
             dismiss()
@@ -503,8 +793,19 @@ struct AccountSwitcherSheet: View {
     // MARK: - 单账号头像编辑
 
     private func presentAvatarOptions(for profile: AccountRegistryStore.AccountProfile) {
-        let key = profile.accountKey
-        let hasCustomAvatar = avatarStore.avatar(forAccountKey: key) != nil
+        presentAvatarOptions(
+            forAccountKey: profile.accountKey,
+            shapeKind: .circle
+        )
+    }
+
+    private func presentAvatarOptions(forAccountKey key: String, shapeKind: AvatarShape) {
+        let hasCustomAvatar: Bool = {
+            if key == AvatarStore.exositeAccountKey {
+                return avatarStore.exositeAvatar(preferredLegacyProviderID: resolvedExternalSettings.activeHomeProviderID) != nil
+            }
+            return avatarStore.avatar(forAccountKey: key) != nil
+        }()
         let presenter = avatarPanelPresenter
         presenter.presentPanel(dismissOnOutsideTap: true) {
             CompactFormPanel(title: NeiroLocalization.string("头像"), onClose: { presenter.dismissCurrent() }) {
@@ -512,7 +813,9 @@ struct AccountSwitcherSheet: View {
                     if hasCustomAvatar {
                         Button {
                             presenter.dismissCurrent {
-                                let result = avatarStore.removeAvatar(forAccountKey: key)
+                                let result: AvatarStore.RemoveResult = key == AvatarStore.exositeAccountKey
+                                    ? avatarStore.removeExositeAvatar()
+                                    : avatarStore.removeAvatar(forAccountKey: key)
                                 avatarError = result == .failure ? NeiroLocalization.string("移除头像失败，请重试") : nil
                             }
                         } label: {
@@ -525,7 +828,7 @@ struct AccountSwitcherSheet: View {
                     }
                     Button {
                         presenter.dismissCurrent {
-                            beginPhotoSelection(forAccountKey: key)
+                            beginPhotoSelection(forAccountKey: key, shapeKind: shapeKind)
                         }
                     } label: {
                         Text("上传头像")
@@ -540,9 +843,10 @@ struct AccountSwitcherSheet: View {
         }
     }
 
-    private func beginPhotoSelection(forAccountKey key: String) {
+    private func beginPhotoSelection(forAccountKey key: String, shapeKind: AvatarShape = .circle) {
         avatarSelectionGeneration += 1
         avatarTargetKey = key
+        avatarTargetShape = shapeKind
         cropCandidate = nil
         photosItem = nil
         avatarError = nil
@@ -574,7 +878,13 @@ struct AccountSwitcherSheet: View {
                 return
             }
             guard generation == avatarSelectionGeneration else { return }
-            cropCandidate = AvatarCropCandidate(image: image, accountKey: accountKey, generation: generation)
+            let shapeKind = avatarTargetShape
+            cropCandidate = AvatarCropCandidate(
+                image: image,
+                accountKey: accountKey,
+                generation: generation,
+                shapeKind: shapeKind
+            )
             if photoPickerDidDismiss {
                 showCrop = true
             }
@@ -590,12 +900,25 @@ struct AccountSwitcherSheet: View {
     // MARK: - 收听时长与歌单汇总刷新
 
     private func syncAllAccountsStats() async {
-        if let currentKey = activeKey {
+        if let activeServer = selfHostedStore.activeServer {
+            let liveSeconds = await persistenceStore?.totalListeningSeconds()
+            if playlists.partition(for: .owned).state == .idle {
+                await playlists.ensureSynced()
+                await playlists.loadList(filter: .owned, page: 1, pageSize: 20)
+            }
+            if selfHostedStore.activeServer?.id == activeServer.id {
+                selfHostedStore.updateListeningSeconds(liveSeconds ?? 0, forServerID: activeServer.id)
+                let ownedPart = playlists.partition(for: .owned)
+                if ownedPart.state == .loaded {
+                    selfHostedStore.updateOwnedPlaylistCount(ownedPart.totalCount, forServerID: activeServer.id)
+                }
+            }
+        } else if let currentKey = activeKey {
             let liveSeconds = await persistenceStore?.totalListeningSeconds()
             if auth.state == .authenticated, playlists.partition(for: .owned).state == .idle {
                 await playlists.loadList(filter: .owned, page: 1, pageSize: 20)
             }
-            if activeKey == currentKey, auth.state == .authenticated {
+            if !selfHostedStore.isSelfHostedActive, activeKey == currentKey, auth.state == .authenticated {
                 let ownedPart = playlists.partition(for: .owned)
                 let ownedCount = ownedPart.state == .loaded ? ownedPart.totalCount : nil
                 registry.updateStats(forAccountKey: currentKey, listeningSeconds: liveSeconds, ownedPlaylistCount: ownedCount)
@@ -603,7 +926,7 @@ struct AccountSwitcherSheet: View {
         }
 
         let missingSecondsKeys = registry.accounts
-            .filter { $0.accountKey != activeKey && $0.totalListeningSeconds == nil }
+            .filter { ($0.accountKey != activeKey || selfHostedStore.isSelfHostedActive) && $0.totalListeningSeconds == nil }
             .map(\.accountKey)
         for key in missingSecondsKeys {
             guard !Task.isCancelled else { return }
@@ -620,6 +943,27 @@ struct AccountSwitcherSheet: View {
                 }
             } else {
                 registry.updateStats(forAccountKey: key, listeningSeconds: 0)
+            }
+        }
+
+        let activeServerID = selfHostedStore.activeServer?.id
+        let missingServerTargets = selfHostedStore.servers
+            .filter { $0.id != activeServerID && selfHostedStore.listeningSeconds(forServerID: $0.id) == nil }
+        for server in missingServerTargets {
+            guard !Task.isCancelled else { return }
+            if let url = AccountStorageScope.playbackStoreURL(forAccountKey: server.storageAccountKey),
+               FileManager.default.fileExists(atPath: url.path) {
+                let sec: Double? = await Task.detached(priority: .utility) {
+                    let bootstrap = PlaybackContainerBootstrap.make(url: url)
+                    guard let container = bootstrap.container else { return nil }
+                    let tempStore = PlaybackPersistenceStore(container: container)
+                    return await tempStore.totalListeningSeconds()
+                }.value
+                if let sec {
+                    selfHostedStore.updateListeningSeconds(sec, forServerID: server.id)
+                }
+            } else {
+                selfHostedStore.updateListeningSeconds(0, forServerID: server.id)
             }
         }
     }

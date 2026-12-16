@@ -39,12 +39,12 @@ final class RecommendationService {
         Pagination.pageCount(totalCount: totalCount, pageSize: pageSize)
     }
 
-    /// 是否可展示个性化推荐（登录 + recommenderUuid 非空）。
+    /// 是否可展示个性化推荐（官方登录且 recommenderUuid 非空，自建服务器禁用）。
     var isAvailable: Bool { recommenderUuid != nil }
 
     /// restoring 也可能表示离线验证失败，界面须结合 auth.isOffline 提供重试。
     var isAwaitingAuthentication: Bool {
-        auth.state == .restoring || auth.state == .authenticating
+        !auth.isSelfHostedCloudSession && (auth.state == .restoring || auth.state == .authenticating)
     }
 
     // MARK: - 依赖
@@ -62,9 +62,10 @@ final class RecommendationService {
     private var isSyncing = false
     private var needsResync = false
 
-    init(api: AsmrAPI, auth: AuthSession) {
+    init(api: AsmrAPI, auth: AuthSession, defaults: UserDefaults = .standard) {
         self.api = api
         self.auth = auth
+        self.pageSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
     }
 
     // MARK: - 账户生命周期
@@ -244,13 +245,15 @@ final class RecommendationService {
     // MARK: - 内部
 
     private var recommenderUuid: String? {
-        guard auth.state == .authenticated else { return nil }
+        guard !auth.isSelfHostedCloudSession, auth.state == .authenticated else { return nil }
         guard let uuid = auth.user?.recommenderUuid else { return nil }
         let trimmed = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private var accountIdentity: String? { auth.authenticatedSessionKey }
+    private var accountIdentity: String? {
+        auth.isSelfHostedCloudSession ? "selfhosted" : auth.authenticatedSessionKey
+    }
 
     private func isCurrentSession(_ token: Int) -> Bool {
         token == sessionGeneration

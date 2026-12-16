@@ -5,7 +5,7 @@ import SwiftUI
 struct PaginatedWorkListContent: View {
     let works: [Work]
     let coverURLs: [Int: URL]
-    var density: CardDensity = .detail
+    var density: CardDensity? = nil
     @Binding var page: Int
     var totalPages: Int
     @Binding var pageSize: Int

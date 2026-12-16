@@ -2,13 +2,59 @@ import SwiftUI
 import CoreImage
 import UIKit
 
-/// 浅色模式的封面配色：歌词暗底、播放页浅底渐变与两个强调色。
-struct ArtworkPalette {
+/// 宝石流光统一深调卡片与外围衬底配色。
+struct JewelFlowPalette: Equatable, Sendable {
+    let baseTop: UIColor
+    let baseBottom: UIColor
+    let blobPrimary: UIColor
+    let blobSecondary: UIColor
+    let blobAccent: UIColor
+    let artworkGlow: UIColor
+    let scissorsLoop: UIColor
+    let lightOuterTop: UIColor
+    let lightOuterBottom: UIColor
+    let darkOuter: UIColor
+
+    static var fallback: JewelFlowPalette {
+        JewelFlowPalette(
+            baseTop: UIColor(hue: 0.62, saturation: 0.14, brightness: 0.28, alpha: 1),
+            baseBottom: UIColor(hue: 0.65, saturation: 0.12, brightness: 0.18, alpha: 1),
+            blobPrimary: UIColor(hue: 0.62, saturation: 0.18, brightness: 0.38, alpha: 1),
+            blobSecondary: UIColor(hue: 0.68, saturation: 0.14, brightness: 0.32, alpha: 1),
+            blobAccent: UIColor(hue: 0.58, saturation: 0.12, brightness: 0.26, alpha: 1),
+            artworkGlow: UIColor(hue: 0.62, saturation: 0.16, brightness: 0.42, alpha: 1),
+            scissorsLoop: UIColor(hue: 0.62, saturation: 0.12, brightness: 0.98, alpha: 1),
+            lightOuterTop: UIColor(hue: 0.62, saturation: 0.03, brightness: 0.95, alpha: 1),
+            lightOuterBottom: UIColor(hue: 0.65, saturation: 0.03, brightness: 0.91, alpha: 1),
+            darkOuter: UIColor(hue: 0.62, saturation: 0.12, brightness: 0.085, alpha: 1)
+        )
+    }
+}
+
+/// 封面配色：歌词暗底、浅色调色板与统一深调宝石流光配色。
+struct ArtworkPalette: Sendable {
     let lyricsSurface: UIColor
     let lightSurface: UIColor
     let lightSecondarySurface: UIColor
     let lightAccent: UIColor?
     let lightSecondaryAccent: UIColor?
+    let jewelFlow: JewelFlowPalette
+
+    init(
+        lyricsSurface: UIColor,
+        lightSurface: UIColor,
+        lightSecondarySurface: UIColor,
+        lightAccent: UIColor?,
+        lightSecondaryAccent: UIColor?,
+        jewelFlow: JewelFlowPalette = .fallback
+    ) {
+        self.lyricsSurface = lyricsSurface
+        self.lightSurface = lightSurface
+        self.lightSecondarySurface = lightSecondarySurface
+        self.lightAccent = lightAccent
+        self.lightSecondaryAccent = lightSecondaryAccent
+        self.jewelFlow = jewelFlow
+    }
 }
 
 /// 已播放进度条配色模型，包含封面提取的 2-4 个主要颜色。
@@ -29,14 +75,17 @@ actor ArtworkColorExtractor {
 
     func palette(from image: UIImage) -> ArtworkPalette? {
         guard let cgImage = image.cgImage,
-              let swatches = artworkSwatches(cgImage: cgImage),
+              let weighted = weightedSwatches(cgImage: cgImage),
               let color = averageColor(cgImage: cgImage) else { return nil }
+        let swatches = weighted.map(\.color)
+        let jewel = jewelFlowPalette(from: weighted)
         guard let primary = swatches.first else {
             return ArtworkPalette(
                 lyricsSurface: adjustReadability(color),
                 lightSurface: UIColor(white: 0.95, alpha: 1),
                 lightSecondarySurface: UIColor(white: 0.985, alpha: 1),
-                lightAccent: nil, lightSecondaryAccent: nil
+                lightAccent: nil, lightSecondaryAccent: nil,
+                jewelFlow: jewel
             )
         }
         // 辅色选取与主色相隔至少 3 个色相桶的候选；无合适候选时回退主色。
@@ -52,7 +101,8 @@ actor ArtworkColorExtractor {
             lyricsSurface: adjustReadability(color),
             lightSurface: surfaces[0], lightSecondarySurface: surfaces[1],
             lightAccent: lightAccent(primary, backgroundRGB: backgroundRGB),
-            lightSecondaryAccent: lightAccent(secondary, backgroundRGB: backgroundRGB)
+            lightSecondaryAccent: lightAccent(secondary, backgroundRGB: backgroundRGB),
+            jewelFlow: jewel
         )
     }
 
@@ -206,6 +256,11 @@ actor ArtworkColorExtractor {
 
     /// 按色相分桶提取显著色块，返回按可见度排序的颜色列表。
     private func artworkSwatches(cgImage: CGImage) -> [UIColor]? {
+        weightedSwatches(cgImage: cgImage)?.map(\.color)
+    }
+
+    /// 按色相分桶提取显著色块及其权重，供浅色调色板与宝石流光共用。
+    private func weightedSwatches(cgImage: CGImage) -> [(color: UIColor, weight: CGFloat)]? {
         let scale = min(1, 48.0 / Double(max(cgImage.width, cgImage.height)))
         let width = max(1, Int((Double(cgImage.width) * scale).rounded()))
         let height = max(1, Int((Double(cgImage.height) * scale).rounded()))
@@ -247,7 +302,70 @@ actor ArtworkColorExtractor {
                 first.value.weight == second.value.weight
                     ? first.key < second.key : first.value.weight > second.value.weight
             }
-        return ranked.map(\.value.color)
+        return ranked.map { ($0.value.color, $0.value.weight) }
+    }
+
+    /// 提纯封面主色并避开互补色对撞混浊，生成统一深调宝石流光配色与外围衬底色。
+    private func jewelFlowPalette(from weighted: [(color: UIColor, weight: CGFloat)]) -> JewelFlowPalette {
+        struct Candidate {
+            let hue: CGFloat
+            let saturation: CGFloat
+            let score: CGFloat
+        }
+        let candidates: [Candidate] = weighted.compactMap { entry in
+            var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0
+            guard entry.color.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: nil),
+                  saturation >= 0.22, brightness >= 0.16 else { return nil }
+            let score = entry.weight * (0.35 + saturation * 1.6)
+            return Candidate(hue: hue, saturation: saturation, score: score)
+        }.sorted { $0.score > $1.score }
+
+        let primary = candidates.first
+        let h1 = primary?.hue ?? 0.62
+        let isMono = primary == nil
+        // 仅选取 24°...115° 邻近/同阵营色相作为辅色，跳过 115°...180° 互补色对撞区间以免混成灰浊暗色。
+        let secondary = candidates.dropFirst().first { candidate in
+            let delta = abs(candidate.hue - h1)
+            let degrees = min(delta, 1 - delta) * 360
+            return degrees >= 24 && degrees <= 115
+        }
+        let wrapHue: (CGFloat) -> CGFloat = { value in
+            let mod = value.truncatingRemainder(dividingBy: 1)
+            return mod < 0 ? mod + 1 : mod
+        }
+        let h2 = secondary?.hue ?? wrapHue(h1 + 0.08)
+        let h3 = wrapHue(h1 - 0.05)
+        let sClean: CGFloat = isMono ? 0.08 : min(max(primary?.saturation ?? 0.48, 0.48), 0.78)
+
+        let jewelColor: (CGFloat, CGFloat, CGFloat, CGFloat) -> UIColor = { hue, sat, bright, maxLuminance in
+            let raw = UIColor(hue: wrapHue(hue), saturation: sat, brightness: bright, alpha: 1)
+            let lum = self.relativeLuminance(raw)
+            guard lum > maxLuminance, lum > 0 else { return raw }
+            let scale = pow(maxLuminance / lum, 1 / 2.2)
+            return UIColor(hue: wrapHue(hue), saturation: sat, brightness: bright * scale, alpha: 1)
+        }
+
+        return JewelFlowPalette(
+            baseTop: jewelColor(h1, isMono ? 0.08 : sClean * 0.85, isMono ? 0.28 : 0.38, 0.14),
+            baseBottom: jewelColor(h2, isMono ? 0.07 : sClean * 0.78, isMono ? 0.18 : 0.23, 0.08),
+            blobPrimary: jewelColor(h1, isMono ? 0.10 : sClean, isMono ? 0.40 : 0.58, 0.24),
+            blobSecondary: jewelColor(h2, isMono ? 0.08 : min(sClean * 0.95, 0.74), isMono ? 0.32 : 0.50, 0.20),
+            blobAccent: jewelColor(h3, isMono ? 0.06 : sClean * 0.85, isMono ? 0.24 : 0.36, 0.14),
+            artworkGlow: UIColor(hue: wrapHue(h1), saturation: isMono ? 0.08 : sClean, brightness: isMono ? 0.40 : 0.56, alpha: 1),
+            scissorsLoop: UIColor(hue: wrapHue(h1), saturation: isMono ? 0.08 : 0.36, brightness: 0.98, alpha: 1),
+            lightOuterTop: UIColor(hue: wrapHue(h1), saturation: isMono ? 0.02 : 0.07, brightness: 0.95, alpha: 1),
+            lightOuterBottom: UIColor(hue: wrapHue(h2), saturation: isMono ? 0.02 : 0.05, brightness: 0.90, alpha: 1),
+            darkOuter: UIColor(hue: wrapHue(h1), saturation: isMono ? 0.04 : 0.22, brightness: 0.085, alpha: 1)
+        )
+    }
+
+    private func relativeLuminance(_ color: UIColor) -> CGFloat {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: nil)
+        let linear: (CGFloat) -> CGFloat = { c in
+            c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
     }
 
     /// 选取与主色相隔至少 3 个色相桶（45°）的辅色候选；无匹配时回退主色。

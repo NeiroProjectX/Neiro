@@ -107,13 +107,15 @@ static int event(void *pointer, int kind, const char *path, const char *detail,
 static Observation extract(const fs::path &fixtures, const fs::path &scratch,
                             const std::string &name, NeiroArchiveLimits config = limits(),
                             uint64_t cancelAfter = 0, bool cancelBefore = false,
-                            std::string rejectedPathSuffix = {}) {
+                            std::string rejectedPathSuffix = {},
+                            std::string passphrase = {}) {
     static unsigned counter = 0;
     fs::path directory = scratch / (std::to_string(::getpid()) + "-" + std::to_string(++counter));
     require(fs::create_directory(directory), "Fixture output directory already exists");
     std::unique_ptr<NeiroArchiveJob, decltype(&neiro_archive_job_destroy)> job(
         neiro_archive_job_create(config), neiro_archive_job_destroy);
     require(bool(job), "Could not create native archive job");
+    if (!passphrase.empty()) neiro_archive_job_set_passphrase(job.get(), passphrase.c_str());
     Observation result;
     result.job = job.get();
     result.cancelAfter = cancelAfter;
@@ -425,6 +427,61 @@ int main(int argc, char **argv) {
         auto config = limits(); config.maximum_memory_bytes = 16 * 1024;
         auto result = extract(fixtures, scratch, "equivalent-lzma2-solid.7z", config);
         require(result.status == NEIRO_ARCHIVE_LIMIT, "Memory quota ignored: " + result.error);
+    });
+    test("encrypted 7z data and headers unlock with correct passphrase and reject wrong passphrase", [&] {
+        for (const auto &name : {"encrypted.7z", "encrypted-headers.7z"}) {
+            auto unlocked = extract(fixtures, scratch, name, limits(), 0, false, {}, "fixture-only");
+            require(unlocked.status == NEIRO_ARCHIVE_OK, std::string(name) + " failed with valid passphrase: " + unlocked.error);
+            require(unlocked.contents == expected, std::string(name) + " unlocked content mismatch");
+            auto wrong = extract(fixtures, scratch, name, limits(), 0, false, {}, "wrong-passphrase");
+            require(wrong.status == NEIRO_ARCHIVE_ENCRYPTED, std::string(name) + " wrong passphrase status=" + std::to_string(wrong.status));
+        }
+    });
+    test("local media mode extracts audio subtitles artwork skips non-media and survives zero-byte nested archive", [&] {
+        const std::string zipName = "local-media-synthetic.zip";
+        SyntheticZIP writer(scratch / zipName);
+        writer.add("RJ01010101/", "", true);
+        writer.add("RJ01010101/01_track.mp3", "ID3\x03\x00SYNTHETIC_AUDIO");
+        writer.add("RJ01010101/01_track.lrc", "[00:00.00]line\n");
+        writer.add("RJ01010101/02_script.txt", "[00:01.00]script\n");
+        writer.add("RJ01010101/cover.png", "\x89PNG\r\n\x1a\n");
+        writer.add("RJ01010101/notes.nfo", "ignored non-media metadata");
+        writer.add("__MACOSX/._cover.png", "junk resource fork");
+        writer.add("RJ01010101/empty_nested.zip", "");
+        writer.close();
+
+        fs::path directory = scratch / ("local-media-" + std::to_string(::getpid()));
+        require(fs::create_directory(directory), "Cannot create local-media output dir");
+        std::unique_ptr<NeiroArchiveJob, decltype(&neiro_archive_job_destroy)> job(
+            neiro_archive_job_create(limits()), neiro_archive_job_destroy);
+        require(bool(job), "Could not create local media archive job");
+        neiro_archive_job_set_mode(job.get(), NEIRO_ARCHIVE_MODE_LOCAL_MEDIA);
+        Observation result;
+        result.job = job.get();
+        result.status = neiro_archive_extract(job.get(), (scratch / zipName).string().c_str(),
+                                              directory.string().c_str(), event, &result);
+        result.error = neiro_archive_error(job.get());
+        require(result.status == NEIRO_ARCHIVE_OK, "local media extract failed: " + result.error);
+        require(result.contents.count("RJ01010101/01_track.mp3") == 1, "Audio entry missing");
+        require(result.contents.count("RJ01010101/01_track.lrc") == 1, "Subtitle entry missing");
+        require(result.contents.count("RJ01010101/02_script.txt") == 1, "TXT subtitle entry missing");
+        require(result.contents.count("RJ01010101/cover.png") == 1, "Artwork entry missing");
+        require(result.contents.count("RJ01010101/notes.nfo") == 0, "Non-media metadata should be skipped");
+        require(result.contents.count("__MACOSX/._cover.png") == 0, "macOS junk entry should be skipped");
+        require(!result.diagnostics.empty(), "Zero-byte nested container should emit a diagnostic instead of failing");
+
+        fs::path cancelDir = scratch / ("local-media-cancel-" + std::to_string(::getpid()));
+        require(fs::create_directory(cancelDir), "Cannot create cancel output dir");
+        std::unique_ptr<NeiroArchiveJob, decltype(&neiro_archive_job_destroy)> cancelJob(
+            neiro_archive_job_create(limits()), neiro_archive_job_destroy);
+        neiro_archive_job_set_mode(cancelJob.get(), NEIRO_ARCHIVE_MODE_LOCAL_MEDIA);
+        neiro_archive_job_cancel(cancelJob.get());
+        Observation cancelled;
+        cancelled.job = cancelJob.get();
+        cancelled.status = neiro_archive_extract(cancelJob.get(), (scratch / zipName).string().c_str(),
+                                                 cancelDir.string().c_str(), event, &cancelled);
+        require(cancelled.status == NEIRO_ARCHIVE_CANCELLED, "Cancelled local media job must return CANCELLED");
+        require(fs::is_empty(cancelDir), "Cancelled local media job left staging files behind");
     });
     std::cout << passed << " passed; " << failures << " failed\n";
     if (!passed && !failures) { std::cerr << "No archive tests matched the configured filter\n"; return 1; }

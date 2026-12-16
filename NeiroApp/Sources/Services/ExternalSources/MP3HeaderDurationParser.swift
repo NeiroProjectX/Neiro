@@ -1,7 +1,12 @@
 import Foundation
 
-/// 从音频前部字节切片解析 ID3v2 偏移与 MPEG 音频帧时长（优先 Xing/Info/VBRI，回退 CBR 比特率估算）。
+/// 从音频前部字节切片解析 ID3v2 偏移与 MPEG 音频帧时长（优先 Xing/Info/VBRI，回退 CBR 比特率估算），并支持读取内嵌 CHAP 章节。
 enum MP3HeaderDurationParser {
+    struct EmbeddedChapter: Equatable, Sendable {
+        let title: String
+        let startTime: Double
+        let endTime: Double
+    }
     /// 先检 ID3v2 头长：若前部切片尚未越过标签体，调用方可据此再取标签尾部之后的切片。
     static func id3v2TagEndOffset(in prefix: Data) -> Int? {
         guard prefix.count >= 10,
@@ -152,5 +157,148 @@ enum MP3HeaderDurationParser {
             | (UInt32(bytes[offset + 1]) << 16)
             | (UInt32(bytes[offset + 2]) << 8)
             | UInt32(bytes[offset + 3])
+    }
+
+    private static func readSyncsafeUInt32(_ bytes: [UInt8], at offset: Int) -> Int? {
+        let b0 = bytes[offset]
+        let b1 = bytes[offset + 1]
+        let b2 = bytes[offset + 2]
+        let b3 = bytes[offset + 3]
+        guard (b0 & 0x80) == 0, (b1 & 0x80) == 0, (b2 & 0x80) == 0, (b3 & 0x80) == 0 else {
+            return nil
+        }
+        return (Int(b0) << 21) | (Int(b1) << 14) | (Int(b2) << 7) | Int(b3)
+    }
+
+    /// 解析 ID3v2.3 / ID3v2.4 标签内嵌的 `CHAP` 章节帧；标签不完整或无有效章节时返回空数组。
+    static func parseID3Chapters(from prefix: Data) -> [EmbeddedChapter] {
+        guard let tagEnd = id3v2TagEndOffset(in: prefix), prefix.count >= tagEnd, tagEnd >= 10 else {
+            return []
+        }
+        let bytes = Array(prefix[..<tagEnd])
+        let majorVersion = bytes[3]
+        guard majorVersion == 3 || majorVersion == 4 else { return [] }
+        let flags = bytes[5]
+        // 暂不解码整标签全局非同步化（v2.3 罕见位），避免错位误读。
+        if majorVersion == 3, (flags & 0x80) != 0 { return [] }
+
+        var offset = 10
+        let contentEnd = (flags & 0x10) != 0 ? max(10, tagEnd - 10) : tagEnd
+        if (flags & 0x40) != 0 {
+            guard offset + 4 <= contentEnd else { return [] }
+            if majorVersion == 4 {
+                guard let extSize = readSyncsafeUInt32(bytes, at: offset), extSize >= 4,
+                      offset + extSize <= contentEnd else { return [] }
+                offset += extSize
+            } else {
+                let extSize = Int(readUInt32BE(bytes, at: offset))
+                guard extSize >= 0, offset + 4 + extSize <= contentEnd else { return [] }
+                offset += 4 + extSize
+            }
+        }
+
+        var parsed: [EmbeddedChapter] = []
+        while offset + 10 <= contentEnd {
+            if bytes[offset] == 0 { break }
+            let frameID = decodeASCII(bytes, range: offset..<(offset + 4))
+            let rawSize: Int? = majorVersion == 4
+                ? readSyncsafeUInt32(bytes, at: offset + 4)
+                : Int(exactly: readUInt32BE(bytes, at: offset + 4))
+            guard let frameSize = rawSize, frameSize > 0, offset + 10 + frameSize <= contentEnd else {
+                break
+            }
+            let frameFlags = (UInt16(bytes[offset + 8]) << 8) | UInt16(bytes[offset + 9])
+            let payloadStart = offset + 10
+            let payloadEnd = payloadStart + frameSize
+            offset = payloadEnd
+
+            guard frameID == "CHAP" else { continue }
+            // 跳过压缩/加密标志帧，避免解码乱码。
+            let isCompressedOrEncrypted = majorVersion == 4
+                ? (frameFlags & 0x000C) != 0
+                : (frameFlags & 0x00C0) != 0
+            guard !isCompressedOrEncrypted else { continue }
+
+            if let chapter = parseCHAPFrame(bytes, range: payloadStart..<payloadEnd, majorVersion: majorVersion, fallbackIndex: parsed.count + 1) {
+                parsed.append(chapter)
+            }
+        }
+
+        let sorted = parsed.sorted { lhs, rhs in
+            if lhs.startTime != rhs.startTime { return lhs.startTime < rhs.startTime }
+            return lhs.endTime < rhs.endTime
+        }
+        var deduplicated: [EmbeddedChapter] = []
+        for chapter in sorted {
+            if let last = deduplicated.last, abs(last.startTime - chapter.startTime) < 0.01 {
+                continue
+            }
+            deduplicated.append(chapter)
+        }
+        return deduplicated.count >= 2 ? deduplicated : []
+    }
+
+    private static func parseCHAPFrame(_ bytes: [UInt8], range: Range<Int>, majorVersion: UInt8, fallbackIndex: Int) -> EmbeddedChapter? {
+        var cursor = range.lowerBound
+        while cursor < range.upperBound, bytes[cursor] != 0 {
+            cursor += 1
+        }
+        guard cursor < range.upperBound else { return nil }
+        cursor += 1 // 跳过 elementID 结尾 \0
+        guard cursor + 16 <= range.upperBound else { return nil }
+
+        let startMs = readUInt32BE(bytes, at: cursor)
+        let endMs = readUInt32BE(bytes, at: cursor + 4)
+        cursor += 16 // startTime(4) + endTime(4) + startOffset(4) + endOffset(4)
+
+        let startSeconds = Double(startMs) / 1000.0
+        let endSeconds = endMs == UInt32.max ? startSeconds : max(startSeconds, Double(endMs) / 1000.0)
+        guard startSeconds.isFinite, startSeconds >= 0 else { return nil }
+
+        var title: String?
+        while cursor + 10 <= range.upperBound {
+            if bytes[cursor] == 0 { break }
+            let subID = decodeASCII(bytes, range: cursor..<(cursor + 4))
+            let rawSubSize: Int? = majorVersion == 4
+                ? readSyncsafeUInt32(bytes, at: cursor + 4)
+                : Int(exactly: readUInt32BE(bytes, at: cursor + 4))
+            guard let subSize = rawSubSize, subSize > 0, cursor + 10 + subSize <= range.upperBound else {
+                break
+            }
+            let subPayload = (cursor + 10)..<(cursor + 10 + subSize)
+            cursor += 10 + subSize
+            if subID == "TIT2", let decoded = decodeTextFrame(bytes, range: subPayload), !decoded.isEmpty {
+                title = decoded
+                break
+            }
+        }
+        return EmbeddedChapter(
+            title: title ?? "Track \(fallbackIndex)",
+            startTime: startSeconds,
+            endTime: endSeconds
+        )
+    }
+
+    private static func decodeTextFrame(_ bytes: [UInt8], range: Range<Int>) -> String? {
+        guard range.count >= 2 else { return nil }
+        let encodingByte = bytes[range.lowerBound]
+        let payload = Data(bytes[(range.lowerBound + 1)..<range.upperBound])
+        let encoding: String.Encoding
+        switch encodingByte {
+        case 0x00: encoding = .isoLatin1
+        case 0x01: encoding = .utf16
+        case 0x02: encoding = .utf16BigEndian
+        case 0x03: encoding = .utf8
+        default: encoding = .utf8
+        }
+        guard let decoded = String(data: payload, encoding: encoding) else { return nil }
+        let trimmed = decoded
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func decodeASCII(_ bytes: [UInt8], range: Range<Int>) -> String {
+        String(decoding: bytes[range], as: UTF8.self)
     }
 }

@@ -73,7 +73,7 @@ struct AddToPlaylistSheet: View {
         } else {
             ScrollView {
                 Group {
-                    if auth.state != .authenticated {
+                    if !auth.isCloudAuthenticated {
                         notAuthenticatedView
                     } else if let presentationAccountKey, presentationAccountKey != accountKey {
                         Text("账户已变化，请重新打开播放列表选择器")
@@ -119,7 +119,7 @@ struct AddToPlaylistSheet: View {
 
     /// 账户变化时重载列表并使在途操作失效，避免结果写入新账户。
     private var accountKey: String {
-        "\(auth.state)|\(auth.sessionRevision)"
+        "\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
     }
 
     private var taskKey: String {
@@ -130,36 +130,44 @@ struct AddToPlaylistSheet: View {
 
     private var listContent: some View {
         let partition = playlists.partition(for: .owned)
-        let manageablePlaylists = partition.playlists.filter { $0.canManageWorks(by: auth.user?.name ?? "") }
+        let manageablePlaylists = partition.playlists.filter { $0.canManageWorks(by: auth.effectiveCloudUserName) }
         return VStack(spacing: 12) {
             createRow
 
-            if case .loading = partition.state, partition.playlists.isEmpty {
+            let isPickerLoading: Bool = {
+                if case .loading = partition.state, partition.playlists.isEmpty { return true }
+                return false
+            }()
+            NeiroSkeletonCrossfade(isLoading: isPickerLoading) {
                 PlaylistListSkeleton(count: 3, horizontalPadding: 0)
                     .frame(minHeight: 140, alignment: .top)
-            } else if case .error(let msg) = partition.state, manageablePlaylists.isEmpty {
-                listErrorEmptyView(msg)
-            } else if manageablePlaylists.isEmpty {
-                emptyView
-            } else {
-                if case .error(let msg) = partition.state {
-                    listErrorBanner(msg)
-                }
-                if let mErr = membershipError {
-                    membershipErrorBanner(mErr)
-                }
-                VStack(spacing: 0) {
-                    ForEach(Array(manageablePlaylists.enumerated()), id: \.element.id) { index, playlist in
-                        row(playlist)
-                        if index < manageablePlaylists.count - 1 {
-                            Divider().padding(.leading, 64)
+            } content: {
+                if case .error(let msg) = partition.state, manageablePlaylists.isEmpty {
+                    listErrorEmptyView(msg)
+                } else if manageablePlaylists.isEmpty {
+                    emptyView
+                } else {
+                    VStack(spacing: 0) {
+                        if case .error(let msg) = partition.state {
+                            listErrorBanner(msg)
+                        }
+                        if let mErr = membershipError {
+                            membershipErrorBanner(mErr)
+                        }
+                        VStack(spacing: 0) {
+                            ForEach(Array(manageablePlaylists.enumerated()), id: \.element.id) { index, playlist in
+                                row(playlist)
+                                if index < manageablePlaylists.count - 1 {
+                                    Divider().padding(.leading, 64)
+                                }
+                            }
+                        }
+                        .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(NeiroTheme.hairline, lineWidth: 0.6)
                         }
                     }
-                }
-                .background(NeiroTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(NeiroTheme.hairline, lineWidth: 0.6)
                 }
             }
             if partition.totalPages > 1 {

@@ -147,7 +147,7 @@ struct TagWorksView: View {
 
     /// favourite 动态文案/图标/禁用态（读 UserLibraryService 权威状态）。
     private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
-        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingAccount
+        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingCloudSession
         return (contextRouter.favouriteTitle(for: work.id),
                 contextRouter.favouriteImage(for: work.id),
                 disabled)
@@ -155,37 +155,39 @@ struct TagWorksView: View {
 
     @ViewBuilder
     private var content: some View {
-        if vm.isLoading {
+        NeiroSkeletonCrossfade(isLoading: vm.isLoading) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 300, alignment: .top)
-        } else if vm.works.isEmpty, let error = vm.error {
-            EmptyStateView(
-                title: "加载失败",
-                systemImage: "wifi.exclamationmark",
-                message: LocalizedStringKey(error),
-                actionTitle: "重试",
-                action: { Task { await vm.loadFirst() } }
-            )
-        } else if vm.works.isEmpty {
-            EmptyStateView(title: "暂无作品",
-                           systemImage: "tag",
-                           message: "该标签下没有作品")
-        } else {
-            PaginatedWorkListContent(
-                works: vm.works,
-                coverURLs: vm.coverURLs,
-                page: $vm.currentPage,
-                totalPages: vm.totalPages,
-                pageSize: $vm.pageSize,
-                totalCount: vm.totalCount,
-                onTapWork: { work in selectedWork = work },
-                onContextAction: contextRouter.handle,
-                favouriteLabel: favouriteLabel,
-                onApply: { Task { await vm.goToPage(vm.currentPage) } },
-                showsEmptyState: false,
-                showsBlockedNotice: false
-            )
+        } content: {
+            if vm.works.isEmpty, let error = vm.error {
+                EmptyStateView(
+                    title: "加载失败",
+                    systemImage: "wifi.exclamationmark",
+                    message: LocalizedStringKey(error),
+                    actionTitle: "重试",
+                    action: { Task { await vm.loadFirst() } }
+                )
+            } else if vm.works.isEmpty {
+                EmptyStateView(title: "暂无作品",
+                               systemImage: "tag",
+                               message: "该标签下没有作品")
+            } else {
+                PaginatedWorkListContent(
+                    works: vm.works,
+                    coverURLs: vm.coverURLs,
+                    page: $vm.currentPage,
+                    totalPages: vm.totalPages,
+                    pageSize: $vm.pageSize,
+                    totalCount: vm.totalCount,
+                    onTapWork: { work in selectedWork = work },
+                    onContextAction: contextRouter.handle,
+                    favouriteLabel: favouriteLabel,
+                    onApply: { Task { await vm.goToPage(vm.currentPage) } },
+                    showsEmptyState: false,
+                    showsBlockedNotice: false
+                )
+            }
         }
     }
 }

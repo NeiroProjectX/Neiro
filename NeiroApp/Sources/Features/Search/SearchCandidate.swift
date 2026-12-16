@@ -10,18 +10,29 @@ struct SearchEntity: Decodable, Identifiable, Equatable, Hashable {
     let id: String
     let name: String
     let count: Int
-    /// 本地化名称，键为语言代码（如 "zh"、"en"、"ja"）。
+    /// 本地化名称，键为语言代码（如 "zh-cn"、"en-us"、"ja-jp"）。
     let i18n: [String: String]?
+    /// 服务端 `i18n.<lang>.history` 记录的曾用名，供多语言反查与搜索补全使用。
+    let historicalNames: [String]
 
     enum CodingKeys: String, CodingKey {
         case id, name, count, i18n
     }
 
-    init(id: String, name: String, count: Int = 0, i18n: [String: String]? = nil) {
+    private struct LocalizedI18nEntry: Decodable {
+        struct HistoryItem: Decodable {
+            let name: String?
+        }
+        let name: String?
+        let history: [HistoryItem]?
+    }
+
+    init(id: String, name: String, count: Int = 0, i18n: [String: String]? = nil, historicalNames: [String] = []) {
         self.id = id
         self.name = name
         self.count = count
         self.i18n = i18n
+        self.historicalNames = historicalNames
     }
 
     init(from decoder: Decoder) throws {
@@ -35,27 +46,64 @@ struct SearchEntity: Decodable, Identifiable, Equatable, Hashable {
         }
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         count = (try? c.decode(Int.self, forKey: .count)) ?? 0
-        i18n = try? c.decode([String: String].self, forKey: .i18n)
+        if let flat = try? c.decode([String: String].self, forKey: .i18n) {
+            i18n = flat
+            historicalNames = []
+        } else if let nested = try? c.decode([String: LocalizedI18nEntry].self, forKey: .i18n) {
+            var map: [String: String] = [:]
+            var historySet = Set<String>()
+            var historyList: [String] = []
+            for (lang, entry) in nested {
+                if let localized = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines), !localized.isEmpty {
+                    map[lang] = localized
+                }
+                for item in entry.history ?? [] {
+                    if let oldName = item.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !oldName.isEmpty,
+                       historySet.insert(oldName).inserted {
+                        historyList.append(oldName)
+                    }
+                }
+            }
+            i18n = map.isEmpty ? nil : map
+            historicalNames = historyList
+        } else {
+            i18n = nil
+            historicalNames = []
+        }
     }
 
     var expressionValue: String { name }
 
+    /// 合并主名、全部本地化译名与历史别名（保留顺序去重）。
+    var allNames: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        func appendIfNew(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            result.append(trimmed)
+        }
+        appendIfNew(name)
+        if let i18n {
+            for lang in i18n.keys.sorted() {
+                if let value = i18n[lang] { appendIfNew(value) }
+            }
+        }
+        for old in historicalNames {
+            appendIfNew(old)
+        }
+        return result
+    }
+
     func matchesNormalized(_ query: String) -> Bool {
         let q = query.lowercased()
-        if name.lowercased().contains(q) { return true }
-        if let i18n {
-            for (_, v) in i18n where v.lowercased().contains(q) { return true }
-        }
-        return false
+        return allNames.contains { $0.lowercased().contains(q) }
     }
 
     func hasPrefix(_ query: String) -> Bool {
         let q = query.lowercased()
-        if name.lowercased().hasPrefix(q) { return true }
-        if let i18n {
-            for (_, v) in i18n where v.lowercased().hasPrefix(q) { return true }
-        }
-        return false
+        return allNames.contains { $0.lowercased().hasPrefix(q) }
     }
 }
 

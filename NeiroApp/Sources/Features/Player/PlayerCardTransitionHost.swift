@@ -1,72 +1,59 @@
 import SwiftUI
 
 /// 统一根页面与模态播放器的整卡转场，内部画布不随卡片尺寸缩放。
-/// 模态使用实测来源矩形，底板、内容和阴影共用透明度。
-struct PlayerCardTransitionHost: View, Animatable {
+/// 将每帧 Animatable 插值与 FullScreenPlayerView 子树构造解耦，避免收起动画逐帧重建整棵播放树。
+struct PlayerCardTransitionHost: View {
     @Environment(PlayerPresentationCoordinator.self) private var coordinator
     @Environment(\.colorScheme) private var colorScheme
     var cardProgress: CGFloat
     var horizontalProgress: CGFloat
 
-    // 对实际帧进度求透明度与几何，避免分别插值目标值导致封面提前显现。
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { AnimatablePair(cardProgress, horizontalProgress) }
-        set {
-            cardProgress = newValue.first
-            horizontalProgress = newValue.second
-        }
-    }
     var onChildPresentationChange: ((Bool) -> Void)? = nil
     var sourceFrameProvider: (() -> PlayerTransitionGeometry.Source)? = nil
     var onReady: (() -> Void)? = nil
     var onUnavailableSource: (() -> Void)? = nil
     @State private var canvasWindowFrame: CGRect?
+    @State private var jewelPalette: JewelFlowPalette?
 
     var body: some View {
         GeometryReader { geo in
-            let screenW = geo.size.width
-            let p = cardProgress
             let source = sourceFrameProvider?() ?? .root
-            let visibility = PlayerTransitionVisibility(cardProgress: p, horizontalProgress: horizontalProgress)
+            let baseGeometry = PlayerTransitionGeometry(canvasSize: geo.size,
+                                                        canvasWindowFrame: canvasWindowFrame,
+                                                        source: source, progress: 1)
 
-            ZStack {
-                // 遮罩覆盖卡片外区域，不能跟随卡片裁切或水平位移。
-                Rectangle()
-                    .fill(cardBackgroundColor)
-                    .opacity(visibility.backdropOpacity)
-                    .ignoresSafeArea()
-                    .zIndex(100)
-
-                if let geometry = PlayerTransitionGeometry(canvasSize: geo.size,
-                                                            canvasWindowFrame: canvasWindowFrame,
-                                                            source: source, progress: p) {
-                    PlayerTransitionCard(geometry: geometry, cardProgress: p,
-                                         horizontalProgress: horizontalProgress, canvasWidth: screenW,
-                                         background: cardBackgroundColor) {
-                        FullScreenPlayerView(topSafeArea: 0, bottomSafeArea: 0,
-                                             verticalDismissDistance: geometry.verticalTravelDistance,
-                                             onChildPresentationChange: onChildPresentationChange)
-                            // 已开始的下拉不能因逐渐透明而被中途撤销。
-                            .allowsHitTesting(coordinator.playerHitTestingEnabled)
-                            .accessibilityHidden(!(coordinator.phase == .expanded
-                                                      || coordinator.phase == .lyricsFullscreen))
-                    }
-                    .zIndex(100)
-
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // 子节点直接采用当前插值帧，不能再对 frame/opacity 启动第二轮动画。
-            .transaction { transaction in
-                if coordinator.phase == .expanding
+            PlayerCardTransitionViewport(
+                cardProgress: cardProgress,
+                horizontalProgress: horizontalProgress,
+                canvasSize: geo.size,
+                canvasWindowFrame: canvasWindowFrame,
+                source: source,
+                cardBackgroundColor: cardBackgroundColor,
+                outerBackdropTop: outerBackdropTop,
+                outerBackdropBottom: outerBackdropBottom,
+                cardBorderColor: cardBorderColor,
+                cardShadowColor: cardShadowColor,
+                cardShadowRadius: cardShadowRadius,
+                cardShadowY: cardShadowY,
+                disableChildAnimations: coordinator.phase == .expanding
                     || coordinator.phase == .dismissingVertical
                     || coordinator.phase == .dismissingHorizontal
                     || coordinator.isBouncing
-                    || cardProgress != coordinator.cardProgress
-                    || horizontalProgress != coordinator.horizontalProgress {
-                    transaction.animation = nil
-                }
+            ) {
+                FullScreenPlayerView(topSafeArea: 0, bottomSafeArea: 0,
+                                     verticalDismissDistance: baseGeometry?.verticalTravelDistance ?? geo.size.height,
+                                     onChildPresentationChange: onChildPresentationChange,
+                                     onJewelPaletteChange: { nextPalette in
+                                         if jewelPalette != nextPalette {
+                                             jewelPalette = nextPalette
+                                         }
+                                     })
+                    // 已开始的下拉不能因逐渐透明而被中途撤销。
+                    .allowsHitTesting(coordinator.playerHitTestingEnabled)
+                    .accessibilityHidden(!(coordinator.phase == .expanded
+                                              || coordinator.phase == .lyricsFullscreen))
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 if sourceFrameProvider != nil {
                     PlayerTransitionCanvasObserver(onFrame: { canvasWindowFrame = $0 },
@@ -86,8 +73,42 @@ struct PlayerCardTransitionHost: View, Animatable {
         .modifier(AppearanceChangeTransactionModifier())
     }
 
+    private var effectiveJewelPalette: JewelFlowPalette {
+        jewelPalette ?? .fallback
+    }
+
     private var cardBackgroundColor: Color {
-        colorScheme == .dark ? Color(red: 0.16, green: 0.16, blue: 0.17) : NeiroTheme.surface
+        Color(effectiveJewelPalette.baseBottom)
+    }
+
+    private var outerBackdropTop: Color {
+        colorScheme == .dark
+            ? Color(effectiveJewelPalette.darkOuter)
+            : Color(effectiveJewelPalette.lightOuterTop)
+    }
+
+    private var outerBackdropBottom: Color {
+        colorScheme == .dark
+            ? Color(effectiveJewelPalette.darkOuter)
+            : Color(effectiveJewelPalette.lightOuterBottom)
+    }
+
+    private var cardBorderColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.42)
+    }
+
+    private var cardShadowColor: Color {
+        colorScheme == .dark
+            ? Color.black.opacity(0.65)
+            : Color(effectiveJewelPalette.artworkGlow).opacity(0.28)
+    }
+
+    private var cardShadowRadius: CGFloat {
+        colorScheme == .dark ? 18 : 16
+    }
+
+    private var cardShadowY: CGFloat {
+        colorScheme == .dark ? 6 : 6
     }
 
     // MARK: - 数学辅助
@@ -103,7 +124,103 @@ struct PlayerCardTransitionHost: View, Animatable {
     }
 }
 
-/// 纵向渐隐与迷你条交接曲线。
+/// 仅对已构建完成的播放器画布逐帧插值位置与透明度，不重新求值内部视图树。
+private struct PlayerCardTransitionViewport<Content: View>: View, Animatable {
+    var cardProgress: CGFloat
+    var horizontalProgress: CGFloat
+    let canvasSize: CGSize
+    let canvasWindowFrame: CGRect?
+    let source: PlayerTransitionGeometry.Source
+    let cardBackgroundColor: Color
+    let outerBackdropTop: Color
+    let outerBackdropBottom: Color
+    let cardBorderColor: Color
+    let cardShadowColor: Color
+    let cardShadowRadius: CGFloat
+    let cardShadowY: CGFloat
+    let disableChildAnimations: Bool
+    let content: Content
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(cardProgress, horizontalProgress) }
+        set {
+            cardProgress = newValue.first
+            horizontalProgress = newValue.second
+        }
+    }
+
+    init(
+        cardProgress: CGFloat,
+        horizontalProgress: CGFloat,
+        canvasSize: CGSize,
+        canvasWindowFrame: CGRect?,
+        source: PlayerTransitionGeometry.Source,
+        cardBackgroundColor: Color,
+        outerBackdropTop: Color,
+        outerBackdropBottom: Color,
+        cardBorderColor: Color,
+        cardShadowColor: Color,
+        cardShadowRadius: CGFloat,
+        cardShadowY: CGFloat,
+        disableChildAnimations: Bool,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.cardProgress = cardProgress
+        self.horizontalProgress = horizontalProgress
+        self.canvasSize = canvasSize
+        self.canvasWindowFrame = canvasWindowFrame
+        self.source = source
+        self.cardBackgroundColor = cardBackgroundColor
+        self.outerBackdropTop = outerBackdropTop
+        self.outerBackdropBottom = outerBackdropBottom
+        self.cardBorderColor = cardBorderColor
+        self.cardShadowColor = cardShadowColor
+        self.cardShadowRadius = cardShadowRadius
+        self.cardShadowY = cardShadowY
+        self.disableChildAnimations = disableChildAnimations
+        self.content = content()
+    }
+
+    var body: some View {
+        let p = cardProgress
+        let visibility = PlayerTransitionVisibility(cardProgress: p, horizontalProgress: horizontalProgress)
+
+        ZStack {
+            // 遮罩覆盖卡片外区域，不能跟随卡片裁切或水平位移。
+            LinearGradient(
+                colors: [outerBackdropTop, outerBackdropBottom],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .opacity(visibility.backdropOpacity)
+            .ignoresSafeArea()
+            .zIndex(100)
+
+            if let geometry = PlayerTransitionGeometry(canvasSize: canvasSize,
+                                                        canvasWindowFrame: canvasWindowFrame,
+                                                        source: source, progress: p) {
+                PlayerTransitionCard(geometry: geometry, cardProgress: p,
+                                     horizontalProgress: horizontalProgress, canvasWidth: canvasSize.width,
+                                     background: cardBackgroundColor,
+                                     borderColor: cardBorderColor,
+                                     shadowColor: cardShadowColor,
+                                     shadowRadius: cardShadowRadius,
+                                     shadowY: cardShadowY) {
+                    content
+                }
+                .zIndex(100)
+            }
+        }
+        // 子节点直接采用当前插值帧，不能再对 frame/opacity 启动第二轮动画。
+        .transaction { transaction in
+            if disableChildAnimations {
+                transaction.animation = nil
+            }
+        }
+    }
+}
+
+/// 纵向、横向退场与迷你条交接曲线。
 @MainActor
 struct PlayerTransitionVisibility {
     let cardOpacity: CGFloat
@@ -113,13 +230,16 @@ struct PlayerTransitionVisibility {
     init(cardProgress: CGFloat, horizontalProgress: CGFloat,
          mode: PlayerTransitionGeometry.Mode = .anchored) {
         let p = min(1, max(0, cardProgress))
-        let horizontal = PlayerCardTransitionHost.smoothstep(0, 0.32, horizontalProgress)
+        let h = min(1, max(0, horizontalProgress))
+        let horizontal = PlayerCardTransitionHost.smoothstep(0, 0.32, h)
         backdropOpacity = p * (1 - horizontal)
-        // 卡片透明度映射：p ∈ [0.12, 0.65] 平滑淡隐。
-        let smoothCardAlpha = PlayerCardTransitionHost.smoothstep(0.12, 0.65, p)
+        // 卡片透明度映射：p ∈ [0.04, 0.48] 延迟渐隐，确保下滑下落轨迹全程清晰可见。
+        let smoothCardAlpha = PlayerCardTransitionHost.smoothstep(0.04, 0.48, p)
         cardOpacity = (mode == .anchored ? smoothCardAlpha : p) * (1 - horizontal)
-        // Mini 播放器在全屏卡片接近底部时平滑淡入交接。
-        miniOpacity = 1 - PlayerCardTransitionHost.smoothstep(0.10, 0.40, p)
+        // 下滑临底或左缘右滑退场时均同步柔和淡入 Mini 条，避免退场后空白再突现。
+        let verticalMini = 1 - PlayerCardTransitionHost.smoothstep(0.10, 0.40, p)
+        let horizontalMini = PlayerCardTransitionHost.smoothstep(0.08, 0.68, h)
+        miniOpacity = max(verticalMini, horizontalMini)
     }
 }
 
@@ -130,6 +250,10 @@ struct PlayerTransitionCard<Content: View>: View {
     let horizontalProgress: CGFloat
     let canvasWidth: CGFloat
     let background: Color
+    var borderColor: Color? = nil
+    var shadowColor: Color = .black.opacity(0.12)
+    var shadowRadius: CGFloat = 6
+    var shadowY: CGFloat = 2
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -143,8 +267,15 @@ struct PlayerTransitionCard<Content: View>: View {
         }
         .frame(width: geometry.cardFrame.width, height: geometry.cardFrame.height)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay {
+            if let borderColor {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: 0.8)
+                    .allowsHitTesting(false)
+            }
+        }
         .compositingGroup()
-        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+        .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
         .position(x: geometry.cardFrame.midX, y: geometry.cardFrame.midY)
         .offset(x: geometry.mode == .anchored ? horizontalProgress * canvasWidth : 0)
         .opacity(visibility.cardOpacity)

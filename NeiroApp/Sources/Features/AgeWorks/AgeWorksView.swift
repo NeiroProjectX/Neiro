@@ -32,7 +32,7 @@ struct AgeWorksView: View {
     /// 从收藏服务读取状态；未登录时仍可点击，以进入登录流程。
     private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
         let disabled = contextRouter.favouriteInProgress(for: work.id)
-            || auth.isVerifyingAccount
+            || auth.isVerifyingCloudSession
         return (contextRouter.favouriteTitle(for: work.id),
                 contextRouter.favouriteImage(for: work.id),
                 disabled)
@@ -140,46 +140,50 @@ struct AgeWorksView: View {
 
     @ViewBuilder
     private var content: some View {
-        if vm.isLoading {
+        NeiroSkeletonCrossfade(isLoading: vm.isLoading) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 300, alignment: .top)
-        } else if vm.works.isEmpty, let error = vm.error {
-            EmptyStateView(
-                title: "加载失败",
-                systemImage: "wifi.exclamationmark",
-                message: LocalizedStringKey(error),
-                actionTitle: "重试",
-                action: { Task { await vm.loadFirst() } }
-            )
-        } else if vm.works.isEmpty {
-            EmptyStateView(title: "暂无作品",
-                           systemImage: "person.crop.circle.badge.questionmark",
-                           message: "该年龄分级下没有作品")
-        } else {
-            // 请求失败后保留旧作品，并提供错误提示和重试。
-            if let error = vm.error {
-                errorBannerView(error)
-            }
-            MasonryWorkGrid(
-                works: vm.works,
-                coverURLs: vm.coverURLs,
-                onTapWork: { work in selectedWork = work },
-                onContextAction: handleContextAction,
-                favouriteLabel: favouriteLabel,
-                showsBlockedNotice: false
-            )
-            .padding(.horizontal, 14)
+        } content: {
+            if vm.works.isEmpty, let error = vm.error {
+                EmptyStateView(
+                    title: "加载失败",
+                    systemImage: "wifi.exclamationmark",
+                    message: LocalizedStringKey(error),
+                    actionTitle: "重试",
+                    action: { Task { await vm.loadFirst() } }
+                )
+            } else if vm.works.isEmpty {
+                EmptyStateView(title: "暂无作品",
+                               systemImage: "person.crop.circle.badge.questionmark",
+                               message: "该年龄分级下没有作品")
+            } else {
+                VStack(spacing: 0) {
+                    // 请求失败后保留旧作品，并提供错误提示和重试。
+                    if let error = vm.error {
+                        errorBannerView(error)
+                    }
+                    MasonryWorkGrid(
+                        works: vm.works,
+                        coverURLs: vm.coverURLs,
+                        onTapWork: { work in selectedWork = work },
+                        onContextAction: handleContextAction,
+                        favouriteLabel: favouriteLabel,
+                        showsBlockedNotice: false
+                    )
+                    .padding(.horizontal, 14)
 
-            NumericPaginationBar(
-                page: $vm.currentPage,
-                totalPages: vm.totalPages,
-                pageSize: $vm.pageSize,
-                totalCount: vm.totalCount,
-                onApply: { Task { await vm.goToPage(vm.currentPage) } }
-            )
-            .padding(.horizontal, 14)
-            .disabled(vm.isLoading)
+                    NumericPaginationBar(
+                        page: $vm.currentPage,
+                        totalPages: vm.totalPages,
+                        pageSize: $vm.pageSize,
+                        totalCount: vm.totalCount,
+                        onApply: { Task { await vm.goToPage(vm.currentPage) } }
+                    )
+                    .padding(.horizontal, 14)
+                    .disabled(vm.isLoading)
+                }
+            }
         }
     }
 

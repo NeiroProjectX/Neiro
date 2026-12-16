@@ -139,6 +139,8 @@ final class AppNetworkSessions: @unchecked Sendable {
         var snapshot: AppProxySettings?
         var isPureOffline: Bool?
         var replacement: URLSession?
+        var directPureOffline: Bool?
+        var directReplacement: URLSession?
         init(session: URLSession, configuration: URLSessionConfiguration, delegate: URLSessionDelegate?) {
             original = session
             self.configuration = configuration
@@ -176,14 +178,36 @@ final class AppNetworkSessions: @unchecked Sendable {
         return session
     }
 
-    func current(_ session: URLSession) throws -> URLSession {
+    func current(_ session: URLSession, bypassProxy: Bool = false) throws -> URLSession {
         try lock.withLock {
             for key in Array(entries.keys) where entries[key]?.original == nil {
-                entries.removeValue(forKey: key)?.replacement?.finishTasksAndInvalidate()
+                let stale = entries.removeValue(forKey: key)
+                stale?.replacement?.finishTasksAndInvalidate()
+                stale?.directReplacement?.finishTasksAndInvalidate()
             }
             guard let entry = entries[ObjectIdentifier(session)], entry.original === session else { return session }
             authentication = authentication.filter { $0.value.session != nil }
             let offline = isPureOffline()
+            if bypassProxy {
+                if entry.directPureOffline == offline, let direct = entry.directReplacement {
+                    return direct
+                }
+                let directSettings = AppProxySettings(mode: .direct, host: "", port: 0, username: nil, password: nil)
+                let configuration = entry.configuration.copy() as! URLSessionConfiguration
+                try directSettings.apply(to: configuration)
+                if offline {
+                    Self.applyPureOfflineProtocol(to: configuration)
+                }
+                let replacement = URLSession(
+                    configuration: configuration,
+                    delegate: entry.delegate,
+                    delegateQueue: nil
+                )
+                entry.directReplacement?.finishTasksAndInvalidate()
+                entry.directPureOffline = offline
+                entry.directReplacement = replacement
+                return replacement
+            }
             let snapshot = offline
                 ? AppProxySettings(mode: .direct, host: "", port: 0, username: nil, password: nil)
                 : try settings()
@@ -214,8 +238,9 @@ final class AppNetworkSessions: @unchecked Sendable {
     }
 
     func invalidate(_ session: URLSession) {
-        let replacement = lock.withLock { entries.removeValue(forKey: ObjectIdentifier(session))?.replacement }
-        replacement?.invalidateAndCancel()
+        let removed = lock.withLock { entries.removeValue(forKey: ObjectIdentifier(session)) }
+        removed?.replacement?.invalidateAndCancel()
+        removed?.directReplacement?.invalidateAndCancel()
         session.invalidateAndCancel()
     }
 

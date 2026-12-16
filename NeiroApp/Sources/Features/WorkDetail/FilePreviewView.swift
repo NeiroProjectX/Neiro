@@ -32,7 +32,10 @@ struct FilePreviewView: View {
         VStack(spacing: 0) {
             topBar.fixedSize(horizontal: false, vertical: true).layoutPriority(1)
             Divider().opacity(0.3)
-            content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            content
+                .frame(minHeight: 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .clipped()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .clipped()
@@ -102,21 +105,29 @@ struct FilePreviewView: View {
         if resolveMedia == nil {
             previewContent(node)
         } else {
-            switch media.phase {
-            case .idle, .loading:
+            let isResolving: Bool = switch media.phase {
+            case .idle, .loading: true
+            case .loaded, .failed: false
+            }
+            NeiroSkeletonCrossfade(isLoading: isResolving) {
                 FilePreviewSkeleton(kind: .resolving)
                     .accessibilityIdentifier("file-preview-resolving")
-            case .loaded(let resolvedNode, let context):
-                previewContent(resolvedNode, onRetry: { media.retry() })
-                    .id(PreviewLoadRequest(nodeID: node.id, retry: media.retryID))
-                    .environment(\.sourceRequestContext, context)
-            case .failed(let message):
-                FilePreviewErrorView(
-                    title: "无法读取文件地址",
-                    message: LocalizedStringKey(message),
-                    onRetry: { media.retry() }
-                )
-                .accessibilityIdentifier("file-preview-error")
+            } content: {
+                switch media.phase {
+                case .idle, .loading:
+                    EmptyView()
+                case .loaded(let resolvedNode, let context):
+                    previewContent(resolvedNode, onRetry: { media.retry() })
+                        .id(PreviewLoadRequest(nodeID: node.id, retry: media.retryID))
+                        .environment(\.sourceRequestContext, context)
+                case .failed(let message):
+                    FilePreviewErrorView(
+                        title: "无法读取文件地址",
+                        message: LocalizedStringKey(message),
+                        onRetry: { media.retry() }
+                    )
+                    .accessibilityIdentifier("file-preview-error")
+                }
             }
         }
     }
@@ -126,15 +137,15 @@ struct FilePreviewView: View {
         if node.fileExtension == "pdf" {
             PDFPreview(node: node, onRetry: onRetry)
         } else if node.isImageFile {
-            ImagePreview(node: node, onRetry: onRetry)
+            ImagePreview(node: node, sourcePageURL: sourcePageURL, onRetry: onRetry)
         } else if node.isSubtitleFile || node.isTextFile {
             // 显式兼容字幕文件（vtt/srt/lrc），即使 isTextFile 定义变更也不落入 Other
             TextPreview(node: node, initialData: previewData, onRetry: onRetry)
-        } else if node.isVideoFile {
+        } else if node.isNativelyPlayableVideoFile {
             VideoPreview(node: node, onRetry: onRetry, isExternalSource: resolveMedia != nil,
                          sourcePageURL: sourcePageURL)
         } else {
-            OtherFilePreview(node: node)
+            OtherFilePreview(node: node, sourcePageURL: sourcePageURL)
         }
     }
 
@@ -185,7 +196,8 @@ final class FilePreviewMediaState {
                 work: node.work, workTitle: node.workTitle,
                 mediaStreamUrl: media.url.absoluteString, mediaDownloadUrl: media.url.absoluteString,
                 size: node.size, duration: node.duration, children: node.children,
-                sourceTrackMount: node.sourceTrackMount, sourceModifiedAt: node.sourceModifiedAt)
+                sourceTrackMount: node.sourceTrackMount, sourceModifiedAt: node.sourceModifiedAt,
+                formatHint: node.formatHint)
             let context = SourceRequestContext(userAgent: media.userAgent, referer: nil,
                                                additionalHeaders: media.headers)
             phase = .loaded(resolvedNode, context)
@@ -201,6 +213,7 @@ final class FilePreviewMediaState {
 /// 加载原始图片并支持缩放与平移预览。
 private struct ImagePreview: View {
     let node: TrackNode
+    let sourcePageURL: URL?
     let onRetry: (() -> Void)?
     /// 附件所属来源的请求上下文；外源附件不携带 asmr.one 的 Referer。
     @Environment(\.sourceRequestContext) private var sourceRequestContext
@@ -293,15 +306,29 @@ private struct ImagePreview: View {
     }
 
     private func errorView(_ msg: String) -> some View {
-        FilePreviewErrorView(
+        let fallbackURL = sourcePageURL ?? downloadURL
+        let linkTitle: LocalizedStringKey? = fallbackURL == nil
+            ? nil
+            : (sourcePageURL != nil ? "在源站查看" : "下载文件")
+        return FilePreviewErrorView(
             title: "图片加载失败",
             message: LocalizedStringKey(msg),
             onRetry: {
                 if let onRetry { onRetry(); return }
                 loader.reset()
                 if let url { Task { await loader.load(from: url.absoluteString, context: sourceRequestContext) } }
-            }
+            },
+            secondaryLinkTitle: linkTitle,
+            secondaryLinkURL: fallbackURL
         )
+    }
+
+    private var downloadURL: URL? {
+        guard let raw = node.mediaDownloadUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return SelfHostedServerStore.resolveURLString(raw, against: SelfHostedServerStore.shared.activeServer?.baseURL)
     }
 
     /// 按画布尺寸与 scale 计算最大 offset 并 clamp，防止图片永久拖出画布。
@@ -334,10 +361,17 @@ private struct TextPreview: View {
     }
 
     var body: some View {
-        Group {
-            switch initialData.map(MediaDataLoader.LoadState.loaded) ?? loader.state {
+        let currentState = initialData.map(MediaDataLoader.LoadState.loaded) ?? loader.state
+        let isTextLoading: Bool = switch currentState {
+        case .idle, .loading: true
+        case .loaded, .error: false
+        }
+        NeiroSkeletonCrossfade(isLoading: isTextLoading) {
+            FilePreviewSkeleton(kind: .text, showsModeBar: isSubtitle || isMarkdown, showsEncodingBar: true)
+        } content: {
+            switch currentState {
             case .idle, .loading:
-                FilePreviewSkeleton(kind: .text, showsModeBar: isSubtitle || isMarkdown, showsEncodingBar: true)
+                EmptyView()
             case .loaded(let data):
                 SubtitleDecodedPreview(data: data, fileExtension: node.fileExtension, isSubtitle: isSubtitle)
             case .error(let msg):
@@ -386,7 +420,9 @@ private struct SubtitleDecodedPreview: View {
     }
 
     var body: some View {
-        Group {
+        NeiroSkeletonCrossfade(isLoading: document == nil && failure == nil) {
+            FilePreviewSkeleton(kind: .text, showsModeBar: isSubtitle || isMarkdown, showsEncodingBar: true)
+        } content: {
             if let document {
                 contentCard(document)
             } else if let failure {
@@ -394,8 +430,6 @@ private struct SubtitleDecodedPreview: View {
                     Text(failure).font(.subheadline).foregroundStyle(NeiroTheme.dangerText)
                     encodingPicker
                 }.padding(20)
-            } else {
-                FilePreviewSkeleton(kind: .text, showsModeBar: isSubtitle || isMarkdown, showsEncodingBar: true)
             }
         }
         .task(id: Request(data: data, fileExtension: fileExtension, encoding: encoding)) {
@@ -889,6 +923,7 @@ struct VideoPreviewFailure {
 /// 展示未支持附件的文件信息与可用操作。
 private struct OtherFilePreview: View {
     let node: TrackNode
+    var sourcePageURL: URL? = nil
 
     var body: some View {
         ScrollView {
@@ -937,6 +972,9 @@ private struct OtherFilePreview: View {
 
                 if let url = downloadURL {
                     DownloadFileActionLink(url: url)
+                } else if let sourcePageURL {
+                    Link("在源站查看", destination: sourcePageURL)
+                        .buttonStyle(NeiroTextActionStyle(tint: nil))
                 }
             }
             .frame(maxWidth: .infinity)
@@ -953,7 +991,7 @@ private struct OtherFilePreview: View {
               !raw.isEmpty else {
             return nil
         }
-        return URL(string: raw)
+        return SelfHostedServerStore.resolveURLString(raw, against: SelfHostedServerStore.shared.activeServer?.baseURL)
     }
 
     private var metadataRows: [(label: LocalizedStringKey, value: String)] {
@@ -984,6 +1022,8 @@ private struct OtherFilePreview: View {
             return "curlybraces"
         case "cue", "m3u", "m3u8":
             return "list.bullet"
+        case "mp4", "m4v", "mov", "webm", "mkv", "avi", "flv", "wmv", "ts":
+            return "film"
         default:
             return "doc"
         }
@@ -1063,7 +1103,7 @@ private struct PDFPreview: View {
               !raw.isEmpty else {
             return nil
         }
-        return URL(string: raw)
+        return SelfHostedServerStore.resolveURLString(raw, against: SelfHostedServerStore.shared.activeServer?.baseURL)
     }
 
     private var noUrlView: some View {
@@ -1113,7 +1153,7 @@ private struct PDFLoadedView: View {
         let downloadURL: URL? = {
             guard let raw = node.mediaDownloadUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !raw.isEmpty else { return nil }
-            return URL(string: raw)
+            return SelfHostedServerStore.resolveURLString(raw, against: SelfHostedServerStore.shared.activeServer?.baseURL)
         }()
         return FilePreviewErrorView(
             title: "PDF 无法加载",
@@ -1267,8 +1307,16 @@ private struct FilePreviewFramedContainer<Content: View>: View {
 
 // MARK: - 辅助：构造媒体 URL
 
+@MainActor
 private func mediaURL(_ node: TrackNode) -> URL? {
-    if let s = node.mediaStreamUrl, !s.isEmpty { return URL(string: s) }
-    if let s = node.mediaDownloadUrl, !s.isEmpty { return URL(string: s) }
+    let baseURL = SelfHostedServerStore.shared.activeServer?.baseURL
+    if let s = node.mediaStreamUrl,
+       let url = SelfHostedServerStore.resolveURLString(s, against: baseURL) {
+        return url
+    }
+    if let s = node.mediaDownloadUrl,
+       let url = SelfHostedServerStore.resolveURLString(s, against: baseURL) {
+        return url
+    }
     return nil
 }

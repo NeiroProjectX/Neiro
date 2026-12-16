@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 应用偏好设置主页面，管理界面外观、语言、播放控制、浏览内容、关联推荐与网络安全选项。
+/// 应用偏好设置主页面，管理界面外观、播放控制、浏览发现、详情推荐、隐私安全、网络存储与更新选项。
 struct PreferencesView: View {
     @Environment(ResumePromptSettings.self) private var resumeSettings
     @AppStorage("blurContentInAppSwitcher") private var blurContentInAppSwitcher = true
@@ -9,12 +9,20 @@ struct PreferencesView: View {
     @AppStorage("mergeWorkMultiEditions") private var mergeWorkMultiEditions = false
     @AppStorage(ClipboardWorkCoordinator.settingsKey) private var clipboardDetectionEnabled = true
     @AppStorage(FileBrowserPreferencesKeys.hideSubtitles) private var hideWorkSubtitles = false
+    @AppStorage(LocalAudioSource.homeVisibilityStorageKey) private var showLocalAudioEntryOnHome = false
     @Environment(EndpointSettingsStore.self) private var endpointSettings
     @Environment(RelatedWorksDisplaySettings.self) private var relatedDisplay
     @Environment(LanguagePreference.self) private var languagePreference
+    @Environment(ExternalSourcesSettings.self) private var externalSettings: ExternalSourcesSettings?
     @Environment(\.dismiss) private var dismiss
 
+    private var resolvedExternalSettings: ExternalSourcesSettings {
+        externalSettings ?? .shared
+    }
+
     @AppStorage(PlayerPreferencesKeys.pagingEnabled) private var playerPagingEnabled = true
+    @AppStorage(PlayerPreferencesKeys.systemVolumeEnabled) private var systemVolumeEnabled = false
+    @AppStorage(PlayerPreferencesKeys.blockSpeakerPlayback) private var blockSpeakerPlayback = false
 
     @State private var showEndpointSettings = false
     @State private var showStorageView = false
@@ -22,6 +30,7 @@ struct PreferencesView: View {
     @State private var showBlocklist = false
     @State private var showColorMode = false
     @State private var showDisguiseSettings = false
+    @State private var showInteractionPresets = false
     @State private var updateService = NeiroUpdateService.shared
 
     var body: some View {
@@ -34,11 +43,13 @@ struct PreferencesView: View {
                 Color.clear.frame(height: 16)
                 playbackControlSection
                 Color.clear.frame(height: 16)
-                browsingContentSection
+                browsingDiscoverySection
                 Color.clear.frame(height: 16)
-                recommendationSection
+                detailRecommendationSection
                 Color.clear.frame(height: 16)
-                networkSecuritySection
+                privacySecuritySection
+                Color.clear.frame(height: 16)
+                networkStorageSection
                 Color.clear.frame(height: 16)
                 applicationUpdateSection
             }
@@ -66,6 +77,9 @@ struct PreferencesView: View {
         }
         .navigationDestination(isPresented: $showDisguiseSettings) {
             DisguisePreferencesView()
+        }
+        .navigationDestination(isPresented: $showInteractionPresets) {
+            InteractionPreferencesView()
         }
     }
 
@@ -129,7 +143,7 @@ struct PreferencesView: View {
             .accessibilityLabel(SettingsSymbol.language.localizedTitle)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     ForEach(LanguagePreference.Choice.allCases) { choice in
                         let isSelected = choice == languagePreference.choice
                         Button {
@@ -141,24 +155,16 @@ struct PreferencesView: View {
                                 }
                             }
                         } label: {
-                            Text(verbatim: choice.displayName(in: languagePreference.resolvedLocale))
-                                .font(.subheadline.weight(isSelected ? .bold : .semibold))
-                                .lineLimit(1)
-                                .foregroundStyle(isSelected ? NeiroTheme.accentText : NeiroTheme.textSecondary)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 34)
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius,
-                                                     style: .continuous)
-                                        .strokeBorder(NeiroTheme.accentText, lineWidth: isSelected ? 1.5 : 0)
-                                }
-                                .contentShape(Rectangle())
+                            preferenceChoiceLabel(
+                                Text(verbatim: choice.displayName(in: languagePreference.resolvedLocale)),
+                                isSelected: isSelected
+                            )
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 1)
             }
             .padding(.leading, 40)
         }
@@ -186,6 +192,28 @@ struct PreferencesView: View {
                     isOn: playerPagingEnabled,
                     set: { playerPagingEnabled = $0 },
                     hint: "向左滑动查看音频拾忆"
+                )
+                Divider().padding(.leading, 54)
+                relatedToggleRow(
+                    icon: SettingsSymbol.systemVolume.systemName,
+                    label: SettingsSymbol.systemVolume.title,
+                    isOn: systemVolumeEnabled,
+                    set: { enabled in
+                        systemVolumeEnabled = enabled
+                        AudioPlayerService.shared.setSystemVolumeEnabled(enabled)
+                    },
+                    hint: "开启后滑条联动系统音量，关闭时仅调节应用内音量"
+                )
+                Divider().padding(.leading, 54)
+                relatedToggleRow(
+                    icon: SettingsSymbol.blockSpeaker.systemName,
+                    label: SettingsSymbol.blockSpeaker.title,
+                    isOn: blockSpeakerPlayback,
+                    set: { enabled in
+                        blockSpeakerPlayback = enabled
+                        AudioPlayerService.shared.setBlockSpeakerPlayback(enabled)
+                    },
+                    hint: "开启后未连接耳机或外接输出时禁止自动或手动播放"
                 )
             }
             .neiroCardSurface(cornerRadius: 12)
@@ -248,16 +276,59 @@ struct PreferencesView: View {
         .accessibilityHint(NeiroLocalization.string("关闭后仍保存断点，但不弹窗、不自动续播"))
     }
 
-    // MARK: - 浏览与内容
+    // MARK: - 浏览与发现
 
-    private var browsingContentSection: some View {
+    private var interactionPresetsRow: some View {
+        Button {
+            showInteractionPresets = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: SettingsSymbol.interactionPresets.systemName)
+                    .symbolVariant(.none)
+                    .font(.system(size: 20))
+                    .foregroundStyle(NeiroTheme.accentText)
+                    .frame(width: 28)
+                Text(SettingsSymbol.interactionPresets.title)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12))
+                    .foregroundStyle(NeiroTheme.textTertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(SettingsSymbol.interactionPresets.localizedTitle)
+        .accessibilityHint(NeiroLocalization.string("配置首页默认频道、排序与交互偏好"))
+    }
+
+    private var browsingDiscoverySection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("浏览与内容")
+            Text("浏览与发现")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textSecondary)
                 .padding(.horizontal, 4)
             VStack(spacing: 0) {
-                blocklistRow
+                interactionPresetsRow
+                Divider().padding(.leading, 54)
+                relatedToggleRow(
+                    icon: SettingsSymbol.localAudio.systemName,
+                    label: SettingsSymbol.localAudio.title,
+                    isOn: showLocalAudioEntryOnHome,
+                    set: { enabled in
+                        showLocalAudioEntryOnHome = enabled
+                        if !enabled,
+                           UserDefaults.standard.string(forKey: InteractionPreferencesKeys.defaultHomeFeed) == HomeFeed.local.rawValue {
+                            UserDefaults.standard.set(HomeFeed.latest.rawValue,
+                                                      forKey: InteractionPreferencesKeys.defaultHomeFeed)
+                        }
+                    },
+                    hint: "控制主页频道栏是否显示「本地」入口"
+                )
                 Divider().padding(.leading, 54)
                 relatedToggleRow(
                     icon: SettingsSymbol.homeRanking.systemName,
@@ -276,6 +347,43 @@ struct PreferencesView: View {
                 )
                 Divider().padding(.leading, 54)
                 relatedToggleRow(
+                    icon: SettingsSymbol.clipboardDetection.systemName,
+                    label: SettingsSymbol.clipboardDetection.title,
+                    isOn: clipboardDetectionEnabled,
+                    set: { clipboardDetectionEnabled = $0 },
+                    hint: "切回应用时自动识别剪贴板中的作品编号"
+                )
+                Divider().padding(.leading, 54)
+                relatedToggleRow(
+                    icon: SettingsSymbol.externalSources.systemName,
+                    label: LocalizedStringKey("启用外源网站"),
+                    isOn: resolvedExternalSettings.isEnabled,
+                    set: { enabled in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            resolvedExternalSettings.setEnabled(enabled)
+                            if !enabled {
+                                AudioPlayerService.shared.clearExternalTrackIfActive()
+                            }
+                        }
+                    },
+                    hint: "控制是否在设置或主页顶栏显示外源网站入口"
+                )
+            }
+            .neiroCardSurface(cornerRadius: 12)
+        }
+        .padding(.horizontal, 20)
+    }
+
+    // MARK: - 详情与推荐
+
+    private var detailRecommendationSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("详情与推荐")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .padding(.horizontal, 4)
+            VStack(spacing: 0) {
+                relatedToggleRow(
                     icon: SettingsSymbol.multiEditionMerging.systemName,
                     label: SettingsSymbol.multiEditionMerging.title,
                     isOn: mergeWorkMultiEditions,
@@ -284,11 +392,35 @@ struct PreferencesView: View {
                 )
                 Divider().padding(.leading, 54)
                 relatedToggleRow(
-                    icon: SettingsSymbol.clipboardDetection.systemName,
-                    label: SettingsSymbol.clipboardDetection.title,
-                    isOn: clipboardDetectionEnabled,
-                    set: { clipboardDetectionEnabled = $0 },
-                    hint: "切回应用时自动识别剪贴板中的作品编号"
+                    icon: SettingsSymbol.similarWorks.systemName,
+                    label: SettingsSymbol.similarWorks.title,
+                    isOn: relatedDisplay.showSimilarWorks,
+                    set: { relatedDisplay.setShowSimilarWorks($0) },
+                    hint: "在作品详情页显示相似作品推荐区"
+                )
+                Divider().padding(.leading, 54)
+                relatedToggleRow(
+                    icon: SettingsSymbol.circleWorks.systemName,
+                    label: SettingsSymbol.circleWorks.title,
+                    isOn: relatedDisplay.showCircleWorks,
+                    set: { relatedDisplay.setShowCircleWorks($0) },
+                    hint: "在作品详情页显示同一社团的其他作品"
+                )
+                Divider().padding(.leading, 54)
+                relatedToggleRow(
+                    icon: SettingsSymbol.voiceActorWorks.systemName,
+                    label: SettingsSymbol.voiceActorWorks.title,
+                    isOn: relatedDisplay.showVoiceActorWorks,
+                    set: { relatedDisplay.setShowVoiceActorWorks($0) },
+                    hint: "在作品详情页显示同一声优的其他作品"
+                )
+                Divider().padding(.leading, 54)
+                relatedToggleRow(
+                    icon: SettingsSymbol.seriesTimeline.systemName,
+                    label: SettingsSymbol.seriesTimeline.title,
+                    isOn: relatedDisplay.showSeriesTimeline,
+                    set: { relatedDisplay.setShowSeriesTimeline($0) },
+                    hint: "在作品详情页展示同系列作品"
                 )
                 Divider().padding(.leading, 54)
                 relatedToggleRow(
@@ -298,6 +430,26 @@ struct PreferencesView: View {
                     set: { hideWorkSubtitles = $0 },
                     hint: "隐藏作品文件列表中的字幕文件"
                 )
+            }
+            .neiroCardSurface(cornerRadius: 12)
+        }
+        .padding(.horizontal, 20)
+    }
+
+    // MARK: - 隐私与安全
+
+    private var privacySecuritySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("隐私与安全")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .padding(.horizontal, 4)
+            VStack(spacing: 0) {
+                blocklistRow
+                Divider().padding(.leading, 54)
+                disguiseSettingsRow
+                Divider().padding(.leading, 54)
+                backgroundBlurRow
             }
             .neiroCardSurface(cornerRadius: 12)
         }
@@ -332,57 +484,11 @@ struct PreferencesView: View {
         .accessibilityHint(NeiroLocalization.string("添加屏蔽规则或取消屏蔽"))
     }
 
-    // MARK: - 关联推荐
+    // MARK: - 网络与存储
 
-    private var recommendationSection: some View {
+    private var networkStorageSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("关联推荐")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .padding(.horizontal, 4)
-            VStack(spacing: 0) {
-                relatedToggleRow(
-                    icon: SettingsSymbol.similarWorks.systemName,
-                    label: SettingsSymbol.similarWorks.title,
-                    isOn: relatedDisplay.showSimilarWorks,
-                    set: { relatedDisplay.setShowSimilarWorks($0) },
-                    hint: "在作品详情页显示相似作品推荐区"
-                )
-                Divider().padding(.leading, 54)
-                relatedToggleRow(
-                    icon: SettingsSymbol.circleWorks.systemName,
-                    label: SettingsSymbol.circleWorks.title,
-                    isOn: relatedDisplay.showCircleWorks,
-                    set: { relatedDisplay.setShowCircleWorks($0) },
-                    hint: "在作品详情页显示同一社团的其他作品"
-                )
-                Divider().padding(.leading, 54)
-                relatedToggleRow(
-                    icon: SettingsSymbol.voiceActorWorks.systemName,
-                    label: SettingsSymbol.voiceActorWorks.title,
-                    isOn: relatedDisplay.showVoiceActorWorks,
-                    set: { relatedDisplay.setShowVoiceActorWorks($0) },
-                    hint: "在作品详情页显示同一声优的其他作品"
-                )
-                Divider().padding(.leading, 54)
-                relatedToggleRow(
-                    icon: SettingsSymbol.seriesTimeline.systemName,
-                    label: SettingsSymbol.seriesTimeline.title,
-                    isOn: relatedDisplay.showSeriesTimeline,
-                    set: { relatedDisplay.setShowSeriesTimeline($0) },
-                    hint: "在作品详情页展示同系列作品"
-                )
-            }
-            .neiroCardSurface(cornerRadius: 12)
-        }
-        .padding(.horizontal, 20)
-    }
-
-    // MARK: - 网络与安全
-
-    private var networkSecuritySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("网络与安全")
+            Text("网络与存储")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textSecondary)
                 .padding(.horizontal, 4)
@@ -390,10 +496,6 @@ struct PreferencesView: View {
                 endpointSettingsRow
                 Divider().padding(.leading, 54)
                 storageRow
-                Divider().padding(.leading, 54)
-                disguiseSettingsRow
-                Divider().padding(.leading, 54)
-                backgroundBlurRow
             }
             .neiroCardSurface(cornerRadius: 12)
         }
@@ -524,63 +626,40 @@ struct PreferencesView: View {
                             .font(.system(size: 20))
                             .foregroundStyle(NeiroTheme.accentText)
                             .frame(width: 28)
-
-                        if updateService.isAutoCheckEnabled {
-                            Text(SettingsSymbol.checkUpdates.title)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(NeiroTheme.textPrimary)
-                        } else {
-                            HStack(spacing: 8) {
-                                Text(SettingsSymbol.checkUpdates.title)
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(NeiroTheme.textPrimary)
-                                Text(verbatim: "·")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(NeiroTheme.textTertiary)
-                                checkNowButton
-                            }
-                        }
-
-                        Spacer(minLength: 0)
-                        Toggle("", isOn: $updateService.isAutoCheckEnabled)
-                            .labelsHidden()
-                            .tint(NeiroTheme.accentCrimson)
-                            .accessibilityLabel(SettingsSymbol.checkUpdates.localizedTitle)
-                            .accessibilityValue(NeiroLocalization.string(updateService.isAutoCheckEnabled ? "开启" : "关闭"))
+                        Text(SettingsSymbol.checkUpdates.title)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                        Spacer()
                     }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(SettingsSymbol.checkUpdates.localizedTitle)
 
-                    if updateService.isAutoCheckEnabled {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(UpdateCheckCycle.allCases) { option in
-                                    let isSelected = updateService.cycle == option
-                                    Button {
-                                        guard !isSelected else { return }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(UpdateCheckCycle.allCases) { option in
+                                let isSelected = updateService.cycle == option
+                                Button {
+                                    guard !isSelected else { return }
+                                    withAnimation(.easeInOut(duration: 0.15)) {
                                         updateService.cycle = option
-                                    } label: {
-                                        Text(option.title)
-                                            .font(.footnote.weight(isSelected ? .semibold : .medium))
-                                            .lineLimit(1)
-                                            .foregroundStyle(isSelected ? NeiroTheme.accentText : NeiroTheme.textSecondary)
-                                            .padding(.horizontal, 10)
-                                            .frame(height: 26)
-                                            .overlay {
-                                                RoundedRectangle(cornerRadius: 7,
-                                                                 style: .continuous)
-                                                    .strokeBorder(NeiroTheme.accentText, lineWidth: isSelected ? 1.25 : 0)
-                                            }
-                                            .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                                } label: {
+                                    preferenceChoiceLabel(Text(option.title), isSelected: isSelected)
                                 }
-
-                                checkNowButton
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
                             }
-                            .padding(.vertical, 2)
+
+                            Rectangle()
+                                .fill(NeiroTheme.hairline)
+                                .frame(width: 1, height: 16)
+                                .padding(.horizontal, 2)
+
+                            checkNowButton
                         }
-                        .padding(.leading, 40)
+                        .padding(.vertical, 1)
                     }
+                    .padding(.leading, 40)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
@@ -589,6 +668,21 @@ struct PreferencesView: View {
             .neiroCardSurface(cornerRadius: 12)
         }
         .padding(.horizontal, 20)
+    }
+
+    private func preferenceChoiceLabel(_ title: Text, isSelected: Bool) -> some View {
+        title
+            .font(.footnote.weight(.semibold))
+            .lineLimit(1)
+            .foregroundStyle(NeiroTheme.selectionForeground(isSelected))
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(
+                NeiroTheme.selectionFill(isSelected),
+                in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius,
+                                     style: .continuous)
+            )
+            .contentShape(Rectangle())
     }
 
     private var checkNowButton: some View {
@@ -606,16 +700,18 @@ struct PreferencesView: View {
                         .foregroundStyle(NeiroTheme.accentText)
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(height: 26)
+            .padding(.horizontal, 11)
+            .frame(height: 30)
             .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(NeiroTheme.accentText, lineWidth: 1.25)
+                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius,
+                                 style: .continuous)
+                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(updateService.isCheckingManually)
+        .accessibilityHint(SettingsSymbol.checkUpdates.localizedTitle)
     }
 
     // MARK: - 通用切换行

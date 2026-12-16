@@ -26,20 +26,18 @@ enum ExternalAudioEffectsPreparationState: Equatable {
 
 // MARK: - 循环模式
 
-/// 决定曲目自然结束后的循环方式。
+/// 决定曲目自然结束后的播放顺序与循环方式。
 enum LoopMode: String, CaseIterable, Identifiable {
-    case off      // 不循环：播完最后一首停止
+    case list     // 列表：按顺序播完队列最后一首后停止
     case single   // 单曲循环
-    case list     // 列表循环：播完最后一首回到第一首
     case random   // 随机播放：避免连续重复同一首
 
     var id: String { rawValue }
 
     var iconName: String {
         switch self {
-        case .off:     return "repeat"
-        case .single:  return "repeat.1"
         case .list:    return "repeat"
+        case .single:  return "repeat.1"
         case .random:  return "shuffle"
         }
     }
@@ -47,9 +45,8 @@ enum LoopMode: String, CaseIterable, Identifiable {
     /// 界面文案：`Text` 只有拿到 `LocalizedStringKey` 才会查 `Localizable.strings`。
     var label: LocalizedStringKey {
         switch self {
-        case .off:     return "顺序"
-        case .single:  return "单曲"
         case .list:    return "列表"
+        case .single:  return "单曲"
         case .random:  return "随机"
         }
     }
@@ -250,6 +247,7 @@ final class AudioPlayerService {
     private static let workMetadataCacheLimit = 24
     @ObservationIgnored private var workMetadataCache: [Int: Work] = [:]
     @ObservationIgnored private var workMetadataCacheOrder: [Int] = []
+    private(set) var workMetadataRevision: Int = 0
 
     /// 读取已缓存的作品详情，供全屏播放器展开首帧同步展示完整元数据。
     func cachedWork(for workID: Int) -> Work? {
@@ -267,6 +265,7 @@ final class AudioPlayerService {
             let evictedID = workMetadataCacheOrder.removeFirst()
             workMetadataCache.removeValue(forKey: evictedID)
         }
+        workMetadataRevision &+= 1
     }
 
     /// 直接读取播放器时间，避免依赖后台可能停更的周期位置快照；无效值返回零。
@@ -453,6 +452,7 @@ final class AudioPlayerService {
         syncABLoopMediaId(currentTrack?.id ?? "")
         abLoopSlice = slice
         abLoopActive = true
+        unqueueStandbyFromAVQueuePlayer()
         installABLoopBoundaryObserver(at: slice.endMs)
         if restartAtStart {
             // 创建选区后无论原播放头位置如何，都从最早端点开始；seek 不改变播放/暂停意图。
@@ -592,9 +592,18 @@ final class AudioPlayerService {
     }
     private(set) var playbackPitchMode: PlaybackPitchMode = .preserve
     private(set) var volume: Float = 1.0
+    private(set) var speakerGuardNoticeRevision: Int = 0
+    private(set) var speakerGuardNoticeMessage: String?
+    @ObservationIgnored internal private(set) var speakerGuardNowPlayingClearCount: Int = 0
+    @ObservationIgnored internal var audioOutputPortsProvider: () -> [AVAudioSession.Port] = {
+        AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+    }
+    @ObservationIgnored internal var systemVolumeEnabledOverride: Bool?
+    @ObservationIgnored internal var blockSpeakerPlaybackOverride: Bool?
+    internal var playerVolumeForTests: Float { player.volume }
     private(set) var queue: [AudioTrack] = []
     private(set) var currentIndex: Int = 0
-    private(set) var loopMode: LoopMode = .off
+    private(set) var loopMode: LoopMode = .list
     private(set) var error: String?
 
     // MARK: - 睡眠定时器
@@ -650,10 +659,11 @@ final class AudioPlayerService {
         watchdogReleasedSeekRevision = nil
         watchdogReleasedSeekAt = nil
     }
-    /// 解析周期观察器的有效位置：定位在途或看门狗释放窗口期避免读取未到位的旧时间。
+    /// 解析周期观察器的有效位置：定位在途（含尚未下发到 player 的待定位 seek）或看门狗释放窗口期避免读取未到位的旧时间。
     private func resolvedPeriodicTime(_ live: Double) -> Double? {
-        // 定位在途：不读播放器时间。定位再慢也不会超过看门狗预算，因此这个窗口有界。
-        guard pendingPlaybackSeekRevision == nil else { return nil }
+        guard pendingPlaybackSeekRevision == nil,
+              pendingSeek == nil,
+              mediaResetPendingSeek == nil else { return nil }
         let hostNow = CMClockGetTime(CMClockGetHostTimeClock()).seconds
         let elapsed = watchdogReleasedSeekAt.map { hostNow - $0 } ?? Double.infinity
         guard awaitsReleasedSeekConfirmation else {
@@ -693,6 +703,7 @@ final class AudioPlayerService {
     /// KVO 绑定的 item identity，用于拒绝已被替换的观察结果。
     @ObservationIgnored private var observedPlayerItem: AVPlayerItem?
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
+    @ObservationIgnored private var currentItemObservation: NSKeyValueObservation?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     /// 配对保存命令与 target，以便释放时精确移除。
     @ObservationIgnored private var remoteCommandTargets: [(MPRemoteCommand, Any)] = []
@@ -710,10 +721,14 @@ final class AudioPlayerService {
         let preparedAudio: HLSAudioPreparation.PreparedAudio?
         let generation: Int
         let isReady: Bool
+        let effectsPrepared: Bool
+        let effectsUnsupportedReason: String?
     }
     @ObservationIgnored private var standbyItem: StandbyItem?
     @ObservationIgnored private var standbyPreloadTask: Task<Void, Never>?
     @ObservationIgnored private var didTriggerGaplessPreload = false
+    @ObservationIgnored private var lastGaplessPreloadFailureUptime: Double?
+    @ObservationIgnored private var isCommittingGaplessAdvance = false
 
     // MARK: - 本地断点与播放持久化
     /// 断点存储；未注入时禁用断点保存。
@@ -881,8 +896,8 @@ final class AudioPlayerService {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 guard self.player.currentItem != nil, !self.isPreparingExternalAudioEffects,
-                      self.preparedExternalAudio == nil
-                        || (self.pendingSeek == nil && self.pendingPlaybackSeekRevision == nil) else { return }
+                      self.pendingSeek == nil, self.mediaResetPendingSeek == nil,
+                      self.pendingPlaybackSeekRevision == nil else { return }
                 let seconds = time.seconds
                 // 看门狗刚释放门禁时播放器时间仍是定位前的旧值，不能用它覆盖 position。
                 guard let resolved = self.resolvedPeriodicTime(seconds) else { return }
@@ -909,6 +924,19 @@ final class AudioPlayerService {
                 guard let item = note.object as? AVPlayerItem,
                       item === self.player.currentItem else { return }
                 self.handleTrackEnd()
+            }
+        }
+
+        // 无缝排队生效时由 AVQueuePlayer 直接推进至下一轨；监听 currentItem 变化完成轻量状态交接。
+        currentItemObservation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let oldItem = self.observedPlayerItem,
+                      let newItem = self.player.currentItem,
+                      oldItem !== newItem,
+                      let standby = self.standbyItem,
+                      standby.playerItem === newItem else { return }
+                self.commitGaplessAdvance(from: oldItem, to: standby)
             }
         }
 
@@ -945,6 +973,7 @@ final class AudioPlayerService {
         }
         statusObservation?.invalidate()
         timeControlObservation?.invalidate()
+        currentItemObservation?.invalidate()
         for (command, target) in remoteCommandTargets {
             command.removeTarget(target)
         }
@@ -1021,6 +1050,7 @@ final class AudioPlayerService {
     /// 集中处理用户恢复和系统中断恢复，共用失败 item 重建及持久化语义。
     private func resumePlayback(fromInterruption: Bool) -> Bool {
         guard !checkSleepDeadline(), let track = currentTrack else { return false }
+        if enforceSpeakerPlaybackGuardBeforePlay() { return false }
         // 普通暂停沿用当前 item；地址过期或 stop 后的新一轮播放才重新解析。
         let needsMediaRenewal = externalMediaResolutionTask == nil
             && (!wantsToPlay || fromInterruption || persistenceNeedsRestartAfterStop)
@@ -1055,8 +1085,14 @@ final class AudioPlayerService {
         }
         switch decision {
         case .rebuildAndResume:
-            // failed item 无法由 player.play() 恢复；重建时保留位置，不按自然结束处理。
-            let resumePosition = position
+            // failed item 无法由 player.play() 恢复；重建时保留位置并应用中断回退，不按自然结束处理。
+            let resumePosition: TimeInterval
+            if fromInterruption, position > 0.5,
+               UserDefaults.standard.object(forKey: PlayerPreferencesKeys.rewindOnInterruption) as? Bool ?? true {
+                resumePosition = max(0, position - 3)
+            } else {
+                resumePosition = position
+            }
             loadAndPlay(at: currentIndex, seekTo: resumePosition, preservingSleepTimer: true)
             return error == nil
         case .noOp:
@@ -1066,6 +1102,10 @@ final class AudioPlayerService {
             break
         }
         // 先设播放意图，再 play。timeControl KVO 只据此收敛 isPlaying，不改意图。
+        if fromInterruption, position > 0.5,
+           UserDefaults.standard.object(forKey: PlayerPreferencesKeys.rewindOnInterruption) as? Bool ?? true {
+            seek(to: max(0, position - 3))
+        }
         wantsToPlay = true
         let action = PersistenceResumeAction.resolve(isPlaying: isPlaying, wasStopped: persistenceNeedsRestartAfterStop)
         if action == .none { return true }
@@ -1073,9 +1113,17 @@ final class AudioPlayerService {
         if audioResourceLoader != nil {
             migrateAudioCacheProtection(to: currentTrack.flatMap { AudioCacheKey(track: $0) })
         }
+        updateSleepFadeout()
         reconcilePlaybackIfReady()
+        // 恢复播放且未受防外放拦截时，补齐远控与完整锁屏元数据；否则清空锁屏信息。
+        if !isSpeakerOutputCurrentlyBlocked {
+            setupRemoteCommandsIfNeeded()
+            updateNowPlayingInfo()
+            systemNowPlayingSession?.activateIfPossible()
+        } else {
+            clearSystemNowPlayingForSpeakerGuard()
+        }
         // 实际播放状态由 timeControlStatus KVO 更新，避免把播放命令当作已经出声。
-        updateNowPlayingInfoProgress()
         switch action {
         case .started:
             if let snap = makePersistenceSnapshot(isActuallyPlaying: true) {
@@ -1362,6 +1410,89 @@ final class AudioPlayerService {
         updateSleepFadeout()
     }
 
+    func setSystemVolumeEnabled(_ enabled: Bool) {
+        systemVolumeEnabledOverride = nil
+        updateSleepFadeout()
+    }
+
+    func setBlockSpeakerPlayback(_ enabled: Bool) {
+        blockSpeakerPlaybackOverride = nil
+        guard enabled, isSpeakerOutputCurrentlyBlocked else { return }
+        if isPlaying || wantsToPlay {
+            pauseForSpeakerGuard(triggerNotice: true)
+        } else if currentTrack != nil {
+            clearSystemNowPlayingForSpeakerGuard()
+        }
+    }
+
+    private var isSystemVolumeEnabled: Bool {
+        if let systemVolumeEnabledOverride { return systemVolumeEnabledOverride }
+        guard systemIntegrationEnabled else { return false }
+        return UserDefaults.standard.bool(forKey: PlayerPreferencesKeys.systemVolumeEnabled)
+    }
+
+    private var isBlockSpeakerPlaybackEnabled: Bool {
+        if let blockSpeakerPlaybackOverride { return blockSpeakerPlaybackOverride }
+        guard systemIntegrationEnabled else { return false }
+        return UserDefaults.standard.bool(forKey: PlayerPreferencesKeys.blockSpeakerPlayback)
+    }
+
+    private var isSpeakerOutputCurrentlyBlocked: Bool {
+        shouldBlockPlaybackForSpeakerGuard(outputs: audioOutputPortsProvider())
+    }
+
+    private func shouldBlockPlaybackForSpeakerGuard(outputs: [AVAudioSession.Port]) -> Bool {
+        guard isBlockSpeakerPlaybackEnabled else { return false }
+        return SpeakerPlaybackGuard.isBuiltInSpeakerOnly(outputs: outputs)
+    }
+
+    /// 清除锁屏/控制中心播放卡片并停用音频会话，防止禁用扬声器拦截时在锁屏残余空白占位卡片。
+    private func clearSystemNowPlayingForSpeakerGuard() {
+        speakerGuardNowPlayingClearCount &+= 1
+        refreshRemoteCommandAvailability()
+        if systemIntegrationEnabled {
+            systemNowPlayingSession?.session.nowPlayingInfoCenter.nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            if !isPlaying {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
+    }
+
+    @discardableResult
+    private func enforceSpeakerPlaybackGuardBeforePlay() -> Bool {
+        guard isSpeakerOutputCurrentlyBlocked else {
+            return false
+        }
+        pauseForSpeakerGuard(triggerNotice: true)
+        return true
+    }
+
+    private func pauseForSpeakerGuard(triggerNotice: Bool) {
+        let wasPlaying = isPlaying
+        cancelPendingRecovery(.reset)
+        player.pause()
+        isPlaying = false
+        wantsToPlay = false
+        clearSystemNowPlayingForSpeakerGuard()
+        if wasPlaying, let snap = makePersistenceSnapshot(isActuallyPlaying: true) {
+            sendPersistenceEvent(.paused(snap))
+        }
+        if triggerNotice {
+            speakerGuardNoticeMessage = NeiroLocalization.string("已禁用扬声器，请连接耳机")
+            speakerGuardNoticeRevision &+= 1
+        }
+    }
+
+    func handleAudioRouteDidChange(currentOutputPortTypes: [AVAudioSession.Port]) {
+        guard shouldBlockPlaybackForSpeakerGuard(outputs: currentOutputPortTypes) else { return }
+        if isPlaying || wantsToPlay {
+            pauseForSpeakerGuard(triggerNotice: true)
+        } else if currentTrack != nil {
+            clearSystemNowPlayingForSpeakerGuard()
+        }
+    }
+
     func setLoopMode(_ mode: LoopMode) {
         loopMode = mode
         discardStandbyPreload()
@@ -1551,6 +1682,7 @@ final class AudioPlayerService {
     func setStopAfterCurrentTrack() {
         guard let track = currentTrack else { return }
         sleepTimerState = .waitingForTrackEnd(trackID: track.id, deadlineElapsed: false)
+        unqueueStandbyFromAVQueuePlayer()
         scheduleSleepDeadline()
         updateSleepFadeout()
         clearABLoopState()
@@ -1576,7 +1708,7 @@ final class AudioPlayerService {
         sleepTimerState = .inactive
         sleepDeadlineTimer?.invalidate()
         sleepDeadlineTimer = nil
-        player.volume = volume
+        updateSleepFadeout()
     }
 
     private static let sleepTimerFormatter: DateFormatter = {
@@ -1632,6 +1764,7 @@ final class AudioPlayerService {
             updateSleepFadeout()
             return false
         case .waitForTrackEnd:
+            unqueueStandbyFromAVQueuePlayer()
             updateSleepFadeout()
             scheduleSleepDeadline()
             clearABLoopState()
@@ -1666,10 +1799,17 @@ final class AudioPlayerService {
         persistenceNeedsRestartAfterStop = true
     }
 
-    /// 睡眠定时器最后 60 秒人耳对数柔和淡出计算。
+    /// 统一计算输出缩放：系统音量模式下基准取 1.0，由软件层单独承载睡眠淡出而不改系统音量键。
+    private func effectiveOutputGainVolume() -> Float {
+        let fadeOutEnabled = UserDefaults.standard.object(forKey: PlayerPreferencesKeys.sleepFadeOutEnabled) as? Bool ?? true
+        let gain = fadeOutEnabled ? sleepTimerState.fadeGain(at: sleepNow()) : 1.0
+        let baseVolume: Float = isSystemVolumeEnabled ? 1.0 : volume
+        return baseVolume * Float(gain)
+    }
+
+    /// 睡眠定时器最后 60 秒人耳对数柔和淡出计算；若关闭渐弱开关则保持当前音量。
     func updateSleepFadeout() {
-        let gain = sleepTimerState.fadeGain(at: sleepNow())
-        let target = volume * Float(gain)
+        let target = effectiveOutputGainVolume()
         if abs(player.volume - target) > 0.001 {
             player.volume = target
         }
@@ -1759,9 +1899,9 @@ final class AudioPlayerService {
     /// 在事件发生时构造不可变快照；单调时间用于计算播放时长，日历时间仅用于统计日期。
     /// Flush 事件传入事件前的播放状态，以便结算末段时长。
     private func makePersistenceSnapshot(isActuallyPlaying: Bool) -> PlaybackPlayerSnapshot? {
-        // 外部音源不参与历史与统计，虚拟 ID 不进入本地持久化。
+        // 主站与全部本地导入作品写入断点续听及继续收听；仅主站作品写入收听会话与偏好雷达，外源作品不持久化。
         guard let track = currentTrack,
-              !track.mediaRoute.isExternal,
+              track.mediaRoute.persistsResumeCheckpoint,
               let workID = track.workId else { return nil }
         return PlaybackPlayerSnapshot(
             generation: persistenceGeneration,
@@ -1780,7 +1920,8 @@ final class AudioPlayerService {
             wallDate: Date(),
             queueIndex: currentIndex,
             queueCount: queue.count,
-            speed: speed)
+            speed: speed,
+            persistsSession: track.mediaRoute.persistsListeningHistory)
     }
 
     /// 按提交顺序串行发送事件，并固定使用入队时的协调器实例。
@@ -1928,6 +2069,27 @@ final class AudioPlayerService {
         return await pair.operation.value
     }
 
+    /// 仅清理指定正数 ID 的 `local/` 前缀历史快照与本地断点，不删除同 RJ 的主站收听会话与统计。
+    @MainActor
+    func clearStaleLocalPlaybackHistoryIfMatchesLocalTrack(workID: Int) async {
+        guard workID > 0, let coordinator = persistenceCoordinator else { return }
+        guard let existing = await coordinator.fetchHistory(workID: workID),
+              (existing.lastTrackHash ?? "").hasPrefix("local/") else {
+            return
+        }
+        try? standbyStore?.clear(workID: workID)
+        let pair = Self.makePrivacyClearBarrier(
+            coordinator: coordinator,
+            pendingTask: pendingPersistenceTask,
+            generation: &persistenceGeneration,
+            activeWorkID: currentTrack?.workId,
+            clear: { coord, ctx in
+                await coord.clearLegacyLocalArtifacts(workID: workID, barrierContext: ctx)
+            })
+        pendingPersistenceTask = pair.tail
+        _ = await pair.operation.value
+    }
+
     /// 清理所有本机播放历史、session 和断点数据。
     @MainActor
     func privacyClearAll() async -> ClearOutcome {
@@ -2036,8 +2198,12 @@ final class AudioPlayerService {
                 sendPersistenceEvent(.started(snap))
             }
         case .list:
-            let next = (currentIndex + 1) % queue.count
-            if let standby = standbyItem, standby.isReady, standby.targetIndex == next, standby.track.id == queue[next].id {
+            let next = currentIndex + 1
+            if next >= queue.count {
+                stop()
+            } else if let standby = standbyItem, standby.isReady,
+                      standby.generation == playbackGeneration + 1,
+                      standby.targetIndex == next, standby.track.id == queue[next].id {
                 playStandbyItem(standby, at: next)
             } else {
                 loadAndPlay(at: next, preservingSleepTimer: true)
@@ -2046,16 +2212,9 @@ final class AudioPlayerService {
             let next = (standbyItem?.isReady == true && standbyItem?.targetIndex != currentIndex && queue.indices.contains(standbyItem!.targetIndex))
                 ? standbyItem!.targetIndex
                 : randomIndex(excluding: currentIndex)
-            if let standby = standbyItem, standby.isReady, standby.targetIndex == next, standby.track.id == queue[next].id {
-                playStandbyItem(standby, at: next)
-            } else {
-                loadAndPlay(at: next, preservingSleepTimer: true)
-            }
-        case .off:
-            let next = currentIndex + 1
-            if next >= queue.count {
-                stop()
-            } else if let standby = standbyItem, standby.isReady, standby.targetIndex == next, standby.track.id == queue[next].id {
+            if let standby = standbyItem, standby.isReady,
+               standby.generation == playbackGeneration + 1,
+               standby.targetIndex == next, standby.track.id == queue[next].id {
                 playStandbyItem(standby, at: next)
             } else {
                 loadAndPlay(at: next, preservingSleepTimer: true)
@@ -2065,28 +2224,34 @@ final class AudioPlayerService {
 
     // MARK: - 跨音轨无缝连播预缓冲 (True Gapless Preload)
 
-    /// 计算下一首曲目索引；队列为空时返回 nil。
+    /// 计算下一首曲目索引；队列为空或列表模式已至末尾时返回 nil。
     private func calculateNextTrackIndex() -> Int? {
         guard !queue.isEmpty else { return nil }
         switch loopMode {
         case .single:
             return currentIndex
         case .list:
-            return (currentIndex + 1) % queue.count
+            let next = currentIndex + 1
+            return next < queue.count ? next : nil
         case .random:
             guard queue.count > 1 else { return currentIndex }
             return randomIndex(excluding: currentIndex)
-        case .off:
-            let next = currentIndex + 1
-            return next < queue.count ? next : nil
         }
     }
 
-    /// 在周期观察器中当上一轨播放进入最后 20 秒且未预取时，触发后台预构建下一轨。
+    /// 在周期观察器中按自适应提前窗口触发下一轨后台预构建，就绪后视条件插入 AVQueuePlayer 实现无缝连播。
     private func maybeTriggerGaplessPreload() {
-        guard duration > 0, duration - position < 20, duration - position >= 0 else { return }
-        guard !didTriggerGaplessPreload else { return }
-        guard standbyItem == nil, standbyPreloadTask == nil else { return }
+        let leadWindow = duration > 0 ? min(25, max(12, duration * 0.45)) : 0
+        guard duration > 0, duration - position < leadWindow, duration - position >= 0 else { return }
+        if let standby = standbyItem {
+            enqueueStandbyIfEligible(standby)
+            return
+        }
+        guard !didTriggerGaplessPreload, standbyPreloadTask == nil else { return }
+        if let lastFailure = lastGaplessPreloadFailureUptime,
+           ProcessInfo.processInfo.systemUptime - lastFailure < 4 {
+            return
+        }
         guard wantsToPlay, isPlaying, !isInterrupted else { return }
         if let currentTrack, sleepTimerState.shouldStopAtTrackEnd(trackID: currentTrack.id) {
             return
@@ -2109,8 +2274,10 @@ final class AudioPlayerService {
         }
 
         didTriggerGaplessPreload = true
+        lastGaplessPreloadFailureUptime = nil
         let currentGen = playbackGeneration
         let targetGen = playbackGeneration + 1
+        audioResourceGenerationGate.setStandby(targetGen)
 
         standbyPreloadTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2118,18 +2285,24 @@ final class AudioPlayerService {
                 let standby = try await self.preloadStandbyTrack(targetTrack, at: nextIndex, generation: targetGen)
                 guard !Task.isCancelled, self.playbackGeneration == currentGen else {
                     standby.resourceLoader?.cancel()
+                    self.audioEffects.retireAttachment(for: standby.playerItem)
                     return
                 }
                 self.standbyItem = standby
                 self.standbyPreloadTask = nil
+                self.enqueueStandbyIfEligible(standby)
             } catch {
                 guard !Task.isCancelled, self.playbackGeneration == currentGen else { return }
                 self.standbyPreloadTask = nil
+                self.audioResourceGenerationGate.setStandby(nil)
+                // 失败后允许冷却重试，避免瞬时网络抖动导致本轨余下时间彻底放弃预载。
+                self.didTriggerGaplessPreload = false
+                self.lastGaplessPreloadFailureUptime = ProcessInfo.processInfo.systemUptime
             }
         }
     }
 
-    /// 后台预拉取 5~8MB 音频数据并完成音轨头解析，构建待机槽 item。
+    /// 后台预拉取音频数据、完成音轨头解析并提前装配音效 Tap，构建待机槽 item。
     private func preloadStandbyTrack(_ rawTrack: AudioTrack, at index: Int, generation: Int) async throws -> StandbyItem {
         var track = rawTrack
         if audioEffects.settings.isEnabled && canPrepareExternalAudioEffects(for: track) {
@@ -2148,8 +2321,12 @@ final class AudioPlayerService {
             throw CancellationError()
         }
 
-        if let sourcePath = track.sourcePath, FileManager.default.fileExists(atPath: sourcePath) {
-            let asset = AVURLAsset(url: URL(fileURLWithPath: sourcePath))
+        let builtItem: AVPlayerItem
+        let builtLoader: AudioCacheResourceLoader?
+
+        if let sourcePath = track.sourcePath,
+           let resolvedPath = LocalAudioPathResolver.resolveExistingPath(sourcePath) {
+            let asset = AVURLAsset(url: URL(fileURLWithPath: resolvedPath))
             await withCheckedContinuation { continuation in
                 asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) {
                     continuation.resume()
@@ -2157,84 +2334,284 @@ final class AudioPlayerService {
             }
             try Task.checkCancellation()
             try validatePreloadedAsset(asset)
-            let item = AVPlayerItem(asset: asset)
-            return StandbyItem(targetIndex: index, track: track, playerItem: item, resourceLoader: nil, preparedAudio: nil, generation: generation, isReady: true)
-        }
-
-        guard let rawURL = track.streamUrl, let url = URL(string: rawURL) else {
-            throw AudioCacheResourceLoaderError.invalidSourceURL
-        }
-
-        let cacheKey = AudioCacheKey(track: track)
-        let route = AudioPlaybackRouting.route(forStreamURL: url, cacheKey: cacheKey, cachingEnabled: isAudioCachingEnabled)
-
-        if route == .customLoader, let cacheKey {
-            // 预拉取 6MB（契约 5~8MB 范围）
-            await prefetchAudioData(for: track, url: url, key: cacheKey, targetBytes: 6 * 1024 * 1024)
-            try Task.checkCancellation()
-
-            guard let customURL = AudioCacheResourceLoader.assetURL(for: url, key: cacheKey, generation: generation) else {
+            builtItem = AVPlayerItem(asset: asset)
+            builtLoader = nil
+        } else {
+            guard let rawURL = track.streamUrl, let url = URL(string: rawURL) else {
                 throw AudioCacheResourceLoaderError.invalidSourceURL
             }
-            let standbyGate = AudioResourceGenerationGate(initialValue: generation)
-            let loader = AudioCacheResourceLoader(
-                sourceURL: url,
-                cacheKey: cacheKey,
-                generation: generation,
-                generationGate: standbyGate,
-                cacheStore: audioRangeCacheStore,
-                resolver: audioStreamResolver,
-                onNativeFallback: { [weak self] fallbackGeneration, fallbackURL in
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        if (self.player.currentItem?.asset as? AVURLAsset)?.url == customURL {
-                            self.replaceCurrentItemWithNativeStream(
-                                fallbackURL,
-                                generation: fallbackGeneration)
-                        } else if (self.standbyItem?.playerItem.asset as? AVURLAsset)?.url == customURL {
-                            self.discardStandbyPreload()
-                        }
-                    }
-                },
-                contentTypeHint: (track.title as NSString).pathExtension
-            )
 
-            let asset = AVURLAsset(url: customURL)
-            asset.resourceLoader.setDelegate(loader, queue: loader.delegateQueue)
+            let cacheKey = AudioCacheKey(track: track)
+            let route = AudioPlaybackRouting.route(forStreamURL: url, cacheKey: cacheKey, cachingEnabled: isAudioCachingEnabled)
 
-            await withCheckedContinuation { continuation in
-                asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) {
-                    continuation.resume()
-                }
-            }
-            do {
+            if route == .customLoader, let cacheKey {
+                await prefetchAudioData(for: track, url: url, key: cacheKey, targetBytes: 6 * 1024 * 1024)
                 try Task.checkCancellation()
-                try validatePreloadedAsset(asset)
-            } catch {
-                loader.cancel()
-                throw error
-            }
 
-            let item = AVPlayerItem(asset: asset)
-            return StandbyItem(targetIndex: index, track: track, playerItem: item, resourceLoader: loader, preparedAudio: nil, generation: generation, isReady: true)
-        } else {
-            let item: AVPlayerItem
-            if case .external(let extRoute) = track.mediaRoute {
-                item = makeNativePlayerItem(for: url, headers: extRoute.headers, userAgent: extRoute.userAgent)
-            } else {
-                item = makeNativePlayerItem(for: url, headers: ["Referer": Self.asmrOneReferer], userAgent: APIClient.browserUserAgent)
-            }
-            if let asset = item.asset as? AVURLAsset {
+                guard let customURL = AudioCacheResourceLoader.assetURL(for: url, key: cacheKey, generation: generation) else {
+                    throw AudioCacheResourceLoaderError.invalidSourceURL
+                }
+                let loader = AudioCacheResourceLoader(
+                    sourceURL: url,
+                    cacheKey: cacheKey,
+                    generation: generation,
+                    generationGate: audioResourceGenerationGate,
+                    cacheStore: audioRangeCacheStore,
+                    resolver: audioStreamResolver,
+                    onNativeFallback: { [weak self] fallbackGeneration, fallbackURL in
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            if (self.player.currentItem?.asset as? AVURLAsset)?.url == customURL {
+                                self.replaceCurrentItemWithNativeStream(
+                                    fallbackURL,
+                                    generation: fallbackGeneration)
+                            } else if (self.standbyItem?.playerItem.asset as? AVURLAsset)?.url == customURL {
+                                self.discardStandbyPreload()
+                            }
+                        }
+                    },
+                    contentTypeHint: (track.title as NSString).pathExtension
+                )
+
+                let asset = AVURLAsset(url: customURL)
+                asset.resourceLoader.setDelegate(loader, queue: loader.delegateQueue)
+
                 await withCheckedContinuation { continuation in
                     asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) {
                         continuation.resume()
                     }
                 }
+                do {
+                    try Task.checkCancellation()
+                    try validatePreloadedAsset(asset)
+                } catch {
+                    loader.cancel()
+                    throw error
+                }
+
+                builtItem = AVPlayerItem(asset: asset)
+                builtLoader = loader
+            } else {
+                let resolvedHeaders = Self.resolvedPlaybackHeaders(for: track)
+                let item = makeNativePlayerItem(for: url,
+                                                headers: resolvedHeaders,
+                                                userAgent: track.mediaRoute.userAgent)
+                if let asset = item.asset as? AVURLAsset {
+                    await withCheckedContinuation { continuation in
+                        asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) {
+                            continuation.resume()
+                        }
+                    }
+                }
+                try Task.checkCancellation()
+                try validatePreloadedAsset(item.asset)
+                builtItem = item
+                builtLoader = nil
             }
-            try Task.checkCancellation()
-            try validatePreloadedAsset(item.asset)
-            return StandbyItem(targetIndex: index, track: track, playerItem: item, resourceLoader: nil, preparedAudio: nil, generation: generation, isReady: true)
         }
+
+        builtItem.audioTimePitchAlgorithm = playbackPitchMode.algorithm
+        var effectsPrepared = false
+        var effectsUnsupportedReason: String? = nil
+        if track.mediaRoute.supportsAudioEffects {
+            do {
+                let loadResult = try await effectTrackLoader(builtItem)
+                try Task.checkCancellation()
+                switch loadResult {
+                case .track(let assetTrack):
+                    try audioEffects.prepareStandbyAttachment(for: builtItem, track: assetTrack)
+                    effectsPrepared = true
+                case .unsupported(let reason):
+                    effectsUnsupportedReason = reason
+                }
+            } catch {
+                builtLoader?.cancel()
+                audioEffects.retireAttachment(for: builtItem)
+                throw error
+            }
+        } else {
+            effectsUnsupportedReason = "外部音源暂不支持音效，继续播放原声"
+        }
+
+        return StandbyItem(
+            targetIndex: index,
+            track: track,
+            playerItem: builtItem,
+            resourceLoader: builtLoader,
+            preparedAudio: nil,
+            generation: generation,
+            isReady: true,
+            effectsPrepared: effectsPrepared,
+            effectsUnsupportedReason: effectsUnsupportedReason
+        )
+    }
+
+    private func canEnqueueGaplessAdvance(for standby: StandbyItem) -> Bool {
+        guard itemFactory == nil else { return false }
+        guard standby.isReady,
+              standby.generation == playbackGeneration + 1,
+              standby.playerItem.status == .readyToPlay,
+              !abLoopActive,
+              pendingABLoopSlice == nil,
+              loopMode == .list || loopMode == .random else {
+            return false
+        }
+        guard !sleepTimerState.isWaitingForTrackEnd,
+              let currentTrack,
+              !sleepTimerState.shouldStopAtTrackEnd(trackID: currentTrack.id) else {
+            return false
+        }
+        if let deadline = sleepDeadline, deadline <= sleepNow().addingTimeInterval(2) {
+            return false
+        }
+        guard queue.indices.contains(standby.targetIndex),
+              queue[standby.targetIndex].id == standby.track.id else {
+            return false
+        }
+        return standby.effectsPrepared || standby.effectsUnsupportedReason != nil
+    }
+
+    private func enqueueStandbyIfEligible(_ standby: StandbyItem) {
+        guard canEnqueueGaplessAdvance(for: standby),
+              let current = player.currentItem,
+              player.items().count == 1,
+              !player.items().contains(standby.playerItem) else { return }
+        player.insert(standby.playerItem, after: current)
+        player.actionAtItemEnd = .advance
+    }
+
+    /// 撤回已预排进 AVQueuePlayer 的下一轨（不影响当前正在播放的 item）。
+    private func unqueueStandbyFromAVQueuePlayer() {
+        player.actionAtItemEnd = .none
+        let queued = player.items()
+        guard queued.count > 1 else { return }
+        for extra in queued.dropFirst() {
+            player.remove(extra)
+        }
+    }
+
+    /// AVQueuePlayer 自动推进到已预排待机项时，零暂停完成状态切换与旧资源退役。
+    private func commitGaplessAdvance(from oldItem: AVPlayerItem, to standby: StandbyItem) {
+        guard !isCommittingGaplessAdvance else { return }
+        isCommittingGaplessAdvance = true
+        defer { isCommittingGaplessAdvance = false }
+
+        player.actionAtItemEnd = .none
+        guard standby.generation == playbackGeneration + 1,
+              queue.indices.contains(standby.targetIndex),
+              queue[standby.targetIndex].id == standby.track.id else {
+            audioEffects.retireAttachment(for: oldItem)
+            discardStandbyPreload()
+            loadAndPlay(at: currentIndex, preservingSleepTimer: true)
+            return
+        }
+
+        if checkSleepDeadline(context: .naturalTrackEnd) {
+            audioEffects.retireAttachment(for: oldItem)
+            return
+        }
+        if sleepTimerState.isWaitingForTrackEnd {
+            if let endSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+                sendPersistenceEvent(.trackEnded(endSnap))
+            }
+            audioEffects.retireAttachment(for: oldItem)
+            stopPlayback(sentTerminalPersistenceEvent: true)
+            return
+        }
+
+        triggerAudioCacheMaintenance(.playbackEnd)
+        if let endSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+            sendPersistenceEvent(.trackEnded(endSnap))
+        }
+
+        error = nil
+        mediaResetPendingSeek = nil
+        clearABLoopState()
+        if !isRecoveryRebuild {
+            cancelPendingRecovery(.reset)
+        }
+        saveCurrentCheckpointIfAny()
+
+        audioResourceLoader?.cancel()
+        audioResourceLoader = standby.resourceLoader
+
+        playbackGeneration += 1
+        persistenceGeneration += 1
+        audioResourceGenerationGate.advance(to: playbackGeneration)
+        artworkGeneration += 1
+        artworkTask?.cancel()
+        artworkTask = nil
+        let gen = playbackGeneration
+
+        statusObservation?.invalidate()
+        timeControlObservation?.invalidate()
+        observedPlayerItem = nil
+
+        didClearNearEnd = false
+        didTriggerGaplessPreload = false
+        lastGaplessPreloadFailureUptime = nil
+        standbyItem = nil
+        standbyPreloadTask?.cancel()
+        standbyPreloadTask = nil
+        pendingSeek = nil
+        pendingABLoopSlice = nil
+
+        currentIndex = standby.targetIndex
+        let track = standby.track
+        currentTrack = track
+        standbyQueueNeedsHydration = false
+        standbySuppressed = false
+        if let workID = track.workId { standbySuppressedWorks.remove(workID) }
+        NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
+        syncABLoopMediaId(track.id)
+        updatePositionTracking(0)
+        notifyPiPLyricPositionListeners(0)
+        let preloadedDuration = standby.playerItem.duration.seconds
+        duration = (preloadedDuration.isFinite && preloadedDuration > 0) ? preloadedDuration : (track.duration ?? 0)
+        saveStandbySnapshot()
+
+        player.volume = effectiveOutputGainVolume()
+        let speakerBlocked = enforceSpeakerPlaybackGuardBeforePlay()
+        wantsToPlay = !speakerBlocked
+        isPlaying = !speakerBlocked
+        migrateAudioCacheProtection(to: audioResourceLoader == nil ? nil : AudioCacheKey(track: track))
+
+        audioEffects.retireAttachment(for: oldItem)
+        preparedExternalAudio = standby.preparedAudio
+        if standby.effectsPrepared, audioEffects.promoteAttachment(for: standby.playerItem) {
+            itemEffectsState = .ready
+        } else if let reason = standby.effectsUnsupportedReason {
+            audioEffects.markUnsupported(reason)
+            itemEffectsState = .ready
+        } else {
+            itemEffectsState = .preparing
+            audioEffects.markPreparing()
+            prepareItemEffects(standby.playerItem, mediaRoute: track.mediaRoute, generation: gen,
+                               revision: itemPreparationRevision, requiresPreparedEffects: false)
+        }
+
+        observeStatus(of: standby.playerItem, generation: gen)
+        observeTimeControl(generation: gen)
+        startEffectDiagnostics()
+
+        if let prepSnap = makePersistenceSnapshot(isActuallyPlaying: false) {
+            sendPersistenceEvent(.prepared(prepSnap))
+        }
+        if !speakerBlocked, let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+            sendPersistenceEvent(.started(startSnap))
+        }
+        persistenceNeedsRestartAfterStop = speakerBlocked
+        lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+
+        if speakerBlocked {
+            clearSystemNowPlayingForSpeakerGuard()
+        } else {
+            setupRemoteCommandsIfNeeded()
+            systemNowPlayingSession?.session.nowPlayingInfoCenter.nowPlayingInfo = nil
+            updateNowPlayingInfo()
+        }
+        loadArtwork(for: track)
+        reconcilePlaybackIfReady()
     }
 
     private func validatePreloadedAsset(_ asset: AVAsset) throws {
@@ -2247,42 +2624,50 @@ final class AudioPlayerService {
         }
     }
 
-    /// 预拉取指定字节数的数据并写入 Range 缓存。
+    /// 预拉取指定字节数的数据并写入 Range 缓存（走有界传输，防止非 206 大包撑爆内存）。
     private func prefetchAudioData(for track: AudioTrack, url: URL, key: AudioCacheKey, targetBytes: Int64) async {
-        guard isAudioCachingEnabled else { return }
-        guard let checkRange = ByteRange(lower: 0, upper: min(targetBytes - 1, 65535)) else { return }
+        guard isAudioCachingEnabled, targetBytes > 0 else { return }
+        guard let checkRange = ByteRange(lower: 0, upper: targetBytes - 1) else { return }
         if let existing = try? await audioRangeCacheStore.read(key: key, range: checkRange), !existing.isEmpty {
             return
         }
 
         let candidates = audioStreamResolver.candidates(for: url)
         guard !candidates.isEmpty else { return }
+        let session = AppNetworkSessions.defaultSession
 
         for candidate in candidates {
+            if Task.isCancelled { return }
             var request = URLRequest(url: candidate)
             request.httpMethod = "GET"
             request.setValue("bytes=0-\(targetBytes - 1)", forHTTPHeaderField: "Range")
-            request.setValue(Self.asmrOneReferer, forHTTPHeaderField: "Referer")
-            request.setValue(APIClient.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            AudioCacheHTTPHeaders.apply(to: &request)
             request.setValue("*/*", forHTTPHeaderField: "Accept")
             request.timeoutInterval = 10
 
+            let transfer = AudioBoundedHTTPTransfer(maximumBytes: targetBytes, allowsBounded200: true)
             do {
-                let (data, response) = try await AppNetworkSessions.shared.current(AppNetworkSessions.defaultSession).data(for: request)
-                guard let http = response as? HTTPURLResponse, (http.statusCode == 206 || http.statusCode == 200), !data.isEmpty else {
+                let response = try await withTaskCancellationHandler(operation: {
+                    try await withCheckedThrowingContinuation { continuation in
+                        transfer.start(session: session, request: request, continuation: continuation)
+                    }
+                }, onCancel: {
+                    transfer.cancel()
+                })
+                guard (response.statusCode == 206 || response.statusCode == 200), !response.data.isEmpty else {
                     continue
                 }
-                var parsedLength: Int64 = Int64(data.count)
-                if let contentRangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                var parsedLength: Int64 = Int64(response.data.count)
+                if let contentRangeHeader = response.contentRange,
                    let parsed = AudioResourceHTTPPolicy.parseContentRange(contentRangeHeader) {
                     parsedLength = parsed.contentLength
                 }
-                if let writtenRange = ByteRange(lower: 0, upper: Int64(data.count) - 1) {
+                if let writtenRange = ByteRange(lower: 0, upper: Int64(response.data.count) - 1) {
                     let epoch = await audioRangeCacheStore.currentWriteEpoch()
                     _ = try? await audioRangeCacheStore.write(
                         key: key,
                         range: writtenRange,
-                        data: data,
+                        data: response.data,
                         contentLength: parsedLength,
                         expectedEpoch: epoch
                     )
@@ -2328,17 +2713,16 @@ final class AudioPlayerService {
         artworkTask = nil
         let gen = playbackGeneration
 
+        unqueueStandbyFromAVQueuePlayer()
         didClearNearEnd = false
         didTriggerGaplessPreload = false
+        lastGaplessPreloadFailureUptime = nil
         standbyItem = nil
         standbyPreloadTask?.cancel()
         standbyPreloadTask = nil
         pendingSeek = nil
         pendingABLoopSlice = nil
         setupAudioSession()
-        if systemIntegrationEnabled && !isInterrupted {
-            try? AVAudioSession.sharedInstance().setActive(true)
-        }
 
         currentIndex = index
         let track = standby.track
@@ -2354,37 +2738,51 @@ final class AudioPlayerService {
         saveStandbySnapshot()
 
         // 切轨保持当前睡眠淡出增益，避免最后 60 秒无缝接驳突然回弹
-        player.volume = volume * Float(sleepTimerState.fadeGain(at: sleepNow()))
+        player.volume = effectiveOutputGainVolume()
 
-        wantsToPlay = true
+        let speakerBlocked = enforceSpeakerPlaybackGuardBeforePlay()
+        if systemIntegrationEnabled && !isInterrupted && !speakerBlocked {
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+        wantsToPlay = !speakerBlocked
         migrateAudioCacheProtection(to: audioResourceLoader == nil ? nil : AudioCacheKey(track: track))
         installPlayerItem(standby.playerItem, mediaRoute: track.mediaRoute, generation: gen,
-                          allowsAutomaticPlayback: true, preparedAudio: standby.preparedAudio)
+                          allowsAutomaticPlayback: !speakerBlocked, preparedAudio: standby.preparedAudio,
+                          standbyEffectsPrepared: standby.effectsPrepared,
+                          standbyEffectsUnsupportedReason: standby.effectsUnsupportedReason)
 
         if let prepSnap = makePersistenceSnapshot(isActuallyPlaying: false) {
             sendPersistenceEvent(.prepared(prepSnap))
         }
-        if let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+        if !speakerBlocked, let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
             sendPersistenceEvent(.started(startSnap))
         }
-        persistenceNeedsRestartAfterStop = false
+        persistenceNeedsRestartAfterStop = speakerBlocked
         lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
 
-        setupRemoteCommandsIfNeeded()
-        systemNowPlayingSession?.session.nowPlayingInfoCenter.nowPlayingInfo = nil
-        updateNowPlayingInfo()
+        if speakerBlocked {
+            clearSystemNowPlayingForSpeakerGuard()
+        } else {
+            setupRemoteCommandsIfNeeded()
+            systemNowPlayingSession?.session.nowPlayingInfoCenter.nowPlayingInfo = nil
+            updateNowPlayingInfo()
+        }
         loadArtwork(for: track)
     }
 
     /// 废除当前待机槽与进行中的预缓冲任务。
     private func discardStandbyPreload() {
+        unqueueStandbyFromAVQueuePlayer()
         standbyPreloadTask?.cancel()
         standbyPreloadTask = nil
+        audioResourceGenerationGate.setStandby(nil)
         if let standby = standbyItem {
             standby.resourceLoader?.cancel()
+            audioEffects.retireAttachment(for: standby.playerItem)
             standbyItem = nil
         }
         didTriggerGaplessPreload = false
+        lastGaplessPreloadFailureUptime = nil
     }
 
     // MARK: - 内部：加载并播放
@@ -2405,7 +2803,7 @@ final class AudioPlayerService {
             sleepTimerState.trackWillChange(at: sleepNow())
             scheduleSleepDeadline()
         }
-        player.volume = volume * Float(sleepTimerState.fadeGain(at: sleepNow()))
+        player.volume = effectiveOutputGainVolume()
         error = nil
         // 自动重建须保留当前恢复任务及已消耗的失败预算。
         mediaResetPendingSeek = nil
@@ -2433,22 +2831,36 @@ final class AudioPlayerService {
         pendingSeek = seekTo.flatMap { $0.isFinite ? max(0, $0) : nil }
         pendingABLoopSlice = abLoopSlice
         setupAudioSession()
-        if systemIntegrationEnabled && !isInterrupted {
-            try? AVAudioSession.sharedInstance().setActive(true)
-        }
 
+        let previousTrackID = currentTrack?.id
+        let previousDuration = duration
         currentIndex = index
         let track = queue[index]
         currentTrack = track
         NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
         syncABLoopMediaId(track.id)
-        updatePositionTracking(0)
-        notifyPiPLyricPositionListeners(0)
-        duration = track.duration ?? 0
+        let resolvedTrackDuration = track.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let fallbackDuration = (previousTrackID == track.id && previousDuration.isFinite && previousDuration > 0)
+            ? previousDuration : 0
+        duration = resolvedTrackDuration ?? fallbackDuration
+        let initialPosition: Double
+        if let target = pendingSeek {
+            initialPosition = (duration.isFinite && duration > 0) ? min(target, duration) : target
+        } else if let slice = abLoopSlice {
+            initialPosition = (duration.isFinite && duration > 0) ? min(slice.startSeconds, duration) : slice.startSeconds
+        } else {
+            initialPosition = 0
+        }
+        updatePositionTracking(initialPosition)
+        notifyPiPLyricPositionListeners(initialPosition)
         saveStandbySnapshot()
 
-        wantsToPlay = true
-        guard loadPlayerItem(for: track, generation: gen) else {
+        let speakerBlocked = enforceSpeakerPlaybackGuardBeforePlay()
+        if systemIntegrationEnabled && !isInterrupted && !speakerBlocked {
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+        wantsToPlay = !speakerBlocked
+        guard loadPlayerItem(for: track, generation: gen, allowsAutomaticPlayback: !speakerBlocked) else {
             if let center = systemNowPlayingSession?.session.nowPlayingInfoCenter {
                 center.nowPlayingInfo = nil
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -2459,16 +2871,20 @@ final class AudioPlayerService {
         if let prepSnap = makePersistenceSnapshot(isActuallyPlaying: false) {
             sendPersistenceEvent(.prepared(prepSnap))
         }
-        if let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+        if !speakerBlocked, let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
             sendPersistenceEvent(.started(startSnap))
         }
-        persistenceNeedsRestartAfterStop = false
+        persistenceNeedsRestartAfterStop = speakerBlocked
         lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
 
-        setupRemoteCommandsIfNeeded()
-        // 清除旧曲封面，避免合并 NowPlaying 信息时与新曲错配。
-        systemNowPlayingSession?.session.nowPlayingInfoCenter.nowPlayingInfo = nil
-        updateNowPlayingInfo()
+        if speakerBlocked {
+            clearSystemNowPlayingForSpeakerGuard()
+        } else {
+            setupRemoteCommandsIfNeeded()
+            // 清除旧曲封面，避免合并 NowPlaying 信息时与新曲错配。
+            systemNowPlayingSession?.session.nowPlayingInfoCenter.nowPlayingInfo = nil
+            updateNowPlayingInfo()
+        }
         loadArtwork(for: track)
     }
 
@@ -2688,8 +3104,8 @@ final class AudioPlayerService {
                                         userAgent: route.userAgent)
         }
         if let sourcePath = track.sourcePath,
-           FileManager.default.fileExists(atPath: sourcePath) {
-            let url = URL(fileURLWithPath: sourcePath)
+           let resolvedPath = LocalAudioPathResolver.resolveExistingPath(sourcePath) {
+            let url = URL(fileURLWithPath: resolvedPath)
             return AVPlayerItem(asset: AVURLAsset(url: url))
         }
 
@@ -2704,8 +3120,8 @@ final class AudioPlayerService {
                 key: cacheKey,
                 generation: generation) else {
             return makeNativePlayerItem(for: url,
-                                        headers: ["Referer": Self.asmrOneReferer],
-                                        userAgent: APIClient.browserUserAgent)
+                                        headers: Self.resolvedPlaybackHeaders(for: track),
+                                        userAgent: track.mediaRoute.userAgent)
         }
 
         let loader = AudioCacheResourceLoader(
@@ -2739,7 +3155,9 @@ final class AudioPlayerService {
     /// 同代次回退也会生成新修订号，旧音轨读取不能替换新 item 的图。
     private func installPlayerItem(_ item: AVPlayerItem, mediaRoute: AudioMediaRoute, generation: Int,
                                    allowsAutomaticPlayback: Bool = true,
-                                   preparedAudio: HLSAudioPreparation.PreparedAudio? = nil) {
+                                   preparedAudio: HLSAudioPreparation.PreparedAudio? = nil,
+                                   standbyEffectsPrepared: Bool = false,
+                                   standbyEffectsUnsupportedReason: String? = nil) {
         preparePlayerItemReplacement(allowsAutomaticPlayback: allowsAutomaticPlayback)
         preparedExternalAudio = preparedAudio
         if preparedAudio != nil {
@@ -2749,13 +3167,24 @@ final class AudioPlayerService {
         player.insert(item, after: nil)
         observeStatus(of: item, generation: generation)
         observeTimeControl(generation: generation)
-        prepareItemEffects(item, mediaRoute: mediaRoute, generation: generation, revision: itemPreparationRevision,
-                           requiresPreparedEffects: preparedAudio != nil)
+        if standbyEffectsPrepared, audioEffects.promoteAttachment(for: item) {
+            if preparedAudio != nil { externalEffectsPreparation = .idle }
+            itemEffectsState = .ready
+            reconcilePlaybackIfReady()
+        } else if let reason = standbyEffectsUnsupportedReason {
+            audioEffects.markUnsupported(reason)
+            itemEffectsState = .ready
+            reconcilePlaybackIfReady()
+        } else {
+            prepareItemEffects(item, mediaRoute: mediaRoute, generation: generation, revision: itemPreparationRevision,
+                               requiresPreparedEffects: preparedAudio != nil)
+        }
         startEffectDiagnostics()
     }
 
     /// 解析媒体时也要退役旧 item，避免界面已切轨而上一曲继续发声或回写状态。
     private func preparePlayerItemReplacement(allowsAutomaticPlayback: Bool) {
+        unqueueStandbyFromAVQueuePlayer()
         cancelItemPreparation()
         effectDiagnosticsTask?.cancel()
         effectDiagnosticsTask = nil
@@ -2882,6 +3311,9 @@ final class AudioPlayerService {
             player.pause()
             return
         }
+        if enforceSpeakerPlaybackGuardBeforePlay() {
+            return
+        }
         setupRemoteCommandsIfNeeded()
         player.play()
         player.rate = speed
@@ -2977,6 +3409,16 @@ final class AudioPlayerService {
         Task { @MainActor in
             maintenance?.trigger(trigger)
         }
+    }
+
+    /// 返回原生播放项所需请求头；若为冷启动恢复的自建轨道则从当前配置补全鉴权头。
+    private static func resolvedPlaybackHeaders(for track: AudioTrack) -> [String: String] {
+        var headers = track.mediaRoute.headers
+        if track.mediaRoute.isSelfHosted, headers.isEmpty,
+           let liveHeaders = SelfHostedServerStore.shared.currentRouteOverride?.additionalHeaders {
+            headers = liveHeaders
+        }
+        return headers
     }
 
     /// 构造附带服务端所需请求头的原生 HTTP/HLS 播放项。
@@ -3133,7 +3575,7 @@ final class AudioPlayerService {
         migrateAudioCacheProtection(to: nil)
 
         let item = makeNativePlayerItem(for: url,
-                                        headers: track.mediaRoute.headers,
+                                        headers: Self.resolvedPlaybackHeaders(for: track),
                                         userAgent: track.mediaRoute.userAgent)
         error = nil
         installPlayerItem(item, mediaRoute: track.mediaRoute, generation: generation,
@@ -3309,10 +3751,11 @@ final class AudioPlayerService {
 
     private func refreshRemoteCommandAvailability() {
         guard let center = systemNowPlayingSession?.session.remoteCommandCenter else { return }
+        let enabled = currentTrack != nil && !isSpeakerOutputCurrentlyBlocked
         let commands: [MPRemoteCommand] = [center.playCommand, center.pauseCommand, center.nextTrackCommand,
             center.previousTrackCommand, center.skipForwardCommand, center.skipBackwardCommand,
             center.changePlaybackPositionCommand]
-        commands.forEach { $0.isEnabled = currentTrack != nil }
+        commands.forEach { $0.isEnabled = enabled }
         center.skipForwardCommand.preferredIntervals = [15]
         center.skipBackwardCommand.preferredIntervals = [15]
     }
@@ -3376,6 +3819,10 @@ final class AudioPlayerService {
 
     private func refreshNowPlayingDisguiseState() {
         guard let track = currentTrack else { return }
+        if isSpeakerOutputCurrentlyBlocked {
+            clearSystemNowPlayingForSpeakerGuard()
+            return
+        }
         updateNowPlayingInfo()
         if shouldDisguiseNowPlaying(for: track) {
             NowPlayingCoordinator.shared.publishArtwork(image: effectiveDisguiseArtwork, session: systemNowPlayingSession)
@@ -3410,6 +3857,10 @@ final class AudioPlayerService {
             )
             return
         }
+        if isSpeakerOutputCurrentlyBlocked {
+            clearSystemNowPlayingForSpeakerGuard()
+            return
+        }
 
         let isDisguised = shouldDisguiseNowPlaying(for: track)
         let artwork: UIImage? = isDisguised
@@ -3431,6 +3882,10 @@ final class AudioPlayerService {
     /// 仅更新进度与倍速，不覆盖已加载的封面。
     private func updateNowPlayingInfoProgress() {
         guard currentTrack != nil else { return }
+        if isSpeakerOutputCurrentlyBlocked {
+            clearSystemNowPlayingForSpeakerGuard()
+            return
+        }
         NowPlayingCoordinator.shared.publishProgress(
             elapsedTime: nowPlayingElapsedTime,
             isPlaying: isPlaying,
@@ -3488,9 +3943,11 @@ final class AudioPlayerService {
                     // 已播放段花色与锁屏封面共用这次加载：不新增下载，也不新增第二份缓存。
                     self.loadPlayedPalette(from: image, request: decodeRequest, trackID: trackID)
                     self.currentDecodedArtworkImage = (trackID, image)
-                    let shouldDisguise = self.shouldDisguiseNowPlaying(for: track)
-                    let displayImage = shouldDisguise ? self.effectiveDisguiseArtwork : image
-                    NowPlayingCoordinator.shared.publishArtwork(image: displayImage, session: self.systemNowPlayingSession)
+                    if !self.isSpeakerOutputCurrentlyBlocked {
+                        let shouldDisguise = self.shouldDisguiseNowPlaying(for: track)
+                        let displayImage = shouldDisguise ? self.effectiveDisguiseArtwork : image
+                        NowPlayingCoordinator.shared.publishArtwork(image: displayImage, session: self.systemNowPlayingSession)
+                    }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -3599,6 +4056,7 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
               queue.indices.contains(currentIndex) else { return }
         let savedPosition = pendingSeek ?? mediaResetPendingSeek?.position ?? position
         let savedWants = wantsToPlay
+        discardStandbyPreload()
         // 重建 item 会使旧边界观察器失效，因此清除 A-B 区间，需由用户重新设置。
         clearABLoopState()
 
@@ -3679,8 +4137,34 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
         guard let index = retained.firstIndex(where: { $0.offset == currentIndex }) else { return }
         let target = pendingSeek ?? mediaResetPendingSeek?.position ?? position
         let currentPosition = target.isFinite && target >= 0 ? target : 0
+        let fallbackDuration = duration.isFinite && duration > 0 ? duration : nil
         let snapshot = StandbyQueueSnapshot(
-            tracks: retained.map { StandbyTrackSnapshot(track: $0.element, position: $0.offset == currentIndex ? currentPosition : 0) },
+            tracks: retained.map { item in
+                let isActive = item.offset == currentIndex
+                let itemDuration = item.element.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+                    ?? (isActive ? fallbackDuration : nil)
+                return StandbyTrackSnapshot(
+                    id: item.element.id,
+                    title: item.element.title,
+                    streamUrl: item.element.mediaRoute.isExternal ? nil : item.element.streamUrl,
+                    artist: item.element.artist,
+                    album: item.element.album,
+                    artworkUrl: item.element.artworkUrl,
+                    duration: itemDuration,
+                    workId: item.element.workId,
+                    sourceId: item.element.sourceId,
+                    hash: item.element.hash,
+                    position: isActive ? currentPosition : 0,
+                    lyricUrl: item.element.lyricUrl,
+                    sourcePath: item.element.sourcePath,
+                    sourceMount: item.element.sourceMount,
+                    isExternal: item.element.mediaRoute.isExternal,
+                    sourceTrackRef: item.element.sourceTrackRef,
+                    subtitleContext: item.element.subtitleContext,
+                    voiceActors: item.element.voiceActors,
+                    isLocal: item.element.mediaRoute.isLocal
+                )
+            },
             currentIndex: index, position: currentPosition, queueIsComplete: !standbyQueueNeedsHydration)
         do { try standbyStore.save(snapshot) }
         catch { self.error = "保存待命队列失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))" }
@@ -3749,6 +4233,15 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
         standbyQueueNeedsHydration = false
         do { try standbyStore?.clear() }
         catch { self.error = "清除待命队列失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))" }
+    }
+
+    /// 关闭外部音源开关时立即停播并清理当前外源轨道及待命快照；主站、自建与本地轨道不受影响。
+    func clearExternalTrackIfActive() {
+        guard let track = currentTrack,
+              track.mediaRoute.isExternal || track.sourceMount != nil else {
+            return
+        }
+        clearCurrentTrack()
     }
 
     private func clearStandbyForPrivacy(workID: Int?) throws {
@@ -3954,6 +4447,10 @@ struct StandbyTrackSnapshot: Codable, Sendable {
     var subtitleContext: SubtitleTrackContext? = nil
     /// 作品声优名单；旧快照缺少该字段时解码为 nil，保持向后兼容。
     var voiceActors: [String]? = nil
+    /// 是否属于本机导入作品；旧快照缺省按 false 解码。
+    var isLocal: Bool? = false
+    /// 是否属于自建 Kikoeru 服务器轨道；旧快照缺省按 false 解码。
+    var isSelfHosted: Bool? = false
 
     func toAudioTrack() -> AudioTrack {
         let route: AudioMediaRoute
@@ -3965,6 +4462,10 @@ struct StandbyTrackSnapshot: Codable, Sendable {
                 supportsAudioEffects: capabilities?.supportsAudioEffects ?? false,
                 requiresPerPlaybackResolution: true,
                 kind: capabilities?.supportsProgressiveDownload == false ? .hls : .progressiveAudio))
+        } else if isLocal == true {
+            route = .local
+        } else if isSelfHosted == true {
+            route = .selfHosted(headers: [:])
         } else {
             route = .asmrOne
         }
@@ -4008,6 +4509,7 @@ extension StandbyTrackSnapshot {
                   position: position, lyricUrl: track.lyricUrl, sourcePath: track.sourcePath,
                   sourceMount: track.sourceMount, isExternal: track.mediaRoute.isExternal,
                   sourceTrackRef: track.sourceTrackRef, subtitleContext: track.subtitleContext,
-                  voiceActors: track.voiceActors)
+                  voiceActors: track.voiceActors, isLocal: track.mediaRoute.isLocal,
+                  isSelfHosted: track.mediaRoute.isSelfHosted)
     }
 }

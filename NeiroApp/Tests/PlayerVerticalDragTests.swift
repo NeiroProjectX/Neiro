@@ -112,6 +112,20 @@ final class PlayerVerticalDragTests: XCTestCase {
         XCTAssertEqual(c.phase, .dismissingVertical)
     }
 
+    func testDismissWithReleaseVelocityCompletesToMini() async {
+        let c = await makeExpandedCoordinator()
+        c.updateVerticalDrag(effectiveY: 120, screenHeight: screenHeight)
+        c.endVerticalDrag(effectiveY: 120, screenHeight: screenHeight, effectivePredictedY: 260, velocityY: 1200)
+        XCTAssertEqual(c.phase, .dismissingVertical)
+        XCTAssertTrue(c.isAnimating)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while c.phase != .mini, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(c.phase, .mini)
+        XCTAssertFalse(c.isAnimating)
+    }
+
     func testEffectiveBounceBelowThreshold() async {
         let c = await makeExpandedCoordinator()
         c.updateVerticalDrag(effectiveY: 60, screenHeight: screenHeight)
@@ -310,5 +324,35 @@ final class PlayerVerticalDragTests: XCTestCase {
         XCTAssertEqual(c2.phase, .lyricsFullscreen)
         c2.cancelInteractiveGestureAndRestoreExpanded()
         XCTAssertEqual(c2.phase, .lyricsFullscreen, "lyrics 不受影响")
+    }
+
+    func testDragVelocityTrackerCapturesRecentDownwardSpeed() {
+        let tracker = PlayerDragVelocityTracker()
+        XCTAssertEqual(tracker.velocity(), 0)
+
+        tracker.record(20, time: 1.00)
+        tracker.record(50, time: 1.03)
+        tracker.record(90, time: 1.06)
+        // 最近窗口 60ms 内向下移动 70pt，速度约 1166 pt/s。
+        XCTAssertGreaterThan(tracker.velocity(), 900)
+
+        tracker.reset()
+        XCTAssertEqual(tracker.velocity(), 0)
+    }
+
+    func testHorizontalDismissSettlesFasterThanVerticalDropWithInteractiveMiniPlayer() async throws {
+        let c = await makeExpandedCoordinator(reduceMotion: false)
+        c.updateHorizontalDrag(dragWidth: 85, screenWidth: 390)
+        XCTAssertGreaterThan(c.miniPlayerOpacity(cardProgress: c.cardProgress, horizontalProgress: c.horizontalProgress), 0)
+
+        c.endHorizontalDrag(dragWidth: 85, screenWidth: 390, predictedWidth: 130, velocityX: 640)
+        XCTAssertEqual(c.phase, .dismissingHorizontal)
+        // 右滑收敛不干等竖向 580ms 下落周期，460ms 时已完成交接并恢复 Mini 交互。
+        try await Task.sleep(for: .milliseconds(460))
+        XCTAssertEqual(c.phase, .mini)
+        XCTAssertEqual(c.cardProgress, 0)
+        XCTAssertEqual(c.horizontalProgress, 0)
+        XCTAssertTrue(c.allowsMiniPlayerInteraction(blocked: false))
+        c.resetAfterPlaybackStopped()
     }
 }

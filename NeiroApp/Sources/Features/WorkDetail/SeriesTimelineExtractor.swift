@@ -248,7 +248,8 @@ enum SeriesTimelineExtractor {
     private static func isRemovableWrapper(_ content: String) -> Bool {
         let lower = content.lowercased()
         let knownTokens = ["cv", "配音", "ku100", "バイノーラル", "binaural", "asmr", "dl版", "dlsite",
-                           "日文版", "日版", "简体中文", "簡体中文", "中文版", "汉化", "漢化", "翻訳", "翻译",
+                           "日文版", "日版", "简体中文", "簡体中文", "繁體中文", "繁体中文", "简中", "簡中", "繁中",
+                           "简体", "簡体", "繁体", "繁體", "中文版", "汉化", "漢化", "翻訳", "翻译",
                            "特典", "購入特典", "購入", "早期", "限定", "割引", "まで", "sale", "bonus", "exトラック"]
         return knownTokens.contains(where: { lower.contains($0.lowercased()) })
     }
@@ -262,7 +263,9 @@ enum SeriesTimelineExtractor {
         if lower.contains("ku100") || lower.contains("バイノーラル") || lower.contains("binaural") || lower.contains("asmr") {
             // 音频与录音格式标记，不参与主干匹配。
         }
-        if lower.contains("中文") || lower.contains("漢化") || lower.contains("汉化") || lower.contains("翻訳") || lower.contains("翻译") {
+        if lower.contains("中文") || lower.contains("简中") || lower.contains("簡中") || lower.contains("繁中")
+            || lower.contains("简体") || lower.contains("簡体") || lower.contains("繁体") || lower.contains("繁體")
+            || lower.contains("漢化") || lower.contains("汉化") || lower.contains("翻訳") || lower.contains("翻译") {
             title.isChinese = true
         }
         if lower.contains("特典") || lower.contains("bonus") || lower.contains("exトラック") {
@@ -276,6 +279,8 @@ enum SeriesTimelineExtractor {
     private static func hasChineseEditionSuffix(_ title: String) -> Bool {
         let lower = title.lowercased()
         return lower.contains("_zh") || lower.contains("_cn")
+            || lower.contains("_tw") || lower.contains("_hk")
+            || lower.contains("_hans") || lower.contains("_hant")
     }
 
     private static func terminalVolume(in title: String) -> VolumeMatch? {
@@ -334,10 +339,18 @@ enum SeriesTimelineExtractor {
 
     private static let traditionalToSimplifiedTransform = StringTransform(rawValue: "Traditional-Simplified")
 
+    private static func isSufficientAnchor(_ value: String) -> Bool {
+        if value.count >= 6 { return true }
+        guard value.count >= 3 else { return false }
+        return value.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
+        }
+    }
+
     private static func makeAnchorCandidates(core: String) -> Set<String> {
         var anchors = Set<String>()
         let value = normalizeSeparators(core)
-        if value.count >= 6 {
+        if isSufficientAnchor(value) {
             anchors.insert(value)
             if let simplified = value.applyingTransform(traditionalToSimplifiedTransform, reverse: false) {
                 anchors.insert(normalizeSeparators(simplified))
@@ -346,7 +359,7 @@ enum SeriesTimelineExtractor {
 
         if let quote = value.firstIndex(of: "『") {
             let beforeQuote = normalizeSeparators(String(value[..<quote]))
-            if beforeQuote.count >= 6 {
+            if isSufficientAnchor(beforeQuote) {
                 anchors.insert(beforeQuote)
                 if let simplified = beforeQuote.applyingTransform(traditionalToSimplifiedTransform, reverse: false) {
                     anchors.insert(normalizeSeparators(simplified))
@@ -354,7 +367,7 @@ enum SeriesTimelineExtractor {
             }
             if let close = value[quote...].firstIndex(of: "』") {
                 let throughQuote = normalizeSeparators(String(value[...close]))
-                if throughQuote.count >= 6 {
+                if isSufficientAnchor(throughQuote) {
                     anchors.insert(throughQuote)
                     if let simplified = throughQuote.applyingTransform(traditionalToSimplifiedTransform, reverse: false) {
                         anchors.insert(normalizeSeparators(simplified))
@@ -366,7 +379,7 @@ enum SeriesTimelineExtractor {
         // 提取标点后的数字卷号。
         if let delimiter = value.firstIndex(where: { $0 == "!" || $0 == "！" }), delimiter < value.endIndex {
             let root = normalizeSeparators(String(value[...delimiter]))
-            if root.count >= 6 {
+            if isSufficientAnchor(root) {
                 anchors.insert(root)
                 if let simplified = root.applyingTransform(traditionalToSimplifiedTransform, reverse: false) {
                     anchors.insert(normalizeSeparators(simplified))
@@ -451,20 +464,24 @@ enum SeriesTimelineExtractor {
             let zh = confirmedChineseEdition(in: editions)
                 ?? editions.first(where: isChineseEdition)
             let ja = confirmedOriginalJapaneseEdition(in: editions, excludingID: zh?.work.id)
-                ?? editions.first(where: { $0.work.id != zh?.work.id && !isChineseEdition($0) })
+                ?? editions.first(where: {
+                    $0.work.id != zh?.work.id && !isChineseEdition($0) && !isNonChineseForeignEdition($0)
+                })
             let bilingual = zh != nil && ja != nil
+            let primary = zh?.work ?? base.work
+            let primaryParsed = zh?.parsed ?? base.parsed
             let ordinaryEntry = allEntries.first(where: { !$0.parsed.isEarlyPurchaseBonus }) ?? base
-            let primary = bilingual ? zh!.work : ordinaryEntry.work
-            let primaryParsed = bilingual ? zh!.parsed : ordinaryEntry.parsed
+            let resolvedPrimary = zh != nil ? primary : ordinaryEntry.work
+            let resolvedParsed = zh != nil ? primaryParsed : ordinaryEntry.parsed
             let currentIDs = Set(allEntries.map(\.work.id))
             let earliestEditionRelease = editions
                 .compactMap { normalizedRelease($0.work.release) }
                 .min()
-            let chronologicalRelease = earliestEditionRelease ?? normalizedRelease(primary.release)
-            let sortVolumeNumber = primaryParsed.volumeNumber ?? allEntries.compactMap(\.parsed.volumeNumber).min()
+            let chronologicalRelease = earliestEditionRelease ?? normalizedRelease(resolvedPrimary.release)
+            let sortVolumeNumber = resolvedParsed.volumeNumber ?? allEntries.compactMap(\.parsed.volumeNumber).min()
             nodes.append(MergedNode(
-                primaryWork: primary,
-                parsed: primaryParsed,
+                primaryWork: resolvedPrimary,
+                parsed: resolvedParsed,
                 isBilingual: bilingual,
                 hasEX: allEntries.contains(where: { $0.parsed.hasEX }),
                 hasBonus: allEntries.contains(where: { $0.parsed.hasBonus }),
@@ -480,17 +497,44 @@ enum SeriesTimelineExtractor {
 
     private static func isChineseEdition(_ entry: (work: Work, parsed: ParsedTitle)) -> Bool {
         if entry.parsed.isChinese { return true }
+        let lang = entry.work.resolvedLanguageCode.lowercased()
+        if lang.contains("chi") || lang.contains("zh") || lang.contains("hans") || lang.contains("hant")
+            || lang.contains("中文") || lang.contains("简中") || lang.contains("繁中") {
+            return true
+        }
         guard let id = entry.work.sourceId?.lowercased() else { return false }
         return id.hasSuffix("_zh") || id.hasSuffix("_cn")
+            || id.hasSuffix("_tw") || id.hasSuffix("_hk")
+            || id.hasSuffix("_hans") || id.hasSuffix("_hant")
+    }
+
+    private static func isNonChineseForeignEdition(_ entry: (work: Work, parsed: ParsedTitle)) -> Bool {
+        let lang = entry.work.resolvedLanguageCode.lowercased()
+        if lang.contains("eng") || lang.contains("ko") || lang.contains("kr") {
+            return true
+        }
+        if let id = entry.work.sourceId?.lowercased(),
+           id.hasSuffix("_en") || id.hasSuffix("_eng") || id.hasSuffix("_kr") || id.hasSuffix("_ko") {
+            return true
+        }
+        let lowerTitle = entry.work.title.lowercased()
+        return lowerTitle.contains("english") || lowerTitle.contains("korean")
     }
 
     private static func confirmedChineseEdition(
         in editions: [(work: Work, parsed: ParsedTitle)]
     ) -> (work: Work, parsed: ParsedTitle)? {
-        let simplifiedTags: Set<String> = ["zh", "zh-cn", "zh-hans", "chi_hans", "chi-hans", "cn"]
-        let traditionalTags: Set<String> = ["zh-tw", "zh-hk", "zh-hant", "chi_hant", "chi-hant", "chi", "tw", "hk"]
+        let simplifiedTags: Set<String> = ["zh", "zh-cn", "zh_cn", "zh-hans", "zh_hans", "chi_hans", "chi-hans", "cn", "简中", "简体中文"]
+        let traditionalTags: Set<String> = ["zh-tw", "zh_tw", "zh-hk", "zh_hk", "zh-hant", "zh_hant", "chi_hant", "chi-hant", "chi", "tw", "hk", "繁中", "繁體中文", "繁体中文"]
         var fallbackTraditional: (work: Work, parsed: ParsedTitle)?
         for source in editions {
+            let sourceLang = source.work.resolvedLanguageCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !sourceLang.isEmpty {
+                if simplifiedTags.contains(sourceLang) { return source }
+                if fallbackTraditional == nil, traditionalTags.contains(sourceLang) {
+                    fallbackTraditional = source
+                }
+            }
             guard let links = source.work.otherLanguageEditions else { continue }
             for link in links {
                 let lower = link.lang.lowercased()
@@ -540,15 +584,22 @@ enum SeriesTimelineExtractor {
             || rhs.work.otherLanguageEditions?.contains(where: { $0.id == lhs.work.id }) == true {
             return true
         }
-        guard isChineseEdition(lhs) != isChineseEdition(rhs),
-              let left = lhs.work.sourceId, let right = rhs.work.sourceId else { return false }
+        if let leftOrigin = lhs.work.resolvedOriginalWorkno,
+           let rightOrigin = rhs.work.resolvedOriginalWorkno,
+           leftOrigin == rightOrigin {
+            return true
+        }
+        guard !isNonChineseForeignEdition(lhs), !isNonChineseForeignEdition(rhs),
+              let left = lhs.work.sourceId, let right = rhs.work.sourceId,
+              left.caseInsensitiveCompare(right) != .orderedSame else {
+            return false
+        }
         return sourceRoot(left) == sourceRoot(right)
-            && (left.lowercased().hasSuffix("_zh") || left.lowercased().hasSuffix("_cn")
-                || right.lowercased().hasSuffix("_zh") || right.lowercased().hasSuffix("_cn"))
+            && (hasChineseEditionSuffix(left) || hasChineseEditionSuffix(right))
     }
 
     private static func sourceRoot(_ sourceID: String) -> String {
-        sourceID.replacingOccurrences(of: #"(?i)_(zh|cn)$"#, with: "", options: .regularExpression)
+        sourceID.replacingOccurrences(of: #"(?i)_(zh|cn|tw|hk|hans|hant|sc|tc)$"#, with: "", options: .regularExpression)
     }
 
     private static func hasSameProductIdentity(_ lhs: Work, _ rhs: Work) -> Bool {

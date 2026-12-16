@@ -13,7 +13,17 @@ struct RelatedWorksSection: View {
     }
 
     @Environment(BlocklistStore.self) private var blocklist
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+    @AppStorage(InteractionPreferencesKeys.cardTagDensity) private var storedDensityRaw = CardDensity.detail.rawValue
     @ScaledMetric(relativeTo: .footnote) private var preferredCardWidth: CGFloat = 184
+
+    private var effectiveLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
+
+    private var effectiveListDensity: CardDensity {
+        CardDensity(rawValue: storedDensityRaw) ?? .detail
+    }
     /// 本地化键字符串。供无障碍文本拼接与本地化转换使用。
     let titleKey: String
     private var title: LocalizedStringKey { LocalizedStringKey(titleKey) }
@@ -70,13 +80,12 @@ struct RelatedWorksSection: View {
                 titleLabel
                 titleDecoration
                     .padding(.top, 5)
-                if works.isEmpty && state == .loading {
+                NeiroSkeletonCrossfade(isLoading: works.isEmpty && state == .loading) {
                     RelatedWorksRowSkeleton()
-                        .padding(.top, 7)
-                } else {
+                } content: {
                     content
-                        .padding(.top, 7)
                 }
+                .padding(.top, 7)
             }
             .padding(.top, 14)
             .padding(.bottom, 4)
@@ -188,14 +197,17 @@ struct RelatedWorksSection: View {
                     WorkCard(
                         work: work,
                         coverURL: coverURLs[work.id],
-                        density: .compact,
+                        density: effectiveLayoutMode == .list ? effectiveListDensity : .compact,
+                        layoutMode: effectiveLayoutMode,
                         onTap: { onTap?(work) },
                         onContextAction: onContextAction,
                         favouriteLabel: favouriteLabel,
                         appliesBlocklistBadge: true
                     )
                     .containerRelativeFrame(.horizontal) { width, _ in
-                        min(preferredCardWidth, max(0, width - 40))
+                        effectiveLayoutMode == .list
+                            ? min(308, max(0, width - 56))
+                            : min(preferredCardWidth, max(0, width - 40))
                     }
                 }
                 if hasMore, onMore != nil {
@@ -206,24 +218,40 @@ struct RelatedWorksSection: View {
         }
     }
 
+    @ViewBuilder
     private var moreButton: some View {
         Button {
             onMore?()
         } label: {
-            VStack(spacing: 8) {
-                Image(systemName: "chevron.right.circle.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                Text("查看更多")
-                    .font(.caption)
-                    .foregroundStyle(NeiroTheme.textSecondary)
+            Group {
+                if effectiveLayoutMode == .list {
+                    VStack(spacing: 8) {
+                        Image(systemName: "chevron.right.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                        Text("查看更多")
+                            .font(.caption)
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                    }
+                    .frame(width: 96, height: 92)
+                    .background(Color.clear)
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: "chevron.right.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                        Text("查看更多")
+                            .font(.caption)
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                    .containerRelativeFrame(.horizontal) { width, _ in
+                        min(preferredCardWidth, max(0, width - 40))
+                    }
+                    .background(Color.clear)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .aspectRatio(4.0 / 3.0, contentMode: .fit)
-            .containerRelativeFrame(.horizontal) { width, _ in
-                min(preferredCardWidth, max(0, width - 40))
-            }
-            .background(Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

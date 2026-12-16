@@ -78,67 +78,142 @@ final class NetworkRouteManager {
 
     var externalLatencies: [String: (latency: TimeInterval, isOK: Bool)] = [:]
     var isMeasuringExternal = false
+    var measuringExternalSiteIDs: Set<String> = []
     private var externalMeasurementTask: Task<Void, Never>?
+    private var externalBatchGeneration: UInt64 = 0
+    private var externalSiteTasks: [String: Task<Void, Never>] = [:]
+    private var externalSiteGenerations: [String: UInt64] = [:]
     private static let externalProbeByteLimit = 64 * 1024
+
+    func isMeasuringExternalSite(_ id: String) -> Bool {
+        measuringExternalSiteIDs.contains(id)
+    }
+
+    func clearExternalLatencies() {
+        cancelExternalMeasurement()
+        externalLatencies = [:]
+    }
 
     func startExternalMeasurement() {
         guard !isMeasuringExternal, !isPureOfflineMode else { return }
+        for (siteID, task) in externalSiteTasks {
+            task.cancel()
+            externalSiteGenerations[siteID, default: 0] &+= 1
+        }
+        externalSiteTasks.removeAll()
+
+        externalBatchGeneration &+= 1
+        let batchGen = externalBatchGeneration
         isMeasuringExternal = true
+        measuringExternalSiteIDs = Set(ExternalSourcePingItem.allSites.map(\.id))
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             let session = ExternalSourceRequestFactory.makeSession()
             defer {
                 AppNetworkSessions.shared.invalidate(session)
-                self.isMeasuringExternal = false
-                self.externalMeasurementTask = nil
+                if self.externalBatchGeneration == batchGen {
+                    self.isMeasuringExternal = false
+                    self.measuringExternalSiteIDs.removeAll()
+                    self.externalMeasurementTask = nil
+                }
             }
-            await withTaskGroup(of: (String, TimeInterval, Bool)?.self) { group in
+            await withTaskGroup(of: (String, (latency: TimeInterval, isOK: Bool)?).self) { group in
                 for site in ExternalSourcePingItem.allSites {
                     group.addTask {
-                        guard !Task.isCancelled, !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
-                            return nil
-                        }
-                        let start = CFAbsoluteTimeGetCurrent()
-                        do {
-                            var request = try ExternalSourceRequestFactory.makeGET(site.checkURL, accept: "text/html,*/*")
-                            request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-                            request.timeoutInterval = 8
-                            let (bytes, response) = try await AppNetworkSessions.shared.current(session).bytes(for: request)
-                            let elapsed = CFAbsoluteTimeGetCurrent() - start
-                            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                            let isOK = (200..<400).contains(status) || status == 206
-                            if let length = (response as? HTTPURLResponse)?.expectedContentLength,
-                               length > Int64(Self.externalProbeByteLimit) {
-                                return (site.id, elapsed, false)
-                            }
-                            var received = 0
-                            for try await _ in bytes {
-                                received += 1
-                                if received >= Self.externalProbeByteLimit { break }
-                            }
-                            guard !Task.isCancelled,
-                                  !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
-                                return nil
-                            }
-                            return (site.id, elapsed, isOK)
-                        } catch {
-                            let elapsed = CFAbsoluteTimeGetCurrent() - start
-                            return (site.id, elapsed, false)
-                        }
+                        let result = await Self.probeExternalSite(site, session: session)
+                        return (site.id, result)
                     }
                 }
-                for await result in group {
-                    guard let (id, elapsed, isOK) = result else { continue }
-                    self.externalLatencies[id] = (elapsed, isOK)
+                for await (id, result) in group {
+                    guard self.externalBatchGeneration == batchGen, !Task.isCancelled else { continue }
+                    self.measuringExternalSiteIDs.remove(id)
+                    if let result {
+                        self.externalLatencies[id] = result
+                    }
                 }
             }
         }
         externalMeasurementTask = task
     }
 
+    func measureExternalSite(_ site: ExternalSourcePingItem) {
+        guard !isMeasuringExternal, !isPureOfflineMode else { return }
+        externalSiteTasks[site.id]?.cancel()
+        let nextGeneration = (externalSiteGenerations[site.id] ?? 0) &+ 1
+        externalSiteGenerations[site.id] = nextGeneration
+        measuringExternalSiteIDs.insert(site.id)
+
+        externalSiteTasks[site.id] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let session = ExternalSourceRequestFactory.makeSession()
+            defer {
+                AppNetworkSessions.shared.invalidate(session)
+                if self.externalSiteGenerations[site.id] == nextGeneration {
+                    self.measuringExternalSiteIDs.remove(site.id)
+                    self.externalSiteTasks[site.id] = nil
+                }
+            }
+            let result = await Self.probeExternalSite(site, session: session)
+            guard self.externalSiteGenerations[site.id] == nextGeneration,
+                  !Task.isCancelled,
+                  let result else {
+                return
+            }
+            self.externalLatencies[site.id] = result
+        }
+    }
+
+    private nonisolated static func probeExternalSite(
+        _ site: ExternalSourcePingItem,
+        session: URLSession
+    ) async -> (latency: TimeInterval, isOK: Bool)? {
+        guard !Task.isCancelled,
+              !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
+            return nil
+        }
+        let start = CFAbsoluteTimeGetCurrent()
+        do {
+            var request = try ExternalSourceRequestFactory.makeGET(site.checkURL, accept: "text/html,*/*")
+            request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            request.timeoutInterval = 8
+            let (bytes, response) = try await AppNetworkSessions.shared.current(session).bytes(for: request)
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let isOK = (200..<400).contains(status) || status == 206
+            if let length = (response as? HTTPURLResponse)?.expectedContentLength,
+               length > Int64(externalProbeByteLimit) {
+                return (elapsed, false)
+            }
+            var received = 0
+            for try await _ in bytes {
+                received += 1
+                if received >= externalProbeByteLimit { break }
+            }
+            guard !Task.isCancelled,
+                  !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
+                return nil
+            }
+            return (elapsed, isOK)
+        } catch {
+            guard !Task.isCancelled,
+                  !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
+                return nil
+            }
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            return (elapsed, false)
+        }
+    }
+
     func cancelExternalMeasurement() {
+        externalBatchGeneration &+= 1
         externalMeasurementTask?.cancel()
         externalMeasurementTask = nil
+        for (siteID, task) in externalSiteTasks {
+            task.cancel()
+            externalSiteGenerations[siteID, default: 0] &+= 1
+        }
+        externalSiteTasks.removeAll()
+        measuringExternalSiteIDs.removeAll()
         isMeasuringExternal = false
     }
 

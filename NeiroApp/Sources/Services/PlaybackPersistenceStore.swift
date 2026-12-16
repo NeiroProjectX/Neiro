@@ -1733,6 +1733,53 @@ actor PlaybackPersistenceStore {
     private var checkpointLatestRevision: [String: Int] = [:]
     private var checkpointKeyTombstone: [String: Int] = [:]
 
+    /// 仅删除正数 workID 下带有 `local/` 音轨前缀的历史记录与断点，保留主站收听会话与全局墓碑。
+    func clearLegacyLocalArtifacts(workID: Int, revision: Int) async -> (history: PersistenceOpStatus, checkpoint: PersistenceOpStatus, diagnostics: String?) {
+        guard let container else {
+            return (.failed, .failed, "清理失败：持久化存储未初始化")
+        }
+        guard tombstonesReady else {
+            return (.failed, .failed, tombstoneLoadFailed ? "清理失败：tombstone 加载失败" : "清理失败：tombstone 未就绪")
+        }
+        guard revision >= 0 else {
+            return (.failed, .failed, "清理输入无效：revision 为负")
+        }
+        let context = ModelContext(container)
+        var histStatus: PersistenceOpStatus = .noop
+        var cpStatus: PersistenceOpStatus = .noop
+        var clearedCheckpointKeys: [String] = []
+        do {
+            let histItems = try context.fetch(FetchDescriptor<WorkPlaybackHistory>(
+                predicate: #Predicate { $0.workID == workID }))
+            for item in histItems where (item.lastTrackHash ?? "").hasPrefix("local/") {
+                context.delete(item)
+                histStatus = .applied
+            }
+            let cpItems = try context.fetch(FetchDescriptor<PlaybackCheckpoint>(
+                predicate: #Predicate { $0.workID == workID }))
+            for item in cpItems where item.trackHash.hasPrefix("local/") {
+                clearedCheckpointKeys.append(item.key)
+                context.delete(item)
+                cpStatus = .applied
+            }
+            if histStatus == .applied || cpStatus == .applied {
+                try context.save()
+            }
+        } catch {
+            context.rollback()
+            return (.failed, .failed, "清理保存失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))")
+        }
+        if histStatus == .applied {
+            deltaLatestRevision.removeValue(forKey: workID)
+            snapshotLatestRevision.removeValue(forKey: workID)
+        }
+        for key in clearedCheckpointKeys {
+            checkpointLatestRevision.removeValue(forKey: key)
+            checkpointKeyTombstone[key] = max(checkpointKeyTombstone[key] ?? 0, revision)
+        }
+        return (histStatus, cpStatus, nil)
+    }
+
     /// 同事务清理单部作品的历史、会话和断点，并持久化三类墓碑；墓碑未就绪时拒绝清理。
     func clearWorkData(workID: Int, revision: Int) async -> (history: PersistenceOpStatus, session: PersistenceOpStatus, checkpoint: PersistenceOpStatus, diagnostics: String?) {
         guard let container else {

@@ -163,7 +163,9 @@ struct LoginView: View {
         }
         .buttonStyle(.plain)
         .disabled(!canSubmit)
-        .sensoryFeedback(.success, trigger: auth.state == .authenticated)
+        .sensoryFeedback(.success, trigger: auth.state == .authenticated) { _, _ in
+            InteractionPreferences.isHapticFeedbackEnabled()
+        }
     }
 
     private func errorBanner(_ msg: String) -> some View {

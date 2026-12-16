@@ -42,7 +42,7 @@ struct MyProgressView: View {
             VStack(spacing: 0) {
                 Color.clear.frame(height: (TransparentHeaderStyle.secondary.slotHeight
                                            + TransparentHeaderStyle.secondary.contentHeight) / 2)
-                if auth.state != .authenticated {
+                if !auth.isCloudAuthenticated {
                     notAuthenticatedView
                 } else {
                     filterBar
@@ -58,7 +58,7 @@ struct MyProgressView: View {
         }
         .scrollIndicators(.hidden)
         .transparentHeader(.secondary, NeiroLocalization.string("我的进度"), onBack: { dismiss() }) {
-            if auth.state == .authenticated {
+            if auth.isCloudAuthenticated {
                 TransparentHeaderManageButton(isManaging: isManaging) {
                     isManaging.toggle()
                     if !isManaging { resetManagement() }
@@ -66,7 +66,7 @@ struct MyProgressView: View {
                 .disabled(managementBusy)
             }
         } subbar: {
-            if auth.state == .authenticated {
+            if auth.isCloudAuthenticated {
                 NeiroDockedTransitionHost(
                     tracker: scrollTracker,
                     dockStart: 28,
@@ -85,14 +85,14 @@ struct MyProgressView: View {
             let key = taskKey
             page = paginationContext.page(for: key, retaining: page)
             await review.ensureSynced()
-            guard !Task.isCancelled, taskKey == key, auth.state == .authenticated else { return }
+            guard !Task.isCancelled, taskKey == key, auth.isCloudAuthenticated else { return }
             guard review.myListState != .loaded || review.myListStale
                     || review.myFilter != filter || review.myPage != page
                     || review.myPageSize != pageSize || review.myOrder != order || review.mySort != sort else { return }
             await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort)
         }
         .onChange(of: review.myListStale) { _, stale in
-            guard stale, !review.isBatchUpdating, !isSubmittingBatch, auth.state == .authenticated else { return }
+            guard stale, !review.isBatchUpdating, !isSubmittingBatch, auth.isCloudAuthenticated else { return }
             Task { await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort) }
         }
         .onChange(of: review.myTotalPages) { _, newTotal in
@@ -104,16 +104,16 @@ struct MyProgressView: View {
             }
         }
         .onChange(of: isSubmittingBatch) { _, updating in
-            guard !updating, review.myListStale, auth.state == .authenticated else { return }
+            guard !updating, review.myListStale, auth.isCloudAuthenticated else { return }
             page = min(page, max(1, review.myTotalPages))
             Task { await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort) }
         }
-        .onChange(of: auth.sessionRevision) { _, _ in
+        .onChange(of: auth.effectiveCloudSessionRevision) { _, _ in
             resetManagement()
             isManaging = false
         }
-        .onChange(of: auth.state) { _, state in
-            if state != .authenticated { resetManagement(); isManaging = false }
+        .onChange(of: auth.isCloudAuthenticated) { _, ready in
+            if !ready { resetManagement(); isManaging = false }
         }
         .onChange(of: selection.ids) { _, ids in
             managementError = nil
@@ -320,43 +320,48 @@ struct MyProgressView: View {
         let coverURLs = buildCoverURLs()
         let s = review.myListState
         let isEmpty = review.myWorks.isEmpty
-        if case .loading = s {
+        let isLoadingSkeleton: Bool = switch s {
+        case .loading: true
+        case .idle: isEmpty
+        case .error, .loaded: false
+        }
+        NeiroSkeletonCrossfade(isLoading: isLoadingSkeleton) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 300, alignment: .top)
-        } else if isEmpty, case .idle = s {
-            WorkGridSkeleton()
-                .padding(.horizontal, 16)
-                .frame(minHeight: 300, alignment: .top)
-        } else if isEmpty, case .error(let msg) = s {
-            errorRetryView(message: msg)
-        } else if isEmpty, case .loaded = s {
-            emptyStateView
-        } else {
-            if isManaging {
-                ProgressManagementGrid(works: review.myWorks, coverURLs: coverURLs,
-                                       selectedIDs: selection.ids, onToggle: { selection.toggle($0) })
-                    .disabled(managementBusy)
-                NumericPaginationBar(page: $page, totalPages: review.myTotalPages, pageSize: $pageSize,
-                                     totalCount: review.myTotalCount,
-                                     onApply: { Task { await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort) } })
-                    .padding(.horizontal, 14)
-                    .disabled(managementBusy)
+        } content: {
+            if isEmpty, case .error(let msg) = s {
+                errorRetryView(message: msg)
+            } else if isEmpty, case .loaded = s {
+                emptyStateView
             } else {
-            PaginatedWorkListContent(
-                works: review.myWorks,
-                coverURLs: coverURLs,
-                page: $page,
-                totalPages: review.myTotalPages,
-                pageSize: $pageSize,
-                totalCount: review.myTotalCount,
-                onTapWork: { work in selectedWork = work },
-                onContextAction: contextRouter.handle,
-                favouriteLabel: favouriteLabel,
-                onApply: { Task { await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort) } },
-                showsEmptyState: false,
-                appliesBlocklist: false
-            )
+                if isManaging {
+                    VStack(spacing: 0) {
+                        ProgressManagementGrid(works: review.myWorks, coverURLs: coverURLs,
+                                               selectedIDs: selection.ids, onToggle: { selection.toggle($0) })
+                            .disabled(managementBusy)
+                        NumericPaginationBar(page: $page, totalPages: review.myTotalPages, pageSize: $pageSize,
+                                             totalCount: review.myTotalCount,
+                                             onApply: { Task { await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort) } })
+                            .padding(.horizontal, 14)
+                            .disabled(managementBusy)
+                    }
+                } else {
+                PaginatedWorkListContent(
+                    works: review.myWorks,
+                    coverURLs: coverURLs,
+                    page: $page,
+                    totalPages: review.myTotalPages,
+                    pageSize: $pageSize,
+                    totalCount: review.myTotalCount,
+                    onTapWork: { work in selectedWork = work },
+                    onContextAction: contextRouter.handle,
+                    favouriteLabel: favouriteLabel,
+                    onApply: { Task { await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort) } },
+                    showsEmptyState: false,
+                    appliesBlocklist: false
+                )
+                }
             }
         }
     }
@@ -428,23 +433,23 @@ struct MyProgressView: View {
     }
 
     private func selectAllProgress() {
-        guard !managementBusy, let sessionKey = auth.authenticatedSessionKey else { return }
-        let revision = auth.sessionRevision
+        guard !managementBusy, let sessionKey = auth.effectiveCloudSessionKey else { return }
+        let revision = auth.effectiveCloudSessionRevision
         managementGeneration += 1
         let generation = managementGeneration
         isSelectingAll = true
         managementError = nil
         batchFailures.removeAll()
         managementTask = Task {
-            defer { if revision == auth.sessionRevision, generation == managementGeneration { isSelectingAll = false } }
+            defer { if revision == auth.effectiveCloudSessionRevision, generation == managementGeneration { isSelectingAll = false } }
             do {
                 let works = try await review.loadProgressSelection(filter: filter, order: order, sort: sort,
                                                                    expectedSessionKey: sessionKey)
-                guard !Task.isCancelled, revision == auth.sessionRevision, generation == managementGeneration else { return }
+                guard !Task.isCancelled, revision == auth.effectiveCloudSessionRevision, generation == managementGeneration else { return }
                 selection.selectPage(works)
                 managementError = nil
             } catch {
-                guard revision == auth.sessionRevision, generation == managementGeneration else { return }
+                guard revision == auth.effectiveCloudSessionRevision, generation == managementGeneration else { return }
                 managementError = (Task.isCancelled || error is CancellationError)
                     ? nil : NetworkErrorText.message(for: error, fallback: "操作失败，请稍后重试")
             }
@@ -452,18 +457,18 @@ struct MyProgressView: View {
     }
 
     private func updateSelected(to progress: ReviewProgress?) {
-        guard !managementBusy, selection.count > 0, let sessionKey = auth.authenticatedSessionKey else { return }
+        guard !managementBusy, selection.count > 0, let sessionKey = auth.effectiveCloudSessionKey else { return }
         isSubmittingBatch = true
         let works = selection.selectedWorks
-        let revision = auth.sessionRevision
+        let revision = auth.effectiveCloudSessionRevision
         managementGeneration += 1
         let generation = managementGeneration
         batchFailures.removeAll()
         managementError = nil
         managementTask = Task {
-            defer { if revision == auth.sessionRevision, generation == managementGeneration { isSubmittingBatch = false } }
+            defer { if revision == auth.effectiveCloudSessionRevision, generation == managementGeneration { isSubmittingBatch = false } }
             let result = await review.updateProgressBatch(works: works, to: progress, expectedSessionKey: sessionKey)
-            guard revision == auth.sessionRevision, generation == managementGeneration, auth.state == .authenticated else { return }
+            guard revision == auth.effectiveCloudSessionRevision, generation == managementGeneration, auth.isCloudAuthenticated else { return }
             selection.remove(result.succeeded)
             batchFailures = result.failures
             managementError = nil
@@ -472,10 +477,10 @@ struct MyProgressView: View {
 
     private func addSelectedToPlaylist() {
         guard !managementBusy, selection.count > 0 else { return }
-        let revision = auth.sessionRevision
+        let revision = auth.effectiveCloudSessionRevision
         let generation = managementGeneration
         floatingPanel.presentSheet(AddToPlaylistSheet(workIDs: selection.ids.sorted(), onCompleted: { ids in
-            guard revision == auth.sessionRevision, generation == managementGeneration, auth.state == .authenticated else { return }
+            guard revision == auth.effectiveCloudSessionRevision, generation == managementGeneration, auth.isCloudAuthenticated else { return }
             selection.remove(Set(ids))
             for id in ids { batchFailures[id] = nil }
             managementError = nil
@@ -483,7 +488,7 @@ struct MyProgressView: View {
     }
 
     private var taskKey: String {
-        "\(filter.rawValue)|\(order.rawValue)|\(sort.rawValue)|\(auth.state)|\(auth.sessionRevision)"
+        "\(filter.rawValue)|\(order.rawValue)|\(sort.rawValue)|\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
     }
 
     private func buildCoverURLs() -> [Int: URL] {
@@ -502,12 +507,21 @@ struct MyProgressView: View {
             Image(systemName: "person.crop.circle.badge.questionmark")
                 .font(.system(size: 48))
                 .foregroundStyle(NeiroTheme.textSecondary)
-            Text("请先登录 asmr.one 账户")
+            Text(LocalizedStringKey(auth.isSelfHostedCloudSession ? "请登录当前自建服务器" : "请先登录 asmr.one 账户"))
                 .font(.headline)
                 .foregroundStyle(NeiroTheme.textPrimary)
-            Text("登录后可查看你的作品状态")
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
+            if !auth.isSelfHostedCloudSession {
+                Text("登录后可查看你的作品状态")
+                    .font(.subheadline)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+            } else {
+                Button("登录") { SelfHostedLoginPresenter.presentActiveServerEditor() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(NeiroTheme.accentCrimson))
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 260)
     }

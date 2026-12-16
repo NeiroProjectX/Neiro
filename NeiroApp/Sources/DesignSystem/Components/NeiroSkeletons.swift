@@ -71,26 +71,167 @@ struct NeiroSkeletonBlock: View {
     }
 }
 
-/// 首页、收藏、进度、榜单、分类与外源瀑布流共用的 1:1 双列作品卡片扫光骨架。
+/// 首页、收藏、进度、榜单、分类与外源瀑布流共用的 1:1 作品占位扫光骨架，
+/// 根据当前布局模式自动匹配双列卡片或单列列表卡片几何。
 struct WorkGridSkeleton: View {
     var itemCount: Int = 6
     var showsChips: Bool = true
     var showsFooter: Bool = true
 
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+    @AppStorage(InteractionPreferencesKeys.cardTagDensity) private var storedDensityRaw = CardDensity.detail.rawValue
+    @AppStorage(InteractionPreferencesKeys.listCoverEffect) private var storedCoverEffectRaw = ListCoverEffect.standard.rawValue
+
+    private var effectiveLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
+
+    private var isCompactTags: Bool {
+        (CardDensity(rawValue: storedDensityRaw) ?? .detail) == .compact
+    }
+
+    private var isFadeCover: Bool {
+        (ListCoverEffect(rawValue: storedCoverEffectRaw) ?? .standard) == .fade
+    }
 
     var body: some View {
-        let columns = typeSize.isAccessibilitySize ? 1 : 2
-        MasonryLayout(columns: columns, spacing: 12) {
-            ForEach(0..<itemCount, id: \.self) { index in
-                WorkCardSkeletonItem(
-                    compactTitle: index.isMultiple(of: 3),
-                    showsChips: showsChips,
-                    showsFooter: showsFooter
-                )
+        if effectiveLayoutMode == .list {
+            LazyVStack(spacing: 16) {
+                ForEach(0..<itemCount, id: \.self) { index in
+                    WorkListSkeletonItem(
+                        isFadeCover: isFadeCover,
+                        isCompactTags: isCompactTags,
+                        showsTags: showsChips && !index.isMultiple(of: 4)
+                    )
+                }
+            }
+            .padding(.top, 5)
+        } else {
+            let columns = typeSize.isAccessibilitySize ? 1 : 2
+            MasonryLayout(columns: columns, spacing: 12) {
+                ForEach(0..<itemCount, id: \.self) { index in
+                    WorkCardSkeletonItem(
+                        compactTitle: index.isMultiple(of: 3),
+                        showsChips: showsChips,
+                        showsFooter: showsFooter
+                    )
+                }
+            }
+            .padding(.top, 5)
+        }
+    }
+}
+
+/// 列表模式下与 `ExperimentalListWorkCardContent` 1:1 几何对齐的扫光骨架卡片。
+private struct WorkListSkeletonItem: View {
+    let isFadeCover: Bool
+    let isCompactTags: Bool
+    let showsTags: Bool
+
+    private var coverWidth: CGFloat {
+        isFadeCover ? ExperimentalListCoverMetrics.fadeSize.width : ExperimentalListCoverMetrics.standardSize.width
+    }
+    private var coverHeight: CGFloat {
+        isFadeCover ? ExperimentalListCoverMetrics.fadeSize.height : ExperimentalListCoverMetrics.standardSize.height
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if isFadeCover {
+                ZStack(alignment: .leading) {
+                    skeletonCover
+                    skeletonInfo
+                        .padding(.leading, ExperimentalListCoverMetrics.fadeTextLeading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .center, spacing: 10) {
+                    skeletonCover
+                    skeletonInfo
+                }
+            }
+
+            if showsTags && !isCompactTags {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        NeiroSkeletonBlock(cornerRadius: 5).frame(width: 50, height: 18)
+                        NeiroSkeletonBlock(cornerRadius: 5).frame(width: 58, height: 18)
+                        NeiroSkeletonBlock(cornerRadius: 5).frame(width: 36, height: 18)
+                        NeiroSkeletonBlock(cornerRadius: 5).frame(width: 40, height: 18)
+                        Spacer(minLength: 0)
+                    }
+                    HStack(spacing: 5) {
+                        NeiroSkeletonBlock(cornerRadius: 5).frame(width: 64, height: 18)
+                        NeiroSkeletonBlock(cornerRadius: 5).frame(width: 42, height: 18)
+                        NeiroSkeletonBlock(cornerRadius: 5).frame(width: 48, height: 18)
+                        Spacer(minLength: 0)
+                    }
+                }
             }
         }
-        .padding(.top, 5)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var skeletonCover: some View {
+        Group {
+            if isFadeCover {
+                NeiroSkeletonBlock(cornerRadius: 10)
+                    .mask {
+                        ExperimentalListCoverMetrics.fadeMask
+                    }
+            } else {
+                NeiroSkeletonBlock(cornerRadius: 10)
+            }
+        }
+        .frame(width: coverWidth, height: coverHeight)
+    }
+
+    private var skeletonInfo: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(width: 82, height: 11)
+                Spacer(minLength: 4)
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(width: 52, height: 10)
+            }
+            if isCompactTags && showsTags {
+                VStack(alignment: .leading, spacing: 5) {
+                    NeiroSkeletonBlock(cornerRadius: 5)
+                        .frame(height: 12)
+                    NeiroSkeletonBlock(cornerRadius: 5)
+                        .padding(.trailing, 42)
+                        .frame(height: 12)
+                    HStack(spacing: 4) {
+                        NeiroSkeletonBlock(cornerRadius: 4.5).frame(width: 50, height: 17)
+                        NeiroSkeletonBlock(cornerRadius: 4.5).frame(width: 36, height: 17)
+                        NeiroSkeletonBlock(cornerRadius: 4.5).frame(width: 44, height: 17)
+                        NeiroSkeletonBlock(cornerRadius: 4.5).frame(width: 26, height: 17)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+            } else {
+                Spacer(minLength: 2)
+                VStack(alignment: .leading, spacing: 5) {
+                    NeiroSkeletonBlock(cornerRadius: 5)
+                        .frame(height: 12)
+                    NeiroSkeletonBlock(cornerRadius: 5)
+                        .padding(.trailing, 36)
+                        .frame(height: 12)
+                }
+                Spacer(minLength: 2)
+            }
+            HStack(spacing: 8) {
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(height: 11)
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(width: 72, height: 11)
+            }
+        }
+        .frame(height: coverHeight, alignment: .topLeading)
     }
 }
 
@@ -209,6 +350,98 @@ struct DirectoryRowsSkeleton: View {
     }
 }
 
+/// 作品文件树专属骨架：对齐「面包屑路径条 + 分割线 + 文件夹/音轨混合行」，避免加载前后跳变。
+struct WorkFileTreeSkeleton: View {
+    var showsCacheButton: Bool = true
+    var breadcrumbSegmentCount: Int = 2
+    var folderCount: Int = 2
+    var fileCount: Int = 3
+    var horizontalPadding: CGFloat = 16
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    NeiroSkeletonBlock(cornerRadius: 6)
+                        .frame(width: 58, height: 22)
+                    if breadcrumbSegmentCount > 1 {
+                        NeiroSkeletonBlock(cornerRadius: 2)
+                            .frame(width: 6, height: 8)
+                        NeiroSkeletonBlock(cornerRadius: 6)
+                            .frame(width: 72, height: 22)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if showsCacheButton {
+                    NeiroSkeletonBlock(cornerRadius: 6)
+                        .frame(width: 44, height: 22)
+                }
+            }
+            .modifier(NeiroBreadcrumbTrackModifier())
+            .padding(.horizontal, horizontalPadding)
+
+            Rectangle()
+                .fill(NeiroTheme.hairline)
+                .frame(height: 0.5)
+                .padding(.horizontal, 20)
+                .padding(.top, 9)
+                .padding(.bottom, 4)
+
+            VStack(spacing: 5) {
+                ForEach(0..<folderCount, id: \.self) { index in
+                    HStack(spacing: 10) {
+                        NeiroSkeletonBlock(cornerRadius: 4)
+                            .frame(width: 18, height: 15)
+                            .frame(width: 22)
+
+                        NeiroSkeletonBlock(cornerRadius: 4)
+                            .frame(width: index.isMultiple(of: 2) ? 116 : 148, height: 12)
+
+                        Spacer(minLength: 0)
+
+                        NeiroSkeletonBlock(cornerRadius: 3)
+                            .frame(width: 18, height: 10)
+
+                        NeiroSkeletonBlock(cornerRadius: 2)
+                            .frame(width: 7, height: 10)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .frame(minHeight: 38, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .neiroCardSurface(cornerRadius: 9)
+                }
+
+                ForEach(0..<fileCount, id: \.self) { index in
+                    HStack(spacing: 10) {
+                        NeiroSkeletonBlock(cornerRadius: 5)
+                            .frame(width: 17, height: 17)
+                            .frame(width: 22)
+
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            NeiroSkeletonBlock(cornerRadius: 4)
+                                .padding(.trailing, CGFloat((index % 3) * 28 + 18))
+                                .frame(height: 14)
+                            NeiroSkeletonBlock(cornerRadius: 3.5)
+                                .frame(width: index == 1 ? 88 : 118, height: 10.5)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 42, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .neiroCardSurface(cornerRadius: 9)
+                }
+            }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.top, 3)
+        }
+    }
+}
+
 /// 收听日历热力图与统计概览卡的扫光骨架。
 struct StatsCardSkeleton: View {
     var showHeatmapGrid: Bool = true
@@ -265,50 +498,46 @@ struct FilePreviewSkeleton: View {
             switch kind {
             case .resolving:
                 framedContainer {
-                    VStack(alignment: .leading, spacing: 14) {
-                        NeiroSkeletonBlock(cornerRadius: 11)
-                            .frame(height: 44)
-                        paragraphLines(lineCounts: [4, 3, 3])
-                        Spacer(minLength: 0)
+                    VStack(alignment: .leading, spacing: 12) {
+                        NeiroSkeletonBlock(cornerRadius: 10)
+                            .frame(height: 38)
+                        paragraphLines(lineCounts: [3, 3, 2])
                     }
                     .padding(16)
                 }
             case .text:
                 framedContainer {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 12) {
                         if showsModeBar {
                             HStack(spacing: 8) {
-                                NeiroSkeletonBlock(cornerRadius: 9).frame(height: 36)
-                                NeiroSkeletonBlock(cornerRadius: 9).frame(height: 36)
+                                NeiroSkeletonBlock(cornerRadius: 8).frame(height: 34)
+                                NeiroSkeletonBlock(cornerRadius: 8).frame(height: 34)
                             }
                         }
                         if showsEncodingBar {
-                            NeiroSkeletonBlock(cornerRadius: 11).frame(height: 44)
+                            NeiroSkeletonBlock(cornerRadius: 10).frame(height: 38)
                         }
-                        paragraphLines(lineCounts: [4, 3, 3])
-                        Spacer(minLength: 0)
+                        paragraphLines(lineCounts: [3, 3, 2])
                     }
                     .padding(16)
                 }
             case .image:
                 framedContainer {
                     VStack {
-                        Spacer(minLength: 0)
                         NeiroSkeletonBlock(cornerRadius: 12)
                             .aspectRatio(4 / 3, contentMode: .fit)
-                        Spacer(minLength: 0)
                     }
                     .padding(16)
                 }
             case .pdf:
                 framedContainer {
-                    VStack(alignment: .leading, spacing: 14) {
-                        VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 9) {
                             NeiroSkeletonBlock(cornerRadius: 5)
                                 .frame(width: 180, height: 15)
                             paragraphLines(lineCounts: [3, 2])
                         }
-                        .padding(16)
+                        .padding(14)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(NeiroTheme.background)
@@ -318,11 +547,11 @@ struct FilePreviewSkeleton: View {
                                 .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
                         }
 
-                        VStack(alignment: .leading, spacing: 9) {
+                        VStack(alignment: .leading, spacing: 8) {
                             NeiroSkeletonBlock(cornerRadius: 5).frame(height: 12)
                             NeiroSkeletonBlock(cornerRadius: 5).padding(.trailing, 72).frame(height: 12)
                         }
-                        .padding(16)
+                        .padding(14)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(NeiroTheme.background.opacity(0.65))
@@ -331,15 +560,12 @@ struct FilePreviewSkeleton: View {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
                         }
-
-                        Spacer(minLength: 0)
                     }
                     .padding(16)
                 }
             case .video:
                 framedContainer {
                     VStack(spacing: 14) {
-                        Spacer(minLength: 0)
                         NeiroSkeletonBlock(cornerRadius: 12)
                             .aspectRatio(16 / 9, contentMode: .fit)
                         HStack(spacing: 10) {
@@ -347,41 +573,48 @@ struct FilePreviewSkeleton: View {
                             NeiroSkeletonBlock(cornerRadius: 3).frame(height: 6)
                             NeiroSkeletonBlock(cornerRadius: 4).frame(width: 36, height: 10)
                         }
-                        Spacer(minLength: 0)
                     }
                     .padding(16)
                 }
             }
         }
+        .frame(minHeight: 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .clipped()
     }
 
     @ViewBuilder
     private func framedContainer<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        content()
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(NeiroTheme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(NeiroTheme.hairline, lineWidth: 1)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 16)
+        // 用禁用滚动的 ScrollView 承接骨架内容，确保半屏 .medium 高度下多余段落被裁剪而不向上顶出顶栏。
+        ScrollView(.vertical, showsIndicators: false) {
+            content()
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .scrollDisabled(true)
+        .frame(minHeight: 0)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(NeiroTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(NeiroTheme.hairline, lineWidth: 1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 16)
     }
 
     private func paragraphLines(lineCounts: [Int]) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             ForEach(Array(lineCounts.enumerated()), id: \.offset) { pIdx, lines in
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     ForEach(0..<lines, id: \.self) { lIdx in
                         let trailing: CGFloat = (lIdx == lines - 1)
                             ? CGFloat(64 + ((pIdx * 28) % 60))
                             : CGFloat((lIdx * 18) % 36)
                         NeiroSkeletonBlock(cornerRadius: 5)
                             .padding(.trailing, trailing)
-                            .frame(height: 13)
+                            .frame(height: 12)
                     }
                 }
             }
@@ -497,6 +730,56 @@ struct ListeningTimelineSkeleton: View {
                 }
             }
         }
+        .padding(.horizontal, horizontalPadding)
+    }
+}
+
+/// 播放历史与收听日历明细共用的整卡行式骨架（对齐 44×44 封面、3～4 行文字与右箭头）。
+struct PlaybackHistorySkeleton: View {
+    var count: Int = 6
+    var horizontalPadding: CGFloat = 20
+
+    var body: some View {
+        LazyVStack(spacing: 0) {
+            ForEach(0..<count, id: \.self) { idx in
+                HStack(spacing: 12) {
+                    NeiroSkeletonBlock(cornerRadius: 8)
+                        .frame(width: 44, height: 44)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        NeiroSkeletonBlock(cornerRadius: 5)
+                            .padding(.trailing, idx.isMultiple(of: 2) ? 18 : 48)
+                            .frame(height: 15)
+
+                        NeiroSkeletonBlock(cornerRadius: 4)
+                            .frame(width: idx.isMultiple(of: 2) ? 92 : 118, height: 11)
+
+                        HStack(spacing: 8) {
+                            NeiroSkeletonBlock(cornerRadius: 4)
+                                .frame(width: idx.isMultiple(of: 2) ? 128 : 96, height: 11)
+                            NeiroSkeletonBlock(cornerRadius: 4)
+                                .frame(width: 58, height: 10)
+                        }
+
+                        NeiroSkeletonBlock(cornerRadius: 3.5)
+                            .frame(width: 78, height: 9)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    NeiroSkeletonBlock(cornerRadius: 3)
+                        .frame(width: 8, height: 12)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(minHeight: 44)
+
+                if idx < count - 1 {
+                    Divider().padding(.leading, 60)
+                }
+            }
+        }
+        .neiroCardSurface(cornerRadius: 12)
         .padding(.horizontal, horizontalPadding)
     }
 }
@@ -653,26 +936,58 @@ struct TasteRadarSkeleton: View {
     }
 }
 
-/// 作品详情页「关联作品」横向卡片条专用骨架。
+/// 作品详情页「关联作品」横向卡片条专用骨架；列表模式下自动切换为横向列表卡片骨架。
 struct RelatedWorksRowSkeleton: View {
     var cardWidth: CGFloat = 148
     var count: Int = 3
 
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+    @AppStorage(InteractionPreferencesKeys.cardTagDensity) private var storedDensityRaw = CardDensity.detail.rawValue
+    @AppStorage(InteractionPreferencesKeys.listCoverEffect) private var storedCoverEffectRaw = ListCoverEffect.standard.rawValue
+
+    private var effectiveLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
+
+    private var isCompactTags: Bool {
+        (CardDensity(rawValue: storedDensityRaw) ?? .detail) == .compact
+    }
+
+    private var isFadeCover: Bool {
+        (ListCoverEffect(rawValue: storedCoverEffectRaw) ?? .standard) == .fade
+    }
+
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(alignment: .top, spacing: 12) {
-                ForEach(0..<count, id: \.self) { _ in
-                    VStack(alignment: .leading, spacing: 6) {
-                        NeiroSkeletonBlock(cornerRadius: 10)
-                            .frame(width: cardWidth, height: cardWidth)
-                        NeiroSkeletonBlock(cornerRadius: 4)
-                            .frame(width: cardWidth - 14, height: 12)
-                        NeiroSkeletonBlock(cornerRadius: 4)
-                            .frame(width: cardWidth * 0.62, height: 10)
+        if effectiveLayoutMode == .list {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(0..<max(2, count), id: \.self) { _ in
+                        WorkListSkeletonItem(
+                            isFadeCover: isFadeCover,
+                            isCompactTags: isCompactTags,
+                            showsTags: true
+                        )
+                        .frame(width: 296)
                     }
                 }
+                .padding(.horizontal, 20)
             }
-            .padding(.horizontal, 20)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(0..<count, id: \.self) { _ in
+                        VStack(alignment: .leading, spacing: 6) {
+                            NeiroSkeletonBlock(cornerRadius: 10)
+                                .frame(width: cardWidth, height: cardWidth)
+                            NeiroSkeletonBlock(cornerRadius: 4)
+                                .frame(width: cardWidth - 14, height: 12)
+                            NeiroSkeletonBlock(cornerRadius: 4)
+                                .frame(width: cardWidth * 0.62, height: 10)
+                        }
+                    }
+                }
+                .padding(.horizontal, 20)
+            }
         }
     }
 }
@@ -767,5 +1082,307 @@ struct RuntimeLogSkeleton: View {
             }
         }
         .neiroCardSurface(cornerRadius: 12)
+    }
+}
+
+/// 富详情外部来源头部元数据流光骨架（标题、DLsite 评分/时长/销量、社团/声优、价格/分级、语言切换与圆角标签块）。
+struct RichExternalMetadataSkeleton: View {
+    var showsLanguageSlots: Bool = false
+    var titleLineCount: Int = 2
+
+    private let rowOneWidths: [CGFloat] = [54, 48, 56, 44, 52]
+    private let rowTwoWidths: [CGFloat] = [62, 50, 58]
+
+    /// 根据已知标题视觉宽度估算 1～3 行占位高度；标题未就绪时默认 2 行。
+    static func estimatedTitleLineCount(for title: String) -> Int {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 2 }
+        var units: Double = 0
+        for scalar in trimmed.unicodeScalars {
+            units += scalar.isASCII ? 0.54 : 1.0
+        }
+        if units <= 19.5 { return 1 }
+        if units <= 39.5 { return 2 }
+        return 3
+    }
+
+    private var clampedTitleLines: Int {
+        min(max(titleLineCount, 1), 3)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(0..<clampedTitleLines, id: \.self) { index in
+                        let isLast = index == clampedTitleLines - 1
+                        if isLast && clampedTitleLines > 1 {
+                            NeiroSkeletonBlock(cornerRadius: 6)
+                                .frame(width: clampedTitleLines == 2 ? 210 : 175, height: 19)
+                        } else if isLast {
+                            NeiroSkeletonBlock(cornerRadius: 6)
+                                .frame(width: 240, height: 19)
+                        } else {
+                            NeiroSkeletonBlock(cornerRadius: 6)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 19)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 10) {
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 60, height: 16)
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 64, height: 16)
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 50, height: 16)
+                }
+                .padding(.vertical, 3)
+
+                HStack(spacing: 8) {
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 104, height: 16)
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 84, height: 16)
+                }
+                .padding(.vertical, 3)
+
+                HStack(spacing: 7) {
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 58, height: 15)
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 44, height: 15)
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 28, height: 15)
+                    if showsLanguageSlots {
+                        Rectangle()
+                            .fill(NeiroTheme.hairline)
+                            .frame(width: 1, height: 12)
+                            .padding(.horizontal, 2)
+                        HStack(spacing: 8) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                NeiroSkeletonBlock(cornerRadius: 4)
+                                    .frame(width: 28, height: 15)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 1.5)
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    ForEach(Array(rowOneWidths.enumerated()), id: \.offset) { _, width in
+                        NeiroSkeletonBlock(cornerRadius: 8)
+                            .frame(width: width, height: 26)
+                    }
+                }
+                HStack(spacing: 8) {
+                    ForEach(Array(rowTwoWidths.enumerated()), id: \.offset) { _, width in
+                        NeiroSkeletonBlock(cornerRadius: 8)
+                            .frame(width: width, height: 26)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 6)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 纯平铺音轨来源（如 HentaiASMR）的文件区骨架：无面包屑、无分割线、无文件夹，直接展示音轨列表。
+struct FlatTracksSkeleton: View {
+    var count: Int = 5
+    var horizontalPadding: CGFloat = 16
+
+    var body: some View {
+        VStack(spacing: 5) {
+            ForEach(0..<count, id: \.self) { index in
+                HStack(spacing: 10) {
+                    NeiroSkeletonBlock(cornerRadius: 5)
+                        .frame(width: 17, height: 17)
+                        .frame(width: 22)
+
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        NeiroSkeletonBlock(cornerRadius: 4)
+                            .padding(.trailing, CGFloat((index % 3) * 28 + 24))
+                            .frame(height: 14)
+                        NeiroSkeletonBlock(cornerRadius: 3.5)
+                            .frame(width: index.isMultiple(of: 2) ? 104 : 122, height: 10.5)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .frame(minHeight: 42, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .neiroCardSurface(cornerRadius: 9)
+            }
+        }
+        .padding(.horizontal, horizontalPadding)
+    }
+}
+
+/// 单主音轨 + 章节卡片结构（如 JASMR / ASMR18Fans / JapaneseASMR）的文件与章节同步骨架。
+struct SingleTrackChaptersSkeleton: View {
+    var chapterCount: Int = 5
+    var trackHorizontalPadding: CGFloat = 36
+    var chapterHorizontalPadding: CGFloat = 20
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                NeiroSkeletonBlock(cornerRadius: 5)
+                    .frame(width: 17, height: 17)
+                    .frame(width: 22)
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .padding(.trailing, 34)
+                        .frame(height: 14)
+                    NeiroSkeletonBlock(cornerRadius: 3.5)
+                        .frame(width: 92, height: 10.5)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .frame(minHeight: 42, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .neiroCardSurface(cornerRadius: 9)
+            .padding(.horizontal, trackHorizontalPadding)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(NeiroTheme.accentCrimson.opacity(0.45))
+                        .frame(width: 3, height: 14)
+
+                    NeiroSkeletonBlock(cornerRadius: 5)
+                        .frame(width: 72, height: 20)
+
+                    Spacer(minLength: 8)
+
+                    NeiroSkeletonBlock(cornerRadius: 6)
+                        .frame(width: 78, height: 22)
+                }
+
+                VStack(spacing: 8) {
+                    ForEach(0..<chapterCount, id: \.self) { index in
+                        HStack(alignment: .center, spacing: 12) {
+                            NeiroSkeletonBlock(cornerRadius: 4)
+                                .frame(width: 58, height: 14)
+                            NeiroSkeletonBlock(cornerRadius: 4)
+                                .padding(.trailing, CGFloat((index % 3) * 26 + 22))
+                                .frame(height: 18)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .neiroCardSurface(cornerRadius: 12)
+                    }
+                }
+            }
+            .padding(.horizontal, chapterHorizontalPadding)
+            .padding(.top, 20)
+        }
+    }
+}
+
+/// 骨架占位与真实内容之间的纯透明度交叉淡入容器（200ms easeOut，无尺寸插值跳动）。
+/// 首次呈现即处于非加载态（例如命中缓存）时零动画直接展示真实内容；开启「减弱动态效果」时自动跳过动画。
+struct NeiroSkeletonCrossfade<Skeleton: View, Content: View>: View {
+    let isLoading: Bool
+    @ViewBuilder let skeleton: () -> Skeleton
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var contentOpacity: Double
+    @State private var skeletonOpacity: Double
+    @State private var keepSkeletonMounted: Bool
+    @State private var cleanupTask: Task<Void, Never>?
+
+    init(
+        isLoading: Bool,
+        @ViewBuilder skeleton: @escaping () -> Skeleton,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.isLoading = isLoading
+        self.skeleton = skeleton
+        self.content = content
+        _contentOpacity = State(initialValue: isLoading ? 0 : 1)
+        _skeletonOpacity = State(initialValue: isLoading ? 1 : 0)
+        _keepSkeletonMounted = State(initialValue: isLoading)
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if isLoading {
+                VStack(spacing: 0) {
+                    skeleton()
+                }
+                .opacity(skeletonOpacity)
+                .allowsHitTesting(false)
+            } else {
+                VStack(spacing: 0) {
+                    content()
+                }
+                .opacity(reduceMotion ? 1 : contentOpacity)
+                .overlay(alignment: .topLeading) {
+                    if !reduceMotion && keepSkeletonMounted {
+                        Color.clear
+                            .overlay(alignment: .topLeading) {
+                                VStack(spacing: 0) {
+                                    skeleton()
+                                }
+                                .opacity(skeletonOpacity)
+                            }
+                            .clipped()
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+        }
+        .onChange(of: isLoading) { _, nowLoading in
+            cleanupTask?.cancel()
+            cleanupTask = nil
+            if reduceMotion {
+                keepSkeletonMounted = nowLoading
+                skeletonOpacity = nowLoading ? 1 : 0
+                contentOpacity = nowLoading ? 0 : 1
+            } else if nowLoading {
+                keepSkeletonMounted = true
+                skeletonOpacity = 1
+                contentOpacity = 0
+            } else {
+                keepSkeletonMounted = true
+                withAnimation(.easeOut(duration: 0.20)) {
+                    contentOpacity = 1
+                    skeletonOpacity = 0
+                }
+                cleanupTask = Task {
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    guard !Task.isCancelled, !isLoading else { return }
+                    keepSkeletonMounted = false
+                }
+            }
+        }
+        .onDisappear {
+            cleanupTask?.cancel()
+            cleanupTask = nil
+            if !isLoading {
+                keepSkeletonMounted = false
+                skeletonOpacity = 0
+                contentOpacity = 1
+            }
+        }
     }
 }

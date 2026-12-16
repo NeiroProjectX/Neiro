@@ -86,6 +86,72 @@ final class UIHardeningTests: XCTestCase {
                        "字幕偏移不能让原本适配屏幕的布局转为滚动")
     }
 
+    func testTrackInfoLayoutPolicyDropsOffsetOnlyWhenSubtitlesHiddenOrUnavailable() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TrackInfoPolicy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let library = SubtitleLibraryStore(directory: directory)
+        let withSubTrack = AudioTrack(
+            id: "sub", title: "01.mp3", streamUrl: "https://audio.example/1",
+            lyricUrl: "https://lyrics.example/1.lrc", mediaRoute: .asmrOne
+        )
+        let plainTrack = AudioTrack(
+            id: "plain", title: "02.mp3", streamUrl: "https://audio.example/2",
+            lyricUrl: nil, mediaRoute: .asmrOne
+        )
+        let withSubRequest = SubtitlePlaybackRequest(track: withSubTrack, library: library)
+        let noSubRequest = SubtitlePlaybackRequest(track: plainTrack, library: library)
+        let syncedDoc = SubtitleDocument(
+            entries: [TimedSubtitle(id: 0, index: 0, start: 2, end: 5, text: "line")],
+            isSynchronized: true
+        )
+        let unsyncedDoc = SubtitleDocument(
+            entries: [TimedSubtitle(id: 0, index: 0, start: 0, end: 0, text: "plain")],
+            isSynchronized: false
+        )
+
+        XCTAssertFalse(PlayerTrackInfoLayoutPolicy.reservesInlineSubtitleSpace(
+            showInlineSubtitle: false, request: withSubRequest, state: .loaded(syncedDoc)))
+        XCTAssertFalse(PlayerTrackInfoLayoutPolicy.reservesInlineSubtitleSpace(
+            showInlineSubtitle: true, request: noSubRequest, state: .loaded(syncedDoc)))
+        XCTAssertTrue(PlayerTrackInfoLayoutPolicy.reservesInlineSubtitleSpace(
+            showInlineSubtitle: true, request: withSubRequest, state: .loading))
+        XCTAssertTrue(PlayerTrackInfoLayoutPolicy.reservesInlineSubtitleSpace(
+            showInlineSubtitle: true, request: withSubRequest, state: .loaded(syncedDoc)))
+        XCTAssertFalse(PlayerTrackInfoLayoutPolicy.reservesInlineSubtitleSpace(
+            showInlineSubtitle: true, request: withSubRequest, state: .loaded(unsyncedDoc)))
+        XCTAssertFalse(PlayerTrackInfoLayoutPolicy.reservesInlineSubtitleSpace(
+            showInlineSubtitle: true, request: withSubRequest, state: .failed("err")))
+        XCTAssertGreaterThan(PlayerTrackInfoLayoutPolicy.compactTitleDropOffset, 0)
+        XCTAssertGreaterThan(PlayerTrackInfoLayoutPolicy.compactChevronDropOffset, 0)
+    }
+
+    func testTimelineFineScrubbingTracksDeltasAndPrecisionTiersSmoothly() {
+        var session = TimelineScrubSession()
+        session.begin(at: CGPoint(x: 150, y: 20), initialRatio: 0.5)
+        XCTAssertEqual(session.ratio, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(session.precision, .normal)
+
+        // 水平拖拽、纵向未超阈值：1:1 位移（300pt 宽度下 +30pt = +0.1）
+        let step1 = session.update(location: CGPoint(x: 180, y: 30), width: 300)
+        XCTAssertFalse(step1.precisionChanged)
+        XCTAssertEqual(step1.ratio, 0.6, accuracy: 0.0001)
+
+        // 上滑进入半速档（>= 36pt）：无跳变，后续 +30pt 只前进 0.05
+        let step2 = session.update(location: CGPoint(x: 210, y: -25), width: 300)
+        XCTAssertTrue(step2.precisionChanged)
+        XCTAssertEqual(session.precision, .half)
+        XCTAssertEqual(step2.ratio, 0.65, accuracy: 0.0001)
+
+        // 继续上滑进入精细档（>= 76pt）：后续 -40pt 以 0.25x 只回退 0.0333
+        let step3 = session.update(location: CGPoint(x: 170, y: -65), width: 300)
+        XCTAssertTrue(step3.precisionChanged)
+        XCTAssertEqual(session.precision, .fine)
+        XCTAssertEqual(step3.ratio, 0.65 - (40.0 / 300.0) * 0.25, accuracy: 0.0001)
+    }
+
     func testTrueStopCancelsPendingPresentation() async throws {
         let coordinator = PlayerPresentationCoordinator()
         coordinator.expand()
@@ -99,4 +165,20 @@ final class UIHardeningTests: XCTestCase {
         XCTAssertFalse(coordinator.isBouncing)
     }
 
+    func testAvatarShapeAndRoundedHexagonGeometry() {
+        XCTAssertEqual(AvatarShape.circle, .circle)
+        XCTAssertEqual(AvatarShape.roundedSquare(14), .roundedSquare(14))
+        XCTAssertEqual(AvatarShape.roundedHexagon, .roundedHexagon)
+        XCTAssertNotEqual(AvatarShape.circle, .roundedHexagon)
+
+        let shape = RoundedHexagonShape()
+        let path = shape.path(in: CGRect(x: 0, y: 0, width: 80, height: 80))
+        XCTAssertFalse(path.isEmpty)
+        XCTAssertTrue(path.boundingRect.width > 60)
+        XCTAssertTrue(path.boundingRect.height > 70)
+
+        XCTAssertEqual(AvatarView.opticalSize(for: .roundedHexagon, slotSize: 40), 40)
+        XCTAssertEqual(AvatarView.opticalSize(for: .circle, slotSize: 40), 36)
+        XCTAssertEqual(AvatarView.opticalSize(for: .roundedSquare(11), slotSize: 40), 33)
+    }
 }

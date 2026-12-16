@@ -118,4 +118,61 @@ final class TasteRadarLayoutTests: XCTestCase {
         XCTAssertEqual(TasteDimension.entryBarFraction(0, topIntensity: 0.18), 0, accuracy: 1e-9)
         XCTAssertEqual(TasteDimension.entryBarFraction(.nan, topIntensity: 0.18), 0, accuracy: 1e-9)
     }
+
+    // MARK: - 雷达子弹窗已删/未达门槛作品隔离
+
+    func testDetailSheetFilterExcludesWorksWithoutPositiveWeight() {
+        let now = Date()
+        let activeMeta = WorkTasteMetadata(
+            workID: 101,
+            title: "保留作品",
+            circleID: 1,
+            circleName: "社团A",
+            tags: [WorkTagItem(id: 7, name: "耳舐め")],
+            vas: [WorkVaItem(id: "v1", name: "声优A")],
+            updatedAt: now
+        )
+        let deletedMeta = WorkTasteMetadata(
+            workID: 202,
+            title: "已删除记录作品",
+            circleID: 1,
+            circleName: "社团A",
+            tags: [WorkTagItem(id: 7, name: "耳舐め")],
+            vas: [WorkVaItem(id: "v1", name: "声优A")],
+            updatedAt: now
+        )
+
+        let filtered = TasteRadarDetailSheetsFilter.qualifiedWorks(
+            in: [activeMeta, deletedMeta],
+            weightedSeconds: [101: 420]
+        ) { record in
+            record.vas.contains { $0.id == "v1" }
+        }
+        XCTAssertEqual(filtered.map(\.workID), [101], "权重已归零或未达 5 分钟门槛的作品不得出现在雷达明细列表")
+    }
+
+    // MARK: - 随心漫游严格高契合门槛
+
+    @MainActor
+    func testBlindBoxStrictlyEnforces75PercentThresholdWhenProfileExists() throws {
+        let low = TasteMatchScore(percent: 48, matchedTagIDs: [], matchedVaIDs: [], isConfident: false, circleStrength: 0)
+        let mid = TasteMatchScore(percent: 74, matchedTagIDs: [1], matchedVaIDs: [], isConfident: true, circleStrength: 0)
+        let exact = TasteMatchScore(percent: 75, matchedTagIDs: [1], matchedVaIDs: [], isConfident: true, circleStrength: 0.5)
+        let high = TasteMatchScore(percent: 91, matchedTagIDs: [1, 2], matchedVaIDs: ["v1"], isConfident: true, circleStrength: 1.0)
+
+        XCTAssertFalse(BlindBoxFloatingCard.qualifiesForBlindBox(low, hasMatchableProfile: true))
+        XCTAssertFalse(BlindBoxFloatingCard.qualifiesForBlindBox(mid, hasMatchableProfile: true))
+        XCTAssertTrue(BlindBoxFloatingCard.qualifiesForBlindBox(exact, hasMatchableProfile: true))
+        XCTAssertTrue(BlindBoxFloatingCard.qualifiesForBlindBox(high, hasMatchableProfile: true))
+        XCTAssertTrue(BlindBoxFloatingCard.qualifiesForBlindBox(low, hasMatchableProfile: false), "冷启动无画像时应放行")
+
+        let w1 = try Work(id: 1, title: "74分")
+        let w2 = try Work(id: 2, title: "75分")
+        let w3 = try Work(id: 3, title: "91分")
+        let ranked = BlindBoxFloatingCard.rankAndFilterCandidates(
+            [(w1, mid), (w2, exact), (w3, high)],
+            hasMatchableProfile: true
+        )
+        XCTAssertEqual(ranked.map(\.work.id), [3, 2], "严格剔除低于 75% 的作品并按契合度降序排列")
+    }
 }

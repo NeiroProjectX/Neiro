@@ -56,6 +56,9 @@ final class VaWorksViewModel {
             guard generation == loadGeneration, !Task.isCancelled else { return }
             works = response.works
             totalCount = response.pagination.totalCount
+            if api.client.isSelfHostedActive, response.pagination.pageSize > 0 {
+                pageSize = response.pagination.pageSize
+            }
             cacheCovers(for: response.works)
         } catch {
             guard generation == loadGeneration, !Task.isCancelled else { return }

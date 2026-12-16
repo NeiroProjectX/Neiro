@@ -19,6 +19,7 @@ struct PlaylistsView: View {
     @State private var scrollTopAnchor = UUID()
     @State private var scrollBottomAnchor = UUID()
     @State private var showsQuickScrollButtons = false
+    @State private var showsScrollToBottomButton = true
     @State private var hideQuickButtonsTask: Task<Void, Never>?
     @State private var viewportController = NeiroScrollViewportController()
     @ScaledMetric(relativeTo: .subheadline) private var playlistTitleSize: CGFloat = 20
@@ -32,12 +33,14 @@ struct PlaylistsView: View {
                         .frame(height: 1)
                         .id(scrollTopAnchor)
                     Color.clear.frame(height: TransparentHeaderStyle.secondary.visualHeight)
-                    if auth.state != .authenticated {
+                    if !auth.isCloudAuthenticated {
                         notAuthenticatedView
                     } else {
                         VStack(spacing: 12) {
-                            filterBar
-                                .modifier(NeiroScrollFadeOutModifier(tracker: scrollTracker, fadeStart: 8, fadeEnd: 24))
+                            if !auth.isSelfHostedCloudSession {
+                                filterBar
+                                    .modifier(NeiroScrollFadeOutModifier(tracker: scrollTracker, fadeStart: 8, fadeEnd: 24))
+                            }
                             contentSection
                         }
                     }
@@ -54,6 +57,7 @@ struct PlaylistsView: View {
 
                 NeiroScrollQuickButtonsOverlay(
                     isVisible: showsQuickScrollButtons,
+                    showsScrollToBottom: showsScrollToBottomButton,
                     onScrollToTop: {
                         if viewportController.scrollToTop(animated: true) { return }
                         withAnimation(.easeInOut(duration: 0.28)) {
@@ -69,7 +73,7 @@ struct PlaylistsView: View {
                 )
             }
             .transparentHeader(.secondary, NeiroLocalization.string("播放列表"), onBack: { dismiss() }) {
-                if auth.state == .authenticated {
+                if auth.isCloudAuthenticated {
                     Button { presentCreatePlaylist() } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 20, weight: .semibold))
@@ -81,7 +85,7 @@ struct PlaylistsView: View {
                     .accessibilityLabel("新建播放列表")
                 }
             } subbar: {
-                if auth.state == .authenticated {
+                if auth.isCloudAuthenticated && !auth.isSelfHostedCloudSession {
                     NeiroDockedTransitionHost(
                         tracker: scrollTracker,
                         dockStart: 10,
@@ -108,22 +112,22 @@ struct PlaylistsView: View {
             let key = taskKey
             page = paginationContext.page(for: key, retaining: page)
             await playlists.ensureSynced()
-            guard !Task.isCancelled, taskKey == key, auth.state == .authenticated else { return }
+            guard !Task.isCancelled, taskKey == key, auth.isCloudAuthenticated else { return }
             let cached = partition
             guard cached.state != .loaded || cached.page != page || cached.pageSize != pageSize else { return }
-            await playlists.loadList(filter: filter, page: page, pageSize: pageSize)
+            await playlists.loadList(filter: effectiveFilter, page: page, pageSize: pageSize)
         }
         .onChange(of: partition.totalPages) { _, newTotal in
             let clamped = max(1, newTotal)
             if page > newTotal, page != clamped {
                 page = clamped
-                Task { await playlists.loadList(filter: filter, page: clamped, pageSize: pageSize) }
+                Task { await playlists.loadList(filter: effectiveFilter, page: clamped, pageSize: pageSize) }
             }
         }
     }
 
     private func presentCreatePlaylist() {
-        guard auth.state == .authenticated else { return }
+        guard auth.isCloudAuthenticated else { return }
         floatingPanel.presentSheet(
             CreatePlaylistView(onCreateSuccess: { floatingPanel.dismiss() }),
             detents: [.height(340)]
@@ -133,40 +137,50 @@ struct PlaylistsView: View {
     @ViewBuilder
     private var contentSection: some View {
         let p = partition
-        if case .loading = p.state, p.playlists.isEmpty {
+        let isPlaylistLoading: Bool = {
+            if case .loading = p.state, p.playlists.isEmpty { return true }
+            return false
+        }()
+        NeiroSkeletonCrossfade(isLoading: isPlaylistLoading) {
             PlaylistListSkeleton(count: 5, horizontalPadding: 20)
                 .frame(minHeight: 300, alignment: .top)
-        } else if case .error(let msg) = p.state, p.playlists.isEmpty {
-            errorRetryView(message: msg)
-        } else if p.playlists.isEmpty {
-            emptyView
-        } else {
-            VStack(spacing: 16) {
-                if visiblePlaylists.isEmpty {
-                    emptyView
-                } else {
-                    playlistGrid
-                }
-                if p.totalCount > 0 {
-                    NumericPaginationBar(
-                        page: $page,
-                        totalPages: p.totalPages,
-                        pageSize: $pageSize,
-                        totalCount: p.totalCount,
-                        onApply: { Task { await playlists.loadList(filter: filter, page: page, pageSize: pageSize) } }
-                    )
-                    .padding(.horizontal, 14)
+        } content: {
+            if case .error(let msg) = p.state, p.playlists.isEmpty {
+                errorRetryView(message: msg)
+            } else if p.playlists.isEmpty {
+                emptyView
+            } else {
+                VStack(spacing: 16) {
+                    if visiblePlaylists.isEmpty {
+                        emptyView
+                    } else {
+                        playlistGrid
+                    }
+                    if p.totalCount > 0 {
+                        NumericPaginationBar(
+                            page: $page,
+                            totalPages: p.totalPages,
+                            pageSize: $pageSize,
+                            totalCount: p.totalCount,
+                            onApply: { Task { await playlists.loadList(filter: effectiveFilter, page: page, pageSize: pageSize) } }
+                        )
+                        .padding(.horizontal, 14)
+                    }
                 }
             }
         }
     }
 
+    private var effectiveFilter: PlaylistFilter {
+        auth.isSelfHostedCloudSession ? .owned : filter
+    }
+
     private var taskKey: String {
-        "\(filter.rawValue)|\(auth.state)|\(auth.sessionRevision)"
+        "\(effectiveFilter.rawValue)|\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
     }
 
     private var partition: PlaylistService.ListPartition {
-        playlists.partition(for: filter)
+        playlists.partition(for: effectiveFilter)
     }
 
 
@@ -202,6 +216,10 @@ struct PlaylistsView: View {
 
     private func handlePlaylistScrollOffset(_ newOffset: CGFloat) {
         scrollTracker.offset = newOffset
+        let canScrollBottom = viewportController.distanceToBottom > 110
+        if showsScrollToBottomButton != canScrollBottom {
+            showsScrollToBottomButton = canScrollBottom
+        }
         if newOffset > 68 {
             if !showsQuickScrollButtons { showsQuickScrollButtons = true }
             hideQuickButtonsTask?.cancel()
@@ -294,15 +312,15 @@ struct PlaylistsView: View {
     }
 
     private var currentUserName: String {
-        auth.user?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        auth.effectiveCloudUserName
     }
 
 
     private var emptyView: some View {
         EmptyStateView(
-            title: LocalizedStringKey(partition.totalPages > 1 ? "本页暂无可显示的播放列表" : (filter == .owned ? "还没有自己的播放列表" : "暂无播放列表")),
+            title: LocalizedStringKey(partition.totalPages > 1 ? "本页暂无可显示的播放列表" : (effectiveFilter == .owned ? "还没有自己的播放列表" : "暂无播放列表")),
             systemImage: "rectangle.stack.badge.plus",
-            message: filter == .owned ? "创建或收藏歌单后将显示在这里" : "收藏推荐歌单后将显示在这里"
+            message: effectiveFilter == .owned ? "创建或收藏歌单后将显示在这里" : "收藏推荐歌单后将显示在这里"
         )
         .frame(minHeight: 320)
     }
@@ -313,7 +331,7 @@ struct PlaylistsView: View {
             systemImage: "wifi.exclamationmark",
             message: LocalizedStringKey(message),
             actionTitle: "重试",
-            action: { Task { await playlists.loadList(filter: filter, page: page, pageSize: pageSize) } }
+            action: { Task { await playlists.loadList(filter: effectiveFilter, page: page, pageSize: pageSize) } }
         )
         .frame(minHeight: 280)
     }
@@ -323,13 +341,21 @@ struct PlaylistsView: View {
             Image(systemName: "person.crop.circle.badge.questionmark")
                 .font(.system(size: 48))
                 .foregroundStyle(NeiroTheme.textSecondary)
-            Text("请先登录 asmr.one 账户")
+            Text(LocalizedStringKey(auth.isSelfHostedCloudSession ? "请登录当前自建服务器" : "请先登录 asmr.one 账户"))
                 .font(.headline)
                 .foregroundStyle(NeiroTheme.textPrimary)
-            Text("登录后可管理你的播放列表")
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
-            Button("登录") { showLogin = true }
+            if !auth.isSelfHostedCloudSession {
+                Text("登录后可管理你的播放列表")
+                    .font(.subheadline)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+            }
+            Button("登录") {
+                if auth.isSelfHostedCloudSession {
+                    SelfHostedLoginPresenter.presentActiveServerEditor()
+                } else {
+                    showLogin = true
+                }
+            }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 22)

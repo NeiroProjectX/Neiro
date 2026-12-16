@@ -165,6 +165,53 @@ final class ReviewAPIContractTests: XCTestCase {
         XCTAssertEqual(ReviewContractURLProtocol.requestCount(host: host), 3)
     }
 
+    @MainActor
+    func testProgressWriteDoesNotTriggerReviewWritingState() async throws {
+        let (api, host, session) = makeAPI()
+        defer { session.invalidateAndCancel(); ReviewContractURLProtocol.remove(host: host) }
+        let auth = AuthSession(api: ReviewBatchAuthAPI(client: api.client), keychain: ReviewBatchKeychain())
+        await auth.login(name: "owner", password: "test")
+        let service = UserReviewService(api: api, auth: auth)
+        await service.ensureSynced()
+
+        ReviewContractURLProtocol.respond(host: host, responses: [
+            (200, #"{"works":[],"pagination":{"currentPage":1,"pageSize":100,"totalCount":0}}"#),
+            (200, #"{"message":"updated"}"#),
+            (200, #"{"message":"saved"}"#)
+        ])
+        await service.ensureCompleteReview(for: 1)
+
+        let work = try JSONDecoder().decode(Work.self, from: Data(#"{"id":1,"title":"one"}"#.utf8))
+        ReviewContractURLProtocol.hold(host: host)
+        let progressTask = Task {
+            await service.updateProgress(work: work, to: .listening)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(service.progressWritingWorks.contains(1))
+        XCTAssertTrue(service.reviewWritingWorks.isEmpty, "更新作品进度时不得触发评价区写入骨架态")
+        XCTAssertTrue(service.writingWorks.contains(1))
+
+        ReviewContractURLProtocol.release(host: host)
+        let updated = await progressTask.value
+        XCTAssertTrue(updated)
+        XCTAssertTrue(service.progressWritingWorks.isEmpty)
+        XCTAssertTrue(service.writingWorks.isEmpty)
+
+        ReviewContractURLProtocol.hold(host: host)
+        let reviewTask = Task {
+            await service.saveReview(workID: 1, rating: 5, reviewText: "nice", progress: .listening)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(service.reviewWritingWorks.contains(1))
+        XCTAssertTrue(service.progressWritingWorks.isEmpty, "仅更新评分与评论时状态按钮不应变成更新中")
+        XCTAssertTrue(service.writingWorks.contains(1))
+
+        ReviewContractURLProtocol.release(host: host)
+        let saved = await reviewTask.value
+        XCTAssertTrue(saved)
+        XCTAssertTrue(service.reviewWritingWorks.isEmpty)
+    }
+
     func testPageSelectionAccumulatesAndDeduplicates() throws {
         let one = try JSONDecoder().decode(Work.self, from: Data(#"{"id":1,"title":"one"}"#.utf8))
         let two = try JSONDecoder().decode(Work.self, from: Data(#"{"id":2,"title":"two"}"#.utf8))
@@ -201,12 +248,23 @@ final class ReviewAPIContractTests: XCTestCase {
 
 private final class ReviewContractURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var requests: [String: URLRequest] = [:]
-    private static var counts: [String: Int] = [:]
-    private static var responses: [String: [(Int, String)]] = [:]
+    nonisolated(unsafe) private static var requests: [String: URLRequest] = [:]
+    nonisolated(unsafe) private static var counts: [String: Int] = [:]
+    nonisolated(unsafe) private static var responses: [String: [(Int, String)]] = [:]
+    nonisolated(unsafe) private static var holds: [String: DispatchSemaphore] = [:]
     static func respond(host: String, responses values: [(Int, String)]) {
         lock.lock(); defer { lock.unlock() }
         responses[host] = values
+    }
+    static func hold(host: String) {
+        lock.lock(); defer { lock.unlock() }
+        holds[host] = DispatchSemaphore(value: 0)
+    }
+    static func release(host: String) {
+        lock.lock()
+        let sem = holds.removeValue(forKey: host)
+        lock.unlock()
+        sem?.signal()
     }
 
     static func request(host: String) -> URLRequest? {
@@ -222,6 +280,7 @@ private final class ReviewContractURLProtocol: URLProtocol {
         requests.removeValue(forKey: host)
         counts.removeValue(forKey: host)
         responses.removeValue(forKey: host)
+        holds.removeValue(forKey: host)?.signal()
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -248,7 +307,9 @@ private final class ReviewContractURLProtocol: URLProtocol {
         Self.requests[host] = captured
         Self.counts[host, default: 0] += 1
         let configured = Self.responses[host]?.isEmpty == false ? Self.responses[host]?.removeFirst() : nil
+        let holdSemaphore = Self.holds[host]
         Self.lock.unlock()
+        holdSemaphore?.wait()
         let response = HTTPURLResponse(url: request.url!, statusCode: configured?.0 ?? 200, httpVersion: nil, headerFields: nil)!
         let defaultJSON = request.httpMethod == "GET"
             ? #"{"works":[],"pagination":{"currentPage":1,"pageSize":20,"totalCount":0}}"#

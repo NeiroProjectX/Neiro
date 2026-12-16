@@ -437,6 +437,33 @@ final class WindowMiniPlayerOverlayTests: XCTestCase {
         await dismiss(sheet)
     }
 
+    func testLaunchSplashSuppressesMiniPlayerBarUntilFinished() async throws {
+        let overlay = WindowMiniPlayerOverlay(playbackAvailable: { true })
+        let coordinator = PlayerPresentationCoordinator()
+        let root = UIViewController()
+        let window = try makeWindow(root)
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        let state = MiniPlayerSplashTestState()
+        let host = UIHostingController(rootView: MiniPlayerSplashTestPage(overlay: overlay, coordinator: coordinator, state: state))
+        root.addChild(host)
+        root.view.addSubview(host.view)
+        host.view.frame = window.bounds
+        host.didMove(toParent: root)
+        host.view.layoutIfNeeded()
+
+        try await waitUntil { findBar(in: window) != nil }
+        let bar = try XCTUnwrap(findBar(in: window))
+        XCTAssertTrue(bar.isHidden, "开屏动画未结束前不应显示窗口级迷你播放条")
+        XCTAssertEqual(bar.alpha, 0, accuracy: 0.001)
+        XCTAssertNil(bar.hitTest(CGPoint(x: 20, y: 20), with: nil))
+
+        state.isSplashActive = false
+        try await waitUntil { !bar.isHidden && bar.alpha >= 0.99 }
+        XCTAssertFalse(bar.isHidden)
+        XCTAssertEqual(bar.alpha, 1, accuracy: 0.01)
+    }
+
     private func register(_ overlay: WindowMiniPlayerOverlay, in parent: UIViewController,
                           coordinator: PlayerPresentationCoordinator? = nil) -> UIViewController {
         let host = UIHostingController(rootView: WindowMiniPlayerRegistration(
@@ -494,6 +521,25 @@ private enum MiniPlayerOverlayTestWaitError: Error { case timeout }
 @MainActor @Observable
 private final class MiniPlayerSheetTestPresentation {
     var isPresented = false
+}
+
+@MainActor @Observable
+private final class MiniPlayerSplashTestState {
+    var isSplashActive = true
+}
+
+private struct MiniPlayerSplashTestPage: View {
+    let overlay: WindowMiniPlayerOverlay
+    let coordinator: PlayerPresentationCoordinator
+    @Bindable var state: MiniPlayerSplashTestState
+
+    var body: some View {
+        Color.clear
+            .background {
+                WindowMiniPlayerRegistration(overlay: overlay, coordinator: coordinator, onActivate: { _ in })
+            }
+            .environment(\.isLaunchSplashActive, state.isSplashActive)
+    }
 }
 
 /// 验证 SwiftUI sheet 宿主链中的登记时机。

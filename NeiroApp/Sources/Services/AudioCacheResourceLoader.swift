@@ -53,6 +53,7 @@ enum AudioCacheResourceLoaderError: Error, Equatable, LocalizedError, Sendable {
 final class AudioResourceGenerationGate: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Int
+    private var standbyValue: Int?
 
     init(initialValue: Int = 0) {
         value = initialValue
@@ -61,12 +62,20 @@ final class AudioResourceGenerationGate: @unchecked Sendable {
     func advance(to newValue: Int) {
         lock.lock()
         value = newValue
+        standbyValue = nil
+        lock.unlock()
+    }
+
+    /// 预载下一轨期间放行待机代次，切换或废除后立即收回。
+    func setStandby(_ newStandbyValue: Int?) {
+        lock.lock()
+        standbyValue = newStandbyValue
         lock.unlock()
     }
 
     func isCurrent(_ generation: Int) -> Bool {
         lock.lock()
-        let result = value == generation
+        let result = (value == generation) || (standbyValue == generation)
         lock.unlock()
         return result
     }

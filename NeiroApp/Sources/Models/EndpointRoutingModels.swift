@@ -51,6 +51,8 @@ struct APIEndpoint: Sendable, Equatable, Hashable, Identifiable {
         case official
         /// 非官方镜像（100/200/300 等）。
         case mirror
+        /// 用户自建 Kikoeru 服务器。
+        case selfHosted
     }
 }
 

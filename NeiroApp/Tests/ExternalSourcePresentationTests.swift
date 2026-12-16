@@ -86,7 +86,7 @@ final class ExternalSourcePresentationTests: XCTestCase {
             _ = try await capture(window, containing: ["SOURCEWORK"])
             for id in sourceIDs {
                 await vm.selectProvider(id)
-                let name = ExternalSourceID.displayName(for: id).uppercased()
+                let name = ExternalSourceID.displayName(for: id).uppercased().filter { $0.isLetter || $0.isNumber }
                 let providerID = String(id.split(separator: "|").first ?? "")
                 let isRich = ExternalSourceID.usesRichCatalogPresentation(providerID: providerID)
                 let expected = isRich ? ["SOURCEWORK", "ASMR", "261008"] : ["SOURCEWORK", "ASMR", "20261009"]

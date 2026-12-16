@@ -57,7 +57,7 @@ struct MiniPlayer: View {
                     }
                     .onLongPressGesture(minimumDuration: 0.5, maximumDistance: 24) {
                         guard !player.isPlaying else { return }
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        NeiroHaptics.impact(.medium)
                         withAnimation(.easeInOut(duration: 0.25)) {
                             player.clearCurrentTrack()
                         }
@@ -103,7 +103,7 @@ struct MiniPlayer: View {
                 DragGesture(minimumDistance: 20)
                     .onEnded { value in
                         guard !player.isPlaying, value.translation.height > 30 else { return }
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        NeiroHaptics.impact(.light)
                         withAnimation(.easeInOut(duration: 0.25)) {
                             player.clearCurrentTrack()
                         }
@@ -125,7 +125,7 @@ struct MiniPlayer: View {
                 RemoteImage(url: url, contentMode: .fill,
                             targetPointSize: CGSize(width: 184, height: 184),
                             fallbackImage: ExternalFallbackArtwork.image(for: track.sourceMount))
-                    .environment(\.sourceRequestContext, track.imageRequestContext)
+                    .environment(\.sourceRequestContext, track.liveImageRequestContext)
             } else if let logo = ExternalFallbackArtwork.image(for: track.sourceMount) {
                 Image(uiImage: logo)
                     .resizable()

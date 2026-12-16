@@ -75,6 +75,40 @@ final class AgeWorksViewModel {
         ])
     }
 
+    private func fetchWorksPage(
+        page: Int,
+        pageSize: Int,
+        order: WorkOrder,
+        sort: WorkSort,
+        subtitle: Int
+    ) async throws -> WorksResponse {
+        if api.client.isSelfHostedActive {
+            switch group {
+            case .general:
+                return try await api.getWorks(
+                    page: page, pageSize: pageSize, order: order, sort: sort,
+                    subtitle: subtitle, nsfw: 1
+                )
+            case .adult:
+                return try await api.getWorks(
+                    page: page, pageSize: pageSize, order: order, sort: sort,
+                    subtitle: subtitle, nsfw: 2
+                )
+            case .r15:
+                return WorksResponse(
+                    works: [],
+                    pagination: Pagination(currentPage: page, pageSize: pageSize, totalCount: 0)
+                )
+            }
+        }
+        return try await api.search(
+            expression: expression,
+            page: page, pageSize: pageSize,
+            order: order, sort: sort,
+            subtitle: subtitle
+        )
+    }
+
     /// 刷新第一页；失败保留旧列表并恢复最后成功的分页和筛选条件。
     func loadFirst() async {
         isLoading = true
@@ -91,10 +125,13 @@ final class AgeWorksViewModel {
         var resp: WorksResponse?
         var failureMessage: String?
         do {
-            resp = try await api.search(expression: expression,
-                                        page: requestedPage, pageSize: requestedPageSize,
-                                        order: requestedOrder, sort: requestedSort,
-                                        subtitle: requestedSubtitle ? 1 : 0)
+            resp = try await fetchWorksPage(
+                page: requestedPage,
+                pageSize: requestedPageSize,
+                order: requestedOrder,
+                sort: requestedSort,
+                subtitle: requestedSubtitle ? 1 : 0
+            )
             succeeded = true
         } catch {
             failureMessage = NetworkErrorText.message(for: error)
@@ -108,19 +145,35 @@ final class AgeWorksViewModel {
             requestedSort: requestedSort,
             requestedSubtitle: requestedSubtitle
         ) else { return }  // 迟到：不改任何状态（包括 isLoading）
+        var effectivePageSize = requestedPageSize
         if succeeded, let resp {
             works = resp.works
             totalCount = resp.pagination.totalCount
+            if api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
+                effectivePageSize = resp.pagination.pageSize
+            }
             cacheCovers(for: resp.works)
         } else if let msg = failureMessage {
             self.error = msg
         }
+        let resolvedBaseline: PaginationSuccessBaseline
+        if succeeded, effectivePageSize != d.displayPageSize {
+            resolvedBaseline = PaginationSuccessBaseline(
+                page: d.displayPage,
+                pageSize: effectivePageSize,
+                order: d.displayOrder,
+                sort: d.displaySort,
+                subtitle: d.displaySubtitle
+            )
+        } else {
+            resolvedBaseline = d.newBaseline
+        }
         currentPage = d.displayPage
-        pageSize = d.displayPageSize
+        pageSize = effectivePageSize
         order = d.displayOrder
         sort = d.displaySort
         subtitle = d.displaySubtitle
-        successBaseline = d.newBaseline
+        successBaseline = resolvedBaseline
         isLoading = false
     }
 
@@ -141,10 +194,13 @@ final class AgeWorksViewModel {
         var resp: WorksResponse?
         var failureMessage: String?
         do {
-            resp = try await api.search(expression: expression,
-                                        page: requestedPage, pageSize: requestedPageSize,
-                                        order: requestedOrder, sort: requestedSort,
-                                        subtitle: requestedSubtitle ? 1 : 0)
+            resp = try await fetchWorksPage(
+                page: requestedPage,
+                pageSize: requestedPageSize,
+                order: requestedOrder,
+                sort: requestedSort,
+                subtitle: requestedSubtitle ? 1 : 0
+            )
             succeeded = true
         } catch {
             failureMessage = NetworkErrorText.message(for: error)
@@ -158,19 +214,35 @@ final class AgeWorksViewModel {
             requestedSort: requestedSort,
             requestedSubtitle: requestedSubtitle
         ) else { return }  // 迟到：不改任何状态（包括 isLoading）
+        var effectivePageSize = requestedPageSize
         if succeeded, let resp {
             works = resp.works
             totalCount = resp.pagination.totalCount
+            if api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
+                effectivePageSize = resp.pagination.pageSize
+            }
             cacheCovers(for: resp.works)
         } else if let msg = failureMessage {
             self.error = msg
         }
+        let resolvedBaseline: PaginationSuccessBaseline
+        if succeeded, effectivePageSize != d.displayPageSize {
+            resolvedBaseline = PaginationSuccessBaseline(
+                page: d.displayPage,
+                pageSize: effectivePageSize,
+                order: d.displayOrder,
+                sort: d.displaySort,
+                subtitle: d.displaySubtitle
+            )
+        } else {
+            resolvedBaseline = d.newBaseline
+        }
         currentPage = d.displayPage
-        pageSize = d.displayPageSize
+        pageSize = effectivePageSize
         order = d.displayOrder
         sort = d.displaySort
         subtitle = d.displaySubtitle
-        successBaseline = d.newBaseline
+        successBaseline = resolvedBaseline
         isLoading = false
     }
 

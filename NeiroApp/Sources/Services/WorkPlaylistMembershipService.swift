@@ -35,17 +35,28 @@ final class WorkPlaylistMembershipService {
 
     // MARK: - 账户生命周期
 
-    private var currentAccountKey: String? { auth.authenticatedSessionKey }
+    private var currentAccountKey: String? { auth.effectiveCloudSessionKey }
 
-    /// 同步认证身份与缓存生命周期；账户变化、退出或会话过期时清空缓存。
+    /// 同步认证或自建服务器身份与缓存生命周期；变化或退出时清空缓存。
     func ensureSynced() async {
-        switch auth.state {
-        case .authenticated:
+        if auth.isCloudAuthenticated {
             guard let key = currentAccountKey, !key.isEmpty else { return }
             if key != accountKey {
                 clearCaches()
                 accountKey = key
             }
+            return
+        }
+        if auth.isSelfHostedCloudSession {
+            if accountKey != nil || !membership.isEmpty {
+                clearCaches()
+            }
+            accountKey = nil
+            return
+        }
+        switch auth.state {
+        case .authenticated:
+            break
         case .loggedOut, .expired:
             if accountKey != nil || !membership.isEmpty {
                 clearCaches()
@@ -95,7 +106,7 @@ final class WorkPlaylistMembershipService {
 
     /// 完整分页后才替换权威集合；超限、失败或响应过期均保留旧值，避免抹掉乐观更新。
     func loadMembership(workID: Int) async {
-        guard auth.state == .authenticated else { return }
+        guard auth.isCloudAuthenticated else { return }
         guard !loadingWorks.contains(workID) else { return }
         membershipGeneration[workID, default: 0] += 1
         let gen = membershipGeneration[workID]!
@@ -160,7 +171,7 @@ final class WorkPlaylistMembershipService {
 
     /// 记录加入并使此前 GET 失效，系统列表不计入自建列表数量。
     func markAdded(workID: Int, playlistID: String, isSystemPlaylist: Bool = false) {
-        guard auth.state == .authenticated, isCurrentIdentity(accountKey) else { return }
+        guard auth.isCloudAuthenticated, isCurrentIdentity(accountKey) else { return }
         membershipGeneration[workID, default: 0] += 1
         membership[workID, default: []].insert(playlistID)
         if !isSystemPlaylist { nonSystemMembership[workID, default: []].insert(playlistID) }
@@ -168,7 +179,7 @@ final class WorkPlaylistMembershipService {
 
     /// 乐观记录作品已从播放列表移除，并使此前的 GET 响应失效。
     func markRemoved(workID: Int, playlistID: String) {
-        guard auth.state == .authenticated, isCurrentIdentity(accountKey) else { return }
+        guard auth.isCloudAuthenticated, isCurrentIdentity(accountKey) else { return }
         membershipGeneration[workID, default: 0] += 1
         membership[workID, default: []].remove(playlistID)
         nonSystemMembership[workID, default: []].remove(playlistID)
@@ -176,7 +187,7 @@ final class WorkPlaylistMembershipService {
 
     /// 乐观更新作品是否位于收藏列表，并使此前的 GET 响应失效。
     func setFavourite(workID: Int, playlistID: String, isFavourite: Bool) {
-        guard auth.state == .authenticated, isCurrentIdentity(accountKey) else { return }
+        guard auth.isCloudAuthenticated, isCurrentIdentity(accountKey) else { return }
         membershipGeneration[workID, default: 0] += 1
         if isFavourite {
             membership[workID, default: []].insert(playlistID)
@@ -196,6 +207,8 @@ final class WorkPlaylistMembershipService {
             return "登录已过期，请重新登录"
         case .transport:
             return "网络连接失败，请检查网络后重试"
+        case .custom(let msg):
+            return msg
         default:
             return "无法查询列表状态"
         }

@@ -222,6 +222,8 @@ final class AppearancePresentationTests: XCTestCase {
             }
         }
         presentation.isPresented = false
+        // 让 SwiftUI 完成 isPresented 复位与宿主清理，再销毁测试 UIWindow。
+        try? await Task.sleep(for: .milliseconds(20))
     }
 
     private func retireWindow<Content: View>(_ host: AppearanceTestHostingController<Content>,

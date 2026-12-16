@@ -14,6 +14,17 @@ command -v xcrun >/dev/null || { echo 'The iOS archive dependency build requires
 OUTPUT="$BUILT_PRODUCTS_DIR/NeiroArchiveNative"
 WORK="$TARGET_TEMP_DIR/SubtitleArchive"
 mkdir -p "$OUTPUT" "$WORK"
+
+CACHE_VARIANT="${CONFIGURATION:-Release}-${PLATFORM_NAME:-unknown}-${ARCHS// /-}"
+CACHE_LIB=""
+if [[ -n "${NEIRO_ARCHIVE_CACHE_DIR:-}" ]]; then
+  CACHE_LIB="$NEIRO_ARCHIVE_CACHE_DIR/$CACHE_VARIANT/libneiroarchive_combined.a"
+  if [[ -s "$CACHE_LIB" ]]; then
+    cp "$CACHE_LIB" "$OUTPUT/libneiroarchive_combined.a"
+    exit 0
+  fi
+fi
+
 LIBRARIES=()
 for ARCH in $ARCHS; do
   NATIVE_BUILD="$WORK/$ARCH"
@@ -38,3 +49,8 @@ for ARCH in $ARCHS; do
   LIBRARIES+=("$COMBINED")
 done
 xcrun lipo -create "${LIBRARIES[@]}" -output "$OUTPUT/libneiroarchive_combined.a"
+
+if [[ -n "$CACHE_LIB" ]]; then
+  mkdir -p "$(dirname "$CACHE_LIB")"
+  cp "$OUTPUT/libneiroarchive_combined.a" "$CACHE_LIB"
+fi

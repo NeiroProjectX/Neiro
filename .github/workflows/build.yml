@@ -46,27 +46,48 @@ jobs:
           fi
 
       - name: Install XcodeGen
-        run: brew install xcodegen cmake
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+            brew install xcodegen cmake
+          fi
 
       - name: Check bundled licence copies are identical
         run: bash tools/check_license_sync.sh
 
-      - name: Verify Audio DSP C Core with Clang Sanitizers
-        run: |
-          NEIRO_DSP_SANITIZER=address bash tools/test_audio_dsp.sh
-          NEIRO_DSP_SANITIZER=undefined bash tools/test_audio_dsp.sh
+      - name: Restore Xcode test build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/DerivedData
+            build/ArchiveNativeCache
+          key: ${{ runner.os }}-public-test-${{ hashFiles('project.yml', 'ThirdParty/**', 'NeiroApp/NativeArchive/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-public-test-${{ hashFiles('project.yml', 'ThirdParty/**', 'NeiroApp/NativeArchive/**') }}-
+            ${{ runner.os }}-public-test-
 
       - name: Compile and run XCTest
         env:
           TEST_SCOPE: ${{ inputs.test_scope || 'full' }}
+          NEIRO_ARCHIVE_CACHE_DIR: ${{ github.workspace }}/build/ArchiveNativeCache
         run: |
           case "$TEST_SCOPE" in
-            full) bash tools/test_ios.sh ;;
+            full) REGRESSION_SCOPE=full bash tools/test_ui_regressions.sh ;;
             integration)
+              NEIRO_DSP_SANITIZER=address bash tools/test_audio_dsp.sh
+              NEIRO_DSP_SANITIZER=undefined bash tools/test_audio_dsp.sh
               bash tools/test_integration.sh
               ;;
             *) echo "Unknown test scope: $TEST_SCOPE" >&2; exit 2 ;;
           esac
+
+      - name: Save Xcode test build cache
+        if: ${{ always() && !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/DerivedData
+            build/ArchiveNativeCache
+          key: ${{ runner.os }}-public-test-${{ hashFiles('project.yml', 'ThirdParty/**', 'NeiroApp/NativeArchive/**') }}-${{ github.run_id }}
 
       - name: Upload test results
         if: always()
@@ -211,15 +232,28 @@ jobs:
         run: xcodebuild -version
 
       - name: Install XcodeGen
-        run: brew install xcodegen cmake
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+            brew install xcodegen cmake
+          fi
+
+      - name: Restore native archive cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/ArchiveNativeCache
+          key: ${{ runner.os }}-public-archive-native-${{ hashFiles('project.yml', 'ThirdParty/**', 'NeiroApp/NativeArchive/**') }}
+          restore-keys: |
+            ${{ runner.os }}-public-archive-native-
 
       - name: Generate Xcode project
         run: xcodegen generate
 
       - name: Archive (unsigned)
+        id: archive_step
         env:
           MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          NEIRO_ARCHIVE_CACHE_DIR: ${{ github.workspace }}/build/ArchiveNativeCache
         run: |
           echo "Building Neiro ${MARKETING_VERSION} (build ${BUILD_NUMBER})"
           xcodebuild archive \
@@ -236,6 +270,13 @@ jobs:
             CODE_SIGN_ENTITLEMENTS="" \
             EXPANDED_CODE_SIGN_IDENTITY=""
 
+      - name: Save native archive cache
+        if: ${{ steps.archive_step.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build/ArchiveNativeCache
+          key: ${{ runner.os }}-public-archive-native-${{ hashFiles('project.yml', 'ThirdParty/**', 'NeiroApp/NativeArchive/**') }}
+
       - name: Package IPA
         env:
           IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
@@ -248,8 +289,8 @@ jobs:
           cp -R build/Neiro.xcarchive/Products/Applications/Neiro.app build/Payload/
           cd build
           zip -qr "$IPA_NAME" Payload
-          shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          shasum -a 256 "$IPA_NAME" | awk '{print $1}' > ipa.sha256
+          cat ipa.sha256
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
@@ -257,7 +298,7 @@ jobs:
           name: Neiro-IPA
           path: |
             build/*.ipa
-            build/SHA256SUMS.txt
+            build/ipa.sha256
           if-no-files-found: error
 
   release:
@@ -303,7 +344,7 @@ jobs:
             } >> "$NOTES_FILE"
           fi
 
-          SHA256_VALUE="$(awk 'NR==1 {print $1}' dist/SHA256SUMS.txt)"
+          SHA256_VALUE="$(tr -d '[:space:]' < dist/ipa.sha256)"
           {
             printf '\n### 构建与校验信息\n\n'
             printf -- '- **版本**：`v%s`（构建号 `%s`）\n' "$MARKETING_VERSION" "$BUILD_NUMBER"
@@ -313,6 +354,22 @@ jobs:
               printf -- '- **SHA-256**：`%s`\n' "$SHA256_VALUE"
             fi
           } >> "$NOTES_FILE"
+
+          IPA_SIZE="$(wc -c < "dist/$IPA_NAME" | tr -d '[:space:]')"
+          RELEASES_JSON="$RUNNER_TEMP/releases.json"
+          gh api "repos/${REPO_SLUG}/releases?per_page=30" > "$RELEASES_JSON" || echo '[]' > "$RELEASES_JSON"
+          python3 tools/update_altstore_source.py \
+            --template altstore-source.json \
+            --output dist/altstore-source.json \
+            --repo "$REPO_SLUG" \
+            --tag "$RELEASE_TAG" \
+            --version "$MARKETING_VERSION" \
+            --build-version "$BUILD_NUMBER" \
+            --ipa-name "$IPA_NAME" \
+            --ipa-size "$IPA_SIZE" \
+            --sha256 "$SHA256_VALUE" \
+            --notes-file "$NOTES_FILE" \
+            --releases-json "$RELEASES_JSON"
 
           # 先建草稿上传并校验产物字节大小，全部通过后再正式公开；异常时只清理草稿，不占用版本号。
           python3 - <<'PY'
@@ -325,7 +382,7 @@ jobs:
           ref_type = os.environ["REF_TYPE"]
           ipa_name = os.environ["IPA_NAME"]
           ipa_path = Path("dist") / ipa_name
-          sums_path = Path("dist") / "SHA256SUMS.txt"
+          source_json_path = Path("dist") / "altstore-source.json"
           notes_text = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
 
           ipa_size = ipa_path.stat().st_size
@@ -354,8 +411,8 @@ jobs:
           })
           endpoint = f"releases/{draft['id']}"
           try:
-              subprocess.run(["gh", "release", "upload", draft_tag, str(ipa_path), str(sums_path),
-                              "--repo", repo, "--clobber"], check=True)
+              subprocess.run(["gh", "release", "upload", draft_tag, str(ipa_path),
+                              str(source_json_path), "--repo", repo, "--clobber"], check=True)
               uploaded = api(endpoint)
               if not any(a.get("name") == ipa_name and a.get("state") == "uploaded"
                          and a.get("size") == ipa_size for a in uploaded.get("assets", [])):

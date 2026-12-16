@@ -48,6 +48,19 @@ final class AvatarStore {
         currentAvatar = key.flatMap { loadAvatar(forKey: $0) }
     }
 
+    /// 为自建服务器生成独立本地头像键（仅保存本机，不上传服务端）。
+    nonisolated static func selfHostedAccountKey(serverID: UUID) -> String {
+        "selfhosted-\(serverID.uuidString)"
+    }
+
+    /// 统一外源入口 `Exosite` 使用的单账号本地头像键（仅保存本机）。
+    nonisolated static let exositeAccountKey = "external-exosite"
+
+    /// 为单个外源网站生成的旧版独立本地头像键（用于无损兼容回退与清理）。
+    nonisolated static func externalAccountKey(providerID: String) -> String {
+        "external-\(providerID)"
+    }
+
     /// 读取或缓存指定账号键对应的自定义头像（供多账号管理列表展示与单独配置）。
     func avatar(forAccountKey key: String) -> UIImage? {
         if key == currentAccountKey, let currentAvatar {
@@ -80,6 +93,68 @@ final class AvatarStore {
         } catch {
             return .failure
         }
+    }
+
+    /// 读取指定自建服务器的自定义本地头像。
+    func avatar(forSelfHostedServerID id: UUID) -> UIImage? {
+        avatar(forAccountKey: Self.selfHostedAccountKey(serverID: id))
+    }
+
+    @discardableResult
+    func saveAvatar(_ image: UIImage, forSelfHostedServerID id: UUID) -> SaveResult {
+        saveAvatar(image, forAccountKey: Self.selfHostedAccountKey(serverID: id))
+    }
+
+    @discardableResult
+    func removeAvatar(forSelfHostedServerID id: UUID) -> RemoveResult {
+        removeAvatar(forAccountKey: Self.selfHostedAccountKey(serverID: id))
+    }
+
+    /// 读取统一外源入口 `Exosite` 头像；若尚未设置则按需无损回退至旧版单站头像。
+    func exositeAvatar(preferredLegacyProviderID: String? = nil) -> UIImage? {
+        if let direct = avatar(forAccountKey: Self.exositeAccountKey) {
+            return direct
+        }
+        var candidates: [String] = []
+        if let preferredLegacyProviderID {
+            candidates.append(preferredLegacyProviderID)
+        }
+        candidates.append(contentsOf: ExternalSourceID.allProviderIDs)
+        for id in candidates {
+            if let legacy = avatar(forAccountKey: Self.externalAccountKey(providerID: id)) {
+                return legacy
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    func saveExositeAvatar(_ image: UIImage) -> SaveResult {
+        saveAvatar(image, forAccountKey: Self.exositeAccountKey)
+    }
+
+    @discardableResult
+    func removeExositeAvatar() -> RemoveResult {
+        let primary = removeAvatar(forAccountKey: Self.exositeAccountKey)
+        for id in ExternalSourceID.allProviderIDs {
+            _ = removeAvatar(forAccountKey: Self.externalAccountKey(providerID: id))
+        }
+        return primary
+    }
+
+    /// 读取指定外源网站的自定义本地头像。
+    func avatar(forExternalProviderID providerID: String) -> UIImage? {
+        avatar(forAccountKey: Self.externalAccountKey(providerID: providerID))
+    }
+
+    @discardableResult
+    func saveAvatar(_ image: UIImage, forExternalProviderID providerID: String) -> SaveResult {
+        saveAvatar(image, forAccountKey: Self.externalAccountKey(providerID: providerID))
+    }
+
+    @discardableResult
+    func removeAvatar(forExternalProviderID providerID: String) -> RemoveResult {
+        removeAvatar(forAccountKey: Self.externalAccountKey(providerID: providerID))
     }
 
     /// 移除多账号列表中指定账号的自定义头像，恢复默认图标。

@@ -57,9 +57,9 @@ struct SubtitleWorkGroupView: View {
                     }
                 }
 
-                if isSearching {
+                NeiroSkeletonCrossfade(isLoading: isSearching) {
                     DirectoryRowsSkeleton(count: 3, horizontalPadding: 0)
-                } else {
+                } content: {
                     let filtered = matches.filter { SubtitleWorkLookup.reference(for: $0).identityKey != currentWork?.identityKey }
                     if !filtered.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
@@ -341,23 +341,33 @@ struct SubtitleAssetView: View {
 
                     Divider()
 
-                    switch source == nil ? LyricsStore.State.idle : lyrics.state(for: key) {
-                    case .idle, .loading:
-                        if source != nil {
-                            FilePreviewSkeleton(kind: .text, showsModeBar: false, showsEncodingBar: false)
+                    let lyricsState = source == nil ? LyricsStore.State.idle : lyrics.state(for: key)
+                    let isLyricsSkeleton: Bool = {
+                        guard source != nil else { return false }
+                        switch lyricsState {
+                        case .idle, .loading: return true
+                        case .failed, .loaded: return false
                         }
-                    case .failed(let message):
-                        Text(message.neiroLocalized)
-                            .font(.subheadline)
-                            .foregroundStyle(NeiroTheme.dangerText)
-                    case .loaded(let document):
-                        SubtitleDiagnosticsView(diagnostics: document.diagnostics)
-                        Text(showRaw || !document.isSynchronized
-                             ? document.rawText : document.entries.map(\.text).joined(separator: "\n\n"))
-                            .font(showRaw ? .system(size: 13.5).monospacedDigit() : .system(size: 14.5))
-                            .lineSpacing(4)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }()
+                    NeiroSkeletonCrossfade(isLoading: isLyricsSkeleton) {
+                        FilePreviewSkeleton(kind: .text, showsModeBar: false, showsEncodingBar: false)
+                    } content: {
+                        switch lyricsState {
+                        case .idle, .loading:
+                            EmptyView()
+                        case .failed(let message):
+                            Text(message.neiroLocalized)
+                                .font(.subheadline)
+                                .foregroundStyle(NeiroTheme.dangerText)
+                        case .loaded(let document):
+                            SubtitleDiagnosticsView(diagnostics: document.diagnostics)
+                            Text(showRaw || !document.isSynchronized
+                                 ? document.rawText : document.entries.map(\.text).joined(separator: "\n\n"))
+                                .font(showRaw ? .system(size: 13.5).monospacedDigit() : .system(size: 14.5))
+                                .lineSpacing(4)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
                 .padding(.horizontal, 14)

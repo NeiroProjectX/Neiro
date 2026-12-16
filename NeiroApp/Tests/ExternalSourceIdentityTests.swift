@@ -12,7 +12,8 @@ final class ExternalSourceIdentityTests: XCTestCase {
                        instanceID: String = ExternalSourceID.alistMoonInstance,
                        rawWorkKey: String? = nil,
                        catalogRJ: String? = "RJ01728828",
-                       displayTitle: String? = nil) -> SourceMountIdentity {
+                       displayTitle: String? = nil,
+                       sourceBadge: String? = nil) -> SourceMountIdentity {
         SourceMountIdentity(
             providerID: providerID,
             instanceID: instanceID,
@@ -20,7 +21,8 @@ final class ExternalSourceIdentityTests: XCTestCase {
             catalogRJ: catalogRJ,
             sourcePageURL: URL(string: "https://asmrmoon.com/work")!,
             coverURL: URL(string: "https://cover.invalid/RJ01728828.jpg")!,
-            displayTitle: displayTitle)
+            displayTitle: displayTitle,
+            sourceBadge: sourceBadge)
     }
 
     private func descriptor(providerID: String = ExternalSourceID.alistProvider,
@@ -180,16 +182,21 @@ final class ExternalSourceIdentityTests: XCTestCase {
     }
 
     func testSourceIDDisplayAndBadgeNames() {
-        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.alistMoon), "ASMRMoon", "Moon 实例展示名")
-        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.alistGay), "ASMRGay", "Gay 实例展示名")
-        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.hentaiAsmr), "HentaiASMR", "HentaiASMR 展示名")
+        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.alistMoon), "ASMRMOON.COM", "Moon 实例展示名")
+        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.alistGay), "ASMRGAY.COM", "Gay 实例展示名")
+        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.hentaiAsmr), "HENTAIASMR.MOE", "HentaiASMR 展示名")
+        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.japaneseAsmr), "JAPANESEASMR.COM", "JapaneseASMR 展示名")
+        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.asmrHentai), "ASMRHENTAI.NET", "ASMRHentai 展示名")
+        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.asmr18Fans), "ASMR18.FANS", "ASMR18Fans 展示名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.alistMoon), "Moon", "角标短名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.alistGay), "Gay", "角标短名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.hentaiAsmr), "HentaiASMR", "角标短名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.alistProvider), ExternalSourceID.alistProvider,
                        "只传 providerID 时未命中品牌名，回退为原值")
-        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.jasmr), "JASMR", "JASMR 展示名")
+        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.jasmr), "JASMR.NET", "JASMR 展示名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.jasmr), "JASMR", "JASMR 角标短名")
+        XCTAssertEqual(ExternalSourceID.pingSiteID(for: ExternalSourceID.jasmr), "jasmr")
+        XCTAssertEqual(ExternalSourceID.pingSiteID(for: ExternalSourceID.alistMoon), "asmrmoon")
         XCTAssertEqual(ExternalSourceID.defaultProviderID, ExternalSourceID.jasmr)
         XCTAssertEqual(ExternalSourceID.allProviderIDs, [ExternalSourceID.jasmr, ExternalSourceID.asmrHentai,
                                                         ExternalSourceID.asmr18Fans, ExternalSourceID.hentaiAsmr,
@@ -286,5 +293,108 @@ final class ExternalSourceIdentityTests: XCTestCase {
         XCTAssertEqual(TrackNode.rebasedDirectoryPath([0], from: folders, in: [folders[1], folders[0]]), [1])
         XCTAssertEqual(TrackNode.rebasedDirectoryPath([0], from: folders, in: [folders[1]]), [],
                        "旧目录删除后不能跳入仅Unicode外观相同的另一个目录")
+    }
+
+    func testExternalSourcesDefaultsPlacementAndProviderReordering() throws {
+        let suite = "ExternalSourceIdentityTests.placement.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = ExternalSourcesSettings(defaults: defaults)
+        XCTAssertTrue(settings.isEnabled, "外源网站默认处于启用状态")
+        XCTAssertEqual(settings.entryPlacement, .settings, "默认挂载于设置半屏")
+        XCTAssertFalse(settings.isHomeEntryAvailable)
+        XCTAssertFalse(settings.isHomeExternalActive)
+        XCTAssertEqual(settings.orderedProviderIDs, ExternalSourceID.allProviderIDs)
+
+        settings.setEntryPlacement(.home)
+        XCTAssertTrue(settings.isHomeEntryAvailable)
+        settings.selectHomeProvider(ExternalSourceID.alistMoon)
+        XCTAssertTrue(settings.isHomeExternalActive)
+        XCTAssertEqual(settings.activeHomeProviderID, ExternalSourceID.alistMoon)
+
+        // 切回设置模式或关闭总开关时应清除主页激活外源
+        settings.setEntryPlacement(.settings)
+        XCTAssertFalse(settings.isHomeExternalActive)
+        XCTAssertNil(settings.activeHomeProviderID)
+
+        settings.setEntryPlacement(.home)
+        settings.selectHomeProvider(ExternalSourceID.alistGay)
+        settings.clearHomeSelection()
+        XCTAssertNil(settings.activeHomeProviderID)
+
+        let secondID = settings.orderedProviderIDs[1]
+        settings.moveProviders(fromOffsets: IndexSet(integer: 0), toOffset: 2)
+        XCTAssertEqual(settings.orderedProviderIDs[0], secondID)
+
+        let reloaded = ExternalSourcesSettings(defaults: defaults)
+        XCTAssertEqual(reloaded.orderedProviderIDs, settings.orderedProviderIDs)
+        XCTAssertEqual(reloaded.entryPlacement, .home)
+
+        // 验证切换至 Exosite 统一入口时能优先保留最近站点或首站
+        reloaded.clearHomeSelection()
+        reloaded.setSelectedProviderID(ExternalSourceID.japaneseAsmr)
+        reloaded.selectPreferredHomeProvider()
+        XCTAssertEqual(reloaded.activeHomeProviderID, ExternalSourceID.japaneseAsmr)
+    }
+
+    func testSingleSiteCardHidesRedundantSourceBadgeWhileMultiSourceKeepsIt() throws {
+        let m = mount(
+            rawWorkKey: "asmr1/2608",
+            catalogRJ: nil,
+            displayTitle: "2608",
+            sourceBadge: ExternalSourceID.badgeName(for: ExternalSourceID.alistMoon)
+        )
+        let work = try Work(id: ExternalWorkIDAllocator.firstID, title: "Folder 2608", sourceMount: m)
+        XCTAssertEqual(work.displayId, "Moon · 2608")
+        XCTAssertEqual(work.cardDisplayId(hidesSourceBadge: false), "Moon · 2608")
+        XCTAssertEqual(work.cardDisplayId(hidesSourceBadge: true), "2608")
+
+        let rjMount = mount(rawWorkKey: "asmr1/RJ01728828", catalogRJ: "RJ01728828")
+        let rjWork = try Work(
+            id: ExternalWorkIDAllocator.firstID + 1,
+            title: "Work",
+            sourceId: "RJ01728828",
+            sourceMount: rjMount
+        )
+        XCTAssertEqual(rjWork.cardDisplayId(hidesSourceBadge: true), "RJ01728828")
+    }
+
+    func testPerProviderLastViewedWorkRemainsIsolatedAcrossProviderSwitches() throws {
+        let suite = "ExternalSourceIdentityTests.resume.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = ExternalSourcesSettings(defaults: defaults)
+        let registry = ExternalSourceRegistry(settings: settings)
+        let vm = ExternalSourcesViewModel(
+            registry: registry,
+            settings: settings,
+            initialProviderID: ExternalSourceID.jasmr
+        )
+
+        let jasmrMount = mount(
+            providerID: ExternalSourceID.jasmrProvider,
+            instanceID: ExternalSourceID.jasmrInstance,
+            rawWorkKey: "post:101",
+            catalogRJ: "RJ01000001"
+        )
+        let jasmrWork = try Work(id: ExternalWorkIDAllocator.firstID, title: "JASMR Work", sourceMount: jasmrMount)
+        vm.recordOpenedWork(jasmrWork)
+        XCTAssertEqual(vm.lastViewedWork?.title, "JASMR Work")
+
+        vm.beginProviderSwitch(ExternalSourceID.alistMoon)
+        XCTAssertNil(vm.lastViewedWork, "切换到其他外源站点时不得泄露前一站点的继续查看作品")
+
+        let moonWork = try Work(
+            id: ExternalWorkIDAllocator.firstID + 1,
+            title: "Moon Work",
+            sourceMount: mount(rawWorkKey: "moon/1", catalogRJ: nil, displayTitle: "MoonItem")
+        )
+        vm.recordOpenedWork(moonWork)
+        XCTAssertEqual(vm.lastViewedWork?.title, "Moon Work")
+
+        vm.beginProviderSwitch(ExternalSourceID.jasmr)
+        XCTAssertEqual(vm.lastViewedWork?.title, "JASMR Work", "切回原站点后应恢复该站点各自记录的作品")
     }
 }

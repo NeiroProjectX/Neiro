@@ -14,7 +14,7 @@ struct ReviewEditView: View {
     @State private var draftLoadGeneration: UInt64 = 0
 
     var body: some View {
-        let canEdit = auth.state == .authenticated && !isLoading && hasLoadedDraft
+        let canEdit = auth.isCloudAuthenticated && !isLoading && hasLoadedDraft
             && snap?.completeness == .complete
         ScrollView {
             contentView
@@ -45,23 +45,23 @@ struct ReviewEditView: View {
         .task(id: taskKey) { await loadDraft(retry: false) }
     }
 
-    private var taskKey: String { "\(workID)|\(auth.sessionRevision)|\(auth.state)" }
+    private var taskKey: String { "\(workID)|\(auth.effectiveCloudSessionRevision)|\(auth.isCloudAuthenticated)" }
     private var hasLoadedDraft: Bool { draft.sessionRevision != nil }
 
-    /// 在登录会话仍有效时，用完整评价快照初始化草稿。
+    /// 在登录或自建服会话仍有效时，用完整评价快照初始化草稿。
     private func loadDraft(retry: Bool) async {
         draftLoadGeneration &+= 1
         let generation = draftLoadGeneration
-        let revision = auth.sessionRevision
+        let revision = auth.effectiveCloudSessionRevision
         draft.reset()
-        guard auth.state == .authenticated else { return }
+        guard auth.isCloudAuthenticated else { return }
         if retry {
             await review.retryCompleteReview(for: workID)
         } else {
             await review.ensureCompleteReview(for: workID)
         }
         guard !Task.isCancelled, generation == draftLoadGeneration,
-              auth.state == .authenticated, auth.sessionRevision == revision else { return }
+              auth.isCloudAuthenticated, auth.effectiveCloudSessionRevision == revision else { return }
         draft.load(snapshot: snap, sessionRevision: revision)
     }
 
@@ -74,13 +74,21 @@ struct ReviewEditView: View {
 
     @ViewBuilder
     private var contentView: some View {
-        switch auth.state {
-        case .restoring, .authenticating:
-            statusView("验证中…")
-        case .loggedOut, .expired:
-            statusView("登录后可评价")
-        case .authenticated:
-            authenticatedContent
+        if auth.isSelfHostedCloudSession {
+            if auth.isCloudAuthenticated {
+                authenticatedContent
+            } else {
+                statusView("请登录当前自建服务器")
+            }
+        } else {
+            switch auth.state {
+            case .restoring, .authenticating:
+                statusView("验证中…")
+            case .loggedOut, .expired:
+                statusView("登录后可评价")
+            case .authenticated:
+                authenticatedContent
+            }
         }
     }
 
@@ -172,8 +180,8 @@ struct ReviewEditView: View {
             Task {
                 guard floatingPanel.currentPresentationID == presentationID,
                       let revision = draft.sessionRevision,
-                      auth.state == .authenticated,
-                      revision == auth.sessionRevision,
+                      auth.isCloudAuthenticated,
+                      revision == auth.effectiveCloudSessionRevision,
                       snap?.completeness == .complete else {
                     return
                 }
@@ -183,7 +191,7 @@ struct ReviewEditView: View {
                     reviewText: draft.reviewText,
                     progress: snap?.progress
                 )
-                if ok, auth.state == .authenticated, auth.sessionRevision == revision {
+                if ok, auth.isCloudAuthenticated, auth.effectiveCloudSessionRevision == revision {
                     floatingPanel.dismiss(ifCurrent: presentationID)
                 }
             }

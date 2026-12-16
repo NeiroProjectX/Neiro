@@ -1,8 +1,10 @@
+import Observation
 import SwiftUI
 
 /// 滚动作品列表右下角的 32pt 圆形液态玻璃双箭头按钮（回顶部 / 直达底部），仅主动滑动时显现。
 struct NeiroScrollQuickButtonsOverlay: View {
     let isVisible: Bool
+    var showsScrollToBottom: Bool = true
     let onScrollToTop: () -> Void
     let onScrollToBottom: () -> Void
     @Environment(\.miniPlayerContentInset) private var miniPlayerInset
@@ -11,15 +13,18 @@ struct NeiroScrollQuickButtonsOverlay: View {
     var body: some View {
         VStack(spacing: 2) {
             quickButton(systemImage: "chevron.left.2", label: NeiroLocalization.string("返回顶部"), action: onScrollToTop)
-            quickButton(systemImage: "chevron.right.2", label: NeiroLocalization.string("直达底部"), action: onScrollToBottom)
+            if showsScrollToBottom {
+                quickButton(systemImage: "chevron.right.2", label: NeiroLocalization.string("直达底部"), action: onScrollToBottom)
+            }
         }
         .padding(.trailing, 8)
-        .padding(.bottom, max(miniPlayerInset, 16) + 28)
+        .padding(.bottom, max(miniPlayerInset, 16) + (showsScrollToBottom ? 28 : 8))
         .opacity(isVisible ? 1 : 0)
         .scaleEffect(isVisible ? 1 : 0.84)
         .offset(x: isVisible ? 0 : 12)
         .allowsHitTesting(isVisible)
         .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84), value: isVisible)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84), value: showsScrollToBottom)
     }
 
     private func quickButton(systemImage: String, label: String, action: @escaping () -> Void) -> some View {
@@ -38,6 +43,35 @@ struct NeiroScrollQuickButtonsOverlay: View {
     }
 }
 
+/// 以引用语义隔离滚动偏移节流与自动隐藏任务，避免滚动更新触发外层视图树重算。
+@MainActor
+private final class PagedScrollRuntimeState {
+    var throttledOffset: CGFloat = 0
+    var hideButtonsTask: Task<Void, Never>?
+}
+
+@Observable @MainActor
+private final class PagedScrollQuickButtonState {
+    var isVisible = false
+    var showsScrollToBottom = true
+}
+
+/// 仅由底部快捷箭头消费显隐态，防止显示/隐藏切换时联动重绘整个滚动内容。
+private struct PagedScrollQuickButtonsHost: View {
+    let state: PagedScrollQuickButtonState
+    let onScrollToTop: () -> Void
+    let onScrollToBottom: () -> Void
+
+    var body: some View {
+        NeiroScrollQuickButtonsOverlay(
+            isVisible: state.isVisible,
+            showsScrollToBottom: state.showsScrollToBottom,
+            onScrollToTop: onScrollToTop,
+            onScrollToBottom: onScrollToBottom
+        )
+    }
+}
+
 /// 分页滚动视图，页码变化时即时重置视口到顶部，支持滚动偏移回调、防顶部拉空及右下角快速定位。
 struct PagedScrollView<Page: Equatable, Content: View>: View {
     let page: Page
@@ -50,9 +84,8 @@ struct PagedScrollView<Page: Equatable, Content: View>: View {
 
     @State private var topAnchor = UUID()
     @State private var bottomAnchor = UUID()
-    @State private var scrollOffset: CGFloat = 0
-    @State private var showsButtons = false
-    @State private var hideButtonsTask: Task<Void, Never>?
+    @State private var runtimeState = PagedScrollRuntimeState()
+    @State private var quickButtonState = PagedScrollQuickButtonState()
     @State private var viewportController = NeiroScrollViewportController()
 
     var body: some View {
@@ -79,8 +112,8 @@ struct PagedScrollView<Page: Equatable, Content: View>: View {
 
                 if showsQuickScrollButtons {
                     // 放在 ScrollView 外部上层 ZStack，避免 UIScrollView 惯性减速阶段拦截首击触控。
-                    NeiroScrollQuickButtonsOverlay(
-                        isVisible: showsButtons,
+                    PagedScrollQuickButtonsHost(
+                        state: quickButtonState,
                         onScrollToTop: { scrollToTop(proxy) },
                         onScrollToBottom: { scrollToBottom(proxy) }
                     )
@@ -91,8 +124,8 @@ struct PagedScrollView<Page: Equatable, Content: View>: View {
                 scrollToTop(proxy)
             }
             .onDisappear {
-                hideButtonsTask?.cancel()
-                hideButtonsTask = nil
+                runtimeState.hideButtonsTask?.cancel()
+                runtimeState.hideButtonsTask = nil
             }
         }
     }
@@ -117,22 +150,26 @@ struct PagedScrollView<Page: Equatable, Content: View>: View {
         if let scrollTracker {
             scrollTracker.offset = newOffset
         }
-        if abs(newOffset - scrollOffset) > 1.5 || (newOffset <= 2 && scrollOffset > 2) {
-            scrollOffset = newOffset
+        if abs(newOffset - runtimeState.throttledOffset) > 1.5 || (newOffset <= 2 && runtimeState.throttledOffset > 2) {
+            runtimeState.throttledOffset = newOffset
             onScrollOffsetChange?(newOffset)
         }
         guard showsQuickScrollButtons else { return }
+        let canScrollBottom = viewportController.distanceToBottom > 110
+        if quickButtonState.showsScrollToBottom != canScrollBottom {
+            quickButtonState.showsScrollToBottom = canScrollBottom
+        }
         if newOffset > 68 {
-            if !showsButtons { showsButtons = true }
-            hideButtonsTask?.cancel()
-            hideButtonsTask = Task {
+            if !quickButtonState.isVisible { quickButtonState.isVisible = true }
+            runtimeState.hideButtonsTask?.cancel()
+            runtimeState.hideButtonsTask = Task {
                 try? await Task.sleep(nanoseconds: 1_800_000_000)
                 guard !Task.isCancelled else { return }
-                showsButtons = false
+                quickButtonState.isVisible = false
             }
         } else {
-            hideButtonsTask?.cancel()
-            if showsButtons { showsButtons = false }
+            runtimeState.hideButtonsTask?.cancel()
+            if quickButtonState.isVisible { quickButtonState.isVisible = false }
         }
     }
 

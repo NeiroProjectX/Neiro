@@ -15,7 +15,7 @@ actor PlaybackPersistenceCoordinator {
 
     private enum State: Sendable, Equatable {
         case idle
-        case active(workID: Int, sessionID: String, trackID: String, trackHash: String?, statisticalDay: String)
+        case active(workID: Int, sessionID: String?, trackID: String, trackHash: String?, statisticalDay: String, persistsSession: Bool)
     }
     private var state: State = .idle
 
@@ -63,8 +63,12 @@ actor PlaybackPersistenceCoordinator {
         self.sessionRevisionCounter = initialSessionRevision
     }
 
+    func fetchHistory(workID: Int) async -> WorkPlaybackHistoryRecord? {
+        await store.fetchHistory(workID: workID)
+    }
+
     var currentSessionID: String? {
-        if case let .active(_, sessionID, _, _, _) = state { return sessionID }
+        if case let .active(_, sessionID, _, _, _, _) = state { return sessionID }
         return nil
     }
 
@@ -133,14 +137,15 @@ actor PlaybackPersistenceCoordinator {
         let currentStatDay = statisticalDayString(for: s.wallDate)
 
         let needSplit: Bool
-        if case let .active(workID, _, _, _, prevStatDay) = state {
-            needSplit = splitPolicy.shouldSplit(
+        if case let .active(workID, _, _, _, prevStatDay, prevPersistsSession) = state {
+            let policySplit = splitPolicy.shouldSplit(
                 previousWorkID: workID,
                 currentWorkID: s.workID,
                 previousStatisticalDay: prevStatDay,
                 currentStatisticalDay: currentStatDay,
                 lastEventAt: lastEventWallDate,
                 currentAt: s.wallDate)
+            needSplit = policySplit || prevPersistsSession != s.persistsSession
         } else {
             needSplit = true
         }
@@ -160,21 +165,41 @@ actor PlaybackPersistenceCoordinator {
         var historyOK = true
 
         var sessionOperations: [CompoundPersistenceOperation.SessionOp] = []
-        if case let .active(_, oldSessionID, _, _, _) = state {
+        if case let .active(_, oldSessionID, _, _, _, _) = state, let oldSessionID {
             sessionOperations.append(.close(sessionID: oldSessionID, endedAt: s.wallDate,
                                              revision: nextSessionRevision(), completed: nil))
         }
 
-        let newSessionID = UUID().uuidString
-        let startRev = nextSessionRevision()
         let writeRev = nextWriteRevision()
         let track = makeTrackRef(from: s)
-        sessionOperations.append(.start(workID: s.workID, track: track, sessionID: newSessionID,
-            startedAt: s.wallDate, statisticalDay: currentStatDay, initialTrackCount: 1, revision: startRev))
+        let newSessionID: String?
+        let historyOp: CompoundPersistenceOperation.HistoryOp
+        if s.persistsSession {
+            let createdSessionID = UUID().uuidString
+            newSessionID = createdSessionID
+            let startRev = nextSessionRevision()
+            sessionOperations.append(.start(workID: s.workID, track: track, sessionID: createdSessionID,
+                startedAt: s.wallDate, statisticalDay: currentStatDay, initialTrackCount: 1, revision: startRev))
+            historyOp = .delta(workID: s.workID, deltaSeconds: 0, deltaPlays: 1,
+                               track: track, revision: writeRev, at: s.wallDate)
+        } else {
+            newSessionID = nil
+            historyOp = .snapshot(workID: s.workID,
+                                  snapshot: makeHistorySnapshot(from: s, completed: false),
+                                  revision: writeRev,
+                                  at: s.wallDate)
+        }
+        let sessionBatch: CompoundPersistenceOperation.SessionOp
+        if sessionOperations.isEmpty {
+            sessionBatch = .none
+        } else if sessionOperations.count == 1 {
+            sessionBatch = sessionOperations[0]
+        } else {
+            sessionBatch = .batch(sessionOperations)
+        }
         let startOp = CompoundPersistenceOperation(
-            history: .delta(workID: s.workID, deltaSeconds: 0, deltaPlays: 1,
-                            track: track, revision: writeRev, at: s.wallDate),
-            session: sessionOperations.count == 1 ? sessionOperations[0] : .batch(sessionOperations))
+            history: historyOp,
+            session: sessionBatch)
         let r2 = await store.applyCompound(startOp)
         if r2.historyStatus == .failed {
             historyOK = false
@@ -185,19 +210,22 @@ actor PlaybackPersistenceCoordinator {
 
         // Advance the in-memory session only after the store confirms that the start was applied.
         let sessionOK: Bool
-        if r2.sessionStatus == .applied {
+        if s.persistsSession || !sessionOperations.isEmpty {
+            sessionOK = r2.sessionStatus == .applied
+            if !sessionOK, r2.sessionStatus == .failed, let d = r2.diagnostics { msgs.append(d) }
+        } else {
+            sessionOK = true
+        }
+        if sessionOK {
             state = .active(workID: s.workID,
                             sessionID: newSessionID,
                             trackID: s.trackID,
                             trackHash: s.trackHash,
-                            statisticalDay: currentStatDay)
+                            statisticalDay: currentStatDay,
+                            persistsSession: s.persistsSession)
             monotonicBaselineMs = s.monotonicUptimeMs
             lastEventWallDate = s.wallDate
             lastEventUptimeMs = s.monotonicUptimeMs
-            sessionOK = true
-        } else {
-            sessionOK = false
-            if r2.sessionStatus == .failed, let d = r2.diagnostics { msgs.append(d) }
         }
 
         return CoordinatorApplyOutcome(historyApplied: historyOK,
@@ -210,7 +238,7 @@ actor PlaybackPersistenceCoordinator {
     /// Settles elapsed time and splits sessions at statistical-day boundaries in one transaction.
     private func splitStatisticalDayIfNeeded(_ s: PlaybackPlayerSnapshot) async -> CoordinatorApplyOutcome? {
         guard s.isActuallyPlaying,
-              case let .active(workID, initialID, trackID, trackHash, oldDay) = state,
+              case let .active(workID, initialID?, trackID, trackHash, oldDay, true) = state,
               isSameIdentity(s, stateWorkID: workID, stateTrackID: trackID, stateTrackHash: trackHash),
               oldDay != statisticalDayString(for: s.wallDate) else { return nil }
         let start = lastEventWallDate ?? s.wallDate
@@ -275,7 +303,7 @@ actor PlaybackPersistenceCoordinator {
                 diagnostics: result.diagnostics ?? "跨日结算未提交", dropped: false)
         }
         state = .active(workID: workID, sessionID: sessionID, trackID: trackID,
-                        trackHash: trackHash, statisticalDay: day)
+                        trackHash: trackHash, statisticalDay: day, persistsSession: true)
         monotonicBaselineMs = s.monotonicUptimeMs
         lastEventWallDate = s.wallDate
         lastEventUptimeMs = s.monotonicUptimeMs
@@ -283,7 +311,7 @@ actor PlaybackPersistenceCoordinator {
     }
 
     private func handleTick(_ s: PlaybackPlayerSnapshot) async -> CoordinatorApplyOutcome {
-        guard case let .active(workID, sessionID, trackID, trackHash, _) = state else {
+        guard case let .active(workID, sessionID, trackID, trackHash, _, persistsSession) = state else {
             lastEventWallDate = s.wallDate
             lastEventUptimeMs = s.monotonicUptimeMs
             return CoordinatorApplyOutcome(historyApplied: true,
@@ -294,7 +322,7 @@ actor PlaybackPersistenceCoordinator {
         }
 
         let deltaMs: Int64
-        if s.isActuallyPlaying && isSameIdentity(s, stateWorkID: workID, stateTrackID: trackID, stateTrackHash: trackHash) {
+        if persistsSession && s.isActuallyPlaying && isSameIdentity(s, stateWorkID: workID, stateTrackID: trackID, stateTrackHash: trackHash) {
             deltaMs = max(0, s.monotonicUptimeMs - monotonicBaselineMs)
         } else {
             deltaMs = 0
@@ -302,23 +330,35 @@ actor PlaybackPersistenceCoordinator {
         let deltaSeconds = Double(deltaMs) / 1000.0
 
         let track = makeTrackRef(from: s)
-        let sessionRev = nextSessionRevision()
         let writeRev = nextWriteRevision()
         let hasTrackHash = !(s.trackHash ?? "").isEmpty
         let checkpointOp: CompoundPersistenceOperation.CheckpointOp = hasTrackHash
             ? .write(makeCheckpointSnapshot(from: s, revision: writeRev))
             : .none
+        let historyOp: CompoundPersistenceOperation.HistoryOp
+        let sessionOp: CompoundPersistenceOperation.SessionOp
+        if persistsSession, let sessionID {
+            let sessionRev = nextSessionRevision()
+            historyOp = .delta(workID: workID,
+                               deltaSeconds: deltaSeconds,
+                               deltaPlays: 0,
+                               track: track,
+                               revision: writeRev,
+                               at: s.wallDate)
+            sessionOp = .tick(sessionID: sessionID,
+                              deltaSeconds: deltaSeconds,
+                              revision: sessionRev,
+                              at: s.wallDate)
+        } else {
+            historyOp = .snapshot(workID: workID,
+                                  snapshot: makeHistorySnapshot(from: s, completed: false),
+                                  revision: writeRev,
+                                  at: s.wallDate)
+            sessionOp = .none
+        }
         let op = CompoundPersistenceOperation(
-            history: .delta(workID: workID,
-                            deltaSeconds: deltaSeconds,
-                            deltaPlays: 0,
-                            track: track,
-                            revision: writeRev,
-                            at: s.wallDate),
-            session: .tick(sessionID: sessionID,
-                           deltaSeconds: deltaSeconds,
-                           revision: sessionRev,
-                           at: s.wallDate),
+            history: historyOp,
+            session: sessionOp,
             checkpoint: checkpointOp)
         let r = await store.applyCompound(op)
         let cpApplied: Bool? = hasTrackHash ? (r.checkpointStatus != .failed) : false
@@ -449,32 +489,40 @@ actor PlaybackPersistenceCoordinator {
         let track = makeTrackRef(from: s)
 
         let closingSessionID: String?
+        let persistsSessionInState: Bool
         let sessionOp: CompoundPersistenceOperation.SessionOp
-        if case let .active(_, sessionID, _, _, _) = state {
-            closingSessionID = sessionID
-            if closeSession {
-                let tickRev = nextSessionRevision()
-                let closeRev = nextSessionRevision()
-                sessionOp = .tickAndClose(sessionID: sessionID,
-                                          deltaSeconds: delta,
-                                          tickRevision: tickRev,
-                                          closeRevision: closeRev,
-                                          endedAt: s.wallDate,
-                                          completed: completed)
+        if case let .active(_, maybeSessionID, _, _, _, persistsSession) = state {
+            persistsSessionInState = persistsSession
+            if let sessionID = maybeSessionID, persistsSession {
+                closingSessionID = sessionID
+                if closeSession {
+                    let tickRev = nextSessionRevision()
+                    let closeRev = nextSessionRevision()
+                    sessionOp = .tickAndClose(sessionID: sessionID,
+                                              deltaSeconds: delta,
+                                              tickRevision: tickRev,
+                                              closeRevision: closeRev,
+                                              endedAt: s.wallDate,
+                                              completed: completed)
+                } else {
+                    let tickRev = nextSessionRevision()
+                    sessionOp = .tick(sessionID: sessionID,
+                                      deltaSeconds: delta,
+                                      revision: tickRev,
+                                      at: s.wallDate)
+                }
             } else {
-                let tickRev = nextSessionRevision()
-                sessionOp = .tick(sessionID: sessionID,
-                                  deltaSeconds: delta,
-                                  revision: tickRev,
-                                  at: s.wallDate)
+                closingSessionID = nil
+                sessionOp = .none
             }
         } else {
             closingSessionID = nil
+            persistsSessionInState = false
             sessionOp = .none
         }
 
         let historyOp: CompoundPersistenceOperation.HistoryOp
-        if delta > 0 {
+        if persistsSessionInState, delta > 0 {
             historyOp = .deltaAndSnapshot(workID: s.workID,
                                            deltaSeconds: delta,
                                            deltaPlays: 0,
@@ -506,8 +554,18 @@ actor PlaybackPersistenceCoordinator {
         var diag = r.diagnostics
         let sessionApplied: Bool
         if closeSession {
-            if r.sessionStatus == .applied {
-                if case let .active(_, currentSessionID, _, _, _) = state,
+            if !persistsSessionInState && closingSessionID == nil {
+                if historySuccess {
+                    if case let .active(_, currentSessionID, currentTrackID, _, _, currentPersists) = state,
+                       currentSessionID == nil, !currentPersists, currentTrackID == s.trackID {
+                        state = .idle
+                    }
+                    sessionApplied = true
+                } else {
+                    sessionApplied = false
+                }
+            } else if r.sessionStatus == .applied {
+                if case let .active(_, currentSessionID, _, _, _, _) = state,
                    currentSessionID == closingSessionID {
                     state = .idle
                 }
@@ -522,8 +580,8 @@ actor PlaybackPersistenceCoordinator {
         }
         if historySuccess && sessionSuccess {
             let supersededByNewSession: Bool
-            if case let .active(_, currentSessionID, _, _, _) = state,
-               currentSessionID != closingSessionID {
+            if case let .active(_, currentSessionID, currentTrackID, _, _, _) = state,
+               currentSessionID != closingSessionID || currentTrackID != s.trackID {
                 supersededByNewSession = true
             } else {
                 supersededByNewSession = false
@@ -586,7 +644,7 @@ actor PlaybackPersistenceCoordinator {
 
     // Count only uncommitted monotonic time from the same, actually playing track.
     private func settlePendingDelta(_ s: PlaybackPlayerSnapshot) -> Double {
-        guard case let .active(workID, _, trackID, trackHash, _) = state else { return 0 }
+        guard case let .active(workID, _, trackID, trackHash, _, true) = state else { return 0 }
         guard s.isActuallyPlaying else { return 0 }
         guard isSameIdentity(s, stateWorkID: workID, stateTrackID: trackID, stateTrackHash: trackHash) else { return 0 }
         let deltaMs = max(0, s.monotonicUptimeMs - monotonicBaselineMs)
@@ -689,6 +747,29 @@ actor PlaybackPersistenceCoordinator {
         return status != .failed
     }
 
+    /// 仅删除指定正数 workID 下的 `local/` 音轨历史与断点，保留主站 `ListeningSession` 与墓碑态。
+    func clearLegacyLocalArtifacts(workID: Int, barrierContext: PrivacyClearBarrierContext) async -> ClearOutcome {
+        currentGeneration = max(currentGeneration, barrierContext.generation)
+        let savedState = state
+        let clearRev = nextWriteRevision()
+        let (h, cp, diag) = await store.clearLegacyLocalArtifacts(workID: workID, revision: clearRev)
+        let success = (h != .failed && cp != .failed)
+        if success,
+           state == savedState,
+           case let .active(w, sessionID, _, _, _, _) = savedState,
+           w == workID,
+           sessionID == nil {
+            state = .idle
+            monotonicBaselineMs = 0
+            lastEventWallDate = nil
+            lastEventUptimeMs = nil
+        }
+        if revisionAllocator == nil && success {
+            sessionRevisionCounter = max(sessionRevisionCounter, clearRev)
+        }
+        return ClearOutcome(historyStatus: h, sessionStatus: .noop, checkpointStatus: cp, diagnostics: diag)
+    }
+
     // MARK: - Privacy clearing
 
     /// Clears a work’s history, sessions, and checkpoints while persisting deletion gates in one transaction.
@@ -707,7 +788,7 @@ actor PlaybackPersistenceCoordinator {
         if success {
             // Clearing another work or a clear racing with a newer session must not interrupt active state.
             if !stateChangedDuringClear,
-               case let .active(w, _, _, _, _) = savedState, w == workID {
+               case let .active(w, _, _, _, _, _) = savedState, w == workID {
                 state = .idle
                 monotonicBaselineMs = 0
                 lastEventWallDate = nil

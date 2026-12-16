@@ -484,7 +484,6 @@ struct RelatedWorksListView: View {
             MasonryWorkGrid(
                 works: items,
                 coverURLs: coverURLs,
-                density: .detail,
                 onTapWork: { work in
                     if destination != nil {
                         selectedWork = work

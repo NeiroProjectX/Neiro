@@ -137,25 +137,32 @@ final class ArtworkPaletteTests: XCTestCase {
         XCTAssertNotEqual(first, replacement)
     }
 
-    func testLightArtworkBackgroundRendersBothCoverColorsAtOppositeCorners() async throws {
+    func testUnifiedArtworkBackgroundMatchesAcrossLightAndDarkModes() async throws {
         let artwork = image(.red, .cyan)
         let result = await ArtworkColorExtractor.shared.palette(from: artwork)
-        let rendered = try renderBackground(artwork, palette: XCTUnwrap(result), scheme: .light,
-                                            name: "Light-Red-Cyan")
-        let topLeft = try renderedPixel(rendered, at: CGPoint(x: 8, y: 8))
-        let bottomRight = try renderedPixel(rendered, at: CGPoint(x: 151, y: 231))
-        XCTAssertGreaterThan(topLeft[0] - topLeft[1], 0.06, "左上角应保留封面红色")
-        XCTAssertGreaterThan(bottomRight[1] - bottomRight[0], 0.06, "右下角应保留封面青色")
-        XCTAssertGreaterThan(bottomRight[2] - bottomRight[0], 0.06)
-        let difference = zip(topLeft, bottomRight).reduce(CGFloat(0)) { total, pair in
-            total + abs(pair.0 - pair.1)
+        let palette = try XCTUnwrap(result)
+        let lightRendered = try renderBackground(artwork, palette: palette, scheme: .light,
+                                                 name: "Jewel-Light-Red-Cyan")
+        let darkRendered = try renderBackground(artwork, palette: palette, scheme: .dark,
+                                                name: "Jewel-Dark-Red-Cyan")
+        for x in [8, 40, 80, 120, 151] {
+            for y in [8, 60, 120, 180, 231] {
+                let point = CGPoint(x: CGFloat(x), y: CGFloat(y))
+                let lightPixel = try renderedPixel(lightRendered, at: point)
+                let darkPixel = try renderedPixel(darkRendered, at: point)
+                for channel in 0..<3 {
+                    XCTAssertEqual(lightPixel[channel], darkPixel[channel], accuracy: 1.0 / 255.0,
+                                   "宝石流光卡片在浅色与深色模式下应保持完全一致：\(point)，通道 \(channel)")
+                }
+            }
         }
-        XCTAssertGreaterThan(difference, 0.25, "真实背景应有空间色差，不能退化为一块纯色")
-        XCTAssertGreaterThan(try XCTUnwrap((topLeft + bottomRight).min()), 0.75,
-                             "背景需保持浅色，不能直接绘制未洗色的封面")
+        let topSpot = try renderedPixel(darkRendered, at: CGPoint(x: 48, y: 60))
+        let bottomSpot = try renderedPixel(darkRendered, at: CGPoint(x: 80, y: 220))
+        XCTAssertGreaterThan(try XCTUnwrap(topSpot.max()), 0.12, "宝石流光顶部光斑应保留通透色彩")
+        XCTAssertLessThan(try XCTUnwrap(bottomSpot.max()), 0.40, "底部控制区衬底应保持暗调以确保白色控件可读")
     }
 
-    func testDarkArtworkBackgroundIgnoresLightPaletteChanges() async throws {
+    func testJewelFlowBackgroundIgnoresLegacyLightPaletteChanges() async throws {
         let artwork = image(.red, .cyan)
         let result = await ArtworkColorExtractor.shared.palette(from: artwork)
         let palette = try XCTUnwrap(result)
@@ -163,11 +170,12 @@ final class ArtworkPaletteTests: XCTestCase {
                                      lightSurface: palette.lightSecondarySurface,
                                      lightSecondarySurface: palette.lightSurface,
                                      lightAccent: palette.lightSecondaryAccent,
-                                     lightSecondaryAccent: palette.lightAccent)
+                                     lightSecondaryAccent: palette.lightAccent,
+                                     jewelFlow: palette.jewelFlow)
         let original = try renderBackground(artwork, palette: palette, scheme: .dark,
-                                            name: "Dark-Original")
+                                            name: "Jewel-Original")
         let changed = try renderBackground(artwork, palette: swapped, scheme: .dark,
-                                           name: "Dark-Swapped-Light-Palette")
+                                           name: "Jewel-Swapped-Light-Palette")
         for x in [8, 40, 80, 120, 151] {
             for y in [8, 60, 120, 180, 231] {
                 let point = CGPoint(x: CGFloat(x), y: CGFloat(y))
@@ -175,13 +183,25 @@ final class ArtworkPaletteTests: XCTestCase {
                 let after = try renderedPixel(changed, at: point)
                 for channel in 0..<3 {
                     XCTAssertEqual(before[channel], after[channel], accuracy: 1.0 / 255.0,
-                                   "浅色调色板不能改变深色背景：\(point)，通道 \(channel)")
+                                   "旧版浅色调色板变化不应影响宝石流光背景：\(point)，通道 \(channel)")
                 }
             }
         }
-        let center = try renderedPixel(original, at: CGPoint(x: 80, y: 120))
-        XCTAssertGreaterThan(try XCTUnwrap(center.max()), 0.06, "须实际绘制封面，空黑画布不能通过")
-        XCTAssertLessThan(try XCTUnwrap(center.max()), 0.35, "深色背景须保留原有暗衬")
+    }
+
+    func testJewelFlowPalettePurifiesComplementaryColorsAndTintsOuterBackdrop() async throws {
+        let result = await ArtworkColorExtractor.shared.palette(from: image(.red, .cyan))
+        let jewel = try XCTUnwrap(result).jewelFlow
+        XCTAssertGreaterThanOrEqual(try hsb(jewel.blobPrimary).saturation, 0.35, "提纯光斑不应混成灰褐")
+        XCTAssertGreaterThanOrEqual(try contrast(.white, jewel.baseTop), 4.5, "卡片顶部底色须保证白色顶栏可读")
+        XCTAssertGreaterThanOrEqual(try contrast(.white, jewel.baseBottom), 4.5, "卡片底部底色须保证白色控件可读")
+        XCTAssertGreaterThanOrEqual(try hsb(jewel.lightOuterTop).brightness, 0.88, "浅色外围衬底须保持清透浅雾")
+        XCTAssertLessThanOrEqual(try hsb(jewel.lightOuterTop).saturation, 0.10, "浅色外围衬底饱和度须克制")
+        XCTAssertLessThanOrEqual(try hsb(jewel.darkOuter).brightness, 0.12, "深色外围衬底须深于卡片内部")
+
+        let neutral = await ArtworkColorExtractor.shared.palette(from: image(.gray))
+        let neutralJewel = try XCTUnwrap(neutral).jewelFlow
+        XCTAssertLessThanOrEqual(try hsb(neutralJewel.blobPrimary).saturation, 0.15, "中性封面不得虚构高饱和彩色")
     }
 
     private func renderBackground(_ artwork: UIImage, palette: ArtworkPalette, scheme: ColorScheme,

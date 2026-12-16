@@ -582,6 +582,37 @@ final class HentaiAsmrSourceProviderTests: XCTestCase {
                        "richProduct 触发 429 冷却时应允许冷却结束后继续补齐官方标签")
     }
 
+    func testBatchMetricsPrefetchPopulatesAllMetricsInSingleRequestWithoutMarkingRichComplete() async throws {
+        let postsJSON = """
+        [
+          {"id":101,"slug":"rj245055","date":"2026-10-08T10:00:00","title":{"rendered":"RJ245055 作品A"}},
+          {"id":102,"slug":"rj245056","date":"2026-10-07T10:00:00","title":{"rendered":"RJ245056 作品B"}}
+        ]
+        """
+        let (provider, fixture, session) = makeProvider(responses: [
+            "GET /wp-json/wp/v2/posts": .json(postsJSON, total: 2),
+            "GET /maniax/product/info/ajax": .json("""
+            {
+              "RJ245055":{"work_name":"作品A","price":880,"dl_count":500,"rate_average_2dp":4.8,"rate_count":30,"review_count":4},
+              "RJ245056":{"work_name":"作品B","price":1100,"dl_count":220,"rate_average_2dp":4.5,"rate_count":12,"review_count":2}
+            }
+            """)
+        ])
+        defer { session.invalidateAndCancel(); HentaiAsmrFixtureURLProtocol.remove(fixture) }
+
+        let page = try await provider.browse(page: 1, pageSize: 20)
+        XCTAssertEqual(page.items.count, 2)
+
+        let metricsPrefetched = await provider.enrichCatalogBatchMetrics(page.items)
+        XCTAssertEqual(metricsPrefetched.compactMap { $0.externalMetadata?.price }, [880, 1100])
+        XCTAssertEqual(metricsPrefetched.compactMap { $0.externalMetadata?.salesCount }, [500, 220])
+        XCTAssertEqual(metricsPrefetched.compactMap { $0.externalMetadata?.reviewCount }, [4, 2])
+        XCTAssertTrue(metricsPrefetched.allSatisfy { $0.externalMetadata?.hasCatalogEnrichment == false },
+                      "阶段一仅预取批量数值，不得阻断后续可见卡片补齐标签和声优")
+        let ajaxCalls = fixture.requests.filter { $0.url?.path == "/maniax/product/info/ajax" }.count
+        XCTAssertEqual(ajaxCalls, 1)
+    }
+
     private func makeProvider(responses: [String: HentaiAsmrFixture.Response])
         -> (HentaiAsmrSourceProvider, HentaiAsmrFixture, URLSession) {
         let fixture = HentaiAsmrFixture(responses: responses)
@@ -596,6 +627,84 @@ final class HentaiAsmrSourceProviderTests: XCTestCase {
     private func query(_ request: URLRequest) -> [String: String] {
         let items = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
         return Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+    }
+
+    func testParsesEmbeddedID3v2CHAPChapters() {
+        func uint32BE(_ value: UInt32) -> [UInt8] {
+            [
+                UInt8((value >> 24) & 0xFF),
+                UInt8((value >> 16) & 0xFF),
+                UInt8((value >> 8) & 0xFF),
+                UInt8(value & 0xFF)
+            ]
+        }
+        func syncsafe(_ value: Int) -> [UInt8] {
+            [
+                UInt8((value >> 21) & 0x7F),
+                UInt8((value >> 14) & 0x7F),
+                UInt8((value >> 7) & 0x7F),
+                UInt8(value & 0x7F)
+            ]
+        }
+        func makeCHAPFrame(id: String, startMs: UInt32, endMs: UInt32, title: String) -> [UInt8] {
+            var tit2Payload: [UInt8] = [0x03] // UTF-8
+            tit2Payload.append(contentsOf: title.utf8)
+            var tit2Frame = Array("TIT2".utf8)
+            tit2Frame.append(contentsOf: uint32BE(UInt32(tit2Payload.count)))
+            tit2Frame.append(contentsOf: [0x00, 0x00])
+            tit2Frame.append(contentsOf: tit2Payload)
+
+            var chapPayload = Array(id.utf8) + [0x00]
+            chapPayload.append(contentsOf: uint32BE(startMs))
+            chapPayload.append(contentsOf: uint32BE(endMs))
+            chapPayload.append(contentsOf: uint32BE(0xFFFF_FFFF))
+            chapPayload.append(contentsOf: uint32BE(0xFFFF_FFFF))
+            chapPayload.append(contentsOf: tit2Frame)
+
+            var frame = Array("CHAP".utf8)
+            frame.append(contentsOf: uint32BE(UInt32(chapPayload.count)))
+            frame.append(contentsOf: [0x00, 0x00])
+            frame.append(contentsOf: chapPayload)
+            return frame
+        }
+
+        let body = makeCHAPFrame(id: "ch1", startMs: 0, endMs: 420_000, title: "序章")
+            + makeCHAPFrame(id: "ch2", startMs: 420_000, endMs: 1_200_000, title: "耳语本篇")
+        var tag: [UInt8] = Array("ID3".utf8) + [0x03, 0x00, 0x00] + syncsafe(body.count)
+        tag.append(contentsOf: body)
+
+        let chapters = MP3HeaderDurationParser.parseID3Chapters(from: Data(tag))
+        XCTAssertEqual(chapters.count, 2)
+        XCTAssertEqual(chapters[0].title, "序章")
+        XCTAssertEqual(chapters[0].startTime, 0, accuracy: 0.001)
+        XCTAssertEqual(chapters[1].title, "耳语本篇")
+        XCTAssertEqual(chapters[1].startTime, 420, accuracy: 0.001)
+    }
+
+    func testSingleTrackChapterAlignerMatchesDurationAndRejectsMismatch() throws {
+        let mp3Folder = try TrackNode(type: .folder, title: "MP3", hash: "f1", children: [
+            try TrackNode(type: .audio, title: "01_开场.mp3", hash: "a1", duration: 600),
+            try TrackNode(type: .audio, title: "02_正篇.mp3", hash: "a2", duration: 1205)
+        ])
+        let aligned = SingleTrackChapterAligner.align(
+            singleTrackKey: "post:42/track:1",
+            singleTrackDuration: 1800,
+            catalogTracks: [mp3Folder]
+        )
+        XCTAssertEqual(aligned.count, 2)
+        XCTAssertEqual(aligned[0].title, "01_开场")
+        XCTAssertEqual(aligned[0].startTime, 0, accuracy: 0.001)
+        XCTAssertEqual(aligned[1].title, "02_正篇")
+        XCTAssertEqual(aligned[1].startTime, 600, accuracy: 0.001)
+        XCTAssertEqual(aligned[1].rawTrackKey, "post:42/track:1")
+
+        // 总时长偏差超过容差时放弃生成假章节
+        let mismatched = SingleTrackChapterAligner.align(
+            singleTrackKey: "post:42/track:1",
+            singleTrackDuration: 3600,
+            catalogTracks: [mp3Folder]
+        )
+        XCTAssertTrue(mismatched.isEmpty)
     }
 
     private func headPaths(_ fixture: HentaiAsmrFixture) -> [String] {
@@ -685,7 +794,7 @@ private final class HentaiAsmrFixture: @unchecked Sendable {
 
 private final class HentaiAsmrFixtureURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var fixtures: [String: HentaiAsmrFixture] = [:]
+    nonisolated(unsafe) private static var fixtures: [String: HentaiAsmrFixture] = [:]
 
     static func register(_ fixture: HentaiAsmrFixture) {
         lock.lock(); defer { lock.unlock() }

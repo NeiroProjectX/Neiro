@@ -8,7 +8,7 @@ final class PlayerTransitionVisibilityTests: XCTestCase {
     private let steps: [CGFloat] = [0, 0.05, 0.1, 0.18, 0.3, 0.48, 1]
     private let canvas = CGSize(width: 390, height: 800)
 
-    // 三条曲线（PlayerCardTransitionHost.swift:116-122）：backdrop = p、card = smoothstep(0.12, 0.65, p)、
+    // 三条曲线（PlayerCardTransitionHost.swift）：backdrop = p、card = smoothstep(0.04, 0.48, p)、
     // mini = 1 - smoothstep(0.10, 0.40, p)，均乘 (1 - horizontal)；本用例守其呈现态一致性、可逆、端点、单调与值域。
     func testMiniAndCardOpacityUseOneSharedReversibleCurveInEveryPresentationPhase() {
         let coordinator = PlayerPresentationCoordinator()
@@ -23,7 +23,7 @@ final class PlayerTransitionVisibilityTests: XCTestCase {
         for p in steps {
             let visibility = PlayerTransitionVisibility(cardProgress: p, horizontalProgress: 0)
             XCTAssertEqual(visibility.backdropOpacity, p, accuracy: 0.0001)
-            XCTAssertEqual(visibility.cardOpacity, smoothstep(0.12, 0.65, p), accuracy: 0.0001)
+            XCTAssertEqual(visibility.cardOpacity, smoothstep(0.04, 0.48, p), accuracy: 0.0001)
             XCTAssertEqual(visibility.miniOpacity, 1 - smoothstep(0.10, 0.40, p), accuracy: 0.0001)
             for value in [visibility.cardOpacity, visibility.backdropOpacity, visibility.miniOpacity] {
                 XCTAssertGreaterThanOrEqual(value, 0)
@@ -107,21 +107,24 @@ final class PlayerTransitionVisibilityTests: XCTestCase {
 
     func testHorizontalAndUnavailableSourceFadeLeaveNoBackdropAfterHandoff() throws {
         for p in steps {
-            for horizontal in [CGFloat(0), 0.05, 0.1, 0.18, 0.3, 0.32, 1] {
+            for horizontal in [CGFloat(0), 0.05, 0.08, 0.16, 0.24, 0.3, 0.32, 0.5, 0.68, 1] {
                 let anchored = PlayerTransitionVisibility(cardProgress: p, horizontalProgress: horizontal)
                 let fading = PlayerTransitionVisibility(cardProgress: p, horizontalProgress: horizontal, mode: .fadeOnly)
-                // 底板 = p * 横向掩码，Mini 交接只跟纵向进度走。
+                // 底板 = p * 横向掩码；Mini 同步取纵向临底与横向淡入的较大值，消除横向退场后的空白等待。
                 let horizontalMask = 1 - PlayerCardTransitionHost.smoothstep(0, 0.32, horizontal)
+                let verticalMini = 1 - PlayerCardTransitionHost.smoothstep(0.10, 0.40, p)
+                let horizontalMini = PlayerCardTransitionHost.smoothstep(0.08, 0.68, horizontal)
                 XCTAssertEqual(anchored.backdropOpacity, p * horizontalMask, accuracy: 0.0001)
-                XCTAssertEqual(anchored.miniOpacity,
-                               1 - PlayerCardTransitionHost.smoothstep(0.10, 0.40, p), accuracy: 0.0001)
+                XCTAssertEqual(anchored.miniOpacity, max(verticalMini, horizontalMini), accuracy: 0.0001)
                 XCTAssertEqual(fading.cardOpacity, fading.backdropOpacity)
                 if horizontal >= 0.32 {
-                    // 横扫交接完成：底板与卡片全隐，根页与模态 Mini 上方不再留实色板。
+                    // 横扫卡片退场完成：底板与卡片全隐，根页与模态 Mini 上方不再留实色板。
                     XCTAssertEqual(anchored.backdropOpacity, 0)
                     XCTAssertEqual(anchored.cardOpacity, 0)
-                    XCTAssertEqual(anchored.miniOpacity,
-                                   PlayerTransitionVisibility(cardProgress: p, horizontalProgress: 0).miniOpacity)
+                    XCTAssertGreaterThan(anchored.miniOpacity, 0.3)
+                }
+                if horizontal >= 0.68 {
+                    XCTAssertEqual(anchored.miniOpacity, 1, accuracy: 0.0001)
                 }
             }
         }
@@ -132,7 +135,31 @@ final class PlayerTransitionVisibilityTests: XCTestCase {
                   equals: [0.19, 0.09, 0.90])
     }
 
-    // 跟手映射 cardProgress = 1 - effectiveY / travel；卡片透明度取 smoothstep(0.12, 0.65, p)。
+    func testHorizontalSwipeCrossFadesMiniWithoutBlankGapAndReversesCleanly() {
+        let coordinator = PlayerPresentationCoordinator()
+        // 轻微左缘触碰不提前闪出 Mini 条。
+        XCTAssertEqual(coordinator.miniPlayerOpacity(cardProgress: 1, horizontalProgress: 0.05), 0, accuracy: 0.0001)
+
+        // 右滑过程中 Mini 单调柔和淡入，大卡完全隐去前已经开始显现。
+        let samples = stride(from: CGFloat(0), through: 1, by: 0.04).map {
+            (h: $0, vis: PlayerTransitionVisibility(cardProgress: 1, horizontalProgress: $0),
+             coordOpacity: coordinator.miniPlayerOpacity(cardProgress: 1, horizontalProgress: $0))
+        }
+        for (lower, upper) in zip(samples, samples.dropFirst()) {
+            XCTAssertLessThanOrEqual(lower.vis.miniOpacity, upper.vis.miniOpacity + 0.0001)
+            XCTAssertEqual(upper.coordOpacity, upper.vis.miniOpacity, accuracy: 0.0001)
+        }
+        let handoff = PlayerTransitionVisibility(cardProgress: 1, horizontalProgress: 0.32)
+        XCTAssertEqual(handoff.cardOpacity, 0, accuracy: 0.0001)
+        XCTAssertGreaterThan(handoff.miniOpacity, 0.3)
+
+        // 右滑中途归零可柔和退回全屏态；归位 .mini（cardProgress = 0, horizontalProgress = 0）时无跳变。
+        XCTAssertEqual(coordinator.miniPlayerOpacity(cardProgress: 1, horizontalProgress: 1),
+                       coordinator.miniPlayerOpacity(cardProgress: 0, horizontalProgress: 0),
+                       accuracy: 0.0001)
+    }
+
+    // 跟手映射 cardProgress = 1 - effectiveY / travel；卡片透明度取 smoothstep(0.04, 0.48, p)。
     // 本用例守跟手位移 1:1、卡片全屏尺寸不变，以及松手前手势始终可用。
     func testDragKeepsFullScreenSizeAndHitTestingWhileFollowingTheFadeCurve() async throws {
         let coordinator = PlayerPresentationCoordinator()
@@ -150,7 +177,7 @@ final class PlayerTransitionVisibilityTests: XCTestCase {
                 XCTAssertEqual(progress, 1 - fraction, accuracy: 0.0001)
                 XCTAssertEqual(frame.cardFrame.minY, travel * fraction, accuracy: 0.0001)
                 XCTAssertEqual(visibility.cardOpacity,
-                               PlayerCardTransitionHost.smoothstep(0.12, 0.65, progress), accuracy: 0.0001)
+                               PlayerCardTransitionHost.smoothstep(0.04, 0.48, progress), accuracy: 0.0001)
                 XCTAssertEqual(frame.fullSize, expanded.fullSize, "封面画布不可随收起缩小")
                 XCTAssertTrue(coordinator.playerHitTestingEnabled, "未松手前不能因渐隐撤销手势")
             }

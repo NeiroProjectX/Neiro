@@ -86,6 +86,7 @@ extension TasteDimension {
 struct TasteRadarView: View {
     var initialSessions: [ListeningSessionRecord] = []
     var initialMetadata: [WorkTasteMetadata] = []
+    var targetYear: Int? = nil
 
     @Environment(\.playbackPersistenceStore) private var persistenceStore
     @Environment(\.dismiss) private var dismiss
@@ -97,7 +98,8 @@ struct TasteRadarView: View {
     @State private var sessions: [ListeningSessionRecord] = []
     @State private var metadata: [WorkTasteMetadata] = []
     @State private var didReceiveClear = false
-    @State private var didSwitchAccount = false
+    /// 标记当前已持有来自存储、账户切换或删除通知的权威数据；结果为空时保持空态而不回退初始参数。
+    @State private var hasAuthoritativeStoreData = false
     @State private var loadGeneration: UInt64 = 0
     @State private var selectedDimension: TasteDimension = .earCleaning
     @State private var selectedTag: TasteTagScore?
@@ -120,7 +122,7 @@ struct TasteRadarView: View {
     private static let waffleColumnCount: Int = 20
 
     /// 计算玉玦相对峰值阶梯比例，结合幅值权重与名次几何衰减。
-    static func ladderFraction(_ intensity: Double, topIntensity: Double, rank: Int = 1) -> Double {
+    nonisolated static func ladderFraction(_ intensity: Double, topIntensity: Double, rank: Int = 1) -> Double {
         guard topIntensity > 0, intensity > 0 else { return Self.ladderFloorFraction }
         if rank <= 1 { return 1.0 }
         let relative = min(1.0, intensity / topIntensity)
@@ -130,20 +132,20 @@ struct TasteRadarView: View {
     }
 
     /// 弧长可视下限：任何被统计到的维度都保有一段起始弧，避免退化成完全没有弧。
-    private static let ladderFloorFraction: Double = 0.06
+    nonisolated private static let ladderFloorFraction: Double = 0.06
 
     /// 相邻名次之间的几何衰减基数。
-    private static let ladderRankDecayBase: Double = 0.86
+    nonisolated private static let ladderRankDecayBase: Double = 0.86
 
     private var effectiveSessions: [ListeningSessionRecord] {
         if didReceiveClear { return [] }
-        if didSwitchAccount { return sessions }
+        if hasAuthoritativeStoreData { return sessions }
         return sessions.isEmpty ? initialSessions : sessions
     }
 
     private var effectiveMetadata: [WorkTasteMetadata] {
         if didReceiveClear { return [] }
-        if didSwitchAccount { return metadata }
+        if hasAuthoritativeStoreData { return metadata }
         return metadata.isEmpty ? initialMetadata : metadata
     }
 
@@ -157,8 +159,7 @@ struct TasteRadarView: View {
     /// 画像聚合快照，缓存画像计算结果以避免重复计算。
     struct ProfileSnapshot: Sendable {
         let referenceDate: Date
-        let recordedSessionCount: Int
-        let recordedMetadataCount: Int
+        let inputSignature: Int
         let weightedSeconds: [Int: Double]
         let activeDaysByWork: [Int: Int]
         let dimensionScores: [TasteDimensionScore]
@@ -169,12 +170,30 @@ struct TasteRadarView: View {
         let topCircles: [TasteEntityScore]
         let topTags: [TasteTagScore]
 
+        private static func computeSignature(
+            sessions: [ListeningSessionRecord],
+            metadata: [WorkTasteMetadata]
+        ) -> Int {
+            var hasher = Hasher()
+            hasher.combine(sessions.count)
+            for s in sessions {
+                hasher.combine(s.sessionID)
+                hasher.combine(s.listenSeconds.bitPattern)
+            }
+            hasher.combine(metadata.count)
+            for m in metadata {
+                hasher.combine(m.workID)
+                hasher.combine(m.title)
+                hasher.combine(m.tags.count)
+            }
+            return hasher.finalize()
+        }
+
         init(sessions: [ListeningSessionRecord],
              metadata: [WorkTasteMetadata],
              referenceDate: Date) {
             self.referenceDate = referenceDate
-            recordedSessionCount = sessions.count
-            recordedMetadataCount = metadata.count
+            inputSignature = Self.computeSignature(sessions: sessions, metadata: metadata)
             // 应用新鲜度时间衰减加权
             let weighted = TasteProfileScore.weightedSecondsByWork(
                 sessions: sessions,
@@ -212,9 +231,9 @@ struct TasteRadarView: View {
             )
         }
 
-        /// 快照是否仍覆盖当前输入；条数变化说明输入已更新，需要重建。
+        /// 快照是否仍覆盖当前输入；内容签名变化说明输入已更新，需要重建。
         func coversInput(sessions: [ListeningSessionRecord], metadata: [WorkTasteMetadata]) -> Bool {
-            recordedSessionCount == sessions.count && recordedMetadataCount == metadata.count
+            inputSignature == Self.computeSignature(sessions: sessions, metadata: metadata)
         }
     }
 
@@ -267,19 +286,21 @@ struct TasteRadarView: View {
             VStack(spacing: 0) {
                 Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
 
-                VStack(spacing: 24) {
-                    if snapshot == nil {
-                        TasteRadarSkeleton(showsWaffle: chartMode == .waffle)
-                    } else {
-                        chartCard
+                NeiroSkeletonCrossfade(isLoading: snapshot == nil) {
+                    TasteRadarSkeleton(showsWaffle: chartMode == .waffle)
+                } content: {
+                    if snapshot != nil {
+                        VStack(spacing: 24) {
+                            chartCard
 
-                        dimensionTopWorksSection
+                            dimensionTopWorksSection
 
-                        vaRankingSection
+                            vaRankingSection
 
-                        circleRankingSection
+                            circleRankingSection
 
-                        xpTagChipsSection
+                            xpTagChipsSection
+                        }
                     }
                 }
                 .padding(.horizontal, 20)
@@ -299,7 +320,7 @@ struct TasteRadarView: View {
                         workID: $0.workID,
                         title: $0.title,
                         circle: $0.circleName.isEmpty ? nil : $0.circleName,
-                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                        artworkURL: $0.workID > 0 ? api?.coverURL(workId: $0.workID, type: "main") : nil
                     )
                 }
             )
@@ -307,23 +328,53 @@ struct TasteRadarView: View {
         .task {
             await loadDataIfNeeded()
         }
-        // 本地播放数据被清理后，画像快照必须失效，并屏蔽初始参数回落。
-        .onReceive(NotificationCenter.default.publisher(for: WorkMetadataSnapshotStore.clearedNotification)) { _ in
+        // 区分单作品隐私清理与全局清空；前者仅剔除对应作品记录，后者整体清空画像。
+        .onReceive(NotificationCenter.default.publisher(for: WorkMetadataSnapshotStore.clearedNotification)) { note in
             loadGeneration &+= 1
-            didReceiveClear = true
-            sessions = []
-            metadata = []
-            refreshSnapshot()
-            selectDominantDimension()
+            if let clearedWorkID = note.userInfo?["workID"] as? Int {
+                let remainingSessions = effectiveSessions.filter { $0.workID != clearedWorkID }
+                let remainingMetadata = effectiveMetadata.filter { $0.workID != clearedWorkID }
+                hasAuthoritativeStoreData = true
+                sessions = remainingSessions
+                metadata = remainingMetadata
+                refreshSnapshot()
+                selectDominantDimension()
+            } else {
+                didReceiveClear = true
+                hasAuthoritativeStoreData = true
+                sessions = []
+                metadata = []
+                refreshSnapshot()
+                selectDominantDimension()
+            }
+        }
+        // 收听记录逐条或整组删除后实时从持久化库重算画像，保证被删作品立刻离开雷达。
+        .onReceive(NotificationCenter.default.publisher(for: .listeningSessionDeleted)) { note in
+            if persistenceStore != nil {
+                Task { await loadDataIfNeeded(forceStoreReload: true) }
+            } else if let deletedIDs = note.userInfo?["sessionIDs"] as? [String] {
+                let removed = Set(deletedIDs)
+                let remainingSessions = effectiveSessions.filter { !removed.contains($0.sessionID) }
+                let activeIDs = Set(TasteProfileScore.weightedSecondsByWork(
+                    sessions: remainingSessions,
+                    minimumWorkSeconds: TasteProfileWeights.radarMinimumWorkListeningSeconds,
+                    referenceDate: referenceDate
+                ).keys)
+                hasAuthoritativeStoreData = true
+                sessions = remainingSessions
+                metadata = effectiveMetadata.filter { activeIDs.contains($0.workID) }
+                refreshSnapshot()
+                selectDominantDimension()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
             loadGeneration &+= 1
             didReceiveClear = false
-            didSwitchAccount = true
+            hasAuthoritativeStoreData = true
             sessions = []
             metadata = []
             snapshot = nil
-            Task { await loadDataIfNeeded() }
+            Task { await loadDataIfNeeded(forceStoreReload: true) }
         }
         .sheet(item: $selectedTag) { tag in
             NavigationStack {
@@ -370,30 +421,34 @@ struct TasteRadarView: View {
 
     // MARK: - 数据加载与快照补偿
 
-    private func loadDataIfNeeded() async {
+    private func loadDataIfNeeded(forceStoreReload: Bool = false) async {
         loadGeneration &+= 1
         let generation = loadGeneration
-        if didSwitchAccount, let store = persistenceStore {
-            let yearsResult = await store.availableSessionYears(referenceDate: Date(), calendar: .current)
-            guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
-            var loadedSessions: [ListeningSessionRecord] = []
-            if case .success(let years) = yearsResult {
-                for year in years {
-                    guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
-                    if case .success(let page) = await store.fetchSessions(
-                        statisticalDayPrefix: "\(year)-",
-                        offset: 0,
-                        limit: 10_000
-                    ), !page.isEmpty {
-                        loadedSessions = page
-                        break
-                    }
-                }
+        if let store = persistenceStore, !didReceiveClear,
+           (forceStoreReload || hasAuthoritativeStoreData || initialSessions.isEmpty || targetYear != nil) {
+            let yearToFetch: Int?
+            if let targetYear {
+                yearToFetch = targetYear
+            } else if case .success(let years) = await store.availableSessionYears(referenceDate: Date(), calendar: .current) {
+                yearToFetch = years.first
+            } else {
+                yearToFetch = nil
             }
             guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
+            var loadedSessions: [ListeningSessionRecord] = []
+            if let yearToFetch {
+                let result = await ListeningStatisticsLoader.fetchAllSessionsForYear(yearToFetch) { yr, offset, limit in
+                    await store.fetchSessions(statisticalDayPrefix: "\(yr)-", offset: offset, limit: limit)
+                }
+                guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
+                if case .success(let records) = result {
+                    loadedSessions = records
+                }
+            }
+            hasAuthoritativeStoreData = true
             self.sessions = loadedSessions
-            let workIDs = Set(loadedSessions.map(\.workID)).filter { $0 > 0 }
-            self.metadata = WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: workIDs)
+            let projectedIDs = Set(ListeningStatistics.projected(loadedSessions).map(\.workID))
+            self.metadata = WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: projectedIDs)
         }
 
         // 将快照计算移至后台线程，确保页面秒开并先呈现专用骨架。
@@ -412,8 +467,9 @@ struct TasteRadarView: View {
         selectDominantDimension()
 
         guard let api else { return }
-        let allWorkIDs = Set(currentSessions.map(\.workID)).filter { $0 > 0 }
-        let missing = WorkMetadataSnapshotStore.shared.missingWorkIDs(in: allWorkIDs, limit: 100)
+        let qualifiedWorkIDs = Set(initialComputed.weightedSeconds.keys)
+        let missing = WorkMetadataSnapshotStore.shared.missingWorkIDs(in: qualifiedWorkIDs, limit: 100)
+            .filter { $0 > 0 }
         if !missing.isEmpty {
             await withTaskGroup(of: Work?.self) { group in
                 for workID in missing.prefix(6) {
@@ -432,7 +488,7 @@ struct TasteRadarView: View {
                 }
             }
             guard !Task.isCancelled, generation == loadGeneration, !didReceiveClear else { return }
-            let updatedMetadata = WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: allWorkIDs)
+            let updatedMetadata = WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: qualifiedWorkIDs)
             if !updatedMetadata.isEmpty {
                 self.metadata = updatedMetadata
                 let latestSessions = effectiveSessions
@@ -740,7 +796,7 @@ struct TasteRadarView: View {
     }
 
     /// 按 Hamilton 最大余额法分配华夫饼矩阵格数。
-    static func waffleAllocation(weights: [Double], totalBlocks: Int = 400) -> [Int] {
+    nonisolated static func waffleAllocation(weights: [Double], totalBlocks: Int = 400) -> [Int] {
         let positive = weights.filter { $0 > 0 }
         guard !positive.isEmpty, totalBlocks > 0 else { return [] }
         let compressed = positive.map { pow($0, 0.45) }

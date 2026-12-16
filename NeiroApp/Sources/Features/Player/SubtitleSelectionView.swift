@@ -94,9 +94,14 @@ struct SubtitleSelectionView: View {
     }
 
     private var selectionControls: some View {
-        HStack(spacing: 8) {
+        let isBundledLocal = player.currentTrack?.mediaRoute.isLocal == true
+        return HStack(spacing: 8) {
             selectionChoice("自动选择", selection: .automatic)
-            selectionChoice("在线字幕", selection: .remote, isAvailable: player.currentTrack?.lyricUrl != nil)
+            selectionChoice(
+                isBundledLocal ? LocalizedStringKey("随附字幕") : LocalizedStringKey("在线字幕"),
+                selection: .remote,
+                isAvailable: player.currentTrack?.lyricUrl != nil
+            )
             selectionChoice("关闭字幕", selection: .disabled)
         }
         .disabled(player.currentTrack?.subtitleContext == nil)
@@ -113,6 +118,13 @@ struct SubtitleSelectionView: View {
                 if case .local(let id, _, _, _) = resolution.source { return id }
                 return manualAssetID
             }()
+            let bundledFileName: String? = {
+                guard localAssetID == nil,
+                      case .remote(let rawURL, _) = resolution.source,
+                      let url = URL(string: rawURL),
+                      url.isFileURL else { return nil }
+                return url.lastPathComponent
+            }()
             if let assetID = localAssetID {
                 let normalizedRJ = SubtitleRJ.normalized(track.subtitleContext?.sourceID)
                 let fileName = resolution.candidates.first(where: { $0.assetID == assetID })?.fileName
@@ -123,42 +135,61 @@ struct SubtitleSelectionView: View {
                     }
                     ?? NeiroLocalization.string("已选字幕")
                 let isManual = manualAssetID != nil
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(fileName)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(NeiroTheme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(isManual ? LocalizedStringKey("手动指定") : LocalizedStringKey("自动匹配"))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(isManual ? NeiroTheme.accentText : NeiroTheme.successText)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if isManual {
-                        Button("清除绑定") {
-                            select(.automatic)
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NeiroTheme.accentText)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 30)
-                        .background(NeiroTheme.controlFill,
-                                    in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
-                                .strokeBorder(NeiroTheme.hairline, lineWidth: 0.7)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("subtitles.selection.clear")
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .neiroCardSurface(cornerRadius: 12)
+                activeSummaryCard(
+                    fileName: fileName,
+                    statusKey: isManual ? LocalizedStringKey("手动指定") : LocalizedStringKey("自动匹配"),
+                    statusColor: isManual ? NeiroTheme.accentText : NeiroTheme.successText,
+                    showsClearButton: isManual
+                )
+            } else if let bundledFileName {
+                activeSummaryCard(
+                    fileName: bundledFileName,
+                    statusKey: resolution.selection == .automatic ? LocalizedStringKey("自动匹配") : LocalizedStringKey("随附字幕"),
+                    statusColor: NeiroTheme.successText,
+                    showsClearButton: false
+                )
             }
         }
+    }
+
+    private func activeSummaryCard(fileName: String,
+                                   statusKey: LocalizedStringKey,
+                                   statusColor: Color,
+                                   showsClearButton: Bool) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(fileName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(statusKey)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(statusColor)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if showsClearButton {
+                Button("清除绑定") {
+                    select(.automatic)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NeiroTheme.accentText)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 30)
+                .background(NeiroTheme.controlFill,
+                            in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
+                        .strokeBorder(NeiroTheme.hairline, lineWidth: 0.7)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("subtitles.selection.clear")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .neiroCardSurface(cornerRadius: 12)
     }
 
     /// `title` 用 `LocalizedStringKey`：`Text(String)` 是原样显示的重载，不会查语言表。

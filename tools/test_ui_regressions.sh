@@ -20,13 +20,19 @@ if [[ -n "${TEST_FILTER:-}" ]]; then
 fi
 
 if [[ "${REGRESSION_SCOPE:-ui}" == full ]]; then
-  python3 tools/check_localization_keys.py
-  python3 tools/check_strings_and_dimensions.py
-  python3 tools/check_theme_contract.py
-  python3 tools/test_archive_paths.py --compiler "$(xcrun --find clang++)"
-  bash tools/test_audio_dsp.sh
-  NEIRO_DSP_SANITIZER=undefined bash tools/test_audio_dsp.sh
-  bash tools/test_archive_native.sh
+  if [[ -z "${TEST_FILTER:-}" || "${FORCE_NATIVE_CHECKS:-0}" == 1 ]]; then
+    echo "=== Static checks & native C/C++ tests ==="
+    python3 tools/check_localization_keys.py
+    python3 tools/check_strings_and_dimensions.py
+    python3 tools/check_theme_contract.py
+    python3 tools/test_archive_paths.py --compiler "$(xcrun --find clang++)"
+    bash tools/test_audio_dsp.sh
+    NEIRO_DSP_SANITIZER=undefined bash tools/test_audio_dsp.sh
+    bash tools/test_archive_native.sh
+  else
+    echo "=== Skipping full native C/C++ checks for filtered run (TEST_FILTER=${TEST_FILTER}) ==="
+  fi
+  echo "=== Running iOS XCTest suite ==="
   export TEST_RESULT_BUNDLE_PREFIX=UIRegression
   exec bash tools/test_ios.sh "${test_filter_args[@]+"${test_filter_args[@]}"}"
 fi
@@ -94,6 +100,8 @@ when 'ui'
   NeiroRefreshableTests.swift
   SettingsSymbolTests.swift
   SettingsPresentationTests.swift
+  InteractionPreferencesTests.swift
+  ArtworkPaletteTests.swift
   NeiroTextActionLayoutTests.swift
   PlaylistMetadataEditSessionTests.swift
   PlayerTransitionVisibilityTests.swift
@@ -211,6 +219,7 @@ xcodebuild test \
   -derivedDataPath build/UIRegressionDerivedData \
   -resultBundlePath "build/UIRegression-$(date +%Y%m%d-%H%M%S)-$$.xcresult" \
   -parallel-testing-enabled NO \
+  -test-timeouts-enabled YES -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 180 \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO SWIFT_STRICT_CONCURRENCY=complete \
   "${test_filter_args[@]+"${test_filter_args[@]}"}" \
   2>&1 | tee "$XCODE_LOG" || regression_status=$?

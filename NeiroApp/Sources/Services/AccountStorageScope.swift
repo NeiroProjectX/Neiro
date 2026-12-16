@@ -100,6 +100,26 @@ enum AccountStorageScope {
         scopeDirectory(forAccountKey: accountKey, base: base)
     }
 
+    /// 枚举当前设备上全部已建立存储目录的隔离作用域键（访客、官方账号与各台自建服务器）。
+    nonisolated static func allExistingScopeKeys(
+        base: URL? = defaultApplicationSupportDirectory()
+    ) -> [String] {
+        guard let root = accountsRootDirectory(base: base),
+              let children = try? FileManager.default.contentsOfDirectory(
+                  at: root,
+                  includingPropertiesForKeys: [.isDirectoryKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+        return children
+            .filter { url in
+                (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            }
+            .map(\.lastPathComponent)
+            .sorted()
+    }
+
     nonisolated static func isLegacyStorageMigrated(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: legacyMigratedKey)
     }

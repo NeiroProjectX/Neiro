@@ -54,6 +54,41 @@ private struct NeiroSelectionModifier: ViewModifier {
     }
 }
 
+private struct NeiroInlineSegmentChipModifier: ViewModifier {
+    let isSelected: Bool
+    let monospacedDigit: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .font(monospacedDigit ? .caption.monospacedDigit().weight(.semibold) : .caption.weight(.semibold))
+            .foregroundStyle(NeiroTheme.selectionForeground(isSelected))
+            .padding(.horizontal, 9)
+            .frame(height: 22)
+            .background(
+                isSelected ? NeiroTheme.accentCrimson : Color.clear,
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .contentShape(Rectangle())
+    }
+}
+
+/// 行内紧凑分段底槽，用于 2～3 项互斥短文本切换，视觉比例与排序方向开关保持统一。
+struct NeiroInlineSegmentTrack<Content: View>: View {
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            content
+        }
+        .padding(2)
+        .background(NeiroTheme.controlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+}
+
 private struct NeiroMetadataModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
@@ -100,7 +135,7 @@ struct PlaylistPrivacyChip: View {
     }
 }
 
-/// 无底板的单行文字动作，保留最小触控区域。
+/// 导航栏与弹窗顶栏专用的 16pt/44pt 无底板文字动作；分组头或紧凑提示条请改用 `NeiroSectionHeader` / `NeiroCompactTextActionStyle`。
 struct NeiroTextActionStyle: ButtonStyle {
     var font: Font? = nil
     var tint: Color? = nil
@@ -117,6 +152,66 @@ struct NeiroTextActionStyle: ButtonStyle {
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.72 : 1)
+    }
+}
+
+/// 分组头与紧凑提示条专用的单行文字动作，默认跟随 `.subheadline.weight(.semibold)`，不强行撑高至 44pt。
+struct NeiroCompactTextActionStyle: ButtonStyle {
+    var font: Font = .subheadline.weight(.semibold)
+    var tint: Color? = nil
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let activeColor = tint ?? NeiroTheme.accentText
+        configuration.label
+            .font(font)
+            .foregroundStyle(isEnabled ? activeColor : NeiroTheme.textTertiary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .fixedSize(horizontal: true, vertical: false)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.72 : 1)
+    }
+}
+
+/// 统一的设置/列表分组标题栏，保证左右文字与卡片间距对齐。
+struct NeiroSectionHeader<Action: View>: View {
+    private let title: Text
+    @ViewBuilder private let action: () -> Action
+
+    init(_ key: LocalizedStringKey, @ViewBuilder action: @escaping () -> Action) {
+        self.title = Text(key)
+        self.action = action
+    }
+
+    init(verbatim title: String, @ViewBuilder action: @escaping () -> Action) {
+        self.title = Text(verbatim: title)
+        self.action = action
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            title
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            action()
+        }
+        .frame(minHeight: 22)
+        .padding(.horizontal, 4)
+    }
+}
+
+extension NeiroSectionHeader where Action == EmptyView {
+    init(_ key: LocalizedStringKey) {
+        self.init(key) { EmptyView() }
+    }
+
+    init(verbatim title: String) {
+        self.init(verbatim: title) { EmptyView() }
     }
 }
 
@@ -159,6 +254,10 @@ private struct NeiroCardSurfaceModifier: ViewModifier {
 extension View {
     func neiroSelection(isSelected: Bool, compact: Bool = false) -> some View {
         modifier(NeiroSelectionModifier(isSelected: isSelected, compact: compact))
+    }
+
+    func neiroInlineSegmentChip(isSelected: Bool, monospacedDigit: Bool = false) -> some View {
+        modifier(NeiroInlineSegmentChipModifier(isSelected: isSelected, monospacedDigit: monospacedDigit))
     }
 
     func neiroMetadataStyle() -> some View {

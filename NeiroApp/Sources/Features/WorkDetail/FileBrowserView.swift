@@ -49,6 +49,9 @@ struct FileBrowserView: View {
     @State private var switchTask: Task<Void, Never>?
     /// 缓存管理态；外源来源不渲染入口，该状态不生效。
     @State private var isManaging = false
+    /// 外源大目录本地分页状态，避免作者/合集详情页一次展开过多文件行。
+    @State private var filePage: Int = 1
+    @State private var filePageSize: Int = 20
 
     /// 首选入口：`preferredPath` 可在每次求值时变化。
     init(
@@ -138,6 +141,27 @@ struct FileBrowserView: View {
         let indexed = Array(currentNodes.enumerated())
         guard hidesSubtitles else { return indexed }
         return indexed.filter { !$0.element.isSubtitleFile }
+    }
+
+    private var showsExternalDirectoryPagination: Bool {
+        isExternalSource && visibleIndexedNodes.count > 20
+    }
+
+    private var externalDirectoryTotalPages: Int {
+        guard showsExternalDirectoryPagination else { return 1 }
+        let size = max(1, filePageSize)
+        return max(1, (visibleIndexedNodes.count + size - 1) / size)
+    }
+
+    private var pagedVisibleIndexedNodes: [(offset: Int, element: TrackNode)] {
+        let all = visibleIndexedNodes
+        guard showsExternalDirectoryPagination else { return all }
+        let size = max(1, filePageSize)
+        let current = min(max(1, filePage), externalDirectoryTotalPages)
+        let start = (current - 1) * size
+        guard start < all.count else { return [] }
+        let end = min(all.count, start + size)
+        return Array(all[start..<end])
     }
 
     private var currentDirectoryLoadState: ExternalDirectoryLoadState {
@@ -366,57 +390,73 @@ struct FileBrowserView: View {
                     .padding(.top, 9)
                     .padding(.bottom, 4)
             }
-            if visibleIndexedNodes.isEmpty {
-                switch currentDirectoryLoadState {
-                case .idle, .loading:
-                    DirectoryRowsSkeleton(count: 5, horizontalPadding: 16)
-                        .padding(.top, showsBreadcrumb || isManagingActive ? 4 : 2)
-                        .accessibilityIdentifier("file-directory-loading")
-                case .failed(let message):
-                    VStack(spacing: 10) {
-                        Label(message, systemImage: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(NeiroTheme.dangerText)
-                            .multilineTextAlignment(.center)
-                            .accessibilityIdentifier("file-directory-error")
-                        Button("重试") { onLoadFolder?(path) }
-                            .buttonStyle(NeiroTextActionStyle())
-                            .disabled(isSourceLoading)
-                            .accessibilityIdentifier("file-directory-retry")
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                case .loaded:
-                    InlineEmptyState(title: "此目录没有内容", systemImage: "folder")
+            let isDirectoryLoadingSkeleton: Bool = visibleIndexedNodes.isEmpty && (
+                currentDirectoryLoadState == .idle || currentDirectoryLoadState == .loading
+            )
+            NeiroSkeletonCrossfade(isLoading: isDirectoryLoadingSkeleton) {
+                DirectoryRowsSkeleton(count: 5, horizontalPadding: 16)
+                    .padding(.top, showsBreadcrumb || isManagingActive ? 4 : 2)
+                    .accessibilityIdentifier("file-directory-loading")
+            } content: {
+                if visibleIndexedNodes.isEmpty {
+                    switch currentDirectoryLoadState {
+                    case .idle, .loading:
+                        EmptyView()
+                    case .failed(let message):
+                        VStack(spacing: 10) {
+                            Label(message, systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(NeiroTheme.dangerText)
+                                .multilineTextAlignment(.center)
+                                .accessibilityIdentifier("file-directory-error")
+                            Button("重试") { onLoadFolder?(path) }
+                                .buttonStyle(NeiroTextActionStyle())
+                                .disabled(isSourceLoading)
+                                .accessibilityIdentifier("file-directory-retry")
+                        }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .accessibilityIdentifier("file-directory-empty")
-                }
-            }
-            if !visibleIndexedNodes.isEmpty {
-                VStack(spacing: 5) {
-                    ForEach(visibleIndexedNodes, id: \.offset) { entry in
-                        let index = entry.offset
-                        let node = entry.element
-                        FileRow(node: node,
-                                isExternalSource: isExternalSource,
-                                sourceMount: sourceMount,
-                                onPlay: { onPlay?($0, path + [index]) },
-                                onOpenFile: onOpenFile,
-                                onEnterFolder: { enter(index) },
-                                isManaging: isManagingActive,
-                                isSelected: isNodeSelected(node),
-                                onToggleSelection: {
-                                    toggleSelection(for: node)
-                                },
-                                allowsCacheSelection: node.containsSelectableAudio,
-                                cacheStatus: cacheStatus(for: node),
-                                isListened: node.isAudio && (node.hash.map { listenedTrackHashes.contains($0) } ?? false))
+                    case .loaded:
+                        InlineEmptyState(title: "此目录没有内容", systemImage: "folder")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .accessibilityIdentifier("file-directory-empty")
                     }
+                } else {
+                    VStack(spacing: 5) {
+                        ForEach(pagedVisibleIndexedNodes, id: \.offset) { entry in
+                            let index = entry.offset
+                            let node = entry.element
+                            FileRow(node: node,
+                                    isExternalSource: isExternalSource,
+                                    sourceMount: sourceMount,
+                                    onPlay: { onPlay?($0, path + [index]) },
+                                    onOpenFile: onOpenFile,
+                                    onEnterFolder: { enter(index) },
+                                    isManaging: isManagingActive,
+                                    isSelected: isNodeSelected(node),
+                                    onToggleSelection: {
+                                        toggleSelection(for: node)
+                                    },
+                                    allowsCacheSelection: node.containsSelectableAudio,
+                                    cacheStatus: cacheStatus(for: node),
+                                    isListened: node.isAudio && (node.hash.map { listenedTrackHashes.contains($0) } ?? false))
+                        }
+                        if showsExternalDirectoryPagination {
+                            FileDirectoryPaginationBar(
+                                page: Binding(
+                                    get: { min(max(1, filePage), externalDirectoryTotalPages) },
+                                    set: { filePage = $0 }
+                                ),
+                                totalPages: externalDirectoryTotalPages,
+                                pageSize: $filePageSize
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, showsBreadcrumb || isManagingActive || !(cacheStatusText ?? "").isEmpty ? 3 : 0)
+                    .opacity(contentOpacity)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, showsBreadcrumb || isManagingActive || !(cacheStatusText ?? "").isEmpty ? 3 : 0)
-                .opacity(contentOpacity)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -437,13 +477,27 @@ struct FileBrowserView: View {
             applyPreferredPathIfUserHasNotNavigated()
         }
         .onChange(of: nodes) { oldNodes, newNodes in
+            let previousPath = path
             switchTask?.cancel()
             switchTask = nil
             switchGeneration += 1
-            path = TrackNode.rebasedDirectoryPath(path, from: oldNodes, in: newNodes)
+            path = TrackNode.rebasedDirectoryPath(previousPath, from: oldNodes, in: newNodes)
+            let oldCurrentIDs = (TrackNode.nodes(at: previousPath, in: oldNodes) ?? []).map(\.id)
+            let newCurrentIDs = (TrackNode.nodes(at: path, in: newNodes) ?? []).map(\.id)
+            if oldNodes.count != newNodes.count || oldCurrentIDs != newCurrentIDs {
+                filePage = 1
+            } else {
+                filePage = min(max(1, filePage), max(1, externalDirectoryTotalPages))
+            }
             contentOpacity = 1
             // 懒加载来源补齐子目录后，偏好可能才第一次可解析；重定位之后再应用一次。
             applyPreferredPathIfUserHasNotNavigated()
+        }
+        .onChange(of: hidesSubtitles) { _, _ in
+            filePage = min(max(1, filePage), max(1, externalDirectoryTotalPages))
+        }
+        .onChange(of: path) { _, _ in
+            filePage = 1
         }
     }
 
@@ -679,18 +733,15 @@ private struct FileRow: View {
         .neiroCardSurface(cornerRadius: 9)
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.04), radius: 3.5, y: 1.5)
         .overlay {
-            if isManaging && isSelected && allowsCacheSelection {
+            if (isManaging && isSelected && allowsCacheSelection) || isCurrent {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(NeiroTheme.accentCrimson.opacity(0.9), lineWidth: 0.7)
-                    .shadow(color: NeiroTheme.accentCrimson.opacity(0.35), radius: 4)
-            } else if isCurrent {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(NeiroTheme.accentText.opacity(0.88), lineWidth: 0.7)
-                    .shadow(color: NeiroTheme.accentText.opacity(0.36), radius: 4)
+                    .strokeBorder(NeiroTheme.accentCrimson, lineWidth: 1.5)
             }
         }
         .contentShape(Rectangle())
-        .sensoryFeedback(.selection, trigger: node.id)
+        .sensoryFeedback(.selection, trigger: node.id) { _, _ in
+            InteractionPreferences.isHapticFeedbackEnabled()
+        }
 
         if isManaging && node.isAudio && allowsCacheSelection {
             cardContent
@@ -747,8 +798,8 @@ private struct FileRow: View {
             } else {
                 VStack(alignment: .leading, spacing: 2.5) {
                     Text(displayTitle)
-                        .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
-                        .foregroundStyle(isCurrent ? NeiroTheme.accentText : NeiroTheme.textPrimary)
+                        .font(.system(size: 12.5, weight: isCurrent ? .bold : .regular))
+                        .foregroundStyle(NeiroTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .neiroMenuSourceAnchor()
@@ -776,14 +827,7 @@ private struct FileRow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if isCurrent {
-                    if player.isPlaying {
-                        NowPlayingWaveform(color: NeiroTheme.accentText)
-                    } else {
-                        Image(systemName: "pause.fill")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .foregroundStyle(NeiroTheme.accentText)
-                            .frame(width: 22)
-                    }
+                    NowPlayingWaveform(color: NeiroTheme.accentText, isPlaying: player.isPlaying)
                 }
             }
         }
@@ -885,7 +929,7 @@ enum TrackNodeFileStyle {
     /// 已知扩展名集合：仅这些扩展名才隐藏主标题扩展名，避免误删含点的普通文件名。
     static let knownExtensions: Set<String> = [
         "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "wma",
-        "mp4", "m4v", "mov", "webm", "mkv", "avi",
+        "mp4", "m4v", "mov", "webm", "mkv", "avi", "m3u8",
         "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic",
         "lrc", "vtt", "srt",
         "txt", "md", "markdown", "pdf", "log", "csv", "json"
@@ -931,5 +975,135 @@ enum TrackNodeFileStyle {
         if node.isTextFile { return dark ? Color(red: 146/255, green: 171/255, blue: 124/255) : Color(red: 120/255, green: 146/255, blue: 98/255) }
         if node.isAudio { return dark ? Color(red: 224/255, green: 122/255, blue: 122/255) : Color(red: 199/255, green: 85/255, blue: 85/255) }
         return NeiroTheme.textSecondary
+    }
+}
+
+/// 详情内嵌文件树分页条：复用 `NumericPaginationBar` 的槽位规则但不依赖外部 `FloatingPanelCoordinator`，以便详情独立渲染。
+private struct FileDirectoryPaginationBar: View {
+    @Binding var page: Int
+    let totalPages: Int
+    @Binding var pageSize: Int
+
+    private let pageSizes: [Int] = [20, 30, 40, 60, 80, 100]
+
+    var body: some View {
+        VStack(spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                pageButtons(spacing: 2, ellipsisWidth: 16).fixedSize(horizontal: true, vertical: false)
+                pageButtons(spacing: 1, ellipsisWidth: 12).fixedSize(horizontal: true, vertical: false)
+                HStack(spacing: 2) {
+                    arrowButton(direction: "chevron.left", enabled: page > 1) {
+                        page -= 1
+                    }
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            pageNumbers(spacing: 2, ellipsisWidth: 12)
+                        }
+                        .onAppear { proxy.scrollTo(page, anchor: .center) }
+                        .onChange(of: page) { _, current in proxy.scrollTo(current, anchor: .center) }
+                    }
+                    arrowButton(direction: "chevron.right", enabled: page < totalPages) {
+                        page += 1
+                    }
+                }
+                .frame(height: 40)
+            }
+            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 10) {
+                NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                    ForEach(pageSizes, id: \.self) { size in
+                        NeiroMenuButton("\(size) / 页", isSelected: size == pageSize) {
+                            if size != pageSize {
+                                pageSize = size
+                                page = 1
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("\(pageSize) / 页")
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .padding(.horizontal, 6)
+                }
+
+                Text("·")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(NeiroTheme.textTertiary.opacity(0.65))
+                    .accessibilityHidden(true)
+
+                Text(String(format: NeiroLocalization.string("共 %lld 页"), Int64(max(1, totalPages))))
+                    .font(.caption.monospacedDigit())
+                    .lineLimit(1)
+                    .foregroundStyle(NeiroTheme.textTertiary)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.top, 10)
+    }
+
+    private func pageButtons(spacing: CGFloat, ellipsisWidth: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            arrowButton(direction: "chevron.left", enabled: page > 1) {
+                page -= 1
+            }
+            pageNumbers(spacing: spacing, ellipsisWidth: ellipsisWidth)
+            arrowButton(direction: "chevron.right", enabled: page < totalPages) {
+                page += 1
+            }
+        }
+    }
+
+    private func pageNumbers(spacing: CGFloat, ellipsisWidth: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            ForEach(Array(NumericPaginationBar.pageSlots(current: page, total: totalPages).enumerated()), id: \.offset) { _, slot in
+                switch slot {
+                case .page(let p):
+                    let isSelected = p == page
+                    Button {
+                        guard !isSelected else { return }
+                        page = p
+                    } label: {
+                        Text(String(p))
+                            .font(.footnote.weight(isSelected ? .bold : .medium).monospacedDigit())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(NeiroTheme.selectionForeground(isSelected))
+                            .frame(minWidth: 28, minHeight: 28)
+                            .background(
+                                isSelected ? NeiroTheme.accentCrimson : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .frame(minWidth: 34, minHeight: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .id(p)
+                case .ellipsis:
+                    Text("…")
+                        .font(.footnote)
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .frame(width: ellipsisWidth, height: 28)
+                }
+            }
+        }
+    }
+
+    private func arrowButton(direction: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: direction)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(enabled ? NeiroTheme.textPrimary : NeiroTheme.textTertiary.opacity(0.38))
+                .frame(width: 36, height: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
     }
 }

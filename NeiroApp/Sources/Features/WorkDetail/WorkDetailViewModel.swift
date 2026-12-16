@@ -8,15 +8,37 @@ enum ExternalDirectoryLoadState: Equatable {
     case failed(String)
 }
 
-/// 多版本作品切换状态
+/// 多版本作品切换状态（支持日文、简体中文、繁体中文与通用中文的任意多版本组合）。
 struct WorkEditionsState: Equatable {
-    let japaneseWorkID: Int
-    let chineseWorkID: Int
-    let activeEdition: Edition
-
-    enum Edition: Equatable {
+    enum EditionKind: Equatable, Hashable, CaseIterable {
         case japanese
+        case simplifiedChinese
+        case traditionalChinese
         case chinese
+
+        /// 详情页切换条使用的本地化文案键。
+        var localizationKey: String {
+            switch self {
+            case .japanese: return "日文"
+            case .simplifiedChinese: return "简中"
+            case .traditionalChinese: return "繁中"
+            case .chinese: return "中文"
+            }
+        }
+    }
+
+    struct Item: Equatable, Identifiable {
+        let kind: EditionKind
+        let workID: Int
+
+        var id: EditionKind { kind }
+    }
+
+    let items: [Item]
+    let activeKind: EditionKind
+
+    var activeWorkID: Int? {
+        items.first(where: { $0.kind == activeKind })?.workID
     }
 }
 
@@ -62,6 +84,8 @@ final class WorkDetailViewModel {
     /// 在途切换目标 ID；请求成功前不改写 `activeWorkID`，避免失败后锁死重试。
     private var loadingTargetWorkID: Int?
     private(set) var knownEditions: [KnownWorkEdition] = []
+    @ObservationIgnored private var expandedEditionHubIDs: Set<Int> = []
+    @ObservationIgnored private var editionDiscoveryTask: Task<Void, Never>?
     /// 缓存的系列时间轴分组，避免在视图 `body` 内重复解析社团作品列表。
     private(set) var seriesTimelineGroup: SeriesTimelineGroup?
     var seriesTimelineNodes: [SeriesTimelineItem] { seriesTimelineGroup?.items ?? [] }
@@ -76,8 +100,11 @@ final class WorkDetailViewModel {
     private var lastSeriesTimelineKey: SeriesTimelineCacheKey?
     private var seriesTimelineGeneration: UInt64 = 0
     @ObservationIgnored private var trackEnrichmentTask: Task<Void, Never>?
+    @ObservationIgnored private var singleTrackChapterTask: Task<Void, Never>?
     private let api: AsmrAPI
     private let externalSources: ExternalSourceRegistry?
+    /// 富详情外部来源在首屏放行前等待音轨时长/体积补全的最大预算，超时后回退为后台补全。
+    private let richEnrichmentTimeoutNanoseconds: UInt64
     /// 文件树路径与该路径对应的播放轨道。
     struct LocatedAudioTrack {
         let path: [Int]
@@ -89,7 +116,10 @@ final class WorkDetailViewModel {
     /// 标记来源是否为按需展开子目录的目录型来源。
     private(set) var loadsDirectoriesOnDemand = false
 
-    init(work: Work, api: AsmrAPI, externalSources: ExternalSourceRegistry? = nil) {
+    init(work: Work,
+         api: AsmrAPI,
+         externalSources: ExternalSourceRegistry? = nil,
+         richEnrichmentTimeoutNanoseconds: UInt64 = 2_500_000_000) {
         self.initialWork = work
         self.work = work
         self.activeWorkID = work.id
@@ -97,48 +127,91 @@ final class WorkDetailViewModel {
             && SeriesTimelineExtractor.shouldLoadCircleCatalog(for: work.title)
         self.api = api
         self.externalSources = externalSources
+        self.richEnrichmentTimeoutNanoseconds = richEnrichmentTimeoutNanoseconds
         mergeKnownEditions(for: work, reset: true)
+    }
+
+    deinit {
+        editionDiscoveryTask?.cancel()
+        trackEnrichmentTask?.cancel()
+        singleTrackChapterTask?.cancel()
+    }
+
+    /// 取消并等待在途后台补全任务退出，避免宿主释放或会话失效前仍有异步探测残留。
+    func cancelAndAwaitBackgroundTasks() async {
+        let tasks = [editionDiscoveryTask, trackEnrichmentTask, singleTrackChapterTask]
+        editionDiscoveryTask = nil
+        trackEnrichmentTask = nil
+        singleTrackChapterTask = nil
+        for task in tasks { task?.cancel() }
+        for task in tasks { await task?.value }
     }
 
     private enum EditionLanguage {
         case japanese
+        case simplifiedChinese
+        case traditionalChinese
         case chinese
         case other
         case unknown
     }
 
+    private static let simplifiedLangTokens: Set<String> = [
+        "hans", "cn", "sg", "chs", "sc"
+    ]
+    private static let traditionalLangTokens: Set<String> = [
+        "hant", "tw", "hk", "mo", "cht", "tc"
+    ]
     private static let chineseLangTokens: Set<String> = [
-        "zh", "chi", "cn", "tw", "hk", "hans", "hant", "chinese", "zho", "cmn"
+        "zh", "chi", "cn", "tw", "hk", "mo", "sg", "hans", "hant", "chinese", "zho", "cmn", "chs", "cht"
     ]
     private static let japaneseLangTokens: Set<String> = [
         "ja", "jp", "jpn", "japanese"
     ]
 
-    /// 计算日文与中文版本信息；仅匹配真实日文与中文版本，不把英文或韩文译本误标为中文。
+    /// 计算当前可用的多语言版本切换项（支持 日文/简中/繁中 三版本及仅有 简中/繁中 双中文组合）。
     var editionsState: WorkEditionsState? {
         guard !knownEditions.isEmpty else { return nil }
         let currentID = activeWorkID
-        let japaneseEditions = knownEditions.filter { Self.editionLanguage(for: $0) == .japanese }
-        let chineseEditions = knownEditions.filter { Self.editionLanguage(for: $0) == .chinese }
+        let classified = knownEditions.map { (edition: $0, language: Self.editionLanguage(for: $0)) }
 
-        let jaID = japaneseEditions.first(where: { $0.id == currentID })?.id
-            ?? japaneseEditions.first(where: \.isOriginal)?.id
-            ?? japaneseEditions.first?.id
-        let zhID = chineseEditions.first(where: { $0.id == currentID })?.id
-            ?? chineseEditions.first(where: { Self.isSimplifiedChinese($0) })?.id
-            ?? chineseEditions.first?.id
+        func pickCandidate(for language: EditionLanguage) -> KnownWorkEdition? {
+            let matches = classified.filter { $0.language == language }.map(\.edition)
+            guard !matches.isEmpty else { return nil }
+            return matches.first(where: { $0.id == currentID })
+                ?? (language == .japanese ? matches.first(where: \.isOriginal) : nil)
+                ?? matches.first
+        }
 
-        guard let finalJaID = jaID, let finalZhID = zhID,
-              finalJaID != finalZhID,
-              currentID == finalJaID || currentID == finalZhID else {
+        let orderedKinds: [(kind: WorkEditionsState.EditionKind, language: EditionLanguage)] = [
+            (.japanese, .japanese),
+            (.simplifiedChinese, .simplifiedChinese),
+            (.traditionalChinese, .traditionalChinese),
+            (.chinese, .chinese)
+        ]
+
+        var items: [WorkEditionsState.Item] = []
+        var usedIDs = Set<Int>()
+        for entry in orderedKinds {
+            guard let chosen = pickCandidate(for: entry.language),
+                  usedIDs.insert(chosen.id).inserted else {
+                continue
+            }
+            items.append(WorkEditionsState.Item(kind: entry.kind, workID: chosen.id))
+        }
+
+        guard items.count >= 2,
+              let activeItem = items.first(where: { $0.workID == currentID }) else {
             return nil
         }
 
-        let active: WorkEditionsState.Edition = (currentID == finalZhID) ? .chinese : .japanese
-        return WorkEditionsState(japaneseWorkID: finalJaID, chineseWorkID: finalZhID, activeEdition: active)
+        return WorkEditionsState(items: items, activeKind: activeItem.kind)
     }
 
     private func mergeKnownEditions(for targetWork: Work, reset: Bool) {
+        if reset {
+            expandedEditionHubIDs.removeAll()
+        }
         var orderedIDs: [Int] = []
         var byID: [Int: KnownWorkEdition] = [:]
         if !reset {
@@ -148,16 +221,42 @@ final class WorkDetailViewModel {
             }
         }
         let remoteEditions = targetWork.otherLanguageEditions ?? []
+        let summaryByWorkno: [String: String] = (targetWork.languageEditions ?? []).reduce(into: [:]) { map, entry in
+            let workno = entry.workno.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !workno.isEmpty else { return }
+            let lang = entry.lang.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = entry.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lang.isEmpty {
+                map[workno] = lang
+            } else if !label.isEmpty {
+                map[workno] = label
+            }
+        }
+
+        func enrichedLang(rawLang: String, sourceId: String?) -> String {
+            let trimmed = rawLang.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let source = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+               !source.isEmpty,
+               let summaryLang = summaryByWorkno[source],
+               !summaryLang.isEmpty,
+               trimmed.isEmpty || !Self.hasExplicitScriptMarker(trimmed) {
+                return summaryLang
+            }
+            return trimmed
+        }
+
         for info in remoteEditions where info.id > 0 {
+            let sourceId = info.sourceId.isEmpty ? nil : info.sourceId
+            let resolvedInfoLang = enrichedLang(rawLang: info.lang, sourceId: sourceId)
             let incoming = KnownWorkEdition(
                 id: info.id,
-                lang: info.lang,
+                lang: resolvedInfoLang,
                 isOriginal: info.isOriginal,
-                sourceId: info.sourceId.isEmpty ? nil : info.sourceId,
+                sourceId: sourceId,
                 title: info.title
             )
             if let existing = byID[info.id] {
-                let mergedLang = incoming.lang.isEmpty ? existing.lang : incoming.lang
+                let mergedLang = Self.preferMoreSpecificLang(incoming: incoming.lang, existing: existing.lang)
                 let mergedOriginal = incoming.isOriginal || existing.isOriginal
                 let mergedSourceId = incoming.sourceId ?? existing.sourceId
                 let mergedTitle = incoming.title.isEmpty ? existing.title : incoming.title
@@ -176,14 +275,20 @@ final class WorkDetailViewModel {
 
         // 仅在当前作品确实属于多版本组时才把自身登记进缓存，避免单版本作品误现切换条。
         if !byID.isEmpty, targetWork.id > 0 {
+            if !remoteEditions.isEmpty || targetWork.translationInfo != nil {
+                expandedEditionHubIDs.insert(targetWork.id)
+            }
+            let targetLang = targetWork.resolvedLanguageCode
             let otherHasOriginal = remoteEditions.contains(where: \.isOriginal)
             if let existing = byID[targetWork.id] {
+                let mergedLang = Self.preferMoreSpecificLang(incoming: targetLang, existing: existing.lang)
+                let mergedOriginal = targetWork.translationInfo?.isOriginal ?? existing.isOriginal
                 let mergedSourceId = targetWork.sourceId ?? existing.sourceId
                 let mergedTitle = targetWork.title.isEmpty ? existing.title : targetWork.title
                 byID[targetWork.id] = KnownWorkEdition(
                     id: targetWork.id,
-                    lang: existing.lang,
-                    isOriginal: existing.isOriginal,
+                    lang: mergedLang,
+                    isOriginal: mergedOriginal,
                     sourceId: mergedSourceId,
                     title: mergedTitle
                 )
@@ -191,15 +296,17 @@ final class WorkDetailViewModel {
                 let hasExplicitChinese = Self.looksChinese(
                     sourceId: targetWork.sourceId,
                     title: targetWork.title,
-                    isOriginal: true
+                    isOriginal: targetWork.translationInfo?.isOriginal ?? true
                 )
-                let inferredOriginal = !otherHasOriginal
-                    && !hasExplicitChinese
-                    && !Self.looksNonChineseForeign(sourceId: targetWork.sourceId, title: targetWork.title)
+                let inferredOriginal = targetWork.translationInfo?.isOriginal
+                    ?? (!otherHasOriginal
+                        && targetLang.isEmpty
+                        && !hasExplicitChinese
+                        && !Self.looksNonChineseForeign(sourceId: targetWork.sourceId, title: targetWork.title))
                 orderedIDs.append(targetWork.id)
                 byID[targetWork.id] = KnownWorkEdition(
                     id: targetWork.id,
-                    lang: "",
+                    lang: targetLang,
                     isOriginal: inferredOriginal,
                     sourceId: targetWork.sourceId,
                     title: targetWork.title
@@ -209,21 +316,72 @@ final class WorkDetailViewModel {
         knownEditions = orderedIDs.compactMap { byID[$0] }
     }
 
+    private static func preferMoreSpecificLang(incoming: String, existing: String) -> String {
+        let trimmedIncoming = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedExisting = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedIncoming.isEmpty { return trimmedExisting }
+        if trimmedExisting.isEmpty { return trimmedIncoming }
+        if hasExplicitScriptMarker(trimmedIncoming) { return trimmedIncoming }
+        if hasExplicitScriptMarker(trimmedExisting) { return trimmedExisting }
+        return trimmedIncoming
+    }
+
+    private static func hasExplicitScriptMarker(_ rawLang: String) -> Bool {
+        let lower = rawLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        return tokens.contains(where: { simplifiedLangTokens.contains($0) || traditionalLangTokens.contains($0) })
+            || lower.contains("简体") || lower.contains("簡体") || lower.contains("简中") || lower.contains("簡中")
+            || lower.contains("繁体") || lower.contains("繁體") || lower.contains("繁中")
+    }
+
+    private static func chineseScriptKind(sourceId: String?, title: String) -> EditionLanguage? {
+        if let lowerId = sourceId?.lowercased() {
+            if lowerId.hasSuffix("_cn") || lowerId.hasSuffix("_hans") || lowerId.hasSuffix("_sc") {
+                return .simplifiedChinese
+            }
+            if lowerId.hasSuffix("_tw") || lowerId.hasSuffix("_hk") || lowerId.hasSuffix("_hant") || lowerId.hasSuffix("_tc") {
+                return .traditionalChinese
+            }
+        }
+        let lowerTitle = title.lowercased()
+        let simplifiedMarkers = ["简体中文", "簡体中文", "简体版", "簡体版", "简体", "簡体", "简中", "簡中", "[chs]", "【chs】", "(chs)", "[sc]", "【sc】", "(sc)"]
+        let traditionalMarkers = ["繁體中文", "繁体中文", "繁體版", "繁体版", "繁體", "繁体", "繁中", "[cht]", "【cht】", "(cht)", "[tc]", "【tc】", "(tc)"]
+        let hasSimplified = simplifiedMarkers.contains { lowerTitle.contains($0) }
+        let hasTraditional = traditionalMarkers.contains { lowerTitle.contains($0) }
+        if hasSimplified && !hasTraditional {
+            return .simplifiedChinese
+        }
+        if hasTraditional && !hasSimplified {
+            return .traditionalChinese
+        }
+        return nil
+    }
+
     private static func editionLanguage(for edition: KnownWorkEdition) -> EditionLanguage {
         let trimmedLang = edition.lang.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedLang.isEmpty {
             let lower = trimmedLang.lowercased()
             let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+            if tokens.contains(where: { simplifiedLangTokens.contains($0) })
+                || lower.contains("简体") || lower.contains("簡体") || lower.contains("简中") || lower.contains("簡中") {
+                return .simplifiedChinese
+            }
+            if tokens.contains(where: { traditionalLangTokens.contains($0) })
+                || lower.contains("繁体") || lower.contains("繁體") || lower.contains("繁中") {
+                return .traditionalChinese
+            }
             if tokens.contains(where: { chineseLangTokens.contains($0) })
-                || lower.contains("中文") || lower.contains("简体") || lower.contains("簡体")
-                || lower.contains("繁体") || lower.contains("繁體") {
-                return .chinese
+                || lower.contains("中文") || lower.contains("漢語") || lower.contains("汉语") {
+                return chineseScriptKind(sourceId: edition.sourceId, title: edition.title) ?? .chinese
             }
             if tokens.contains(where: { japaneseLangTokens.contains($0) })
                 || lower.contains("日文") || lower.contains("日语") || lower.contains("日本語") {
                 return .japanese
             }
             return .other
+        }
+        if let explicitScript = chineseScriptKind(sourceId: edition.sourceId, title: edition.title) {
+            return explicitScript
         }
         if looksChinese(sourceId: edition.sourceId, title: edition.title, isOriginal: edition.isOriginal) {
             return .chinese
@@ -235,13 +393,6 @@ final class WorkDetailViewModel {
             return .japanese
         }
         return .unknown
-    }
-
-    private static func isSimplifiedChinese(_ edition: KnownWorkEdition) -> Bool {
-        let lower = edition.lang.lowercased()
-        let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
-        return tokens.contains("hans") || tokens.contains("cn")
-            || lower == "zh" || lower.contains("简体") || lower.contains("簡体")
     }
 
     private static func looksChinese(sourceId: String?, title: String, isOriginal: Bool) -> Bool {
@@ -334,6 +485,10 @@ final class WorkDetailViewModel {
     func load(refreshSource: Bool = false) async {
         trackEnrichmentTask?.cancel()
         trackEnrichmentTask = nil
+        singleTrackChapterTask?.cancel()
+        singleTrackChapterTask = nil
+        editionDiscoveryTask?.cancel()
+        editionDiscoveryTask = nil
         loadingTargetWorkID = nil
         loadGeneration &+= 1
         directoryLoadStates.removeAll()
@@ -347,6 +502,10 @@ final class WorkDetailViewModel {
         isLoading = true
         loadFailure = nil
         playbackFailure = nil
+        if (work ?? initialWork).isLocalImported {
+            await loadLocalImportedWork(generation: generation, refreshSource: refreshSource)
+            return
+        }
         if let mount = initialWork.sourceMount {
             await loadExternalWork(mount, generation: generation, refreshSource: refreshSource)
             return
@@ -377,9 +536,95 @@ final class WorkDetailViewModel {
                                                 workTitle: resolvedWorkTitle, circleName: resolvedCircleName,
                                                 voiceActors: resolvedVoiceActors,
                                                 operationBaseURL: operationBaseURL)
+            launchEditionDiscoveryIfNeeded(generation: generation)
         } catch {
             guard generation == loadGeneration, !Task.isCancelled else { return }
             reportError(error, from: .load)
+        }
+    }
+
+    func applyRematchedLocalRecord(_ record: LocalWorkRecord) {
+        loadGeneration &+= 1
+        activeWorkID = record.effectiveWorkID
+        applyLoadedLocalRecord(record)
+        isLoading = false
+    }
+
+    private func loadLocalImportedWork(generation: UInt64, refreshSource: Bool) async {
+        let targetID = activeWorkID
+        let record: LocalWorkRecord? = if refreshSource {
+            await LocalAudioLibraryStore.shared.refreshWork(workID: targetID)
+        } else {
+            LocalAudioLibraryStore.shared.record(forWorkID: targetID)
+        }
+        guard isCurrentLoad(generation), !Task.isCancelled else { return }
+        guard let record else {
+            reportError(CocoaError(.fileNoSuchFile), from: .load)
+            return
+        }
+        applyLoadedLocalRecord(record)
+    }
+
+    private func applyLoadedLocalRecord(_ record: LocalWorkRecord) {
+        let store = LocalAudioLibraryStore.shared
+        guard let worksRoot = store.worksDirectoryURL else {
+            reportError(CocoaError(.fileNoSuchFile), from: .load)
+            return
+        }
+        let nodes = record.toTrackNodes(worksRootURL: worksRoot)
+        self.work = record.toWork()
+        self.tracks = nodes
+        self.directoryLoadStates = Self.initialDirectoryStates(in: nodes, lazy: false)
+        self.locatedAudioTracks = buildLocalAudioTracks(from: nodes, record: record, worksRootURL: worksRoot)
+        self.loadFailure = nil
+        self.playbackFailure = nil
+    }
+
+    func buildLocalAudioTracks(from nodes: [TrackNode],
+                               record: LocalWorkRecord,
+                               worksRootURL: URL) -> [LocatedAudioTrack] {
+        let artwork = record.preferredArtworkURLString(worksRootURL: worksRootURL)
+        let leaves = locatedLeaves(in: nodes)
+        let subtitles = leaves.filter { isSubtitleCandidate($0) }
+        let subtitleByID = Dictionary(uniqueKeysWithValues: subtitles.map { ($0.id, $0.node) })
+        let candidates = subtitles.map {
+            SubtitlePathCandidate(id: $0.id, path: $0.names, scopeID: $0.duplicateScopeID)
+        }
+        let voiceActors = record.voiceActors.isEmpty ? nil : record.voiceActors
+        return leaves.filter { $0.node.isAudio }.compactMap { leaf in
+            let matchedID = SubtitleMatching.automaticMatch(
+                audioPath: leaf.names,
+                candidates: candidates,
+                audioScopeID: leaf.duplicateScopeID
+            )
+            let lyric = matchedID.flatMap { subtitleByID[$0]?.mediaStreamUrl }
+            let rawPath = leaf.node.mediaStreamUrl.flatMap { URL(string: $0)?.path }
+            guard let rawPath, !rawPath.isEmpty else { return nil }
+            let context = leaf.hasStableContext
+                ? SubtitleTrackContext(
+                    workID: record.effectiveWorkID,
+                    sourceID: record.rjCode,
+                    relativePath: leaf.names,
+                    trackHash: leaf.node.hash,
+                    duration: leaf.node.duration,
+                    scopeDisambiguator: leaf.scopeDisambiguator
+                )
+                : nil
+            guard let track = AudioTrack.localImported(
+                from: leaf.node,
+                sourcePath: rawPath,
+                workId: record.effectiveWorkID,
+                sourceId: record.rjCode,
+                artworkUrl: artwork,
+                lyricUrl: lyric,
+                workTitle: record.title,
+                circleName: record.circleName,
+                subtitleContext: context,
+                voiceActors: voiceActors
+            ) else {
+                return nil
+            }
+            return LocatedAudioTrack(path: leaf.path, track: track)
         }
     }
 
@@ -398,12 +643,50 @@ final class WorkDetailViewModel {
     func cancelBackgroundEnrichment() {
         trackEnrichmentTask?.cancel()
         trackEnrichmentTask = nil
+        singleTrackChapterTask?.cancel()
+        singleTrackChapterTask = nil
+        editionDiscoveryTask?.cancel()
+        editionDiscoveryTask = nil
+    }
+
+    /// 补充拉取关联原版节点的多译本信息，解决「简中 <-> 日文 <-> 繁中」单向间接关联在首屏漏掉第三版本的问题。
+    func discoverLinkedEditionsIfNeeded(force: Bool = false) async {
+        guard force || UserDefaults.standard.bool(forKey: "mergeWorkMultiEditions"),
+              !APIClient.isPureOfflineMode,
+              let currentWork = work,
+              currentWork.sourceMount == nil,
+              !currentWork.isLocalImported else {
+            return
+        }
+        let candidateID = knownEditions.first(where: { $0.isOriginal && $0.id != activeWorkID && !expandedEditionHubIDs.contains($0.id) })?.id
+            ?? knownEditions.first(where: { $0.id != activeWorkID && !expandedEditionHubIDs.contains($0.id) })?.id
+        guard let hubID = candidateID else { return }
+        expandedEditionHubIDs.insert(hubID)
+        let generation = loadGeneration
+        guard let hubWork = try? await api.getWork(id: hubID),
+              generation == loadGeneration,
+              !Task.isCancelled else {
+            return
+        }
+        mergeKnownEditions(for: hubWork, reset: false)
+    }
+
+    private func launchEditionDiscoveryIfNeeded(generation: UInt64) {
+        editionDiscoveryTask?.cancel()
+        editionDiscoveryTask = Task { [weak self] in
+            guard let self, generation == self.loadGeneration, !Task.isCancelled else { return }
+            await self.discoverLinkedEditionsIfNeeded()
+        }
     }
 
     private func switchWork(to id: Int, isSeriesSwitch: Bool) async -> Bool {
         guard activeWorkID != id, loadingTargetWorkID != id else { return false }
         trackEnrichmentTask?.cancel()
         trackEnrichmentTask = nil
+        singleTrackChapterTask?.cancel()
+        singleTrackChapterTask = nil
+        editionDiscoveryTask?.cancel()
+        editionDiscoveryTask = nil
         loadingTargetWorkID = id
         loadGeneration &+= 1
         didAttemptLoad = true
@@ -447,6 +730,9 @@ final class WorkDetailViewModel {
                                                 workTitle: resolvedWorkTitle, circleName: resolvedCircleName,
                                                 voiceActors: resolvedVoiceActors,
                                                 operationBaseURL: operationBaseURL)
+            if !isSeriesSwitch {
+                launchEditionDiscoveryIfNeeded(generation: generation)
+            }
             return true
         } catch {
             guard generation == loadGeneration, !Task.isCancelled else { return false }
@@ -474,38 +760,28 @@ final class WorkDetailViewModel {
             await provider.invalidateDirectoryCache()
             if let rj = mount.catalogRJ {
                 await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: [rj])
+                if let rjID = SingleTrackChapterAligner.numericRJID(from: rj) {
+                    await SingleTrackChapterCatalogCache.shared.invalidate(rjID: rjID)
+                }
             }
         }
         guard isCurrentLoad(generation) else { return }
+        if ExternalSourceID.usesRichCatalogPresentation(providerID: provider.descriptor.providerID) {
+            await loadRichExternalWork(mount: mount, provider: provider, registry: registry, generation: generation)
+            return
+        }
         let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
         async let workResp = provider.fetchWork(ref: ref)
         async let tracksResp = provider.fetchTracks(ref: ref)
+        var loadedNodes: [TrackNode]?
         do {
             let nodes = try await tracksResp
             guard isCurrentLoad(generation) else { return }
             guard let stampedWork = registry.stampLocalID(initialWork, mount: mount) else {
                 throw ExternalSourceError.identityAllocationFailed
             }
-            let batch = buildExternalAudioTracks(from: nodes, work: stampedWork, mount: mount,
-                                                  descriptor: provider.descriptor)
-            // 文件树只等待目录 API；详情增强、媒体解析与未知时长都不占用首屏。
-            self.work = stampedWork
-            self.tracks = nodes
-            // 只有"返回的树完全不带嵌套"才说明来源是按需展开的目录型来源：
-            // 它把每个子目录建成 `children: []` 占位，等 `fillDirectory` 补齐。
-            self.loadsDirectoriesOnDemand = !Self.containsNestedDirectory(nodes)
-            self.directoryLoadStates = Self.initialDirectoryStates(in: nodes, lazy: true)
-            self.locatedAudioTracks = batch.tracks
-            if let failure = batch.firstFailure { reportError(failure, from: .load) }
-            let needsTrackEnrichment = Self.audioNodesWithPaths(in: nodes)
-                .contains { $0.node.size == nil || $0.node.duration == nil }
-            if needsTrackEnrichment {
-                launchTrackEnrichment(nodes: nodes, ref: ref, mount: mount,
-                                      descriptor: provider.descriptor, provider: provider,
-                                      generation: generation)
-            } else {
-                self.work = Self.withSummedDuration(from: nodes, onto: stampedWork)
-            }
+            applyLoadedExternalTracks(nodes: nodes, baseWork: stampedWork, mount: mount, descriptor: provider.descriptor)
+            loadedNodes = nodes
         } catch {
             guard isCurrentLoad(generation) else { return }
             reportError(error, from: .load)
@@ -518,11 +794,185 @@ final class WorkDetailViewModel {
             guard let stampedWork = registry.stampLocalID(fetchedWork, mount: mount) else {
                 throw ExternalSourceError.identityAllocationFailed
             }
-            self.work = Self.withSummedDuration(from: self.tracks, onto: stampedWork)
+            let withDuration = Self.withSummedDuration(from: self.tracks, onto: stampedWork)
+            self.work = Self.preservingResolvedChapters(from: self.work, into: withDuration)
         } catch {
-            guard isCurrentLoad(generation), loadFailure == nil else { return }
-            reportError(error, from: .load)
+            guard isCurrentLoad(generation) else { return }
+            if loadFailure == nil {
+                reportError(error, from: .load)
+            }
         }
+        // 等首屏目录与元数据请求都收敛后再派发后台时长补全，避免首屏返回前抢占网络。
+        guard let loadedNodes, isCurrentLoad(generation) else { return }
+        if Self.needsExternalTrackEnrichment(in: loadedNodes) {
+            launchTrackEnrichment(nodes: loadedNodes, ref: ref, mount: mount,
+                                  descriptor: provider.descriptor, provider: provider,
+                                  generation: generation)
+        } else {
+            launchSingleTrackChapterResolutionIfNeeded(
+                nodes: loadedNodes, ref: ref, mount: mount, provider: provider, generation: generation
+            )
+        }
+    }
+
+    /// 富详情外部来源同步等待详情元数据、文件列表与有预算的音轨信息补全，再一次性揭开骨架。
+    private func loadRichExternalWork(mount: SourceMountIdentity,
+                                      provider: any ExternalSourceProvider,
+                                      registry: ExternalSourceRegistry,
+                                      generation: UInt64) async {
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
+        async let workResp = provider.fetchWork(ref: ref)
+        async let tracksResp = provider.fetchTracks(ref: ref)
+
+        let fetchedWork: Work?
+        var workError: Error?
+        do {
+            fetchedWork = try await workResp
+        } catch {
+            fetchedWork = nil
+            workError = error
+        }
+
+        let fetchedNodes: [TrackNode]?
+        var tracksError: Error?
+        do {
+            fetchedNodes = try await tracksResp
+        } catch {
+            fetchedNodes = nil
+            tracksError = error
+        }
+
+        guard isCurrentLoad(generation) else { return }
+        guard let stampedWork = registry.stampLocalID(fetchedWork ?? initialWork, mount: mount) else {
+            reportError(ExternalSourceError.identityAllocationFailed, from: .load)
+            isLoading = false
+            return
+        }
+
+        if let nodes = fetchedNodes {
+            if Self.needsExternalTrackEnrichment(in: nodes) {
+                await enrichTracksWithinBudget(
+                    nodes: nodes,
+                    ref: ref,
+                    baseWork: stampedWork,
+                    mount: mount,
+                    descriptor: provider.descriptor,
+                    provider: provider,
+                    generation: generation
+                )
+            } else {
+                applyLoadedExternalTracks(nodes: nodes, baseWork: stampedWork, mount: mount, descriptor: provider.descriptor)
+                launchSingleTrackChapterResolutionIfNeeded(
+                    nodes: nodes, ref: ref, mount: mount, provider: provider, generation: generation
+                )
+            }
+        } else {
+            self.work = stampedWork
+        }
+
+        guard isCurrentLoad(generation) else { return }
+        if let tracksError {
+            reportError(tracksError, from: .load)
+        } else if let workError, loadFailure == nil {
+            reportError(workError, from: .load)
+        }
+        isLoading = false
+    }
+
+    private static func needsExternalTrackEnrichment(in nodes: [TrackNode]) -> Bool {
+        audioNodesWithPaths(in: nodes).contains { $0.node.size == nil || $0.node.duration == nil }
+            || nodes.flatMap { $0.flattenLeaves() }.contains { $0.fileExtension == "m3u8" && $0.duration == nil }
+    }
+
+    private func enrichTracksWithinBudget(nodes: [TrackNode],
+                                          ref: SourceWorkRef,
+                                          baseWork: Work,
+                                          mount: SourceMountIdentity,
+                                          descriptor: ExternalSourceDescriptor,
+                                          provider: any ExternalSourceProvider,
+                                          generation: UInt64) async {
+        let enrichmentTask = Task {
+            await provider.enrichTracks(nodes, ref: ref)
+        }
+        let budget = richEnrichmentTimeoutNanoseconds
+        let quickEnriched: [TrackNode]?
+        if budget > 0 {
+            let race = QuickEnrichmentRace()
+            let awaiterTask = Task {
+                let enriched = await enrichmentTask.value
+                race.complete(with: enriched)
+            }
+            let timerTask = Task {
+                try? await Task.sleep(nanoseconds: budget)
+                race.complete(with: nil)
+            }
+            quickEnriched = await withTaskCancellationHandler {
+                await race.wait()
+            } onCancel: {
+                enrichmentTask.cancel()
+                awaiterTask.cancel()
+                timerTask.cancel()
+                race.complete(with: nil)
+            }
+            timerTask.cancel()
+        } else {
+            quickEnriched = nil
+        }
+
+        guard isCurrentLoad(generation), !Task.isCancelled else {
+            enrichmentTask.cancel()
+            return
+        }
+
+        if let enrichedNodes = quickEnriched {
+            applyLoadedExternalTracks(nodes: enrichedNodes, baseWork: baseWork, mount: mount, descriptor: descriptor)
+            launchSingleTrackChapterResolutionIfNeeded(
+                nodes: enrichedNodes, ref: ref, mount: mount, provider: provider, generation: generation
+            )
+        } else {
+            applyLoadedExternalTracks(nodes: nodes, baseWork: baseWork, mount: mount, descriptor: descriptor)
+            trackEnrichmentTask?.cancel()
+            trackEnrichmentTask = Task { [weak self] in
+                let lateNodes = await withTaskCancellationHandler {
+                    await enrichmentTask.value
+                } onCancel: {
+                    enrichmentTask.cancel()
+                }
+                guard !Task.isCancelled, let self, self.isCurrentLoad(generation) else { return }
+                self.applyEnrichedExternalTracks(lateNodes, mount: mount, descriptor: descriptor)
+                self.launchSingleTrackChapterResolutionIfNeeded(
+                    nodes: lateNodes, ref: ref, mount: mount, provider: provider, generation: generation
+                )
+            }
+        }
+    }
+
+    private func applyLoadedExternalTracks(nodes: [TrackNode],
+                                           baseWork: Work,
+                                           mount: SourceMountIdentity,
+                                           descriptor: ExternalSourceDescriptor) {
+        let batch = buildExternalAudioTracks(from: nodes, work: baseWork, mount: mount, descriptor: descriptor)
+        self.work = Self.withSummedDuration(from: nodes, onto: baseWork)
+        self.tracks = nodes
+        // 只有"返回的树完全不带嵌套"才说明来源是按需展开的目录型来源：
+        // 它把每个子目录建成 `children: []` 占位，等 `fillDirectory` 补齐。
+        self.loadsDirectoriesOnDemand = !Self.containsNestedDirectory(nodes)
+        self.directoryLoadStates = Self.initialDirectoryStates(in: nodes, lazy: true)
+        self.locatedAudioTracks = batch.tracks
+        if let failure = batch.firstFailure { reportError(failure, from: .load) }
+    }
+
+    private func applyEnrichedExternalTracks(_ enrichedNodes: [TrackNode],
+                                             mount: SourceMountIdentity,
+                                             descriptor: ExternalSourceDescriptor) {
+        let mergedNodes = Self.preservingLoadedDirectories(from: self.tracks, into: enrichedNodes)
+        self.tracks = mergedNodes
+        let baseWork = self.work ?? self.initialWork
+        let updatedWork = Self.withSummedDuration(from: mergedNodes, onto: baseWork)
+        self.work = updatedWork
+        self.locatedAudioTracks = buildExternalAudioTracks(
+            from: mergedNodes, work: updatedWork, mount: mount, descriptor: descriptor
+        ).tracks
     }
 
     private func launchTrackEnrichment(nodes: [TrackNode],
@@ -535,15 +985,81 @@ final class WorkDetailViewModel {
         trackEnrichmentTask = Task { [weak self] in
             let enrichedNodes = await provider.enrichTracks(nodes, ref: ref)
             guard !Task.isCancelled, let self, self.isCurrentLoad(generation) else { return }
-            let mergedNodes = Self.preservingLoadedDirectories(from: self.tracks, into: enrichedNodes)
-            self.tracks = mergedNodes
-            let baseWork = self.work ?? self.initialWork
-            let updatedWork = Self.withSummedDuration(from: mergedNodes, onto: baseWork)
-            self.work = updatedWork
-            self.locatedAudioTracks = self.buildExternalAudioTracks(
-                from: mergedNodes, work: updatedWork, mount: mount, descriptor: descriptor
-            ).tracks
+            self.applyEnrichedExternalTracks(enrichedNodes, mount: mount, descriptor: descriptor)
+            self.launchSingleTrackChapterResolutionIfNeeded(
+                nodes: enrichedNodes, ref: ref, mount: mount, provider: provider, generation: generation
+            )
         }
+    }
+
+    private func launchSingleTrackChapterResolutionIfNeeded(
+        nodes: [TrackNode],
+        ref: SourceWorkRef,
+        mount: SourceMountIdentity,
+        provider: any ExternalSourceProvider,
+        generation: UInt64
+    ) {
+        let audioEntries = Self.audioNodesWithPaths(in: nodes)
+        guard audioEntries.count == 1,
+              let singleNode = audioEntries.first?.node,
+              (work?.externalMetadata?.audioChapters.isEmpty ?? true) else {
+            return
+        }
+        singleTrackChapterTask?.cancel()
+        singleTrackChapterTask = Task { [weak self] in
+            guard let self, self.isCurrentLoad(generation), !Task.isCancelled else { return }
+            let embedded = await provider.embeddedAudioChapters(for: ref)
+            guard !Task.isCancelled, self.isCurrentLoad(generation) else { return }
+            if !embedded.isEmpty {
+                self.applyResolvedAudioChapters(embedded)
+                return
+            }
+            guard !APIClient.isPureOfflineMode,
+                  let singleDuration = singleNode.duration,
+                  singleDuration >= 120,
+                  let rjID = SingleTrackChapterAligner.numericRJID(from: mount.catalogRJ) else {
+                return
+            }
+            let catalogTracks: [TrackNode]
+            if let cached = await SingleTrackChapterCatalogCache.shared.tracks(for: rjID) {
+                catalogTracks = cached
+            } else {
+                let fetched = (try? await self.api.getTracks(id: rjID)) ?? []
+                await SingleTrackChapterCatalogCache.shared.store(fetched, for: rjID)
+                catalogTracks = fetched
+            }
+            guard !Task.isCancelled, self.isCurrentLoad(generation), !catalogTracks.isEmpty else { return }
+            let rawTrackKey = singleNode.sourceTrackMount?.rawTrackKey
+            let aligned = SingleTrackChapterAligner.align(
+                singleTrackKey: rawTrackKey,
+                singleTrackDuration: singleDuration,
+                catalogTracks: catalogTracks
+            )
+            guard !aligned.isEmpty else { return }
+            self.applyResolvedAudioChapters(aligned)
+        }
+    }
+
+    private func applyResolvedAudioChapters(_ chapters: [ExternalAudioChapter]) {
+        guard !chapters.isEmpty,
+              let currentWork = self.work,
+              (currentWork.externalMetadata?.audioChapters.isEmpty ?? true) else {
+            return
+        }
+        var copy = currentWork
+        copy.externalMetadata = (currentWork.externalMetadata ?? ExternalWorkMetadata()).withAudioChapters(chapters)
+        self.work = copy
+    }
+
+    private static func preservingResolvedChapters(from previous: Work?, into next: Work) -> Work {
+        guard (next.externalMetadata?.audioChapters.isEmpty ?? true),
+              let previousChapters = previous?.externalMetadata?.audioChapters,
+              !previousChapters.isEmpty else {
+            return next
+        }
+        var copy = next
+        copy.externalMetadata = (next.externalMetadata ?? ExternalWorkMetadata()).withAudioChapters(previousChapters)
+        return copy
     }
 
     private static func preservingLoadedDirectories(from current: [TrackNode], into enriched: [TrackNode]) -> [TrackNode] {
@@ -590,6 +1106,7 @@ final class WorkDetailViewModel {
             discountRate: existing.discountRate,
             rating: existing.rating,
             ratingCount: existing.ratingCount,
+            reviewCount: existing.reviewCount,
             salesCount: existing.salesCount,
             releaseDate: existing.releaseDate,
             publishedDate: existing.publishedDate,
@@ -668,9 +1185,13 @@ final class WorkDetailViewModel {
     }
 
     /// 从头播放应用当前偏好，路径映射保留原目录的媒体 URL 与字幕。
-    func automaticPlaybackTracks(formatOrder: [String], preferNoSoundEffects: Bool) -> [AudioTrack] {
+    func automaticPlaybackTracks(formatOrder: [String],
+                                 preferNoSoundEffects: Bool,
+                                 preferSleepVersion: Bool = false) -> [AudioTrack] {
         let paths = TrackSelectionPolicy.selectedAudioPaths(
-            in: tracks, formatOrder: formatOrder, preferNoSoundEffects: preferNoSoundEffects
+            in: tracks, formatOrder: formatOrder,
+            preferNoSoundEffects: preferNoSoundEffects,
+            preferSleepVersion: preferSleepVersion
         )
         return audioTracks(at: paths).map(\.track)
     }
@@ -922,14 +1443,14 @@ final class WorkDetailViewModel {
         let coverURL = api.client.coverURL(workId: targetWorkID, type: "main",
                                             baseURL: operationBaseURL).absoluteString
         let leaves = locatedLeaves(in: nodes)
-        let subtitles = leaves.filter { isSubtitleCandidate($0.node) }
+        let subtitles = leaves.filter { isSubtitleCandidate($0) }
         let subtitleByID = Dictionary(uniqueKeysWithValues: subtitles.map { ($0.id, $0.node) })
         let candidates = subtitles.map {
-            SubtitlePathCandidate(id: $0.id, path: $0.names, scopeID: $0.parentScopeID)
+            SubtitlePathCandidate(id: $0.id, path: $0.names, scopeID: $0.duplicateScopeID)
         }
         return leaves.filter { $0.node.isAudio }.compactMap { leaf in
             let matchedID = SubtitleMatching.automaticMatch(audioPath: leaf.names, candidates: candidates,
-                                                            audioScopeID: leaf.parentScopeID)
+                                                            audioScopeID: leaf.duplicateScopeID)
             let lyric = matchedID.flatMap { subtitleByID[$0] }.flatMap {
                 subtitleStreamURL(for: $0, operationBaseURL: operationBaseURL)
             }
@@ -938,12 +1459,14 @@ final class WorkDetailViewModel {
                                        relativePath: leaf.names, trackHash: leaf.node.hash,
                                        duration: leaf.node.duration, scopeDisambiguator: leaf.scopeDisambiguator)
                 : nil
+            let preferredRoute = api.client.preferredMediaRoute
             guard let track = AudioTrack(from: leaf.node, workId: targetWorkID,
                                          baseURL: operationBaseURL, artworkUrl: coverURL,
                                          lyricUrl: lyric, sourceId: sourceId,
                                          workTitle: workTitle, circleName: circleName,
                                          subtitleContext: context,
-                                         voiceActors: voiceActors) else { return nil }
+                                         voiceActors: voiceActors,
+                                         mediaRoute: preferredRoute) else { return nil }
             return LocatedAudioTrack(path: leaf.path, track: track)
         }
     }
@@ -953,13 +1476,15 @@ final class WorkDetailViewModel {
         let path: [Int]
         let names: [String]
         let scopeDisambiguator: String?
+        /// 仅在路径经过重名兄弟目录时非空，既隔离重名目录又不阻断 WAV/LRC 等正常跨文件夹配对。
+        let duplicateScopeID: String?
         let hasStableContext: Bool
         var id: String { path.map(String.init).joined(separator: ".") }
-        var parentScopeID: String { path.dropLast().map(String.init).joined(separator: ".") }
     }
 
     private func locatedLeaves(in nodes: [TrackNode], path: [Int] = [], names: [String] = [],
-                               scopes: [String] = [], hasStableContext: Bool = true) -> [LocatedLeaf] {
+                               scopes: [String] = [], duplicatePath: [Int] = [],
+                               hasStableContext: Bool = true) -> [LocatedLeaf] {
         let folders = Dictionary(grouping: nodes.filter(\.isFolder)) {
             SubtitleMatching.directoryComparisonKey($0.title)
         }
@@ -975,15 +1500,19 @@ final class WorkDetailViewModel {
                 let evidence = isRepeated ? directoryEvidence(node) : ""
                 let canDistinguish = !isRepeated || peers.filter { directoryEvidence($0) == evidence }.count == 1
                 let nextScopes = isRepeated ? scopes + [evidence] : scopes
+                let nextDuplicatePath = isRepeated ? duplicatePath + [index] : duplicatePath
                 return locatedLeaves(in: node.children ?? [], path: nextPath, names: nextNames,
-                                     scopes: nextScopes, hasStableContext: hasStableContext && canDistinguish)
+                                     scopes: nextScopes, duplicatePath: nextDuplicatePath,
+                                     hasStableContext: hasStableContext && canDistinguish)
             }
             let peers = node.isAudio ? audioPeers[SubtitleMatching.directoryComparisonKey(node.title)] ?? [] : []
             let isRepeated = peers.count > 1
             let canDistinguish = !isRepeated || (node.hash != nil && peers.filter { $0.hash == node.hash }.count == 1)
             let leafScopes = isRepeated ? scopes + [SubtitleContentHash.identity(["audio", node.hash ?? ""])] : scopes
+            let duplicateScopeID = duplicatePath.isEmpty ? nil : duplicatePath.map(String.init).joined(separator: ".")
             return [LocatedLeaf(node: node, path: nextPath, names: nextNames,
                                 scopeDisambiguator: leafScopes.isEmpty ? nil : SubtitleContentHash.identity(leafScopes),
+                                duplicateScopeID: duplicateScopeID,
                                 hasStableContext: hasStableContext && canDistinguish)]
         }
     }
@@ -1001,17 +1530,30 @@ final class WorkDetailViewModel {
         return SubtitleContentHash.identity([node.title.precomposedStringWithCanonicalMapping] + children)
     }
 
-    private func isSubtitleCandidate(_ node: TrackNode) -> Bool {
+    private static let nonSubtitleTextKeywords = [
+        "readme", "info", "notice", "license", "changelog", "credit",
+        "说明", "注意", "免责", "简介", "はじめに", "お読みください", "利用規約"
+    ]
+
+    private func isSubtitleCandidate(_ leaf: LocatedLeaf) -> Bool {
+        let node = leaf.node
         if node.isSubtitleFile { return true }
-        if node.fileExtension == "txt" {
-            let lower = node.title.lowercased()
-            return lower.contains("lyric") || node.title.contains("歌词") || node.title.contains("字幕")
+        guard node.fileExtension == "txt" else { return false }
+        let lower = node.title.lowercased()
+        if lower.contains("lyric") || node.title.contains("歌词") || node.title.contains("字幕") {
+            return true
         }
-        return false
+        guard !Self.nonSubtitleTextKeywords.contains(where: { lower.contains($0) }) else {
+            return false
+        }
+        return leaf.names.dropLast().contains { SubtitleMatching.isSubtitleWrapperDirectoryName($0) }
     }
 
     private func subtitleStreamURL(for node: TrackNode, operationBaseURL: URL) -> String? {
-        if let s = node.mediaStreamUrl, !s.isEmpty { return s }
+        if let raw = node.mediaStreamUrl,
+           let resolved = SelfHostedServerStore.resolveURLString(raw, against: operationBaseURL) {
+            return resolved.absoluteString
+        }
         guard let hash = node.hash else { return nil }
         let parts = hash.split(separator: "/")
         guard parts.count == 2 else { return nil }
@@ -1020,5 +1562,38 @@ final class WorkDetailViewModel {
             .appendingPathComponent(String(parts[0]))
             .appendingPathComponent(String(parts[1]))
             .absoluteString
+    }
+}
+
+/// 用单次兑现的锁盒竞速“音轨补全”与“首屏超时”，避免 `withTaskGroup` 等待未响应取消的子任务而死锁首屏。
+private final class QuickEnrichmentRace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<[TrackNode]?, Never>?
+    private var completedValue: [TrackNode]??
+
+    func wait() async -> [TrackNode]? {
+        await withCheckedContinuation { continuation in
+            let immediate: [TrackNode]?? = lock.withLock {
+                if let completedValue {
+                    return completedValue
+                }
+                self.continuation = continuation
+                return nil
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
+            }
+        }
+    }
+
+    func complete(with value: [TrackNode]?) {
+        let pending = lock.withLock { () -> CheckedContinuation<[TrackNode]?, Never>? in
+            guard completedValue == nil else { return nil }
+            completedValue = .some(value)
+            let cont = continuation
+            continuation = nil
+            return cont
+        }
+        pending?.resume(returning: value)
     }
 }

@@ -410,55 +410,60 @@ final class AudioCacheMaintenance {
                 guard let firstChunk = ByteRange(lower: 0, upper: effectiveChunkBytes - 1) else { continue }
                 var probeReq = Self.makeHealRequest(url: streamURL, range: firstChunk)
                 probeReq.timeoutInterval = 20
-                do {
-                    let activeSession = try AppNetworkSessions.shared.current(session)
-                    let (data, resp) = try await activeSession.data(for: probeReq, delegate: redirectDelegate)
-                    guard let http = resp as? HTTPURLResponse else { continue }
-                    if http.statusCode == 206,
-                       let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
-                       let parsed = AudioResourceHTTPPolicy.parseContentRange(rangeHeader),
-                       parsed.contentLength > 0,
-                       parsed.range.lower == 0,
-                       let fullBounds = ByteRange(lower: 0, upper: parsed.contentLength - 1) {
-                        let writtenUpper = Swift.min(parsed.range.upper, firstChunk.upper)
-                        guard let writtenRange = ByteRange(lower: 0, upper: writtenUpper),
-                              data.count >= Int(writtenRange.length) else { continue }
-                        let payload = data.count == Int(writtenRange.length)
-                            ? data
-                            : data.subdata(in: 0..<Int(writtenRange.length))
-                        try await Task.detached(priority: .utility) { [cache] in
-                            try cache.writeRange(key: key,
-                                                 contentLength: parsed.contentLength,
-                                                 range: writtenRange,
-                                                 data: payload,
-                                                 expectedEpoch: plan.expectedEpoch)
-                        }.value
-                        wroteAny = true
-                        resolvedTotalLength = parsed.contentLength
-                        missingRanges = RangeSet([writtenRange]).gaps(within: fullBounds)
-                    } else if http.statusCode == 200,
-                              !data.isEmpty,
-                              Int64(data.count) <= effectiveChunkBytes {
-                        let expectedLen = http.expectedContentLength
-                        if expectedLen > 0 && expectedLen != Int64(data.count) { continue }
-                        let total = Int64(data.count)
-                        guard let fullBounds = ByteRange(lower: 0, upper: total - 1) else { continue }
-                        try await Task.detached(priority: .utility) { [cache] in
-                            try cache.writeRange(key: key,
-                                                 contentLength: total,
-                                                 range: fullBounds,
-                                                 data: data,
-                                                 expectedEpoch: plan.expectedEpoch)
-                        }.value
-                        wroteAny = true
-                        resolvedTotalLength = total
-                        missingRanges = []
-                    } else {
+                    do {
+                        let transfer = AudioBoundedHTTPTransfer(maximumBytes: effectiveChunkBytes, allowsBounded200: true)
+                        let httpResp = try await withTaskCancellationHandler(operation: {
+                            try await withCheckedThrowingContinuation { continuation in
+                                transfer.start(session: session, request: probeReq, continuation: continuation)
+                            }
+                        }, onCancel: {
+                            transfer.cancel()
+                        })
+                        let data = httpResp.data
+                        if httpResp.statusCode == 206,
+                           let rangeHeader = httpResp.contentRange,
+                           let parsed = AudioResourceHTTPPolicy.parseContentRange(rangeHeader),
+                           parsed.contentLength > 0,
+                           parsed.range.lower == 0,
+                           let fullBounds = ByteRange(lower: 0, upper: parsed.contentLength - 1) {
+                            let writtenUpper = Swift.min(parsed.range.upper, firstChunk.upper)
+                            guard let writtenRange = ByteRange(lower: 0, upper: writtenUpper),
+                                  data.count >= Int(writtenRange.length) else { continue }
+                            let payload = data.count == Int(writtenRange.length)
+                                ? data
+                                : data.subdata(in: 0..<Int(writtenRange.length))
+                            try await Task.detached(priority: .utility) { [cache] in
+                                try cache.writeRange(key: key,
+                                                     contentLength: parsed.contentLength,
+                                                     range: writtenRange,
+                                                     data: payload,
+                                                     expectedEpoch: plan.expectedEpoch)
+                            }.value
+                            wroteAny = true
+                            resolvedTotalLength = parsed.contentLength
+                            missingRanges = RangeSet([writtenRange]).gaps(within: fullBounds)
+                        } else if httpResp.statusCode == 200,
+                                  !data.isEmpty,
+                                  Int64(data.count) <= effectiveChunkBytes {
+                            if let expectedLen = httpResp.contentLength, expectedLen > 0, expectedLen != Int64(data.count) { continue }
+                            let total = Int64(data.count)
+                            guard let fullBounds = ByteRange(lower: 0, upper: total - 1) else { continue }
+                            try await Task.detached(priority: .utility) { [cache] in
+                                try cache.writeRange(key: key,
+                                                     contentLength: total,
+                                                     range: fullBounds,
+                                                     data: data,
+                                                     expectedEpoch: plan.expectedEpoch)
+                            }.value
+                            wroteAny = true
+                            resolvedTotalLength = total
+                            missingRanges = []
+                        } else {
+                            continue
+                        }
+                    } catch {
                         continue
                     }
-                } catch {
-                    continue
-                }
             }
 
             guard let totalLength = resolvedTotalLength,
@@ -482,14 +487,17 @@ final class AudioCacheMaintenance {
                     req.timeoutInterval = 20
 
                     do {
-                        let activeSession = try AppNetworkSessions.shared.current(session)
-                        let (data, resp) = try await activeSession.data(for: req, delegate: redirectDelegate)
-                        guard let http = resp as? HTTPURLResponse else {
-                            keyFailed = true
-                            break
-                        }
-                        if http.statusCode == 206 {
-                            guard let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                        let transfer = AudioBoundedHTTPTransfer(maximumBytes: effectiveChunkBytes, allowsBounded200: false)
+                        let httpResp = try await withTaskCancellationHandler(operation: {
+                            try await withCheckedThrowingContinuation { continuation in
+                                transfer.start(session: session, request: req, continuation: continuation)
+                            }
+                        }, onCancel: {
+                            transfer.cancel()
+                        })
+                        let data = httpResp.data
+                        if httpResp.statusCode == 206 {
+                            guard let rangeHeader = httpResp.contentRange,
                                   let parsed = AudioResourceHTTPPolicy.parseContentRange(rangeHeader),
                                   parsed.contentLength == totalLength,
                                   parsed.range.lower <= chunk.lower,
@@ -514,19 +522,6 @@ final class AudioCacheMaintenance {
                                                      expectedEpoch: plan.expectedEpoch)
                             }.value
                             wroteAny = true
-                        } else if http.statusCode == 200,
-                                  missing == fullBounds,
-                                  cursor == fullBounds.lower,
-                                  Int64(data.count) == totalLength {
-                            try await Task.detached(priority: .utility) { [cache] in
-                                try cache.writeRange(key: key,
-                                                     contentLength: totalLength,
-                                                     range: fullBounds,
-                                                     data: data,
-                                                     expectedEpoch: plan.expectedEpoch)
-                            }.value
-                            wroteAny = true
-                            break
                         } else {
                             keyFailed = true
                             break

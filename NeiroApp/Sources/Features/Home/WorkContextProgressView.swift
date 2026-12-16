@@ -42,33 +42,29 @@ struct WorkContextProgressView: View {
     }
 
     private var taskKey: String {
-        "\(workID)|\(accountKey)|\(auth.state)|\(auth.sessionRevision)"
+        "\(workID)|\(accountKey)|\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
     }
 
     private var isCurrentSession: Bool {
-        auth.state == .authenticated && auth.sessionRevision == sessionRevision
+        auth.isCloudAuthenticated && auth.effectiveCloudSessionRevision == sessionRevision
     }
 
     @ViewBuilder
     private var contentView: some View {
-        switch auth.state {
-        case .restoring, .authenticating:
-            // 未知状态展示骨架占位，加载完成前不展示未确认选项。
-            skeletonRows
-        case .loggedOut, .expired:
-            VStack(spacing: 12) {
-                Image(systemName: "person.crop.circle.badge.exclamationmark")
-                    .font(.system(size: 32))
-                    .foregroundStyle(FloatingPanelTheme.tertiaryText)
-                Text("标记作品需要登录 ASMR.ONE 账户")
-                    .font(.subheadline)
-                    .foregroundStyle(FloatingPanelTheme.secondaryText)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity, minHeight: 140)
-            .padding(.horizontal, 16)
-        case .authenticated:
-            if isCurrentSession {
+        if auth.isSelfHostedCloudSession {
+            if !auth.isCloudAuthenticated {
+                VStack(spacing: 12) {
+                    Image(systemName: "person.crop.circle.badge.exclamationmark")
+                        .font(.system(size: 32))
+                        .foregroundStyle(FloatingPanelTheme.tertiaryText)
+                    Text("请登录当前自建服务器")
+                        .font(.subheadline)
+                        .foregroundStyle(FloatingPanelTheme.secondaryText)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, minHeight: 140)
+                .padding(.horizontal, 16)
+            } else if isCurrentSession {
                 authenticatedContent
             } else {
                 Text("账户已变化，请重新打开菜单")
@@ -76,6 +72,34 @@ struct WorkContextProgressView: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding()
+            }
+        } else {
+            switch auth.state {
+            case .restoring, .authenticating:
+                // 未知状态展示骨架占位，加载完成前不展示未确认选项。
+                skeletonRows
+            case .loggedOut, .expired:
+                VStack(spacing: 12) {
+                    Image(systemName: "person.crop.circle.badge.exclamationmark")
+                        .font(.system(size: 32))
+                        .foregroundStyle(FloatingPanelTheme.tertiaryText)
+                    Text("标记作品需要登录 ASMR.ONE 账户")
+                        .font(.subheadline)
+                        .foregroundStyle(FloatingPanelTheme.secondaryText)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, minHeight: 140)
+                .padding(.horizontal, 16)
+            case .authenticated:
+                if isCurrentSession {
+                    authenticatedContent
+                } else {
+                    Text("账户已变化，请重新打开菜单")
+                        .foregroundStyle(FloatingPanelTheme.secondaryText)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding()
+                }
             }
         }
     }

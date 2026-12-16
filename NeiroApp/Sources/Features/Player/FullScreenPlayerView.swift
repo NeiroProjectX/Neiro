@@ -42,6 +42,30 @@ enum FloatingLyricsStartupPolicy {
     }
 }
 
+/// 当关闭行内字幕或当前音轨无可用同步字幕时，将标题/社团/声优与右侧切页入口平滑下沉以收拢空档。
+enum PlayerTrackInfoLayoutPolicy {
+    static let compactTitleDropOffset: CGFloat = 22
+    static let compactChevronDropOffset: CGFloat = 12
+
+    static func reservesInlineSubtitleSpace(
+        showInlineSubtitle: Bool,
+        request: SubtitlePlaybackRequest,
+        state: LyricsStore.State
+    ) -> Bool {
+        guard showInlineSubtitle, request.source != nil else { return false }
+        switch state {
+        case .loaded:
+            guard let doc = request.document(from: state) else { return false }
+            return doc.isSynchronized && !doc.entries.isEmpty
+        case .loading, .idle:
+            // 字幕来源存在且尚未加载完成时暂留占位，避免切曲后先下沉再回弹。
+            return true
+        case .failed:
+            return false
+        }
+    }
+}
+
 /// 统一记录播放器子呈现，决定停止播放后能否释放宿主。
 struct PlayerChildPresentations {
     var queue = false
@@ -63,6 +87,7 @@ struct PlayerWorkRequest: Hashable {
     let workID: Int
     let sourceMount: SourceMountIdentity?
     let isExternalSource: Bool
+    let isLocalSource: Bool
     let retryRevision: UInt64
 
     init?(track: AudioTrack?, retryRevision: UInt64 = 0) {
@@ -70,22 +95,34 @@ struct PlayerWorkRequest: Hashable {
         self.workID = workID
         self.sourceMount = track.sourceMount
         self.isExternalSource = track.mediaRoute.isExternal || track.sourceMount != nil
+        self.isLocalSource = track.mediaRoute.isLocal
         self.retryRevision = retryRevision
     }
 
     func matches(_ work: Work) -> Bool {
         guard work.id == workID else { return false }
+        if isLocalSource {
+            return work.isLocalImported
+        }
         if isExternalSource {
             guard let sourceMount else { return false }
             return work.sourceMount?.identityKey == sourceMount.identityKey
         }
-        return work.sourceMount == nil
+        return work.sourceMount == nil && !work.isLocalImported
     }
 
     @MainActor
     func load(api: AsmrAPI?, externalSources: ExternalSourceRegistry,
               isCurrent: () -> Bool) async throws -> Work {
         try Task.checkCancellation()
+        if isLocalSource {
+            guard let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: workID) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let localWork = localRecord.toWork()
+            guard isCurrent() else { throw CancellationError() }
+            return localWork
+        }
         if isExternalSource {
             guard let sourceMount,
                   let provider = externalSources.provider(for: sourceMount) else {
@@ -164,7 +201,6 @@ struct FullScreenPlayerView: View {
     private let player = AudioPlayerService.shared
     @Environment(PlayerPresentationCoordinator.self) private var coordinator
     @Environment(\.asmrAPI) private var api
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var backgroundImageLoader = ImageLoader()
@@ -181,6 +217,8 @@ struct FullScreenPlayerView: View {
     @State private var edgeState: PlayerEdgeDragOwner = .idle
     @GestureState private var edgeGestureActive = false
     @State private var gestureGeneration: UInt64 = 0
+    @State private var edgeHorizontalVelocityTracker = PlayerDragVelocityTracker()
+    @State private var edgeVerticalVelocityTracker = PlayerDragVelocityTracker()
 
     /// 大封面已解码的 UIImage 实例，供迷你头栏复用以避免重复解码。
     @State private var heroArtworkImage: UIImage?
@@ -215,7 +253,14 @@ struct FullScreenPlayerView: View {
     @AppStorage(PlayerPreferencesKeys.pagingEnabled) private var playerPagingEnabled = true
     @AppStorage(PlayerPreferencesKeys.pageOrder) private var playerPageOrder = ""
     @AppStorage(PlayerPreferencesKeys.disabledPages) private var playerDisabledPages = ""
+    @AppStorage(PlayerPreferencesKeys.seekStepSeconds) private var storedSeekStepSeconds = 15
     @AppStorage("neiro.player.showInlineSubtitle") private var showInlineSubtitle = false
+    @AppStorage(PlayerPreferencesKeys.systemVolumeEnabled) private var systemVolumeEnabled = false
+    @AppStorage(InteractionPreferencesKeys.playerArtworkZoomEnabled) private var playerArtworkZoomEnabled = true
+    @State private var holdsIdleSurface = false
+    @State private var isScrubbingTimeline = false
+    @State private var scrubbingPreviewRatio: Double?
+    @State private var systemVolumeBridge = SystemVolumeBridge.shared
 
     private var activePlayerPages: [PlayerPageDescriptor] {
         PlayerPagePreferences.activeDescriptors(
@@ -230,39 +275,37 @@ struct FullScreenPlayerView: View {
     let bottomSafeArea: CGFloat
     let verticalDismissDistance: CGFloat
     var onChildPresentationChange: ((Bool) -> Void)? = nil
+    var onJewelPaletteChange: ((JewelFlowPalette?) -> Void)? = nil
 
-    private var playerPrimary: Color {
-        colorScheme == .dark ? NeiroTheme.mediaPrimary : NeiroTheme.textPrimary
-    }
-
-    private var playerSecondary: Color {
-        colorScheme == .dark ? NeiroTheme.mediaSecondary : NeiroTheme.textSecondary
-    }
-
-    private var playerAccent: Color {
-        guard colorScheme == .light else { return playerPrimary }
-        return currentArtworkPalette.flatMap(\.lightAccent).map { Color($0) } ?? NeiroTheme.accentText
-    }
-
-    private var playerSecondaryAccent: Color {
-        guard colorScheme == .light else { return playerPrimary }
-        return currentArtworkPalette.flatMap(\.lightSecondaryAccent).map { Color($0) } ?? playerAccent
-    }
-
-    private var playerControlTint: Color {
-        guard colorScheme == .light else { return playerSecondary }
-        return currentArtworkPalette.flatMap(\.lightSecondaryAccent).map { Color($0) } ?? playerSecondary
-    }
+    private var playerPrimary: Color { NeiroTheme.mediaPrimary }
+    private var playerSecondary: Color { NeiroTheme.mediaSecondary }
+    private var playerAccent: Color { NeiroTheme.mediaPrimary }
+    private var playerControlTint: Color { NeiroTheme.mediaSecondary }
 
     private var artworkPaletteRequest: ArtworkPaletteRequestID {
-        ArtworkPaletteRequestID(request: artworkRequest, loadedRequest: backgroundImageLoader.imageRequest,
-                                image: backgroundImageLoader.image)
+        let fallbackKey: String = {
+            guard coverURL == nil else { return "" }
+            if player.currentTrack?.mediaRoute.isLocal == true { return "local" }
+            return player.currentTrack?.sourceMount?.identityKey ?? ""
+        }()
+        return ArtworkPaletteRequestID(
+            request: artworkRequest,
+            loadedRequest: backgroundImageLoader.imageRequest,
+            image: backgroundImageLoader.image,
+            fallbackKey: fallbackKey
+        )
     }
 
     private var currentArtworkImage: UIImage? {
-        artworkPaletteRequest.image == nil
-            ? ExternalFallbackArtwork.image(for: player.currentTrack?.sourceMount)
-            : backgroundImageLoader.image
+        if coverURL != nil,
+           backgroundImageLoader.imageRequest == artworkRequest,
+           let loaded = backgroundImageLoader.image {
+            return loaded
+        }
+        if player.currentTrack?.mediaRoute.isLocal == true {
+            return UIImage(named: "NeiroLogo")
+        }
+        return ExternalFallbackArtwork.image(for: player.currentTrack?.sourceMount)
     }
 
     private var currentArtworkPalette: ArtworkPalette? {
@@ -282,7 +325,7 @@ struct FullScreenPlayerView: View {
         GeometryReader { proxy in
             let size = proxy.size
             let top = topSafeArea
-            let bottom = max(bottomSafeArea, 10)
+            let bottom = max(bottomSafeArea, 0)
             let pageSize = CGSize(width: size.width, height: max(0, size.height - top - bottom))
             let metrics = PlayerLayoutMetrics(
                 contentHeight: pageSize.height,
@@ -295,8 +338,20 @@ struct FullScreenPlayerView: View {
                     showToast(message, icon: "exclamationmark.triangle")
                 }
 
-                ArtworkBackground(image: currentArtworkImage, palette: currentArtworkPalette)
+                ArtworkBackground(
+                    image: currentArtworkImage,
+                    palette: currentArtworkPalette,
+                    isAnimating: player.isPlaying && !reduceMotion && scenePhase == .active && coordinator.phase == .expanded
+                )
                     .ignoresSafeArea()
+
+                if systemVolumeEnabled {
+                    SystemVolumeHiddenHost()
+                        .frame(width: 1, height: 1)
+                        .opacity(0.001)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
 
                 PlayerPagingContainer(
                     pageSize: pageSize,
@@ -332,11 +387,12 @@ struct FullScreenPlayerView: View {
                 }
             }
             .overlay(alignment: .leading) {
-                // 左缘 24pt 的右滑收起只装在第 0 页：功能页上的纵向手势应统一交由画布处理。
-                if coordinator.phase == .expanded, !coordinator.isLyricsPresented,
+                // 左缘 24pt 的右滑收起常驻挂载，收起过渡期仅关闭命中而不做结构移除以免松手帧卡顿。
+                if !coordinator.isLyricsPresented,
                    coordinator.currentPageIndex == 0, coordinator.pagingProgress == 0 {
                     leftEdgePan(screenWidth: size.width,
                                 topInset: top, headerH: metrics.headerHeight)
+                        .allowsHitTesting(coordinator.phase == .expanded)
                 }
             }
             .overlay(alignment: .top) {
@@ -363,11 +419,13 @@ struct FullScreenPlayerView: View {
                     )
                     .shadow(color: Color.black.opacity(0.35), radius: 10, x: 0, y: 4)
                     .padding(.top, top + 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     .zIndex(100)
                 }
             }
             .frame(width: size.width, height: size.height)
+            // 播放器卡片内部统一采用深调宝石流光呈现，避免污染外部 .sheet 模态外观。
+            .environment(\.colorScheme, .dark)
         }
     }
 
@@ -433,6 +491,17 @@ struct FullScreenPlayerView: View {
         content
             .onAppear {
                 seedCurrentWorkFromCacheIfNeeded()
+                syncScreenIdleTimer(active: coordinator.phase == .expanded)
+                if systemVolumeEnabled {
+                    systemVolumeBridge.startObserving()
+                }
+                player.setSystemVolumeEnabled(systemVolumeEnabled)
+            }
+            .onChange(of: systemVolumeEnabled) { _, enabled in
+                if enabled {
+                    systemVolumeBridge.startObserving()
+                }
+                player.setSystemVolumeEnabled(enabled)
             }
             .task(id: currentWorkRequest) {
                 await loadCurrentWork()
@@ -457,8 +526,11 @@ struct FullScreenPlayerView: View {
                 }
             }
             .onChange(of: coordinator.phase) { _, phase in
+                syncScreenIdleTimer(active: phase == .expanded)
                 if phase != .expanded {
-                    resetGestureOwners()
+                    if edgeState != .idle {
+                        resetGestureOwners(restoreGeometry: phase == .mini)
+                    }
                 } else if player.abLoopActive {
                     syncABLoopUIWithService()
                 }
@@ -503,7 +575,13 @@ struct FullScreenPlayerView: View {
                     resetABLoopUI()
                 }
             }
-            .onDisappear { resetGestureOwners() }
+            .onChange(of: player.isPlaying) { _, isPlaying in
+                ScreenIdleTimerController.shared.updatePlaybackState(isPlaying: isPlaying)
+            }
+            .onDisappear {
+                syncScreenIdleTimer(active: false)
+                resetGestureOwners()
+            }
             // PiP 由 Root 持有，播放器或模态收起不会重建会话。
     }
 
@@ -714,6 +792,8 @@ struct FullScreenPlayerView: View {
                     // 放置于封面右缘外侧间隙。
                     .padding(.trailing, -14)
                     .padding(.top, chevronTopOffset(metrics: metrics, canvasHeight: pageSize.height))
+                    .offset(y: reservesInlineSubtitleSpace ? 0 : PlayerTrackInfoLayoutPolicy.compactChevronDropOffset)
+                    .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.84), value: reservesInlineSubtitleSpace)
                     .allowsHitTesting(coordinator.currentPageIndex == 0 && !coordinator.isPaging)
                     .accessibilityHidden(coordinator.currentPageIndex != 0 || coordinator.phase != .expanded)
                 }
@@ -830,9 +910,12 @@ struct FullScreenPlayerView: View {
                 .resizable()
                 .scaledToFill()
         } else {
+            let track = player.currentTrack
+            let isExternalTrack = (track?.mediaRoute.isExternal == true) || (track?.sourceMount != nil)
             WorkArtworkImage(url: coverURL,
-                             isExternal: player.currentTrack?.mediaRoute.isExternal == true,
-                             fallbackSourceMount: player.currentTrack?.sourceMount)
+                             isExternal: isExternalTrack,
+                             fallbackSourceMount: track?.sourceMount,
+                             fallbackImage: track.flatMap { ExternalFallbackArtwork.image(for: $0.sourceMount) })
                 .environment(\.sourceRequestContext, currentImageContext)
         }
     }
@@ -842,6 +925,8 @@ struct FullScreenPlayerView: View {
     private func resetGestureOwners(restoreGeometry: Bool = true, animated: Bool = true) {
         gestureGeneration &+= 1
         edgeState = .idle
+        edgeHorizontalVelocityTracker.reset()
+        edgeVerticalVelocityTracker.reset()
         guard restoreGeometry else { return }
         coordinator.cancelInteractiveGestureAndRestoreExpanded(animated: animated)
     }
@@ -889,6 +974,7 @@ struct FullScreenPlayerView: View {
 
                         switch edgeState {
                         case .horizontalActive:
+                            edgeHorizontalVelocityTracker.record(w, time: value.time.timeIntervalSinceReferenceDate)
                             let effectiveX = max(0, w - Self.edgeActivationThreshold)
                             var transaction = Transaction()
                             transaction.animation = nil
@@ -897,6 +983,7 @@ struct FullScreenPlayerView: View {
                                     dragWidth: effectiveX, screenWidth: screenWidth)
                             }
                         case .verticalActive:
+                            edgeVerticalVelocityTracker.record(h, time: value.time.timeIntervalSinceReferenceDate)
                             let effectiveY = PlayerVerticalDragMetrics.effectiveDisplacement(h)
                             var transaction = Transaction()
                             transaction.animation = nil
@@ -910,27 +997,35 @@ struct FullScreenPlayerView: View {
                     }
                     .onEnded { value in
                         gestureGeneration &+= 1
-                        defer { edgeState = .idle }
+                        defer {
+                            edgeState = .idle
+                            edgeHorizontalVelocityTracker.reset()
+                            edgeVerticalVelocityTracker.reset()
+                        }
                         switch edgeState {
                         case .horizontalActive:
                             let effectiveX = max(
                                 0, value.translation.width - Self.edgeActivationThreshold)
                             let effectivePredictedX = max(
                                 0, value.predictedEndTranslation.width - Self.edgeActivationThreshold)
+                            let releaseVX = max(max(0, value.velocity.width), edgeHorizontalVelocityTracker.velocity())
                             coordinator.endHorizontalDrag(
                                 dragWidth: effectiveX,
                                 screenWidth: screenWidth,
-                                predictedWidth: effectivePredictedX)
+                                predictedWidth: effectivePredictedX,
+                                velocityX: releaseVX)
                         case .verticalActive:
                             let effectiveY = PlayerVerticalDragMetrics.effectiveDisplacement(
                                 value.translation.height)
                             let effectivePredictedY = PlayerVerticalDragMetrics.effectiveDisplacement(
                                 value.predictedEndTranslation.height)
+                            let releaseVY = max(max(0, value.velocity.height), edgeVerticalVelocityTracker.velocity())
                             // 已认领的手势即使未达关闭阈值也须结束，让协调器完成回弹。
                             coordinator.endVerticalDrag(
                                 effectiveY: effectiveY,
                                 screenHeight: verticalDismissDistance,
-                                effectivePredictedY: effectivePredictedY)
+                                effectivePredictedY: effectivePredictedY,
+                                velocityY: releaseVY)
                         case .idle, .blocked:
                             break
                         }
@@ -939,25 +1034,68 @@ struct FullScreenPlayerView: View {
     }
 
     private func artwork(metrics: PlayerLayoutMetrics) -> some View {
-        PlayerDetailArtworkHost(endpoint: detailArtworkSource, workID: currentWorkId, url: coverURL,
-                                cornerRadius: 12,
-                                backgroundColor: UIColor(colorScheme == .dark ? Color.black.opacity(0.18) : NeiroTheme.controlFill)) {
-            WorkArtworkImage(url: coverURL, isExternal: player.currentTrack?.mediaRoute.isExternal == true,
-                             fallbackSourceMount: player.currentTrack?.sourceMount,
+        let seededImage: RemoteImageSeed? = {
+            guard let url = coverURL else { return nil }
+            if detailArtworkSource.url == url, let img = detailArtworkSource.image {
+                return RemoteImageSeed(url: url, image: img)
+            }
+            if backgroundImageLoader.imageURL == url, let img = backgroundImageLoader.image {
+                return RemoteImageSeed(url: url, image: img)
+            }
+            return nil
+        }()
+        let roundedTarget = CGSize(
+            width: metrics.artworkMaxWidth.rounded(),
+            height: metrics.artworkMaxHeight.rounded()
+        )
+        let track = player.currentTrack
+        let isExternalTrack = (track?.mediaRoute.isExternal == true) || (track?.sourceMount != nil)
+        let trackFallbackImage = track.flatMap { ExternalFallbackArtwork.image(for: $0.sourceMount) }
+        let artworkRenderIdentity = "\(track?.id ?? "")|\(isExternalTrack)|\(track?.sourceMount?.identityKey ?? "")"
+        let isArtworkExpanded = player.showsPauseControl || !playerArtworkZoomEnabled
+        let artworkScale: CGFloat = isArtworkExpanded ? 1.0 : 0.88
+        return PlayerDetailArtworkHost(endpoint: detailArtworkSource, workID: currentWorkId, url: coverURL,
+                                       cornerRadius: 12,
+                                       renderIdentity: artworkRenderIdentity,
+                                       backgroundColor: UIColor(Color.black.opacity(0.22))) {
+            WorkArtworkImage(url: coverURL,
+                             isExternal: isExternalTrack,
+                             fallbackSourceMount: track?.sourceMount,
+                             fallbackImage: trackFallbackImage,
+                             targetPointSize: roundedTarget,
+                             initialImage: seededImage,
                              onLoadedImage: { url, image in
                 // 同一实例交给迷你头栏复用，避免同图二次解码、发糊与外源 Referer 缺失。
                 detailArtworkSource.receive(image, from: url)
-                heroArtworkImage = image
+                if heroArtworkImage !== image {
+                    heroArtworkImage = image
+                }
             })
-            .environment(\.sourceRequestContext, currentImageContext)
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
                 presentCurrentWorkDetail()
             }
         }
+            .environment(\.sourceRequestContext, currentImageContext)
             .frame(width: metrics.artworkMaxWidth, height: metrics.artworkMaxHeight)
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.26),
-                    radius: colorScheme == .dark ? 16 : 18, y: colorScheme == .dark ? 8 : 10)
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
+                    .allowsHitTesting(false)
+            }
+            .scaleEffect(artworkScale)
+            .shadow(
+                color: Color(currentArtworkPalette?.jewelFlow.artworkGlow ?? UIColor.black)
+                    .opacity(isArtworkExpanded ? 0.38 : 0.20),
+                radius: isArtworkExpanded ? 20 : 12,
+                y: isArtworkExpanded ? 8 : 4
+            )
+            .shadow(
+                color: .black.opacity(isArtworkExpanded ? 0.42 : 0.24),
+                radius: isArtworkExpanded ? 12 : 6,
+                y: isArtworkExpanded ? 6 : 3
+            )
+            .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.78), value: isArtworkExpanded)
     }
 
 
@@ -980,6 +1118,17 @@ struct FullScreenPlayerView: View {
             }
         }
         .frame(width: metrics.width, alignment: .leading)
+        .offset(y: reservesInlineSubtitleSpace ? 0 : PlayerTrackInfoLayoutPolicy.compactTitleDropOffset)
+        .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.84), value: reservesInlineSubtitleSpace)
+    }
+
+    private var reservesInlineSubtitleSpace: Bool {
+        let request = subtitleRequest
+        return PlayerTrackInfoLayoutPolicy.reservesInlineSubtitleSpace(
+            showInlineSubtitle: showInlineSubtitle,
+            request: request,
+            state: lyricsStore.state(for: request.key)
+        )
     }
 
 
@@ -1012,6 +1161,7 @@ struct FullScreenPlayerView: View {
                             .truncationMode(.tail)
                             .multilineTextAlignment(.leading)
                             .offset(y: Self.inlineSubtitleVerticalOffset)
+                            .transition(.opacity)
                     } else {
                         Color.clear
                     }
@@ -1020,6 +1170,7 @@ struct FullScreenPlayerView: View {
                 .frame(height: Self.abLoopScissorsSlotHeight)
                 .allowsHitTesting(false)
                 .padding(.trailing, 10)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: currentInlineSubtitleText)
 
                 abLoopScissorsButton
             }
@@ -1041,29 +1192,33 @@ struct FullScreenPlayerView: View {
                         updateABLoopEndpoint(endpoint, position: ratio)
                     },
                     onEditingChange: { editing in
+                        isScrubbingTimeline = editing
                         player.setABLoopUserScrubbing(editing)
                     },
                     authoritativeSlice: player.abLoopSlice,
-                    accentColor: colorScheme == .light ? playerSecondaryAccent : nil,
-                    trackColor: colorScheme == .dark ? NeiroTheme.mediaPrimary : playerAccent,
+                    accentColor: currentArtworkPalette.map { Color($0.jewelFlow.scissorsLoop) } ?? NeiroTheme.mediaPrimary,
+                    trackColor: NeiroTheme.mediaPrimary,
                     bufferedProgress: player.bufferedProgress,
-                    playedPalette: colorScheme == .dark ? .empty : player.playedPalette,
+                    playedPalette: .empty,
                     gestureResetID: player.abLoopStateRevision,
                     pendingEndpointRatio: abLoopPendingFirst,
                     onEndpointDragEnded: {
                         player.commitABLoopEndpointDrag()
+                    },
+                    onPreviewProgress: { ratio in
+                        scrubbingPreviewRatio = ratio
                     }
                 )
                 .frame(width: metrics.width, height: 36)
                 .offset(y: -8)
 
                 HStack {
-                    Text(formatTime(player.position))
+                    Text(formatTime(displayedPosition))
                     Spacer()
-                    Text("-" + formatTime(remaining))
+                    Text("-" + formatTime(displayedRemaining))
                 }
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(playerSecondary)
+                .foregroundStyle(isScrubbingTimeline ? playerPrimary : playerSecondary)
                 .frame(width: metrics.width, height: 18, alignment: .bottom)
                 .allowsHitTesting(false)
             }
@@ -1093,50 +1248,17 @@ struct FullScreenPlayerView: View {
     }
 
     private var abLoopScissorsForegroundStyle: AnyShapeStyle {
-        let idleTint = colorScheme == .light
-            ? NeiroTheme.textSecondary.opacity(0.75)
-            : NeiroTheme.mediaSecondary.opacity(0.78)
-        let themeTint: Color = colorScheme == .light
-            ? NeiroTheme.accentText
-            : NeiroTheme.accentCrimson
-
         switch abLoopUIState {
         case .idle:
-            return AnyShapeStyle(idleTint)
+            return AnyShapeStyle(NeiroTheme.mediaSecondary.opacity(0.68))
         case .selectingFirst, .selectingSecond:
-            return AnyShapeStyle(themeTint)
+            return AnyShapeStyle(NeiroTheme.mediaPrimary)
         case .looping:
-            if colorScheme == .light {
-                if let palette = currentArtworkPalette, let accent = palette.lightAccent {
-                    if let secondary = palette.lightSecondaryAccent {
-                        return AnyShapeStyle(LinearGradient(
-                            colors: [Color(accent), Color(secondary)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ))
-                    }
-                    return AnyShapeStyle(Color(accent))
-                }
-                return AnyShapeStyle(playerAccent)
-            } else {
-                if let gradient = abLoopScissorsGradient {
-                    return gradient
-                }
-                if let accent = currentArtworkPalette?.lightAccent {
-                    return AnyShapeStyle(Color(accent))
-                }
-                return AnyShapeStyle(playerPrimary)
+            if let loopColor = currentArtworkPalette?.jewelFlow.scissorsLoop {
+                return AnyShapeStyle(Color(loopColor))
             }
+            return AnyShapeStyle(NeiroTheme.mediaPrimary)
         }
-    }
-
-    /// A-B 循环激活且有封面配色时在深色模式使用的渐变样式。
-    private var abLoopScissorsGradient: AnyShapeStyle? {
-        guard abLoopUIState != .idle, !player.playedPalette.colors.isEmpty else { return nil }
-        let stops = ArtworkColorExtractor.shared.playedGradientStops(player.playedPalette)
-        guard !stops.isEmpty else { return nil }
-        return AnyShapeStyle(LinearGradient(stops: stops, startPoint: .topLeading,
-                                            endPoint: .bottomTrailing))
     }
 
     private var abLoopScissorsAccessibilityLabel: String {
@@ -1199,9 +1321,7 @@ struct FullScreenPlayerView: View {
         let endMsDouble = totalDuration * 1000
         guard endMsDouble.isFinite, endMsDouble <= Double(Int64.max) else { return }
 
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.prepare()
-        generator.impactOccurred()
+        NeiroHaptics.impact(.medium)
 
         let bookmark = SoundBookmark(
             workID: track.workId ?? currentWorkId ?? 0,
@@ -1231,9 +1351,7 @@ struct FullScreenPlayerView: View {
         let totalDuration = (trackDuration.isFinite && trackDuration > 0) ? trackDuration : player.duration
         guard totalDuration.isFinite, totalDuration > 0 else { return }
 
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.prepare()
-        generator.impactOccurred()
+        NeiroHaptics.impact(.medium)
 
         let bookmark = SoundBookmark(
             workID: track.workId ?? currentWorkId ?? 0,
@@ -1352,35 +1470,58 @@ struct FullScreenPlayerView: View {
         max(0, player.duration - player.position)
     }
 
+    private var displayedPosition: Double {
+        if let scrubbingPreviewRatio, player.duration > 0 {
+            return scrubbingPreviewRatio * player.duration
+        }
+        return player.position
+    }
+
+    private var displayedRemaining: Double {
+        max(0, player.duration - displayedPosition)
+    }
+
+
+    private var effectiveSeekStep: Int {
+        PlayerPreferencesKeys.normalizedSeekStep(storedSeekStepSeconds)
+    }
+
+    private func syncScreenIdleTimer(active: Bool) {
+        if active, !holdsIdleSurface {
+            holdsIdleSurface = true
+            ScreenIdleTimerController.shared.surfaceAppeared(isPlaying: player.isPlaying)
+        } else if !active, holdsIdleSurface {
+            holdsIdleSurface = false
+            ScreenIdleTimerController.shared.surfaceDisappeared()
+        }
+    }
 
     private func controls(metrics: PlayerLayoutMetrics) -> some View {
-        HStack {
+        let step = effectiveSeekStep
+        return HStack {
             transportButton("backward.fill", symbolSize: 24, touch: 48,
                             accessibilityLabel: "上一首") { player.playPrevious() }
             Spacer()
-            transportButton("gobackward.5", symbolSize: 30, touch: 52,
-                            accessibilityLabel: "快退") { player.skip(by: -5) }
+            transportButton("gobackward.\(step)", symbolSize: 30, touch: 52,
+                            accessibilityLabel: "快退") { player.skip(by: -Double(step)) }
             Spacer()
             Button { player.togglePlayPause() } label: {
                 Image(systemName: player.showsPauseControl ? "pause.fill" : "play.fill")
                     .font(.system(size: 30, weight: .bold))
-                    .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
+                    .foregroundStyle(.black)
                     .frame(width: 72, height: 72)
                     .background {
-                        Circle().fill(LinearGradient(
-                            colors: [playerAccent, playerSecondaryAccent],
-                            startPoint: .topLeading, endPoint: .bottomTrailing
-                        ))
+                        Circle().fill(NeiroTheme.mediaPrimary)
                     }
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(player.showsPauseControl ? LocalizedStringKey("暂停") : LocalizedStringKey("播放"))
             Spacer()
-            transportButton("goforward.5", symbolSize: 30, touch: 52, tint: playerSecondaryAccent,
-                            accessibilityLabel: "快进") { player.skip(by: 5) }
+            transportButton("goforward.\(step)", symbolSize: 30, touch: 52, tint: playerPrimary,
+                            accessibilityLabel: "快进") { player.skip(by: Double(step)) }
             Spacer()
-            transportButton("forward.fill", symbolSize: 24, touch: 48, tint: playerSecondaryAccent,
+            transportButton("forward.fill", symbolSize: 24, touch: 48, tint: playerPrimary,
                             accessibilityLabel: "下一首") { player.playNext() }
         }
         .frame(width: metrics.width)
@@ -1407,7 +1548,7 @@ struct FullScreenPlayerView: View {
                 .font(.system(size: 18))
                 .foregroundStyle(playerControlTint)
             Slider(value: volumeBinding, in: 0...1)
-                .tint(playerSecondaryAccent)
+                .tint(playerPrimary)
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 20))
                 .foregroundStyle(playerControlTint)
@@ -1416,7 +1557,13 @@ struct FullScreenPlayerView: View {
     }
 
     private var volumeBinding: Binding<Float> {
-        Binding(
+        if systemVolumeEnabled {
+            return Binding(
+                get: { systemVolumeBridge.systemVolume },
+                set: { systemVolumeBridge.setSystemVolume($0) }
+            )
+        }
+        return Binding(
             get: { player.volume },
             set: { player.setVolume($0) }
         )
@@ -1425,8 +1572,11 @@ struct FullScreenPlayerView: View {
     private func footer(metrics: PlayerLayoutMetrics) -> some View {
         HStack(spacing: 0) {
             Button { cycleLoopMode() } label: {
-                footerItem(systemName: player.loopMode.iconName, label: player.loopMode.label,
-                           tint: colorScheme == .light ? playerAccent : playerSecondary)
+                footerItem(
+                    systemName: player.loopMode.iconName,
+                    label: player.loopMode.label,
+                    tint: playerSecondary
+                )
             }
             .buttonStyle(.plain)
             .frame(maxWidth: .infinity)
@@ -1475,7 +1625,7 @@ struct FullScreenPlayerView: View {
 
             Button { children.queue = true } label: {
                 footerItem(systemName: "list.bullet", label: "队列",
-                           tint: colorScheme == .light ? playerAccent : playerSecondary)
+                           tint: playerSecondary)
             }
             .buttonStyle(.plain)
             .frame(maxWidth: .infinity)
@@ -1483,23 +1633,16 @@ struct FullScreenPlayerView: View {
         .frame(width: metrics.width)
     }
 
-    /// label 为界面文案：用 `LocalizedStringKey` 才会查表；字面量调用点不受影响。
     private func footerItem(systemName: String, label: LocalizedStringKey,
                             tint: Color? = nil,
                             isSelected: Bool = false) -> some View {
-        VStack(spacing: 4) {
-            Image(systemName: systemName)
-                .font(.system(size: 22))
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: 28, height: 26, alignment: .center)
-            Text(label)
-                .font(.caption2)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .allowsTightening(true)
-                .minimumScaleFactor(0.75)
-        }
-        .foregroundStyle(isSelected ? playerAccent : (tint ?? playerControlTint))
+        Image(systemName: systemName)
+            .font(.system(size: 21, weight: .regular))
+            .contentTransition(.symbolEffect(.replace))
+            .frame(width: 44, height: 38, alignment: .center)
+            .foregroundStyle(isSelected ? playerAccent : (tint ?? playerControlTint))
+            .contentShape(Rectangle())
+            .accessibilityLabel(label)
     }
 
 
@@ -1507,12 +1650,14 @@ struct FullScreenPlayerView: View {
         let request = artworkPaletteRequest
         guard let image = currentArtworkImage else {
             artworkPalette = nil
+            onJewelPaletteChange?(nil)
             return
         }
         let palette = await ArtworkColorExtractor.shared.palette(from: image)
         guard !Task.isCancelled, request == artworkPaletteRequest else { return }
         withAnimation(reduceMotion || coordinator.isAnimating ? nil : .easeInOut(duration: 0.35)) {
             artworkPalette = palette.map { ArtworkPaletteSnapshot(request: request, colors: $0) }
+            onJewelPaletteChange?(palette?.jewelFlow)
         }
     }
 
@@ -1524,7 +1669,7 @@ struct FullScreenPlayerView: View {
     }
 
     private var currentImageContext: SourceRequestContext {
-        player.currentTrack?.imageRequestContext ?? .asmrOne
+        player.currentTrack?.liveImageRequestContext ?? .asmrOne
     }
 
     private var artworkRequest: SourceImageRequest {
@@ -1600,7 +1745,7 @@ struct FullScreenPlayerView: View {
 
     private var pipTint: Color {
         if lyricsAvailability != .available || !LyricsPiPController.isSupported {
-            return (colorScheme == .light ? playerControlTint : playerPrimary).opacity(0.3)
+            return playerPrimary.opacity(0.3)
         }
         return lyricsPiPManager.modeEnabled ? playerAccent : playerControlTint
     }
@@ -1708,7 +1853,7 @@ struct PlayerLayoutMetrics {
         sectionSpacing = isCompact ? 8 : 12
         controlsHeight = 72
         volumeHeight = 36
-        footerHeight = 48
+        footerHeight = 44
         bottomPadding = bottom + 8
         let fixedHeight = headerHeight + titleHeight + progressHeight
             + controlsHeight + volumeHeight + footerHeight + bottomPadding
@@ -1727,11 +1872,13 @@ struct PlayerLayoutMetrics {
 struct ArtworkPaletteRequestID: Equatable {
     let sourceRequest: SourceImageRequest
     let image: ObjectIdentifier?
+    let fallbackKey: String
     var url: URL? { sourceRequest.url }
 
-    init(request: SourceImageRequest, loadedRequest: SourceImageRequest?, image: UIImage?) {
+    init(request: SourceImageRequest, loadedRequest: SourceImageRequest?, image: UIImage?, fallbackKey: String = "") {
         sourceRequest = request
         self.image = request.url != nil && loadedRequest == request ? image.map { ObjectIdentifier($0) } : nil
+        self.fallbackKey = fallbackKey
     }
 
     init(url: URL?, loadedURL: URL?, image: UIImage?) {
@@ -1745,41 +1892,102 @@ private struct ArtworkPaletteSnapshot {
     let colors: ArtworkPalette
 }
 
-/// 深色保留封面模糊，浅色使用调色板渐变；调用方需忽略安全区。
+/// 统一深调宝石流光背景：提纯封面色相并避开互补色混浊，呈现缓慢呼吸流动光斑；调用方需忽略安全区。
 struct ArtworkBackground: View {
     let image: UIImage?
     let palette: ArtworkPalette?
-    @Environment(\.colorScheme) private var colorScheme
+    var isAnimating: Bool = false
+
+    @State private var anchorDate = Date.now
+    @State private var accumulatedElapsed: TimeInterval = 0
 
     var body: some View {
+        let jewel = palette?.jewelFlow ?? .fallback
         GeometryReader { geo in
-            let w = geo.size.width + 180
-            let h = geo.size.height + 180
-            ZStack {
-                if colorScheme == .dark {
-                    Color(red: 0.16, green: 0.16, blue: 0.17)
-                    if let image {
-                        Image(uiImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: w, height: h)
-                            .clipped()
-                            .blur(radius: 60)
-                    }
-                    NeiroTheme.mediaScrim
-                    LinearGradient(colors: [.black.opacity(0.05), .black.opacity(0.35)],
-                                   startPoint: .top, endPoint: .bottom)
-                } else if let palette {
-                    LinearGradient(colors: [Color(palette.lightSurface), Color(palette.lightSecondarySurface)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    RadialGradient(colors: [.white.opacity(0.42), .clear], center: .center,
-                                   startRadius: 0, endRadius: max(geo.size.width, geo.size.height) * 0.7)
-                } else {
-                    NeiroTheme.surface
-                }
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isAnimating)) { timeline in
+                let elapsed = isAnimating
+                    ? accumulatedElapsed + max(0, timeline.date.timeIntervalSince(anchorDate))
+                    : accumulatedElapsed
+                let phase = elapsed * 0.28
+                jewelCanvas(size: geo.size, jewel: jewel, phase: phase)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
+        }
+        .onChange(of: isAnimating) { wasAnimating, active in
+            let now = Date.now
+            if wasAnimating && !active {
+                accumulatedElapsed += max(0, now.timeIntervalSince(anchorDate))
+            } else if !wasAnimating && active {
+                anchorDate = now
+            }
+        }
+    }
+
+    private func jewelCanvas(size: CGSize, jewel: JewelFlowPalette, phase: Double) -> some View {
+        let width = size.width
+        let height = size.height
+        let radiusBase = max(width, height) * 0.56
+
+        return ZStack {
+            LinearGradient(
+                colors: [Color(jewel.baseTop), Color(jewel.baseBottom)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            Canvas { ctx, canvasSize in
+                func drawBlob(_ color: UIColor, center: CGPoint, radius: CGFloat, opacity: Double) {
+                    let resolved = Color(color)
+                    let shading = GraphicsContext.Shading.radialGradient(
+                        Gradient(stops: [
+                            .init(color: resolved.opacity(opacity), location: 0),
+                            .init(color: resolved.opacity(opacity * 0.45), location: 0.55),
+                            .init(color: resolved.opacity(0), location: 1)
+                        ]),
+                        center: center,
+                        startRadius: 0,
+                        endRadius: radius
+                    )
+                    ctx.fill(Path(CGRect(origin: .zero, size: canvasSize)), with: shading)
+                }
+
+                let p1 = CGPoint(
+                    x: width * (0.30 + 0.14 * sin(phase)),
+                    y: height * (0.25 + 0.08 * cos(phase * 0.8))
+                )
+                let p2 = CGPoint(
+                    x: width * (0.74 + 0.14 * cos(phase * 0.7)),
+                    y: height * (0.45 + 0.09 * sin(phase * 0.6))
+                )
+                let p3 = CGPoint(
+                    x: width * (0.46 + 0.16 * sin(phase * 0.5 + 2.0)),
+                    y: height * (0.80 + 0.07 * cos(phase * 0.9))
+                )
+
+                drawBlob(jewel.blobPrimary, center: p1, radius: radiusBase, opacity: 0.88)
+                drawBlob(jewel.blobSecondary, center: p2, radius: radiusBase * 0.94, opacity: 0.82)
+                drawBlob(jewel.blobAccent, center: p3, radius: radiusBase * 0.88, opacity: 0.68)
+            }
+
+            // 顶部与底部极轻柔可读性衬底，保留宝石通透感同时确保白色文字对比度。
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [.black.opacity(0.16), .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: height * 0.22)
+
+                Spacer(minLength: 0)
+
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.34)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: height * 0.50)
+            }
         }
     }
 }
@@ -1857,7 +2065,10 @@ private struct PlayerWorkDetailCover: View {
     var body: some View {
         NavigationStack {
             WorkDetailView(work: work, api: api, externalSources: externalSources)
-                .environment(\.sourceRequestContext, work.sourceMount == nil ? .asmrOne : .external)
+                .environment(
+                    \.sourceRequestContext,
+                    work.sourceMount == nil ? SelfHostedServerStore.shared.activeImageRequestContext : .external
+                )
         }
         .modalMiniPlayer()
         .overlay { FloatingPanelHost() }

@@ -49,7 +49,7 @@ struct BlockActionMenu: View {
         NeiroMenuButton("屏蔽\(target.kind.localizedDisplayName)", systemImage: "eye.slash", centersLabel: true) {
             do {
                 try target.block(in: blocklist)
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                NeiroHaptics.notification(.success)
             } catch {
                 onError(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))
             }

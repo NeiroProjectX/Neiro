@@ -51,6 +51,44 @@ final class AuthSession {
         return String(sessionRevision)
     }
 
+    var isSelfHostedCloudSession: Bool {
+        SelfHostedServerStore.shared.isSelfHostedActive
+    }
+
+    /// 供「我的收藏」「我的进度」「播放列表」与详情个人交互使用的统一会话就绪门禁。
+    /// 当切换到需要鉴权的自建服务器且本地暂无有效 Token 时，不沿用官方站认证状态。
+    var isCloudAuthenticated: Bool {
+        isSelfHostedCloudSession ? SelfHostedServerStore.shared.isActiveServerAuthenticated : state == .authenticated
+    }
+
+    var isVerifyingCloudSession: Bool {
+        !isSelfHostedCloudSession && isVerifyingAccount
+    }
+
+    /// 官方账号或当前激活自建服务器的统一会话隔离键。
+    var effectiveCloudSessionKey: String? {
+        if let server = SelfHostedServerStore.shared.activeServer {
+            let trimmed = server.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let owner = trimmed.isEmpty ? "admin" : trimmed
+            return "selfhosted|\(server.id.uuidString)|\(owner)|\(server.baseURLString)"
+        }
+        return authenticatedSessionKey
+    }
+
+    /// 在官方登录代次、自建服切换或自建凭据变更时同步递变，确保 UI 与异步任务严格匹配同一会话。
+    var effectiveCloudSessionRevision: UInt64 {
+        let selfHostedFactor = SelfHostedServerStore.shared.switchRevision ^ SelfHostedServerStore.shared.tokenRevision
+        return sessionRevision ^ (selfHostedFactor &* 0x9E37_79B9_7F4A_7C15)
+    }
+
+    var effectiveCloudUserName: String {
+        if let server = SelfHostedServerStore.shared.activeServer {
+            let trimmed = server.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? "admin" : trimmed
+        }
+        return user?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
     /// 本地隔离存储使用的规范化账户键；访客 / 未登录 / 已过期返回 nil。
     var storageAccountKey: String? {
         if state == .loggedOut || state == .expired {

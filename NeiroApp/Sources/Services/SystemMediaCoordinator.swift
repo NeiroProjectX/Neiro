@@ -146,6 +146,9 @@ protocol SystemMediaPlayerAdapter: AnyObject {
     /// Physically pauses and clears playback intent without emitting a persistence event.
     func pauseForRouteChange()
 
+    /// Notifies the player of the active route outputs after any route change so speaker guard can intervene.
+    func handleAudioRouteDidChange(currentOutputPortTypes: [AVAudioSession.Port])
+
     // MARK: - Media services reset
 
     /// Rebuilds the current item while preserving its track and position.
@@ -162,6 +165,18 @@ protocol SystemMediaPlayerAdapter: AnyObject {
 
     /// Flushes the pre-reset playback state before the player item is rebuilt.
     func sendMediaServicesResetFlushEvent(actual: Bool)
+}
+
+extension SystemMediaPlayerAdapter {
+    func handleAudioRouteDidChange(currentOutputPortTypes: [AVAudioSession.Port]) {}
+}
+
+/// 禁用内置扬声器策略判断：仅当路由仅剩手机内置扬声器/听筒时拦截。
+enum SpeakerPlaybackGuard {
+    static func isBuiltInSpeakerOnly(outputs: [AVAudioSession.Port]) -> Bool {
+        guard !outputs.isEmpty else { return false }
+        return outputs.allSatisfy { $0 == .builtInSpeaker || $0 == .builtInReceiver }
+    }
 }
 
 // MARK: - System media coordinator
@@ -292,6 +307,8 @@ final class SystemMediaCoordinator {
             reason: reason,
             previousOutputPortTypes: previousOutputPortTypes)
         applyRouteChange(change)
+        let currentOutputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+        playerAdapter?.handleAudioRouteDidChange(currentOutputPortTypes: currentOutputs)
     }
 
     internal func applyRouteChange(_ change: AudioRouteChange) {

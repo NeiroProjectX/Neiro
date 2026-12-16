@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 作品网格视图，支持分页加载。
-/// 双列网格内置加载与空态，触底后由调用方加载下一页。
+/// 作品网格与列表视图（按布局偏好切换双列或单列），内置加载与空态，触底后由调用方加载下一页。
 struct WorkGrid: View {
     let works: [Work]
     var coverURLs: [Int: URL] = [:]
@@ -14,6 +14,11 @@ struct WorkGrid: View {
     var favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil
     @Environment(BlocklistStore.self) private var blocklist
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+
+    private var effectiveLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
 
     private let columns: [GridItem] = [
         GridItem(.flexible(), spacing: 18),
@@ -27,17 +32,22 @@ struct WorkGrid: View {
         ScrollView {
             VStack(spacing: 0) {
             BlockedWorksNotice(hiddenCount: hiddenCount, allHidden: unblockedCount == 0)
-            LazyVGrid(columns: typeSize.isAccessibilitySize ? [GridItem(.flexible())] : columns, spacing: 24) {
-                ForEach(visibleWorks) { work in
-                    WorkCard(work: work, coverURL: coverURLs[work.id], density: density, onTap: {
-                        onTapWork?(work)
-                    }, onContextAction: onContextAction, favouriteLabel: favouriteLabel, appliesBlocklistBadge: true)
-                        .onAppear { tryLoadMore(reaching: work, visibleWorks: visibleWorks) }
+            if effectiveLayoutMode == .list {
+                LazyVStack(spacing: 16) {
+                    ForEach(visibleWorks) { work in
+                        workGridCard(work, visibleWorks: visibleWorks, layoutMode: .list)
+                    }
                 }
+            } else {
+                LazyVGrid(columns: typeSize.isAccessibilitySize ? [GridItem(.flexible())] : columns, spacing: 24) {
+                    ForEach(visibleWorks) { work in
+                        workGridCard(work, visibleWorks: visibleWorks, layoutMode: .grid)
+                    }
+                }
+            }
 
                 if isLoadingMore {
                     HStack { Spacer(); ProgressView().tint(NeiroTheme.accent); Spacer() }
-                        .gridCellColumns(2)
                         .padding(.vertical, 8)
                 }
 
@@ -45,15 +55,14 @@ struct WorkGrid: View {
                     EmptyStateView(title: "暂无作品",
                                    systemImage: "waveform",
                                    message: "换个条件或下拉刷新试试")
-                        .gridCellColumns(2)
                         .frame(minHeight: 260)
                 }
-            }
-            if visibleWorks.isEmpty, !works.isEmpty, hasMore, !isLoadingMore, let onLoadMore {
-                Button("加载更多") { Task { await onLoadMore() } }
-                    .buttonStyle(NeiroTextActionStyle())
-                    .padding(.vertical, 12)
-            }
+
+                if visibleWorks.isEmpty, !works.isEmpty, hasMore, !isLoadingMore, let onLoadMore {
+                    Button("加载更多") { Task { await onLoadMore() } }
+                        .buttonStyle(NeiroTextActionStyle())
+                        .padding(.vertical, 12)
+                }
             }
             .padding(.horizontal, 18)
             .padding(.top, 12)
@@ -61,6 +70,20 @@ struct WorkGrid: View {
         }
         .scrollIndicators(.hidden)
         .background(NeiroTheme.background)
+    }
+
+    private func workGridCard(_ work: Work, visibleWorks: [Work], layoutMode: WorkCardLayoutMode) -> some View {
+        WorkCard(
+            work: work,
+            coverURL: coverURLs[work.id],
+            density: density,
+            layoutMode: layoutMode,
+            onTap: { onTapWork?(work) },
+            onContextAction: onContextAction,
+            favouriteLabel: favouriteLabel,
+            appliesBlocklistBadge: true
+        )
+        .onAppear { tryLoadMore(reaching: work, visibleWorks: visibleWorks) }
     }
 
     private func tryLoadMore(reaching work: Work, visibleWorks: [Work]) {

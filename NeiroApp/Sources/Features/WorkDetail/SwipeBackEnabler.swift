@@ -16,7 +16,8 @@ struct SwipeBackEnabler: UIViewControllerRepresentable {
         DispatchQueue.main.async {
             guard let nav = uiViewController.navigationController else { return }
             guard let gr = nav.interactivePopGestureRecognizer else { return }
-            // 仅在状态不符时设置手势，避免视图更新反复改写导航控制器。
+            // 仅在推入子页且状态不符时设置手势，避免根页在 sheet 内触发无用边缘拦截或重复刷新。
+            guard nav.viewControllers.count > 1 else { return }
             if !gr.isEnabled { gr.isEnabled = true }
             if gr.delegate != nil { gr.delegate = nil }
         }

@@ -6,6 +6,8 @@ enum TrackSelectionPolicy {
     static let preferNoSoundEffectsStorageKey = "neiro.audioTypePreferences.preferNoSoundEffects"
     /// 弱网有损格式优先偏好键：开启后将有损格式排在无损格式之前。
     static let preferLossyFormatsStorageKey = "neiro.audioTypePreferences.preferLossyFormats"
+    /// 助眠版本优先偏好键：开启后多版本目录优先选择「安眠/睡眠」特化轨道。
+    static let preferSleepVersionStorageKey = "neiro.audioTypePreferences.preferSleepVersion"
     static let defaultAudioFormats = ["flac", "wav", "mp3", "opus", "m4a", "aac"]
     /// 有损（首包更小、更适合弱网起步）的格式集合。
     static let lossyAudioFormats: Set<String> = ["mp3", "opus", "m4a", "aac"]
@@ -41,7 +43,7 @@ enum TrackSelectionPolicy {
         return order
     }
 
-    /// 默认优先带效果音版本，再按音频格式排序；显式开启纯声偏好时反转版本优先级。
+    /// 默认优先带效果音版本，再按音频格式排序；可按偏好优先无效果音或助眠版本。
     ///
     /// 同名音轨在同一父目录内去重；明确的等价版本目录按偏好选择，多碟与章节分别保留。
     ///
@@ -49,14 +51,17 @@ enum TrackSelectionPolicy {
     ///   - nodes: 待筛选的文件树节点。
     ///   - formatOrder: 格式优先级，越靠前越优先；不支持及重复项会被忽略，缺失格式按默认顺序补齐。
     ///   - preferNoSoundEffects: true 优先无效果音，false 优先带效果音；无对应版本时保留现有内容。
+    ///   - preferSleepVersion: true 优先助眠版本，false 按常规音轨排序；默认 false。
     /// - Returns: 选中目录内的音轨，同级同名分组保留首次出现的位置。
     static func selectAudioNodes(
         from nodes: [TrackNode],
         formatOrder: [String],
-        preferNoSoundEffects: Bool
+        preferNoSoundEffects: Bool,
+        preferSleepVersion: Bool = false
     ) -> [TrackNode] {
         selectedAudioPaths(in: nodes, formatOrder: formatOrder,
-                           preferNoSoundEffects: preferNoSoundEffects)
+                           preferNoSoundEffects: preferNoSoundEffects,
+                           preferSleepVersion: preferSleepVersion)
             .compactMap { TrackNode.node(at: $0, in: nodes) }
     }
 
@@ -64,9 +69,12 @@ enum TrackSelectionPolicy {
     static func selectedAudioPaths(
         in tree: [TrackNode],
         formatOrder: [String],
-        preferNoSoundEffects: Bool
+        preferNoSoundEffects: Bool,
+        preferSleepVersion: Bool = false
     ) -> [[Int]] {
-        analyzeAudioPaths(in: tree, formatOrder: formatOrder, preferNoSoundEffects: preferNoSoundEffects).paths
+        analyzeAudioPaths(in: tree, formatOrder: formatOrder,
+                          preferNoSoundEffects: preferNoSoundEffects,
+                          preferSleepVersion: preferSleepVersion).paths
     }
 
     struct AudioSelectionAnalysis {
@@ -76,13 +84,15 @@ enum TrackSelectionPolicy {
     }
 
     static func analyzeAudioPaths(in tree: [TrackNode], formatOrder: [String],
-                                  preferNoSoundEffects: Bool) -> AudioSelectionAnalysis {
+                                  preferNoSoundEffects: Bool,
+                                  preferSleepVersion: Bool = false) -> AudioSelectionAnalysis {
         let order = audioFormatOrder(from: formatOrder.joined(separator: ","))
         let priority = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
         let memo = SelectionMemo()
         var selected: [[Int]] = []
         collectSelected(tree, priority: priority, into: &selected,
-                        preferNoSoundEffects: preferNoSoundEffects, memo: memo)
+                        preferNoSoundEffects: preferNoSoundEffects,
+                        preferSleepVersion: preferSleepVersion, memo: memo)
         return AudioSelectionAnalysis(paths: selected, subtreeAnalyses: memo.subtreeAnalyses)
     }
 
@@ -95,6 +105,7 @@ enum TrackSelectionPolicy {
         preserving requestedPath: [Int]? = nil,
         includeSubdirectories: Bool = true,
         preferNoSoundEffects: Bool = false,
+        preferSleepVersion: Bool = false,
         inheritedVariant: AudioVariant = AudioVariant(),
         memo: SelectionMemo
     ) {
@@ -111,7 +122,9 @@ enum TrackSelectionPolicy {
         memo.subtreeAnalyses += 1
         let folders = includeSubdirectories
             ? Set(preferredFolderIndices(in: nodes, priority: priority,
-                                         preferNoSoundEffects: preferNoSoundEffects, inheritedVariant: inheritedVariant,
+                                         preferNoSoundEffects: preferNoSoundEffects,
+                                         preferSleepVersion: preferSleepVersion,
+                                         inheritedVariant: inheritedVariant,
                                          directoryPath: directoryPath, memo: memo))
             : []
         var groupIndices: [String: Int] = [:]
@@ -135,6 +148,7 @@ enum TrackSelectionPolicy {
                     collectSelected(children, priority: priority, into: &selected,
                                     directoryPath: directoryPath + [index],
                                     preferNoSoundEffects: preferNoSoundEffects,
+                                    preferSleepVersion: preferSleepVersion,
                                     inheritedVariant: memo.version(node.title)?.variant.overlaying(inheritedVariant) ?? inheritedVariant,
                                     memo: memo)
                 }
@@ -185,7 +199,8 @@ enum TrackSelectionPolicy {
     static func preferredDirectoryPath(
         in tree: [TrackNode],
         formatOrder: [String],
-        preferNoSoundEffects: Bool
+        preferNoSoundEffects: Bool,
+        preferSleepVersion: Bool = false
     ) -> [Int] {
         let order = audioFormatOrder(from: formatOrder.joined(separator: ","))
         let priority = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
@@ -195,7 +210,9 @@ enum TrackSelectionPolicy {
         var variant = AudioVariant()
         while !siblings.contains(where: \.isAudio) {
             let folders = preferredFolderIndices(in: siblings, priority: priority,
-                                                 preferNoSoundEffects: preferNoSoundEffects, inheritedVariant: variant,
+                                                 preferNoSoundEffects: preferNoSoundEffects,
+                                                 preferSleepVersion: preferSleepVersion,
+                                                 inheritedVariant: variant,
                                                  directoryPath: path, memo: memo)
             guard folders.count == 1, let index = folders.first else { break }
             path.append(index)
@@ -209,6 +226,7 @@ enum TrackSelectionPolicy {
         in siblings: [TrackNode],
         priority: [String: Int],
         preferNoSoundEffects: Bool,
+        preferSleepVersion: Bool,
         inheritedVariant: AudioVariant,
         directoryPath: [Int],
         memo: SelectionMemo
@@ -230,12 +248,15 @@ enum TrackSelectionPolicy {
             guard let version = memo.version(siblings[index].title),
                   let signature = audioSignature(siblings[index].children ?? [], priority: priority,
                                                  preferNoSoundEffects: preferNoSoundEffects,
+                                                 preferSleepVersion: preferSleepVersion,
                                                  inheritedVariant: version.variant.overlaying(inheritedVariant),
                                                  directoryPath: folderPath, memo: memo) else { continue }
             versions[index] = version
             signatures[index] = signature
             profiles[index] = audioProfiles(in: siblings[index], priority: priority,
-                                            preferNoSoundEffects: preferNoSoundEffects, inheritedVariant: inheritedVariant,
+                                            preferNoSoundEffects: preferNoSoundEffects,
+                                            preferSleepVersion: preferSleepVersion,
+                                            inheritedVariant: inheritedVariant,
                                             folderPath: folderPath, memo: memo)
         }
         var retained = Set(folders)
@@ -258,7 +279,8 @@ enum TrackSelectionPolicy {
             guard Set(identities).count == identities.count else { continue }
             let ranked = candidates.map {
                 (index: $0.index, rank: preferredRank($0.profile, priority: priority,
-                                               preferNoSoundEffects: preferNoSoundEffects))
+                                               preferNoSoundEffects: preferNoSoundEffects,
+                                               preferSleepVersion: preferSleepVersion))
             }
             guard let best = ranked.min(by: { $0.rank.precedes($1.rank) }),
                   ranked.filter({ !$0.rank.precedes(best.rank) && !best.rank.precedes($0.rank) }).count == 1
@@ -329,11 +351,11 @@ enum TrackSelectionPolicy {
         let sleepPresentation: Bool
 
         static let processingKeyPaths: [KeyPath<AudioProfile, Bool>] = [
-            \.noiseReduced, \.backgroundVoiceRemoved, \.backgroundMusicRemoved, \.ambienceRemoved, \.sleepPresentation
+            \.noiseReduced, \.backgroundVoiceRemoved, \.backgroundMusicRemoved, \.ambienceRemoved
         ]
 
         var processingFlags: [Bool] {
-            Self.processingKeyPaths.map { self[keyPath: $0] }
+            Self.processingKeyPaths.map { self[keyPath: $0] } + [sleepPresentation]
         }
 
         func precedes(_ other: AudioProfile) -> Bool {
@@ -405,7 +427,9 @@ enum TrackSelectionPolicy {
 
     // 身份判断与优先级必须基于同一组选中音轨，且每首音轨继承其完整目录路径的属性。
     private static func audioProfiles(in folder: TrackNode, priority: [String: Int],
-                                      preferNoSoundEffects: Bool, inheritedVariant: AudioVariant,
+                                      preferNoSoundEffects: Bool,
+                                      preferSleepVersion: Bool,
+                                      inheritedVariant: AudioVariant,
                                       folderPath: [Int], memo: SelectionMemo) -> [AudioProfile] {
         let key = AnalysisKey(path: folderPath, inherited: inheritedVariant)
         if let cached = memo.profiles[key] { return cached }
@@ -414,7 +438,9 @@ enum TrackSelectionPolicy {
         let folderVariant = memo.version(folder.title)?.variant.overlaying(inheritedVariant) ?? inheritedVariant
         var paths: [[Int]] = []
         collectSelected(children, priority: priority, into: &paths, directoryPath: folderPath,
-                        preferNoSoundEffects: preferNoSoundEffects, inheritedVariant: folderVariant, memo: memo)
+                        preferNoSoundEffects: preferNoSoundEffects,
+                        preferSleepVersion: preferSleepVersion,
+                        inheritedVariant: folderVariant, memo: memo)
         let result: [AudioProfile] = paths.compactMap { path in
             var siblings = children
             var variant = folderVariant
@@ -446,30 +472,37 @@ enum TrackSelectionPolicy {
     }
 
     private static func preferredRank(_ profiles: [AudioProfile], priority: [String: Int],
-                                      preferNoSoundEffects: Bool) -> FolderRank {
+                                      preferNoSoundEffects: Bool,
+                                      preferSleepVersion: Bool) -> FolderRank {
         // 单张碟的优选版本不能代表整部作品，比较必须覆盖全部曲目的属性分布。
         var dimensions = [profiles.map { $0.noSoundEffects == preferNoSoundEffects ? 0 : 1 },
                           profiles.map { priority[$0.format, default: Int.max] }]
-        // 同格式内容默认优先未编辑、保留 BGV/BGM/环境音的通常版本；这些维度没有独立偏好设置。
+        // 助眠版本偏好可按用户开关反转，未开启时沿用通常演出优先。
         dimensions += AudioProfile.processingKeyPaths.map { keyPath in profiles.map { $0[keyPath: keyPath] ? 1 : 0 } }
+        dimensions.append(profiles.map { $0.sleepPresentation == preferSleepVersion ? 0 : 1 })
         return FolderRank(dimensions: dimensions.map { $0.sorted(by: >) })
     }
 
     // 仅完整覆盖相同相对曲目的目录可互为版本；额外曲目或章节差异必须阻止折叠。
     private static func audioSignature(_ nodes: [TrackNode], priority: [String: Int],
-                                       preferNoSoundEffects: Bool, inheritedVariant: AudioVariant,
+                                       preferNoSoundEffects: Bool,
+                                       preferSleepVersion: Bool,
+                                       inheritedVariant: AudioVariant,
                                        directoryPath: [Int], memo: SelectionMemo) -> Set<String>? {
         let key = AnalysisKey(path: directoryPath, inherited: inheritedVariant)
         if let cached = memo.signatures[key] { return cached.value }
         memo.subtreeAnalyses += 1
         let result = computeAudioSignature(nodes, priority: priority, preferNoSoundEffects: preferNoSoundEffects,
+                                           preferSleepVersion: preferSleepVersion,
                                            inheritedVariant: inheritedVariant, directoryPath: directoryPath, memo: memo)
         memo.signatures[key] = SelectionMemo.Signature(value: result)
         return result
     }
 
     private static func computeAudioSignature(_ nodes: [TrackNode], priority: [String: Int],
-                                              preferNoSoundEffects: Bool, inheritedVariant: AudioVariant,
+                                              preferNoSoundEffects: Bool,
+                                              preferSleepVersion: Bool,
+                                              inheritedVariant: AudioVariant,
                                               directoryPath: [Int], memo: SelectionMemo) -> Set<String>? {
         guard ambiguousExternalStems(in: nodes).isEmpty else { return nil }
         var result = Set<String>()
@@ -484,6 +517,7 @@ enum TrackSelectionPolicy {
             } else if node.isFolder {
                 guard let children = audioSignature(node.children ?? [], priority: priority,
                                                     preferNoSoundEffects: preferNoSoundEffects,
+                                                    preferSleepVersion: preferSleepVersion,
                                                     inheritedVariant: memo.version(node.title)?.variant.overlaying(inheritedVariant) ?? inheritedVariant,
                                                     directoryPath: directoryPath + [index], memo: memo)
                 else { return nil }
@@ -495,6 +529,7 @@ enum TrackSelectionPolicy {
                     if let previous = versionFamilySignatures[family], previous != children { return nil }
                     versionFamilySignatures[family] = children
                     let identity = audioProfiles(in: node, priority: priority, preferNoSoundEffects: preferNoSoundEffects,
+                                                 preferSleepVersion: preferSleepVersion,
                                                  inheritedVariant: inheritedVariant, folderPath: directoryPath + [index], memo: memo)
                     guard seenVersions[family, default: []].insert(identity).inserted else { return nil }
                 } else {

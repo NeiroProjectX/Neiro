@@ -5,6 +5,8 @@ import UIKit
 /// 平移与缩放限制保证裁切框无留白；按原图方向与坐标计算裁切区域，导出边长不超过 1024 像素。
 struct AvatarCropView: View {
     let image: UIImage
+    var isRoundedSquare: Bool = false
+    var shapeKind: AvatarShape? = nil
     let onCrop: @MainActor (UIImage) -> Void
     let onCancel: @MainActor () -> Void
 
@@ -45,7 +47,16 @@ struct AvatarCropView: View {
     }
 
     private func cropPreview(diameter: CGFloat) -> some View {
-        ZStack {
+        let resolvedShape = shapeKind ?? (isRoundedSquare ? .roundedSquare(diameter * 0.27) : .circle)
+        let maskShape: AnyShape = switch resolvedShape {
+        case .circle:
+            AnyShape(Circle())
+        case .roundedSquare(let radius):
+            AnyShape(RoundedRectangle(cornerRadius: radius > 0 ? diameter * 0.27 : diameter * 0.27, style: .continuous))
+        case .roundedHexagon:
+            AnyShape(RoundedHexagonShape())
+        }
+        return ZStack {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()
@@ -54,9 +65,9 @@ struct AvatarCropView: View {
                 .offset(x: normalizedOffset.width * diameter, y: normalizedOffset.height * diameter)
                 .frame(width: diameter, height: diameter)
                 .clipped()
-                .clipShape(Circle())
+                .clipShape(maskShape)
 
-            Circle()
+            maskShape
                 .stroke(NeiroTheme.hairline, lineWidth: 1)
         }
         .frame(width: diameter, height: diameter)

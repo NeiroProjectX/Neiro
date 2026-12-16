@@ -29,11 +29,11 @@ struct ContinueListeningSection: View {
     }
 
     var body: some View {
-        Group {
+        NeiroSkeletonCrossfade(isLoading: status == .loading) {
+            ContinueListeningSkeleton()
+        } content: {
             switch status {
-            case .loading:
-                ContinueListeningSkeleton()
-            case .hiddenEmpty:
+            case .loading, .hiddenEmpty:
                 EmptyView()
             case .content:
                 if !visibleRecords.isEmpty {
@@ -86,8 +86,15 @@ struct ContinueListeningSection: View {
     private var resolvedBlocklist: BlocklistStore { blocklist ?? .shared }
 
     private var visibleRecords: [WorkPlaybackHistoryRecord] {
-        if resolvedBlocklist.temporarilyRevealsBlocked { return records }
-        return records.filter { record in
+        let activeFiltered = records.filter { record in
+            let isLocalSnapshot = record.workID < 0 || (record.lastTrackHash ?? "").hasPrefix("local/")
+            if isLocalSnapshot && LocalAudioLibraryStore.shared.record(forWorkID: record.workID) == nil {
+                return false
+            }
+            return true
+        }
+        if resolvedBlocklist.temporarilyRevealsBlocked { return Array(activeFiltered.prefix(4)) }
+        let filtered = activeFiltered.filter { record in
             if let cachedWork = menuLoader.cachedWork(for: record.workID) {
                 return !resolvedBlocklist.isBlocked(cachedWork)
             }
@@ -97,6 +104,7 @@ struct ContinueListeningSection: View {
                 circleName: record.circleName
             )
         }
+        return Array(filtered.prefix(4))
     }
 
     private var contextRouter: WorkContextActionRouter {
@@ -112,7 +120,7 @@ struct ContinueListeningSection: View {
         SnapshotWorkMenu.favouriteLabelResolved(
             isFavourite: library.isFavourite(workID: workID),
             inProgress: contextRouter.favouriteInProgress(for: workID),
-            isVerifyingAccount: auth.isVerifyingAccount
+            isVerifyingAccount: auth.isVerifyingCloudSession
         )
     }
 
@@ -142,7 +150,7 @@ struct ContinueListeningSection: View {
             record: record,
             blocklist: resolvedBlocklist,
             onSuccess: {
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                NeiroHaptics.notification(.success)
             },
             onError: { message in
                 blockError = message
@@ -161,11 +169,17 @@ struct ContinueListeningSection: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
                     ForEach(records, id: \.workID) { record in
+                        let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: record.workID)
+                        let localCoverURL: URL? = localRecord.flatMap { rec in
+                            LocalAudioLibraryStore.shared.worksDirectoryURL.flatMap { rec.coverURL(worksRootURL: $0) }
+                        }
+                        let allowRemote = localRecord == nil && record.workID > 0
                         ContinueListeningCard(
                             record: record,
-                            artworkURL: api?.coverURL(workId: record.workID, type: "240x240"),
-                            largeArtworkURL: api?.coverURL(workId: record.workID, type: "main"),
-                            cachedWork: menuLoader.cachedWork(for: record.workID),
+                            artworkURL: localRecord != nil ? localCoverURL : (allowRemote ? api?.coverURL(workId: record.workID, type: "240x240") : nil),
+                            largeArtworkURL: localRecord != nil ? localCoverURL : (allowRemote ? api?.coverURL(workId: record.workID, type: "main") : nil),
+                            isLocalWork: localRecord != nil,
+                            cachedWork: localRecord?.toWork() ?? menuLoader.cachedWork(for: record.workID),
                             coverReloadToken: menuLoader.coverReloadToken(for: record.workID),
                             favouriteLabel: favouriteLabel,
                             isMenuLoading: menuLoader.isLoading(record.workID),
@@ -193,7 +207,7 @@ struct ContinueListeningSection: View {
             Button("重试") {
                 Task { await load() }
             }
-            .buttonStyle(NeiroTextActionStyle())
+            .buttonStyle(NeiroCompactTextActionStyle(font: .caption.weight(.semibold)))
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 10)
@@ -217,6 +231,9 @@ struct ContinueListeningSection: View {
             }
             return trimmed
         }
+        if workID < 0 {
+            return NeiroLocalization.string("本地作品")
+        }
         return String(format: "RJ%06d", abs(workID))
     }
 
@@ -236,7 +253,7 @@ struct ContinueListeningSection: View {
         guard let store else { status = .error; return }
         loadGeneration += 1
         let gen = loadGeneration
-        let result = await store.fetchContinueListening(limit: 4)
+        let result = await store.fetchContinueListening(limit: 8)
         guard gen == loadGeneration else { return }
         if Self.shouldHideForActivePlayback(
             isPlaybackSessionActive: player.isPlaybackSessionActive,
@@ -247,12 +264,13 @@ struct ContinueListeningSection: View {
         }
         switch result {
         case .success(let r):
-            if r.isEmpty {
+            records = r
+            let visible = visibleRecords
+            if visible.isEmpty {
                 status = .hiddenEmpty
             } else {
-                records = r
                 status = .content
-                menuLoader.prefetchWorks(r, api: api, review: review)
+                menuLoader.prefetchWorks(visible, api: api, review: review)
             }
         case .failure:
             status = .error
@@ -265,6 +283,7 @@ private struct ContinueListeningCard: View {
     let record: WorkPlaybackHistoryRecord
     let artworkURL: URL?
     let largeArtworkURL: URL?
+    var isLocalWork: Bool = false
     let cachedWork: Work?
     let coverReloadToken: Int
     let favouriteLabel: (Int) -> (title: String, image: String, disabled: Bool)
@@ -295,18 +314,24 @@ private struct ContinueListeningCard: View {
                 snapshotWorkMenuButtons(
                     workID: record.workID,
                     sourceID: record.sourceID,
+                    isLocalWork: isLocalWork,
                     favouriteLabel: favouriteLabel,
                     trailingImage: true,
                     showsDividers: true,
                     onRefresh: onRefresh,
-                    onBlock: onBlock,
+                    onBlock: isLocalWork ? nil : onBlock,
                     onAction: { onMenuAction($0) }
                 )
             }
             .navigationDestination(isPresented: $showsDetail) {
                 PlaybackHistoryWorkDestination(
                     workID: record.workID,
-                    snapshot: PlaybackWorkSnapshot(workID: record.workID, title: record.workTitle)
+                    snapshot: PlaybackWorkSnapshot(
+                        workID: record.workID,
+                        title: record.workTitle,
+                        circle: record.circleName.isEmpty ? nil : record.circleName,
+                        artworkURL: largeArtworkURL
+                    )
                 )
             }
             .accessibilityLabel(String(format: NeiroLocalization.string("继续收听：%@"),
@@ -315,9 +340,11 @@ private struct ContinueListeningCard: View {
 
     private var cardLabel: some View {
         let sourceCode = ContinueListeningSection.formattedSourceCode(workID: record.workID, sourceID: record.sourceID)
+        let showsWorkTitleInsteadOfID = isLocalWork && !SnapshotWorkMenu.hasRealRJ(record.sourceID) && !record.workTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let primaryLabel = showsWorkTitleInsteadOfID ? record.workTitle : sourceCode
         return VStack(alignment: .leading, spacing: 3) {
-            Text(verbatim: sourceCode)
-                .font(.system(.subheadline, design: .monospaced).weight(.bold))
+            Text(verbatim: primaryLabel)
+                .font(showsWorkTitleInsteadOfID ? .subheadline.weight(.bold) : .system(.subheadline, design: .monospaced).weight(.bold))
                 .foregroundStyle(NeiroTheme.textPrimary)
                 .lineLimit(1)
             Text(verbatim: formatRelativeDate(record.lastPlayedAt))
@@ -389,7 +416,7 @@ private struct ContinueListeningCard: View {
                 showsFullTitle: true,
                 coverReloadToken: coverReloadToken,
                 isMenuPreview: true,
-                appliesBlocklistBadge: true
+                appliesBlocklistBadge: !isLocalWork
             )
             .padding(10)
             .frame(maxWidth: 320, alignment: .leading)
@@ -401,27 +428,33 @@ private struct ContinueListeningCard: View {
     @ViewBuilder
     private func offlineMenuPreview(coverURL: URL?) -> some View {
         let sourceCode = ContinueListeningSection.formattedSourceCode(workID: record.workID, sourceID: record.sourceID)
-        let isRevealedBlocked = (blocklist?.temporarilyRevealsBlocked ?? false)
+        let isRevealedBlocked = !isLocalWork
+            && (blocklist?.temporarilyRevealsBlocked ?? false)
             && (blocklist?.isBlocked(
                 workID: record.workID,
                 sourceID: record.sourceID,
                 circleName: record.circleName
             ) ?? false)
-        let snapshotMetadata = WorkMetadataSnapshotStore.shared.metadata(forWorkID: record.workID)
+        let snapshotMetadata = isLocalWork ? nil : WorkMetadataSnapshotStore.shared.metadata(forWorkID: record.workID)
         let circleText = record.circleName.isEmpty ? (snapshotMetadata?.circleName ?? "") : record.circleName
         let vaNames = (snapshotMetadata?.vas ?? []).map(\.name)
 
         VStack(alignment: .leading, spacing: NeiroLayout.informationSpacing) {
             Color(.secondarySystemBackground)
                 .overlay {
-                    RemoteImage(url: coverURL, contentMode: .fill, reloadToken: coverReloadToken)
+                    RemoteImage(
+                        url: coverURL,
+                        contentMode: .fill,
+                        reloadToken: coverReloadToken,
+                        fallbackImage: isLocalWork ? UIImage(named: "NeiroLogo") : nil
+                    )
                 }
                 .aspectRatio(4.0 / 3.0, contentMode: .fit)
                 .fixedSize(horizontal: false, vertical: true)
                 .overlay(alignment: .top) {
                     WorkCardTopBadges(
                         displayID: sourceCode,
-                        progress: review?.progress(for: record.workID)
+                        progress: isLocalWork ? nil : review?.progress(for: record.workID)
                     )
                 }
                 .overlay(alignment: .bottomLeading) {
@@ -567,13 +600,24 @@ struct PlaybackHistoryWorkDestination: View {
 
     var body: some View {
         Group {
-            if let api {
+            if let api, let localWork = resolvedLocalWork {
+                WorkDetailView(work: localWork, api: api)
+            } else if workID <= 0 {
+                errorView
+                    .transparentHeader(.secondary, Self.fixedHeaderTitle) { dismiss() }
+                    .navigationBarBackButtonHidden(true)
+            } else if let api {
                 // 直接进入详情骨架页，由详情页一次性并发拉取详情与音轨树，省去中转等待页与重复请求。
                 WorkDetailView(work: directSeedWork, api: api)
             } else {
                 fallbackDestinationBody
             }
         }
+    }
+
+    @MainActor
+    private var resolvedLocalWork: Work? {
+        LocalAudioLibraryStore.shared.record(forWorkID: workID)?.toWork()
     }
 
     /// 优先合并调用方快照与本地元数据快照库，让详情首帧即展示真标题、社团、声优与标签。
@@ -901,6 +945,11 @@ final class SnapshotWorkMenuLoader {
         }
         for record in records {
             let workID = record.workID
+            if let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: workID) {
+                workCache[workID] = localRecord.toWork()
+                continue
+            }
+            guard workID > 0 else { continue }
             if workCache[workID] != nil { continue }
             if let playerCached = playerCachedWork(workID) {
                 workCache[workID] = playerCached
@@ -932,7 +981,21 @@ final class SnapshotWorkMenuLoader {
         guard !refreshingWorkIDs.contains(targetID) else { return }
         coverReloadTokens[targetID, default: 0] &+= 1
         errorWorkID = nil
-        guard let api else { return }
+        if LocalAudioLibraryStore.shared.record(forWorkID: targetID) != nil {
+            refreshingWorkIDs.insert(targetID)
+            refreshTasks[targetID]?.cancel()
+            refreshTasks[targetID] = Task { @MainActor [weak self] in
+                defer {
+                    self?.refreshingWorkIDs.remove(targetID)
+                    self?.refreshTasks.removeValue(forKey: targetID)
+                }
+                if let updated = await LocalAudioLibraryStore.shared.refreshWork(workID: targetID) {
+                    self?.workCache[targetID] = updated.toWork()
+                }
+            }
+            return
+        }
+        guard targetID > 0, let api else { return }
         refreshingWorkIDs.insert(targetID)
         refreshTasks[targetID]?.cancel()
         refreshTasks[targetID] = Task { @MainActor [weak self] in
@@ -940,18 +1003,19 @@ final class SnapshotWorkMenuLoader {
                 self?.refreshingWorkIDs.remove(targetID)
                 self?.refreshTasks.removeValue(forKey: targetID)
             }
-            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "main"), sourceContext: .asmrOne)
-            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: .asmrOne)
+            let imageContext = SelfHostedServerStore.shared.activeImageRequestContext
+            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "main"), sourceContext: imageContext)
+            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: imageContext)
             let sessionRevision = auth.sessionRevision
             if let fresh = try? await api.getWork(id: targetID), !Task.isCancelled {
                 self?.workCache[targetID] = fresh
                 self?.cachePlayerWork(fresh)
-                if auth.state == .authenticated, auth.sessionRevision == sessionRevision {
+                if !auth.isSelfHostedCloudSession, auth.state == .authenticated, auth.sessionRevision == sessionRevision {
                     self?.recordSnapshotWork(fresh)
                 }
                 review?.hydrate(from: fresh)
             }
-            if auth.state == .authenticated, !Task.isCancelled {
+            if auth.isCloudAuthenticated, !Task.isCancelled {
                 await library.loadFavouriteStatus(workID: targetID)
                 await review?.ensureCompleteReview(for: targetID, forceRefresh: true)
             }
@@ -1011,28 +1075,46 @@ final class SnapshotWorkMenuLoader {
             SnapshotWorkMenu.copyRJ(record.sourceID)
             return
         }
-        switch router.auth.state {
-        case .authenticating:
+        guard record.workID > 0,
+              LocalAudioLibraryStore.shared.record(forWorkID: record.workID) == nil else {
             return
-        case .restoring:
-            // 验证在途时静默忽略；离线保留凭据的终态引导重新验证，避免点击无响应。
-            guard !router.auth.isVerifyingAccount else { return }
-            floatingPanel.present(LoginPromptFloatingCard(
-                message: "此操作需要登录 ASMR.ONE 账户",
-                onLogin: { floatingPanel.dismiss(); onLogin() },
-                onCancel: { floatingPanel.dismiss() }
-            ))
-            return
-        case .loggedOut, .expired:
-            floatingPanel.present(LoginPromptFloatingCard(
-                onLogin: { floatingPanel.dismiss(); onLogin() },
-                onCancel: { floatingPanel.dismiss() }
-            ))
-            return
-        case .authenticated:
-            break
         }
-        let sessionRevision = router.auth.sessionRevision
+        if router.auth.isSelfHostedCloudSession {
+            if !router.auth.isCloudAuthenticated {
+                floatingPanel.present(LoginPromptFloatingCard(
+                    message: "请登录当前自建服务器",
+                    onLogin: {
+                        floatingPanel.dismiss()
+                        SelfHostedLoginPresenter.presentActiveServerEditor()
+                    },
+                    onCancel: { floatingPanel.dismiss() }
+                ))
+                return
+            }
+        } else {
+            switch router.auth.state {
+            case .authenticating:
+                return
+            case .restoring:
+                // 验证在途时静默忽略；离线保留凭据的终态引导重新验证，避免点击无响应。
+                guard !router.auth.isVerifyingAccount else { return }
+                floatingPanel.present(LoginPromptFloatingCard(
+                    message: "此操作需要登录 ASMR.ONE 账户",
+                    onLogin: { floatingPanel.dismiss(); onLogin() },
+                    onCancel: { floatingPanel.dismiss() }
+                ))
+                return
+            case .loggedOut, .expired:
+                floatingPanel.present(LoginPromptFloatingCard(
+                    onLogin: { floatingPanel.dismiss(); onLogin() },
+                    onCancel: { floatingPanel.dismiss() }
+                ))
+                return
+            case .authenticated:
+                break
+            }
+        }
+        let sessionRevision = router.auth.effectiveCloudSessionRevision
         if let cached = cachedWork(for: record.workID) {
             workCache[record.workID] = cached
             router.handle(cached, action)
@@ -1040,7 +1122,7 @@ final class SnapshotWorkMenuLoader {
         }
         loadingWorkID = record.workID
         errorWorkID = nil
-        guard let api else {
+        guard record.workID > 0, let api else {
             applyFailure(workID: record.workID, gen: gen)
             return
         }
@@ -1053,17 +1135,19 @@ final class SnapshotWorkMenuLoader {
                 self.workCache[record.workID] = work
                 self.cachePlayerWork(work)
                 self.loadingWorkID = nil
-                // 元数据可跨账户缓存；账户画像快照与延迟业务动作只能属于发起时的同一已登录会话。
-                guard router.auth.state == .authenticated,
-                      router.auth.sessionRevision == sessionRevision else { return }
-                self.recordSnapshotWork(work)
+                // 元数据可跨账户缓存；账户画像快照与延迟业务动作只能属于发起时的同一已登录或自建会话。
+                guard router.auth.isCloudAuthenticated,
+                      router.auth.effectiveCloudSessionRevision == sessionRevision else { return }
+                if !router.auth.isSelfHostedCloudSession {
+                    self.recordSnapshotWork(work)
+                }
                 router.handle(work, action)
             } catch {
                 guard SnapshotWorkMenu.shouldApplyLoadResult(
                     generation: gen, currentGeneration: self.generation, isCancelled: Task.isCancelled) else { return }
                 self.loadingWorkID = nil
-                guard router.auth.state == .authenticated,
-                      router.auth.sessionRevision == sessionRevision else { return }
+                guard router.auth.isCloudAuthenticated,
+                      router.auth.effectiveCloudSessionRevision == sessionRevision else { return }
                 self.applyFailure(workID: record.workID, gen: gen)
             }
         }
@@ -1081,6 +1165,7 @@ final class SnapshotWorkMenuLoader {
 func snapshotWorkMenuButtons(
     workID: Int,
     sourceID: String?,
+    isLocalWork: Bool = false,
     favouriteLabel: @escaping (Int) -> (title: String, image: String, disabled: Bool),
     trailingImage: Bool = false,
     showsDividers: Bool = false,
@@ -1088,7 +1173,9 @@ func snapshotWorkMenuButtons(
     onBlock: (() -> Void)? = nil,
     onAction: @escaping (WorkContextAction) -> Void
 ) -> some View {
-    let actions = WorkContextAction.allCases
+    let actions: [WorkContextAction] = isLocalWork
+        ? (SnapshotWorkMenu.hasRealRJ(sourceID) ? [.copyTitle, .copyRJ] : [.copyTitle])
+        : WorkContextAction.allCases
     ForEach(actions, id: \.self) { action in
         if action == .favourite {
             let state = favouriteLabel(workID)

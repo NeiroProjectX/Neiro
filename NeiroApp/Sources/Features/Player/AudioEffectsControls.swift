@@ -196,7 +196,9 @@ struct AudioEffectAdjustment: View {
             .foregroundStyle(NeiroTheme.textSecondary)
             .accessibilityHidden(true)
         }
-        .sensoryFeedback(.selection, trigger: detentFeedbackID)
+        .sensoryFeedback(.selection, trigger: detentFeedbackID) { _, _ in
+            InteractionPreferences.isHapticFeedbackEnabled()
+        }
     }
 }
 

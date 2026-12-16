@@ -17,30 +17,49 @@ struct PlaylistSummary: Codable, Identifiable, Equatable, Hashable {
     let playbackCount: Int?
     let createdAt: String?
     let updatedAt: String?
+    let coverType: String?
+    let coverVersion: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, description, privacy, locale
         case worksCount = "works_count"
+        case camelWorkCount = "workCount"
         case latestWorkID
+        case coverWorkId
         case mainCoverUrl
         case userName = "user_name"
         case playbackCount = "playback_count"
         case createdAt = "created_at"
+        case camelCreatedAt = "createdAt"
         case updatedAt = "updated_at"
+        case camelUpdatedAt = "updatedAt"
+        case coverType
+        case coverVersion
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
+        if let strID = try? c.decode(String.self, forKey: .id) {
+            id = strID
+        } else {
+            let intID = try c.decode(Int.self, forKey: .id)
+            id = String(intID)
+        }
         name = try c.decode(String.self, forKey: .name)
         description = try? c.decodeIfPresent(String.self, forKey: .description)
         privacy = try? c.decodeIfPresent(Int.self, forKey: .privacy)
         locale = try? c.decodeIfPresent(String.self, forKey: .locale)
-        worksCount = try? c.decodeIfPresent(Int.self, forKey: .worksCount)
-        // 兼容服务端以数字或字符串返回的作品 ID。
+        worksCount = (try? c.decodeIfPresent(Int.self, forKey: .worksCount))
+            ?? (try? c.decodeIfPresent(Int.self, forKey: .camelWorkCount))
+        // 兼容服务端以数字或字符串返回的作品 ID（asmr.one `latestWorkID` / Kikoeru `coverWorkId`）。
         if let n = try? c.decodeIfPresent(Int.self, forKey: .latestWorkID) {
             latestWorkID = n
         } else if let s = try? c.decodeIfPresent(String.self, forKey: .latestWorkID),
+                  let n = Int(s) {
+            latestWorkID = n
+        } else if let n = try? c.decodeIfPresent(Int.self, forKey: .coverWorkId) {
+            latestWorkID = n
+        } else if let s = try? c.decodeIfPresent(String.self, forKey: .coverWorkId),
                   let n = Int(s) {
             latestWorkID = n
         } else {
@@ -49,14 +68,37 @@ struct PlaylistSummary: Codable, Identifiable, Equatable, Hashable {
         mainCoverUrl = try? c.decodeIfPresent(String.self, forKey: .mainCoverUrl)
         userName = try? c.decodeIfPresent(String.self, forKey: .userName)
         playbackCount = try? c.decodeIfPresent(Int.self, forKey: .playbackCount)
-        createdAt = try? c.decodeIfPresent(String.self, forKey: .createdAt)
-        updatedAt = try? c.decodeIfPresent(String.self, forKey: .updatedAt)
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .camelCreatedAt))
+        updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .camelUpdatedAt))
+        coverType = try? c.decodeIfPresent(String.self, forKey: .coverType)
+        coverVersion = try? c.decodeIfPresent(String.self, forKey: .coverVersion)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(privacy, forKey: .privacy)
+        try c.encodeIfPresent(locale, forKey: .locale)
+        try c.encodeIfPresent(worksCount, forKey: .worksCount)
+        try c.encodeIfPresent(latestWorkID, forKey: .latestWorkID)
+        try c.encodeIfPresent(mainCoverUrl, forKey: .mainCoverUrl)
+        try c.encodeIfPresent(userName, forKey: .userName)
+        try c.encodeIfPresent(playbackCount, forKey: .playbackCount)
+        try c.encodeIfPresent(createdAt, forKey: .createdAt)
+        try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        try c.encodeIfPresent(coverType, forKey: .coverType)
+        try c.encodeIfPresent(coverVersion, forKey: .coverVersion)
     }
 
     init(id: String, name: String, description: String? = nil, privacy: Int? = nil,
          locale: String? = nil, worksCount: Int? = nil, latestWorkID: Int? = nil,
          mainCoverUrl: String? = nil, userName: String? = nil, playbackCount: Int? = nil,
-         createdAt: String? = nil, updatedAt: String? = nil) {
+         createdAt: String? = nil, updatedAt: String? = nil,
+         coverType: String? = nil, coverVersion: String? = nil) {
         self.id = id
         self.name = name
         self.description = description
@@ -69,6 +111,32 @@ struct PlaylistSummary: Codable, Identifiable, Equatable, Hashable {
         self.playbackCount = playbackCount
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.coverType = coverType
+        self.coverVersion = coverVersion
+    }
+
+    /// 为不显式回传 `user_name` 的自建 Kikoeru 播放列表补齐所属用户名，便于所有权与管理按钮判定。
+    func withOwnerIfMissing(_ owner: String?) -> PlaylistSummary {
+        let existing = userName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard existing.isEmpty, let owner, !owner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return self
+        }
+        return PlaylistSummary(
+            id: id,
+            name: name,
+            description: description,
+            privacy: privacy,
+            locale: locale,
+            worksCount: worksCount,
+            latestWorkID: latestWorkID,
+            mainCoverUrl: mainCoverUrl,
+            userName: owner.trimmingCharacters(in: .whitespacesAndNewlines),
+            playbackCount: playbackCount,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            coverType: coverType,
+            coverVersion: coverVersion
+        )
     }
 
     // MARK: - 权限与展示
@@ -175,16 +243,24 @@ struct CreatePlaylistResponse: Decodable, Equatable {
         let c = try decoder.container(keyedBy: AnyCodingKey.self)
         let inner: KeyedDecodingContainer<AnyCodingKey>
         if let wrapped = try? c.nestedContainer(keyedBy: AnyCodingKey.self, forKey: .key("playlist")),
-           (try? wrapped.decode(String.self, forKey: .key("id"))) != nil {
+           ((try? wrapped.decode(String.self, forKey: .key("id"))) != nil
+            || (try? wrapped.decode(Int.self, forKey: .key("id"))) != nil) {
             inner = wrapped
         } else {
             inner = c
         }
-        guard let uid = try? inner.decode(String.self, forKey: .key("id")),
-              !uid.isEmpty else {
+        let decodedID: String?
+        if let s = try? inner.decode(String.self, forKey: .key("id")) {
+            decodedID = s
+        } else if let n = try? inner.decode(Int.self, forKey: .key("id")) {
+            decodedID = String(n)
+        } else {
+            decodedID = nil
+        }
+        guard let uid = decodedID, !uid.isEmpty else {
             throw DecodingError.dataCorrupted(
                 .init(codingPath: decoder.codingPath,
-                      debugDescription: "create-playlist 响应缺少非空 id(UUID)"))
+                      debugDescription: "create-playlist 响应缺少非空 id"))
         }
         id = uid
         name = try? inner.decodeIfPresent(String.self, forKey: .key("name"))
@@ -208,12 +284,49 @@ struct PlaylistIDResponse: Decodable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
+        if let strID = try? c.decode(String.self, forKey: .id) {
+            id = strID
+        } else {
+            id = String(try c.decode(Int.self, forKey: .id))
+        }
     }
 
     init(id: String) {
         self.id = id
     }
+}
+
+/// Number178 / 现代 Kikoeru `GET /api/playlists` 响应结构。
+struct SelfHostedPlaylistsResponse: Decodable {
+    let playlists: [SelfHostedPlaylistRecord]
+}
+
+struct SelfHostedPlaylistRecord: Decodable {
+    let summary: PlaylistSummary
+    let containsWork: Bool?
+
+    init(from decoder: Decoder) throws {
+        summary = try PlaylistSummary(from: decoder)
+        let c = try decoder.container(keyedBy: AnyCodingKey.self)
+        if let b = try? c.decodeIfPresent(Bool.self, forKey: .key("containsWork")) {
+            containsWork = b
+        } else if let n = try? c.decodeIfPresent(Int.self, forKey: .key("containsWork")) {
+            containsWork = n != 0
+        } else {
+            containsWork = nil
+        }
+    }
+}
+
+/// 现代 Kikoeru `GET /api/playlists/:id` 与 `PUT /api/playlists/:id` 响应包装。
+struct SelfHostedPlaylistEnvelope: Decodable {
+    let playlist: PlaylistSummary
+}
+
+struct SelfHostedPlaylistDetailResponse: Decodable {
+    let playlist: PlaylistSummary
+    let works: [Work]
+    let totalCount: Int?
 }
 
 /// `/api/playlist/get-liked-status` 响应：`{id, liked}`。

@@ -1,10 +1,11 @@
 import Foundation
 @testable import Neiro
 
-/// 最小可注入失败的 Keychain（AuthKeychain 协议）。
-/// 仅在 @MainActor（AuthSession / 测试）访问，无需 Sendable。
-final class FakeKeychain: AuthKeychain {
+/// 最小可注入失败的内存 Keychain（同时实现 AuthKeychain 与 AccountTokenKeychain 协议）。
+/// 仅在 @MainActor（AuthSession / SelfHostedServerStore / 测试）访问，无需 Sendable。
+final class FakeKeychain: AuthKeychain, AccountTokenKeychain {
     private var stored: String?
+    private var scopedTokens: [String: String] = [:]
     var saveShouldFail = false
     /// 区分读取失败与凭据缺失。
     var readShouldFail = false
@@ -27,5 +28,19 @@ final class FakeKeychain: AuthKeychain {
         if deleteShouldFail { throw KeychainError.unexpectedData }
         stored = nil
     }
+    func saveToken(_ token: String, forAccountKey accountKey: String) throws {
+        if saveShouldFail { throw KeychainError.unexpectedData }
+        scopedTokens[accountKey] = token
+    }
+    func readToken(forAccountKey accountKey: String) throws -> String {
+        if readShouldFail { throw readFailure }
+        guard let token = scopedTokens[accountKey] else { throw KeychainError.missing }
+        return token
+    }
+    func deleteToken(forAccountKey accountKey: String) throws {
+        if deleteShouldFail { throw KeychainError.unexpectedData }
+        scopedTokens.removeValue(forKey: accountKey)
+    }
+    func hasLegacyToken() -> Bool { stored != nil }
     var hasToken: Bool { stored != nil }
 }

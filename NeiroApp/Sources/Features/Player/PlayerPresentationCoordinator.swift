@@ -70,6 +70,37 @@ struct PlayerLyricsAnimationPlan: Equatable {
     }
 }
 
+/// 仅按最近位移窗口估算松手瞬时正方向速度（pt/s），避免 SwiftUI DragGesture.onEnded 偶发速度归零造成先刹停再滑走。
+@MainActor
+final class PlayerDragVelocityTracker {
+    private var samples: [(value: CGFloat, time: TimeInterval)] = []
+
+    func record(_ value: CGFloat, time: TimeInterval) {
+        guard value.isFinite, time.isFinite else { return }
+        samples.append((value, time))
+        let cutoff = time - 0.12
+        while samples.count > 2, let first = samples.first, first.time < cutoff {
+            samples.removeFirst()
+        }
+        if samples.count > 12 {
+            samples.removeFirst(samples.count - 12)
+        }
+    }
+
+    func velocity() -> CGFloat {
+        guard let last = samples.last, samples.count >= 2 else { return 0 }
+        let targetCutoff = last.time - 0.08
+        let anchor = samples.first(where: { $0.time >= targetCutoff }) ?? samples[samples.count - 2]
+        let dt = last.time - anchor.time
+        guard dt > 0.004 else { return 0 }
+        return max(0, (last.value - anchor.value) / dt)
+    }
+
+    func reset() {
+        samples.removeAll(keepingCapacity: true)
+    }
+}
+
 /// 协调共享播放器的卡片、歌词与手势转场，取消旧任务以免迟到完成回调覆盖新状态。
 @Observable
 @MainActor
@@ -102,13 +133,19 @@ final class PlayerPresentationCoordinator {
 
     var reduceMotion: Bool = false
 
-    private static let transitionAnimation = Animation.easeInOut(duration: 0.38)
+    private static let transitionAnimation = Animation.spring(duration: 0.34, bounce: 0.0)
+    /// 收起兜底动画明显缓于展开，确保卡片从顶部滑向底部 Mini 条的下落过程清晰可见。
+    private static let dismissFallbackAnimation = Animation.spring(duration: 0.56, bounce: 0.0)
+    /// 左缘右滑无卡片下落过程，使用更轻快的水平收敛曲线与 Mini 淡入节奏对齐。
+    private static let horizontalDismissFallbackAnimation = Animation.spring(duration: 0.36, bounce: 0.0)
     /// 切页吸附弹簧动画曲线。
     private static let pagingSnapAnimation = Animation.spring(response: 0.34, dampingFraction: 0.88)
-    private static let reduceMotionAnimation = Animation.easeInOut(duration: 0.20)
+    private static let reduceMotionAnimation = Animation.easeOut(duration: 0.20)
     private static let lyricsSpringAnimation = Animation.spring(response: 0.34, dampingFraction: 0.92)
-    private static let lyricsReduceMotionAnimation = Animation.easeInOut(duration: 0.20)
-    private static let animationDuration: Duration = .milliseconds(380)
+    private static let lyricsReduceMotionAnimation = Animation.easeOut(duration: 0.20)
+    private static let animationDuration: Duration = .milliseconds(360)
+    private static let dismissDuration: Duration = .milliseconds(580)
+    private static let horizontalDismissDuration: Duration = .milliseconds(380)
     private static let reduceMotionDuration: Duration = .milliseconds(200)
 
     private var transitionAnim: Animation {
@@ -120,6 +157,12 @@ final class PlayerPresentationCoordinator {
     }
     private var transitionDuration: Duration {
         reduceMotion ? Self.reduceMotionDuration : Self.animationDuration
+    }
+    private var dismissAnimationDuration: Duration {
+        reduceMotion ? Self.reduceMotionDuration : Self.dismissDuration
+    }
+    private var horizontalDismissAnimationDuration: Duration {
+        reduceMotion ? Self.reduceMotionDuration : Self.horizontalDismissDuration
     }
     private var lyricsAnimationPlan: PlayerLyricsAnimationPlan {
         .resolve(reduceMotion: reduceMotion)
@@ -191,16 +234,50 @@ final class PlayerPresentationCoordinator {
         }
     }
 
+    private enum DismissAxis {
+        case vertical
+        case horizontal
+
+        var fallbackAnimation: Animation {
+            switch self {
+            case .vertical: return PlayerPresentationCoordinator.dismissFallbackAnimation
+            case .horizontal: return PlayerPresentationCoordinator.horizontalDismissFallbackAnimation
+            }
+        }
+
+        var spring: (stiffness: Double, damping: Double) {
+            switch self {
+            case .vertical: return (125, 22.4)
+            case .horizontal: return (155, 24.9)
+            }
+        }
+    }
+
+    private func dismissAnimation(velocity: CGFloat, travelDistance: CGFloat, remainingProgress: CGFloat,
+                                  axis: DismissAxis = .vertical) -> Animation {
+        guard !reduceMotion else { return Self.reduceMotionAnimation }
+        guard travelDistance > 0 else { return axis.fallbackAnimation }
+        // 保留温和延续初速避免松手刹停，纵向与水平退场共用速度映射并按方向采用各自刚度。
+        let effectiveVelocity = max(velocity, remainingProgress < 0.98 ? 90 : 0)
+        guard effectiveVelocity > 0 else { return axis.fallbackAnimation }
+        let progressRate = effectiveVelocity / travelDistance
+        let normalizedVelocity = min(3.2, progressRate / max(0.08, remainingProgress))
+        let spring = axis.spring
+        return Animation.interpolatingSpring(mass: 1.0, stiffness: spring.stiffness,
+                                             damping: spring.damping, initialVelocity: normalizedVelocity)
+    }
+
     /// 收起已展开或正在展开的卡片，取消尚未完成的展开任务。
-    func collapse() {
+    func collapse(initialVelocity: CGFloat = 0, travelDistance: CGFloat = 0) {
         guard phase == .expanded || phase == .expanding else { return }
         cancelBounce()
         transitionTask?.cancel()
         phase = .dismissingVertical
         isAnimating = true
-        withAnimation(transitionAnim) { cardProgress = 0 }
+        let anim = dismissAnimation(velocity: initialVelocity, travelDistance: travelDistance, remainingProgress: cardProgress)
+        withAnimation(anim) { cardProgress = 0 }
         let expected = phase
-        let duration = transitionDuration
+        let duration = dismissAnimationDuration
         transitionTask = Task { [weak self] in
             try? await Task.sleep(for: duration)
             guard let self, !Task.isCancelled, self.phase == expected else { return }
@@ -235,25 +312,27 @@ final class PlayerPresentationCoordinator {
 
     /// 以扣除死区后的点位移判定右滑完成，保证不同屏宽手感一致；未达阈值可立即再次拖动。
     func endHorizontalDrag(dragWidth: CGFloat, screenWidth: CGFloat,
-                           predictedWidth: CGFloat) {
+                           predictedWidth: CGFloat, velocityX: CGFloat = 0) {
         guard phase == .expanded, !isAnimating, !isPaging, pagingProgress == 0, screenWidth > 0 else { return }
         cancelBounce()
         let dismiss = dragWidth >= 72 || predictedWidth >= 110
         if dismiss {
-            collapseHorizontal()
+            collapseHorizontal(initialVelocity: max(0, velocityX), screenWidth: screenWidth)
         } else if horizontalProgress > 0.001 {
             withAnimation(transitionAnim) { horizontalProgress = 0 }
         }
     }
 
-    private func collapseHorizontal() {
+    private func collapseHorizontal(initialVelocity: CGFloat = 0, screenWidth: CGFloat = 0) {
         guard phase == .expanded || phase == .expanding else { return }
         transitionTask?.cancel()
         phase = .dismissingHorizontal
         isAnimating = true
-        withAnimation(transitionAnim) { horizontalProgress = 1 }
+        let anim = dismissAnimation(velocity: initialVelocity, travelDistance: screenWidth,
+                                    remainingProgress: max(0.05, 1 - horizontalProgress), axis: .horizontal)
+        withAnimation(anim) { horizontalProgress = 1 }
         let expected = phase
-        let duration = transitionDuration
+        let duration = horizontalDismissAnimationDuration
         transitionTask = Task { [weak self] in
             try? await Task.sleep(for: duration)
             guard let self, !Task.isCancelled, self.phase == expected else { return }
@@ -285,7 +364,7 @@ final class PlayerPresentationCoordinator {
 
     /// 按已扣除死区的实际与预测位移决定收起；未达阈值时启动可取消的回弹。
     func endVerticalDrag(effectiveY: CGFloat, screenHeight travelDistance: CGFloat,
-                         effectivePredictedY: CGFloat) {
+                         effectivePredictedY: CGFloat, velocityY: CGFloat = 0) {
         guard phase == .expanded, !isAnimating, !isPaging,
               pagingProgress == CGFloat(currentPageIndex),
               travelDistance.isFinite, travelDistance > 0,
@@ -296,7 +375,7 @@ final class PlayerPresentationCoordinator {
         let dismiss = effectiveY >= PlayerVerticalDragMetrics.dismissThreshold
             || effectivePredictedY >= PlayerVerticalDragMetrics.predictedDismissThreshold
         if dismiss {
-            collapse()
+            collapse(initialVelocity: max(0, velocityY), travelDistance: travelDistance)
         } else if cardProgress < 1 {
             beginDragBounce()
         }

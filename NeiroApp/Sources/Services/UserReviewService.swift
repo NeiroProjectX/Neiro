@@ -30,7 +30,12 @@ final class UserReviewService {
 
     private(set) var snapshots: [Int: ReviewSnapshot] = [:]
     private(set) var loadingWorks: Set<Int> = []
-    private(set) var writingWorks: Set<Int> = []
+    /// 正在写入作品进度（想听/在听/已听等）的 ID；仅驱动顶部状态按钮的「更新中」指示。
+    private(set) var progressWritingWorks: Set<Int> = []
+    /// 正在写入个人评分或评语的 ID；与进度写入分开跟踪，避免点标记时联动评价区闪烁骨架。
+    private(set) var reviewWritingWorks: Set<Int> = []
+    /// 所有在途评价写入合集，供跨入口互斥防重与聚合状态查询使用。
+    var writingWorks: Set<Int> { progressWritingWorks.union(reviewWritingWorks) }
     private(set) var errors: [Int: String] = [:]
 
     /// 我的进度列表分页状态。
@@ -73,18 +78,29 @@ final class UserReviewService {
 
     // MARK: - 账户生命周期
 
-    private var currentAccountKey: String? { auth.authenticatedSessionKey }
+    private var currentAccountKey: String? { auth.effectiveCloudSessionKey }
 
-    /// 同步账户缓存生命周期；退出或过期时清空缓存，列表由页面按需加载。
+    /// 同步账户或自建服缓存生命周期；退出、过期或切换服务器时清空缓存。
     func ensureSynced() async {
-        switch auth.state {
-        case .authenticated:
+        if auth.isCloudAuthenticated {
             let key = currentAccountKey
             guard let key, !key.isEmpty else { return }
             if key != accountKey {
                 clearCaches()
                 accountKey = key
             }
+            return
+        }
+        if auth.isSelfHostedCloudSession {
+            if accountKey != nil || !snapshots.isEmpty {
+                clearCaches()
+            }
+            accountKey = nil
+            return
+        }
+        switch auth.state {
+        case .authenticated:
+            break
         case .loggedOut, .expired:
             if accountKey != nil || !snapshots.isEmpty {
                 clearCaches()
@@ -99,7 +115,8 @@ final class UserReviewService {
         sessionGeneration += 1
         snapshots.removeAll()
         loadingWorks.removeAll()
-        writingWorks.removeAll()
+        progressWritingWorks.removeAll()
+        reviewWritingWorks.removeAll()
         errors.removeAll()
         isBatchUpdating = false
         myWorks.removeAll()
@@ -115,7 +132,7 @@ final class UserReviewService {
     }
 
     private func isCurrentSession(_ token: Int) -> Bool {
-        token == sessionGeneration && auth.state == .authenticated && accountKey == currentAccountKey
+        token == sessionGeneration && auth.isCloudAuthenticated && accountKey == currentAccountKey
     }
 
     // MARK: - 单作品状态查询
@@ -134,7 +151,7 @@ final class UserReviewService {
     /// 从作品详情初始化待确认草稿，仅用于展示进度。
     /// 详情可能缺少评分或评语，写入前须先通过 `ensureCompleteReview` 确认完整字段。
     func hydrate(from work: Work) {
-        guard auth.state == .authenticated else { return }
+        guard auth.isCloudAuthenticated else { return }
         // 完整草稿不能被详情中的不完整字段覆盖；已有错误提示时不抹掉重试状态。
         if let existing = snapshots[work.id], existing.completeness == .complete { return }
         guard errors[work.id] == nil else { return }
@@ -149,9 +166,9 @@ final class UserReviewService {
 
     /// 分页确认完整草稿；先查第 1 页并按总页数有限并发补齐余页，全量扫完后本会话内未命中作品可直接判空。
     func ensureCompleteReview(for workID: Int, forceRefresh: Bool = false) async {
-        guard auth.state == .authenticated else { return }
+        guard auth.isCloudAuthenticated else { return }
         await ensureSynced()
-        guard auth.state == .authenticated else { return }
+        guard auth.isCloudAuthenticated else { return }
         if !forceRefresh, let s = snapshots[workID], s.completeness == .complete { return }
         if !forceRefresh, hasExhaustedFullIndex, !writingWorks.contains(workID) {
             let hasPartialData = snapshots[workID].map {
@@ -182,7 +199,7 @@ final class UserReviewService {
 
         let pageSize = 100
         let maxPages = 10  // 超出上限时不假设草稿为空。
-        let batchConcurrency = 3
+        let batchConcurrency = 4
         var exhausted = false
 
         func isStillValid() -> Bool {
@@ -311,7 +328,7 @@ final class UserReviewService {
     func updateProgress(work: Work, to newProgress: ReviewProgress?,
                         expectedSessionKey: String? = nil) async -> Bool {
         await ensureSynced()
-        guard auth.state == .authenticated else { return false }
+        guard auth.isCloudAuthenticated else { return false }
         if let expectedSessionKey, currentAccountKey != expectedSessionKey { return false }
         guard !writingWorks.contains(work.id) else { return false }
         let token = sessionGeneration
@@ -330,12 +347,12 @@ final class UserReviewService {
             completeness: .complete
         )
         snapshots[work.id] = optimistic
-        writingWorks.insert(work.id)
+        progressWritingWorks.insert(work.id)
         errors[work.id] = nil
 
         defer {
             if isCurrentSession(token) {
-                writingWorks.remove(work.id)
+                progressWritingWorks.remove(work.id)
             }
         }
 
@@ -374,7 +391,7 @@ final class UserReviewService {
         guard !isBatchUpdating else {
             return ProgressBatchResult(failures: Dictionary(uniqueKeysWithValues: items.map { ($0.id, "已有批量操作正在进行") }))
         }
-        guard auth.state == .authenticated, let sessionKey = currentAccountKey, sessionKey == expectedSessionKey else {
+        guard auth.isCloudAuthenticated, let sessionKey = currentAccountKey, sessionKey == expectedSessionKey else {
             return ProgressBatchResult(failures: Dictionary(uniqueKeysWithValues: items.map { ($0.id, "请先登录") }))
         }
         let generation = sessionGeneration
@@ -408,7 +425,7 @@ final class UserReviewService {
                     reviewText: String,
                     progress: ReviewProgress?) async -> Bool {
         await ensureSynced()
-        guard auth.state == .authenticated else { return false }
+        guard auth.isCloudAuthenticated else { return false }
         guard !writingWorks.contains(workID) else { return false }
         guard (0...5).contains(rating) else {
             errors[workID] = "评分超出范围"
@@ -431,12 +448,19 @@ final class UserReviewService {
             reviewText: sendText,
             completeness: .complete
         )
+        let updatesProgress = progress != previous.progress
         snapshots[workID] = optimistic
-        writingWorks.insert(workID)
+        reviewWritingWorks.insert(workID)
+        if updatesProgress {
+            progressWritingWorks.insert(workID)
+        }
         errors[workID] = nil
         defer {
             if isCurrentSession(token) {
-                writingWorks.remove(workID)
+                reviewWritingWorks.remove(workID)
+                if updatesProgress {
+                    progressWritingWorks.remove(workID)
+                }
             }
         }
 
@@ -466,7 +490,7 @@ final class UserReviewService {
     @discardableResult
     func deleteReview(workID: Int) async -> Bool {
         await ensureSynced()
-        guard auth.state == .authenticated else { return false }
+        guard auth.isCloudAuthenticated else { return false }
         guard !writingWorks.contains(workID) else { return false }
         let token = sessionGeneration
         let tokenAccountKey = accountKey
@@ -478,11 +502,13 @@ final class UserReviewService {
         snapshots[workID] = ReviewSnapshot(
             progress: nil, rating: nil, reviewText: nil, completeness: .complete
         )
-        writingWorks.insert(workID)
+        progressWritingWorks.insert(workID)
+        reviewWritingWorks.insert(workID)
         errors[workID] = nil
         defer {
             if isCurrentSession(token) {
-                writingWorks.remove(workID)
+                progressWritingWorks.remove(workID)
+                reviewWritingWorks.remove(workID)
             }
         }
 
@@ -523,7 +549,7 @@ final class UserReviewService {
     func loadProgressSelection(filter: ReviewProgress, order: ReviewOrder, sort: WorkSort,
                                expectedSessionKey: String) async throws -> [Work] {
         await ensureSynced()
-        guard currentAccountKey == expectedSessionKey, auth.state == .authenticated else {
+        guard currentAccountKey == expectedSessionKey, auth.isCloudAuthenticated else {
             throw ProgressSelectionError.sessionChanged
         }
         let generation = sessionGeneration
@@ -561,7 +587,7 @@ final class UserReviewService {
     /// 分页加载当前用户符合指定进度筛选的作品。
     func loadMyProgress(filter: ReviewProgress?, page: Int, pageSize: Int,
                         order: ReviewOrder = .markedAt, sort: WorkSort = .desc) async {
-        guard auth.state == .authenticated else {
+        guard auth.isCloudAuthenticated else {
             myListState = .idle
             return
         }
@@ -582,8 +608,11 @@ final class UserReviewService {
             )
             guard gen == listGeneration, isCurrentSession(token) else { return }
             myWorks = resp.works
+            if api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
+                myPageSize = resp.pagination.pageSize
+            }
             myTotalCount = resp.pagination.totalCount
-            myTotalPages = max(1, (myTotalCount + pageSize - 1) / pageSize)
+            myTotalPages = max(1, (myTotalCount + myPageSize - 1) / myPageSize)
             myListState = .loaded
             for w in resp.works where !writingWorks.contains(w.id) {
                 let p = w.progress.flatMap { ReviewProgress(rawValue: $0) }
@@ -615,6 +644,8 @@ final class UserReviewService {
             return "登录已过期，请重新登录"
         case .transport:
             return "网络连接失败，请检查网络后重试"
+        case .custom(let msg):
+            return msg
         default:
             return "操作失败，请稍后重试"
         }

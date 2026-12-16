@@ -43,7 +43,7 @@ struct PlaylistDetailView: View {
         }
         .scrollIndicators(.hidden)
         .neiroRefreshable {
-            guard auth.state == .authenticated else { return }
+            guard auth.isCloudAuthenticated else { return }
             page = 1
             await playlists.refreshDetail(playlistID: playlist.id)
         }
@@ -57,7 +57,7 @@ struct PlaylistDetailView: View {
             let key = taskKey
             page = paginationContext.page(for: key, retaining: page)
             await playlists.ensureSynced()
-            guard !Task.isCancelled, taskKey == key, auth.state == .authenticated else { return }
+            guard !Task.isCancelled, taskKey == key, auth.isCloudAuthenticated else { return }
             let cached = detail
             guard cached.state != .loaded || cached.stale || cached.metadataWarning != nil
                     || cached.page != page || cached.pageSize != pageSize else { return }
@@ -65,7 +65,7 @@ struct PlaylistDetailView: View {
         }
         .task(id: likedTaskKey) {
             await playlists.ensureSynced()
-            guard !Task.isCancelled, auth.state == .authenticated else { return }
+            guard !Task.isCancelled, auth.isCloudAuthenticated, !auth.isSelfHostedCloudSession else { return }
             if isOthersList {
                 await playlists.loadLikedStatus(playlistID: playlist.id)
             }
@@ -78,7 +78,7 @@ struct PlaylistDetailView: View {
             }
         }
         .onChange(of: detail.stale) { _, stale in
-            guard stale, auth.state == .authenticated else { return }
+            guard stale, auth.isCloudAuthenticated else { return }
             Task { await playlists.loadDetail(playlistID: playlist.id, page: page, pageSize: pageSize) }
         }
         .floatingConfirmation(NeiroLocalization.string("移除作品？"), isPresented: Binding(
@@ -110,7 +110,7 @@ struct PlaylistDetailView: View {
     }
 
     private var taskKey: String {
-        "\(playlist.id)|\(auth.state)|\(auth.sessionRevision)"
+        "\(playlist.id)|\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
     }
 
     private var likedTaskKey: String {
@@ -144,7 +144,7 @@ struct PlaylistDetailView: View {
     }
 
     private var currentUserName: String {
-        auth.user?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        auth.effectiveCloudUserName
     }
 
 
@@ -159,7 +159,7 @@ struct PlaylistDetailView: View {
     }
 
     private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
-        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingAccount
+        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingCloudSession
         return (contextRouter.favouriteTitle(for: work.id),
                 contextRouter.favouriteImage(for: work.id),
                 disabled)
@@ -227,12 +227,12 @@ struct PlaylistDetailView: View {
             HStack(spacing: 10) {
                 if effectiveSummary.canEditMetadata(by: currentUserName) { editButton }
                 manageButton
-                if !effectiveSummary.isSystemPlaylist { shareTextButton }
+                if !effectiveSummary.isSystemPlaylist && !auth.isSelfHostedCloudSession { shareTextButton }
                 if effectiveSummary.canDelete(by: currentUserName) { deleteTextButton }
             }
             .frame(maxWidth: effectiveSummary.isSystemPlaylist ? standaloneActionWidth : 320)
             .frame(maxWidth: .infinity, alignment: .center)
-        } else if isOthersList {
+        } else if isOthersList && !auth.isSelfHostedCloudSession {
             HStack(spacing: 8) {
                 followButton
                     .frame(maxWidth: followActionWidth)
@@ -247,7 +247,7 @@ struct PlaylistDetailView: View {
     private var editButton: some View {
         Button {
             floatingPanel.presentSheet(
-                EditPlaylistMetadataView(playlist: effectiveSummary, accountKeyAtPresentation: auth.authenticatedSessionKey),
+                EditPlaylistMetadataView(playlist: effectiveSummary, accountKeyAtPresentation: auth.effectiveCloudSessionKey),
                 detents: [.height(340)]
             )
         } label: {
@@ -357,23 +357,29 @@ struct PlaylistDetailView: View {
     @ViewBuilder
     private var worksList: some View {
         let coverURLs = buildCoverURLs()
-        if detail.works.isEmpty {
-            if case .loading = detail.state {
+        let isDetailLoading: Bool = {
+            if case .loading = detail.state { return true }
+            return false
+        }()
+        NeiroSkeletonCrossfade(isLoading: isDetailLoading) {
+            if detail.works.isEmpty {
                 WorkGridSkeleton()
                     .padding(.horizontal, 16)
                     .frame(minHeight: 260, alignment: .top)
-            } else if case .error(let msg) = detail.state {
-                errorRetryView(message: msg)
             } else {
-                EmptyStateView(title: "列表为空", systemImage: "music.note.list",
-                               message: "该播放列表暂无作品")
-                    .frame(minHeight: 200)
-                    .padding(.top, 20)
-            }
-        } else {
-            if case .loading = detail.state {
                 WorkGridSkeleton(itemCount: 4)
                     .padding(.horizontal, 16)
+            }
+        } content: {
+            if detail.works.isEmpty {
+                if case .error(let msg) = detail.state {
+                    errorRetryView(message: msg)
+                } else {
+                    EmptyStateView(title: "列表为空", systemImage: "music.note.list",
+                                   message: "该播放列表暂无作品")
+                        .frame(minHeight: 200)
+                        .padding(.top, 20)
+                }
             } else {
                 PaginatedWorkListContent(
                     works: detail.works,

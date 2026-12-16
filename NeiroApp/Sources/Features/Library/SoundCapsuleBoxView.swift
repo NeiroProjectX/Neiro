@@ -552,7 +552,7 @@ struct SoundCapsuleBoxView: View {
             sourcePath: nil,
             subtitleWorkDirPath: nil,
             sourceMount: nil,
-            mediaRoute: .asmrOne,
+            mediaRoute: api.client.preferredMediaRoute,
             sourceTrackRef: nil,
             subtitleContext: context
         )

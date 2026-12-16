@@ -141,10 +141,28 @@ final class FootprintsStore {
         }
     }
 
-    private static func loadEntries(at url: URL, decoder: JSONDecoder) -> [Work] {
+    private nonisolated static func loadEntries(at url: URL, decoder: JSONDecoder) -> [Work] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
         guard let data = try? Data(contentsOf: url) else { return [] }
         guard let decoded = try? decoder.decode([Work].self, from: data) else { return [] }
         return Array(decoded.prefix(maxCapacity))
+    }
+
+    /// 从指定作用域目录同步读取足迹记录（供跨作用域迁移备份扫描）。
+    nonisolated static func readFootprints(inDirectory directory: URL) -> [Work] {
+        let url = directory.appendingPathComponent("discovery_footprints.json", isDirectory: false)
+        return loadEntries(at: url, decoder: JSONDecoder())
+    }
+
+    /// 同步将足迹记录写入指定作用域目录（供多作用域数据恢复，不依赖异步任务生命周期）。
+    nonisolated static func writeFootprints(_ list: [Work], toDirectory directory: URL) {
+        let url = directory.appendingPathComponent("discovery_footprints.json", isDirectory: false)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let clamped = Array(list.prefix(maxCapacity))
+        if let data = try? encoder.encode(clamped) {
+            try? data.write(to: url, options: .atomic)
+        }
     }
 }

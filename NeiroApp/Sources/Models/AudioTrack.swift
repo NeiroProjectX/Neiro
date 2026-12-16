@@ -14,40 +14,49 @@ struct ExternalMediaRoute: Hashable, Sendable {
     var expiresAt: Date? = nil
 }
 
-/// 音轨的媒体来源路由；asmr.one 走既有镜像与字节缓存，外源走原生资产。
+/// 音轨的媒体来源路由；asmr.one 走既有镜像与字节缓存，本地导入走本地文件直读，外源走原生资产。
 enum AudioMediaRoute: Hashable, Sendable {
     case asmrOne
+    case local
     case external(ExternalMediaRoute)
+    case selfHosted(headers: [String: String])
 
     /// 原生播放项所需的请求头；asmr.one 与来源各自提供，不互相借用。
     var headers: [String: String] {
         switch self {
         case .asmrOne:
             return ["Referer": "https://www.asmr.one/"]
+        case .local:
+            return [:]
         case .external(let route):
             return route.headers
+        case .selfHosted(let headers):
+            return headers
         }
     }
 
     var userAgent: String {
         switch self {
-        case .asmrOne:
+        case .asmrOne, .local:
             return APIClient.browserUserAgent
         case .external(let route):
             return route.userAgent
+        case .selfHosted:
+            return "Neiro"
         }
     }
 
     var supportsByteRangeCache: Bool {
         switch self {
         case .asmrOne: return true
+        case .local, .selfHosted: return false
         case .external(let route): return route.supportsByteRangeCache
         }
     }
 
     var supportsAudioEffects: Bool {
         switch self {
-        case .asmrOne: return true
+        case .asmrOne, .local, .selfHosted: return true
         case .external(let route):
             return route.supportsAudioEffects && route.kind == .progressiveAudio
         }
@@ -56,6 +65,32 @@ enum AudioMediaRoute: Hashable, Sendable {
     var isExternal: Bool {
         if case .external = self { return true }
         return false
+    }
+
+    var isLocal: Bool {
+        if case .local = self { return true }
+        return false
+    }
+
+    var isSelfHosted: Bool {
+        if case .selfHosted = self { return true }
+        return false
+    }
+
+    /// 仅主站与已隔离的自建库参与收听记录与偏好统计；本地导入与外源不计入。
+    var persistsListeningHistory: Bool {
+        switch self {
+        case .asmrOne, .selfHosted: return true
+        case .local, .external: return false
+        }
+    }
+
+    /// 主站、自建与本地导入作品均支持断点续听与「继续收听」。
+    var persistsResumeCheckpoint: Bool {
+        switch self {
+        case .asmrOne, .local, .selfHosted: return true
+        case .external: return false
+        }
     }
 }
 
@@ -78,7 +113,7 @@ struct AudioTrack: Identifiable, Equatable, Hashable, Sendable {
     /// 服务端真实番号，缺失时不应由作品 ID 猜造。
     let sourceId: String?
     let hash: String?
-    /// 本地离线文件路径（下载后才有值）。
+    /// 本地音频文件路径（离线下载或本地导入时有值）。
     let sourcePath: String?
     let subtitleWorkDirPath: String?
     /// 原始目录参与字幕身份，同 hash 在不同版本目录中仍能分别挂载。
@@ -172,16 +207,31 @@ extension AudioTrack {
           lyricUrl: String? = nil, sourceId: String? = nil,
           workTitle: String? = nil, circleName: String? = nil,
           subtitleContext: SubtitleTrackContext? = nil,
-          voiceActors: [String]? = nil) {
-        guard node.isAudio, let hash = node.hash else { return nil }
-        let parts = hash.split(separator: "/")
-        guard parts.count == 2 else { return nil }
-        let streamURL = baseURL
-            .appendingPathComponent("api/media/stream")
-            .appendingPathComponent(String(parts[0]))
-            .appendingPathComponent(String(parts[1]))
+          voiceActors: [String]? = nil,
+          mediaRoute: AudioMediaRoute = .asmrOne) {
+        guard node.isAudio else { return nil }
+        let resolvedStreamURL: URL?
+        if mediaRoute.isSelfHosted,
+           let raw = node.mediaStreamUrl,
+           let directURL = SelfHostedServerStore.resolveURLString(raw, against: baseURL) {
+            resolvedStreamURL = directURL
+        } else if let hash = node.hash {
+            let parts = hash.split(separator: "/")
+            if parts.count == 2 {
+                resolvedStreamURL = baseURL
+                    .appendingPathComponent("api/media/stream")
+                    .appendingPathComponent(String(parts[0]))
+                    .appendingPathComponent(String(parts[1]))
+            } else {
+                resolvedStreamURL = nil
+            }
+        } else {
+            resolvedStreamURL = nil
+        }
+        guard let streamURL = resolvedStreamURL else { return nil }
+        let hash = node.hash
 
-        self.id = "\(workId ?? 0)-\(hash)"
+        self.id = "\(workId ?? 0)-\(hash ?? streamURL.absoluteString)"
         self.title = node.title
         self.streamUrl = streamURL.absoluteString
         self.album = workTitle
@@ -195,7 +245,7 @@ extension AudioTrack {
         self.sourcePath = nil
         self.subtitleWorkDirPath = nil
         self.sourceMount = nil
-        self.mediaRoute = .asmrOne
+        self.mediaRoute = mediaRoute
         self.sourceTrackRef = nil
         self.subtitleContext = subtitleContext
         self.voiceActors = voiceActors
@@ -292,6 +342,42 @@ extension AudioTrack {
 
     private static func isValidExternalURL(_ url: URL) -> Bool {
         url.scheme?.lowercased() == "https" && url.host?.isEmpty == false
+    }
+
+    /// 本地导入音频直读轨道构造入口；优先直读沙盒本地路径，仅写入断点续听，不计入收听统计。
+    static func localImported(
+        from node: TrackNode,
+        sourcePath: String,
+        workId: Int,
+        sourceId: String?,
+        artworkUrl: String?,
+        lyricUrl: String?,
+        workTitle: String?,
+        circleName: String?,
+        subtitleContext: SubtitleTrackContext?,
+        voiceActors: [String]?
+    ) -> AudioTrack? {
+        guard node.isAudio, let hash = node.hash, !hash.isEmpty else { return nil }
+        return AudioTrack(
+            id: "\(workId)-\(hash)",
+            title: node.title,
+            streamUrl: URL(fileURLWithPath: sourcePath).absoluteString,
+            artist: circleName,
+            album: workTitle,
+            artworkUrl: artworkUrl,
+            duration: node.duration,
+            lyricUrl: lyricUrl,
+            workId: workId,
+            sourceId: sourceId,
+            hash: hash,
+            sourcePath: sourcePath,
+            subtitleWorkDirPath: nil,
+            sourceMount: nil,
+            mediaRoute: .local,
+            sourceTrackRef: nil,
+            subtitleContext: subtitleContext,
+            voiceActors: voiceActors
+        )
     }
 
     /// 替换字幕地址的副本；来源身份与媒体路由必须一并透传，否则会退回 asmr.one 链路。

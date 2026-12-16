@@ -36,6 +36,8 @@ final class EndpointRoutingPolicy: @unchecked Sendable {
     private var snapshot: EndpointRoutingSnapshot
     /// 账户请求固定到认证成功端点，直至退出或认证失效。
     private var authority: EndpointID?
+    /// 用户主动切至自建 Kikoeru 服务器时的路由覆盖。
+    private var selfHostedOverride: SelfHostedRouteOverride?
     private let clock: @Sendable () -> Date
 
     init(initial snapshot: EndpointRoutingSnapshot = .empty,
@@ -83,6 +85,20 @@ final class EndpointRoutingPolicy: @unchecked Sendable {
         return authority
     }
 
+    // MARK: - 自建服务器路由覆盖
+
+    func updateSelfHostedOverride(_ override: SelfHostedRouteOverride?) {
+        lock.lock()
+        defer { lock.unlock() }
+        selfHostedOverride = override
+    }
+
+    func currentSelfHostedOverride() -> SelfHostedRouteOverride? {
+        lock.lock()
+        defer { lock.unlock() }
+        return selfHostedOverride
+    }
+
     // MARK: - 候选解析
 
     /// 账户请求优先使用认证绑定；否则手动模式固定单端点，自动模式过滤过期候选。
@@ -90,6 +106,10 @@ final class EndpointRoutingPolicy: @unchecked Sendable {
     /// 无健康快照（冷启动或全部过期）时按规范顺序返回全部端点：主站在首位，
     /// 其余镜像作为灾备候选，避免主站不可达时回退链路退化为单点。
     func resolveCandidates(for capability: RequestCapability) -> [APIEndpoint] {
+        if let custom = currentSelfHostedOverride() {
+            return [custom.endpoint]
+        }
+
         let snap = currentSnapshot()
         let now = clock()
 
@@ -131,6 +151,7 @@ final class EndpointRoutingPolicy: @unchecked Sendable {
     /// 解析公共资源 URL 的端点，不使用账户绑定。
     /// 手动端点始终生效，自动端点过期或缺失时返回 nil，供调用方回退初始地址。
     func resolveCurrentEndpointID() -> EndpointID? {
+        guard currentSelfHostedOverride() == nil else { return nil }
         let snap = currentSnapshot()
         if let pinned = snap.selectionMode.pinnedEndpointID { return pinned }
         let now = clock()
@@ -138,5 +159,13 @@ final class EndpointRoutingPolicy: @unchecked Sendable {
               let validUntil = snap.validUntilByEndpoint[effective],
               now < validUntil else { return nil }
         return effective
+    }
+
+    /// 返回当前生效的请求根地址（自建服务器优先于官方集群选择）。
+    func resolveCurrentBaseURL() -> URL? {
+        if let custom = currentSelfHostedOverride() {
+            return custom.baseURL
+        }
+        return resolveCurrentEndpointID()?.endpoint.baseURL
     }
 }

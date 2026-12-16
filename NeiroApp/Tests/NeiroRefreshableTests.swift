@@ -213,6 +213,19 @@ final class NeiroRefreshableTests: XCTestCase {
         XCTAssertEqual(scroll.contentOffset.y, minY, accuracy: 1.0)
     }
 
+    func testNativeTopOverscrollEnablesAlwaysBounceVerticalForShortContent() async throws {
+        let root = UIHostingController(rootView: NativeOverscrollShortContentFixture())
+        let window = try makeWindow(root: root)
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await waitUntil {
+            guard let scroll = self.scrollViews(in: root.view).first else { return false }
+            return scroll.bounces && scroll.alwaysBounceVertical
+        }
+        let scroll = try XCTUnwrap(scrollViews(in: root.view).first)
+        XCTAssertTrue(scroll.bounces)
+        XCTAssertTrue(scroll.alwaysBounceVertical)
+    }
+
     func testSheetScrollStabilizerLocksTopBounceEvenWhenContentExceedsSheetHeight() async throws {
         let presenter = UIViewController()
         let window = try makeWindow(root: presenter)
@@ -238,6 +251,19 @@ final class NeiroRefreshableTests: XCTestCase {
         scroll.setContentOffset(CGPoint(x: 0, y: minY), animated: false)
         try await waitUntil { !scroll.bounces }
         XCTAssertFalse(scroll.bounces)
+    }
+
+    func testSheetScrollStabilizerHandlesNonScrollingSheetWithoutAttaching() async throws {
+        let presenter = UIViewController()
+        let window = try makeWindow(root: presenter)
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let sheet = UIHostingController(rootView: NonScrollingSheetStabilizerFixture())
+        sheet.modalPresentationStyle = .pageSheet
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            presenter.present(sheet, animated: false) { continuation.resume() }
+        }
+        try await Task.sleep(for: .milliseconds(320))
+        XCTAssertTrue(scrollViews(in: sheet.view).isEmpty)
     }
 
     private func makeScroll(frame: CGRect, color: UIColor) -> UIScrollView {
@@ -266,6 +292,10 @@ final class NeiroRefreshableTests: XCTestCase {
 
     private func refreshAnchors(in view: UIView) -> [QuietRefreshControlAnchor] {
         ((view as? QuietRefreshControlAnchor).map { [$0] } ?? []) + view.subviews.flatMap { refreshAnchors(in: $0) }
+    }
+
+    private func viewportAnchors(in view: UIView) -> [NeiroScrollViewportAnchor] {
+        ((view as? NeiroScrollViewportAnchor).map { [$0] } ?? []) + view.subviews.flatMap { viewportAnchors(in: $0) }
     }
 
     private func drainMainQueue() async {
@@ -297,10 +327,13 @@ final class NeiroRefreshableTests: XCTestCase {
         for anchor in refreshAnchors(in: root) {
             lines.append("anchor window=\(anchor.window != nil) rect=\(anchor.convert(anchor.bounds, to: window))")
         }
+        for anchor in viewportAnchors(in: root) {
+            lines.append("viewportAnchor window=\(anchor.window != nil) rect=\(anchor.convert(anchor.bounds, to: window)) attached=\(anchor.scrollView != nil)")
+        }
         for scroll in scrollViews(in: root) {
             let rect = scroll.convert(scroll.bounds, to: window)
             let safe = scroll.convert(scroll.bounds.inset(by: scroll.safeAreaInsets), to: window)
-            lines.append("scroll=\(type(of: scroll)) rect=\(rect) safeRect=\(safe) control=\(scroll.refreshControl != nil) tint=\(String(describing: scroll.refreshControl?.tintColor))")
+            lines.append("scroll=\(type(of: scroll)) rect=\(rect) safeRect=\(safe) bounces=\(scroll.bounces) alwaysBounce=\(scroll.alwaysBounceVertical) indicator=\(scroll.showsVerticalScrollIndicator) offsetY=\(scroll.contentOffset.y) minY=\(-scroll.adjustedContentInset.top) control=\(scroll.refreshControl != nil) tint=\(String(describing: scroll.refreshControl?.tintColor))")
         }
         return lines.joined(separator: "\n")
     }
@@ -362,11 +395,30 @@ private struct BoundedOverscrollFixture: View {
     }
 }
 
+private struct NativeOverscrollShortContentFixture: View {
+    var body: some View {
+        ScrollView {
+            Text("短内容").frame(maxWidth: .infinity, minHeight: 120)
+        }
+        .neiroTopOverscroll(.native)
+    }
+}
+
 private struct SheetScrollStabilizerFixture: View {
     var body: some View {
         ScrollView {
             Text("半屏长内容").frame(maxWidth: .infinity, minHeight: 1400)
         }
+        .neiroSheetSurface()
+    }
+}
+
+private struct NonScrollingSheetStabilizerFixture: View {
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("固定半屏弹窗")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .neiroSheetSurface()
     }
 }

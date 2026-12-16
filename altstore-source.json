@@ -1,0 +1,24 @@
+{
+  "name": "Neiro Source",
+  "identifier": "com.neiro.app.altstore",
+  "subtitle": "Neiro 官方自签更新源",
+  "description": "Neiro 原生 iOS ASMR 播放器开源发布源，支持 AltStore、SideStore、Feather 等标准源订阅与覆盖更新。",
+  "iconURL": "https://raw.githubusercontent.com/NeiroProjectX/Neiro/main/NeiroApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Default.png",
+  "headerURL": "https://raw.githubusercontent.com/NeiroProjectX/.github/main/neiro-banner.png",
+  "website": "https://github.com/NeiroProjectX/Neiro",
+  "sourceURL": "https://github.com/NeiroProjectX/Neiro/releases/latest/download/altstore-source.json",
+  "apps": [
+    {
+      "name": "Neiro",
+      "bundleIdentifier": "com.neiro.app",
+      "developerName": "Aizawa",
+      "subtitle": "原生 ASMR 播放器",
+      "localizedDescription": "为 iOS 而生的原生 ASMR 播放器：浏览、播放、本地字幕、离线缓存、外部音源与听觉统计。应用不托管任何音视频与字幕内容，源代码以 GNU GPL v3 发布。",
+      "iconURL": "https://raw.githubusercontent.com/NeiroProjectX/Neiro/main/NeiroApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Default.png",
+      "tintColor": "BE4041",
+      "category": "entertainment",
+      "versions": []
+    }
+  ],
+  "news": []
+}

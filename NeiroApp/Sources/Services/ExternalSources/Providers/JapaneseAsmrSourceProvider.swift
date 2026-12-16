@@ -195,16 +195,35 @@ actor JapaneseAsmrSourceProvider: ExternalSourceProvider {
         return nil
     }
 
+    func enrichCatalogBatchMetrics(_ works: [Work]) async -> [Work] {
+        let rjs = catalogRJs(in: works)
+        guard !rjs.isEmpty else { return works }
+        var ajaxMap: [String: ExternalDLsiteProduct] = [:]
+        for start in stride(from: 0, to: rjs.count, by: 100) {
+            let chunk = Array(rjs[start..<min(start + 100, rjs.count)])
+            if let fetched = try? await dlsiteClient.products(for: chunk) {
+                for (k, v) in fetched { ajaxMap[k] = v }
+            }
+        }
+        guard !ajaxMap.isEmpty else { return works }
+        return works.map { work in
+            guard let rj = work.sourceMount?.catalogRJ, let ajax = ajaxMap[rj] else { return work }
+            return mergeDLsiteMetadata(
+                into: work,
+                ajax: ajax,
+                rich: nil,
+                durationSeconds: nil,
+                deferEnrichmentCompletion: false,
+                marksCatalogEnriched: false
+            )
+        }
+    }
+
     func enrichWorks(_ works: [Work]) async -> [Work] {
-        let rjs = Array(Set(works.compactMap { work -> String? in
-            guard let rj = work.sourceMount?.catalogRJ,
-                  ExternalRJPattern.normalized(rj) == rj,
-                  Int(rj.dropFirst(2)) != nil else { return nil }
-            return rj
-        })).sorted()
+        let rjs = catalogRJs(in: works)
         guard !rjs.isEmpty else { return works }
         let ajaxMap = (try? await dlsiteClient.products(for: Array(rjs.prefix(100)))) ?? [:]
-        let richMap = await fetchRichProducts(for: rjs)
+        let richMap = await fetchRichProducts(for: rjs, allowHTMLFallback: false)
         let isCooldownActive = await dlsiteClient.isCooldownActive
         return works.map { work in
             guard let rj = work.sourceMount?.catalogRJ else { return work }
@@ -213,9 +232,18 @@ actor JapaneseAsmrSourceProvider: ExternalSourceProvider {
                 ajax: ajaxMap[rj],
                 rich: richMap[rj],
                 durationSeconds: nil,
-                deferEnrichmentCompletion: richMap[rj] == nil && isCooldownActive
+                deferEnrichmentCompletion: (richMap[rj] == nil || (ajaxMap[rj] == nil && richMap[rj]?.needsMetricsSupplement == true)) && isCooldownActive
             )
         }
+    }
+
+    private func catalogRJs(in works: [Work]) -> [String] {
+        Array(Set(works.compactMap { work -> String? in
+            guard let rj = work.sourceMount?.catalogRJ,
+                  ExternalRJPattern.normalized(rj) == rj,
+                  Int(rj.dropFirst(2)) != nil else { return nil }
+            return rj
+        })).sorted()
     }
 
     func fetchTracks(ref: SourceWorkRef) async throws -> [TrackNode] {
@@ -466,19 +494,19 @@ actor JapaneseAsmrSourceProvider: ExternalSourceProvider {
         return (totalBytes, estimated)
     }
 
-    private func fetchRichProducts(for rjs: [String]) async -> [String: ExternalDLsiteRichProduct] {
+    private func fetchRichProducts(for rjs: [String], allowHTMLFallback: Bool = false) async -> [String: ExternalDLsiteRichProduct] {
         await withTaskGroup(of: (String, ExternalDLsiteRichProduct?).self) { group in
             var iterator = rjs.makeIterator()
             for _ in 0..<3 {
                 if let rj = iterator.next() {
-                    group.addTask { [dlsiteClient] in (rj, try? await dlsiteClient.richProduct(for: rj)) }
+                    group.addTask { [dlsiteClient] in (rj, try? await dlsiteClient.richProduct(for: rj, allowHTMLFallback: allowHTMLFallback)) }
                 }
             }
             var result: [String: ExternalDLsiteRichProduct] = [:]
             for await (rj, rich) in group {
                 if let rich { result[rj] = rich }
                 if let next = iterator.next() {
-                    group.addTask { [dlsiteClient] in (next, try? await dlsiteClient.richProduct(for: next)) }
+                    group.addTask { [dlsiteClient] in (next, try? await dlsiteClient.richProduct(for: next, allowHTMLFallback: allowHTMLFallback)) }
                 }
             }
             return result
@@ -489,7 +517,8 @@ actor JapaneseAsmrSourceProvider: ExternalSourceProvider {
                                      ajax: ExternalDLsiteProduct?,
                                      rich: ExternalDLsiteRichProduct?,
                                      durationSeconds: Int?,
-                                     deferEnrichmentCompletion: Bool = false) -> Work {
+                                     deferEnrichmentCompletion: Bool = false,
+                                     marksCatalogEnriched: Bool = true) -> Work {
         let existing = work.externalMetadata
         let resolvedTitle = rich?.normalizedTitle ?? ajax?.name ?? work.title
         let resolvedCircle = rich?.normalizedCircleName ?? work.circleName
@@ -501,9 +530,10 @@ actor JapaneseAsmrSourceProvider: ExternalSourceProvider {
             officialPrice: ajax?.officialPrice ?? rich?.officialPrice ?? existing?.officialPrice,
             isOnSale: ajax?.isSale ?? rich?.isSale ?? existing?.isOnSale ?? false,
             discountRate: ajax?.discountRate ?? rich?.discountRate ?? existing?.discountRate,
-            rating: ajax?.rateAverage2dp ?? ajax?.rateAverage ?? existing?.rating,
-            ratingCount: ajax?.rateCount ?? existing?.ratingCount,
-            salesCount: ajax?.dlCount ?? existing?.salesCount,
+            rating: ajax?.rateAverage2dp ?? ajax?.rateAverage ?? rich?.rateAverage2dp ?? rich?.rateAverage ?? existing?.rating,
+            ratingCount: ajax?.rateCount ?? rich?.rateCount ?? existing?.ratingCount,
+            reviewCount: ajax?.reviewCount ?? rich?.reviewCount ?? existing?.reviewCount,
+            salesCount: ajax?.dlCount ?? rich?.dlCount ?? existing?.salesCount,
             releaseDate: ajax?.registDate ?? rich?.registDate ?? existing?.releaseDate,
             publishedDate: existing?.publishedDate,
             updatedDate: existing?.updatedDate,
@@ -516,9 +546,11 @@ actor JapaneseAsmrSourceProvider: ExternalSourceProvider {
             voiceActors: resolvedVAs,
             ageRating: resolvedAge,
             totalDurationSeconds: durationSeconds ?? existing?.totalDurationSeconds,
-            hasCatalogEnrichment: deferEnrichmentCompletion
-                ? (rich != nil || durationSeconds != nil || existing?.hasCatalogEnrichment == true)
-                : (ajax != nil || rich != nil || durationSeconds != nil || existing?.hasCatalogEnrichment == true)
+            hasCatalogEnrichment: !marksCatalogEnriched
+                ? (existing?.hasCatalogEnrichment == true)
+                : (deferEnrichmentCompletion
+                    ? ((rich != nil && (ajax != nil || rich?.needsMetricsSupplement != true)) || durationSeconds != nil || existing?.hasCatalogEnrichment == true)
+                    : (ajax != nil || rich != nil || durationSeconds != nil || existing?.hasCatalogEnrichment == true))
         )
         let mount = work.sourceMount.map {
             SourceMountIdentity(

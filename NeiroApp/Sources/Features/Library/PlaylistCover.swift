@@ -8,6 +8,9 @@ struct PlaylistCover: View {
 
     private var coverURL: URL? {
         guard playlist.worksCount != 0 else { return nil }
+        if playlist.coverType == "custom", let api {
+            return api.playlistCustomCoverURL(id: playlist.id, version: playlist.coverVersion)
+        }
         if let id = playlist.latestWorkID, id > 0 {
             return api?.coverURL(workId: id, type: "main")
         }

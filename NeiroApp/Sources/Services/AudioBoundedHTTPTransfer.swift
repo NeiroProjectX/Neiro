@@ -10,6 +10,7 @@ final class AudioBoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @uncheck
     }
 
     private let maximumBytes: Int64
+    private let allowsBounded200: Bool
     private let lock = NSLock()
     private var task: URLSessionDataTask?
     private var continuation: CheckedContinuation<AudioHTTPResponse, Error>?
@@ -18,15 +19,18 @@ final class AudioBoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @uncheck
     private var body = Data()
     private var byteLimit: Int64 = 0
 
-    init(maximumBytes: Int64) {
+    init(maximumBytes: Int64, allowsBounded200: Bool = false) {
         self.maximumBytes = maximumBytes
+        self.allowsBounded200 = allowsBounded200
     }
 
     /// 每个实例只启动一次；若取消早于启动，直接交付已保存的终态。
     func start(session: URLSession, request: URLRequest,
                continuation: CheckedContinuation<AudioHTTPResponse, Error>) {
+        let bypassProxy = request.value(forHTTPHeaderField: "User-Agent") == "Neiro"
+            && request.value(forHTTPHeaderField: "Referer") == nil
         let task: URLSessionDataTask
-        do { task = try AppNetworkSessions.shared.current(session).dataTask(with: request) }
+        do { task = try AppNetworkSessions.shared.current(session, bypassProxy: bypassProxy).dataTask(with: request) }
         catch { continuation.resume(throwing: error); return }
         task.delegate = self
         lock.lock()
@@ -56,18 +60,33 @@ final class AudioBoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @uncheck
             return
         }
 
-        // 仅处理 206 分块响应，过滤错误页与 HLS 清单。
-        guard http.statusCode == 206,
-              !AudioResourceHTTPPolicy.isHLS(contentType: http.mimeType, url: responseURL),
-              let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
-              let parsed = AudioResourceHTTPPolicy.parseContentRange(rangeHeader) else {
+        guard !AudioResourceHTTPPolicy.isHLS(contentType: http.mimeType, url: responseURL) else {
             finish(.success(snapshot(http, data: Data())))
             completionHandler(.cancel)
             return
         }
-        guard parsed.range.length <= maximumBytes,
-              audioContentLength(from: http).map({ $0 <= maximumBytes }) ?? true else {
-            finish(.failure(AudioCacheResourceLoaderError.nativeFallback))
+
+        let resolvedLimit: Int64
+        if http.statusCode == 206,
+           let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+           let parsed = AudioResourceHTTPPolicy.parseContentRange(rangeHeader) {
+            guard parsed.range.length <= maximumBytes,
+                  audioContentLength(from: http).map({ $0 <= maximumBytes }) ?? true else {
+                finish(.failure(AudioCacheResourceLoaderError.nativeFallback))
+                completionHandler(.cancel)
+                return
+            }
+            resolvedLimit = parsed.range.length
+        } else if allowsBounded200, http.statusCode == 200 {
+            let expectedLength = audioContentLength(from: http)
+            if let expectedLength, (expectedLength <= 0 || expectedLength > maximumBytes) {
+                finish(.success(snapshot(http, data: Data())))
+                completionHandler(.cancel)
+                return
+            }
+            resolvedLimit = expectedLength ?? maximumBytes
+        } else {
+            finish(.success(snapshot(http, data: Data())))
             completionHandler(.cancel)
             return
         }
@@ -76,7 +95,7 @@ final class AudioBoundedHTTPTransfer: NSObject, URLSessionDataDelegate, @uncheck
         let active = terminalResult == nil
         if active {
             self.response = http
-            byteLimit = parsed.range.length
+            byteLimit = resolvedLimit
         }
         lock.unlock()
         completionHandler(active ? .allow : .cancel)

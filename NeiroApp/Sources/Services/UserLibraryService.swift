@@ -7,6 +7,7 @@ import Observation
 @Observable
 final class UserLibraryService {
     static let likedPlaylistName = "__SYS_PLAYLIST_LIKED"
+    static let selfHostedMarkedPlaylistID = "__SELF_HOSTED_MARKED__"
 
     // MARK: - 状态
 
@@ -61,20 +62,37 @@ final class UserLibraryService {
 
     // MARK: - 账户生命周期
 
-    private var currentAccountKey: String? { auth.authenticatedSessionKey }
+    private var currentAccountKey: String? { auth.effectiveCloudSessionKey }
 
-    /// Synchronizes list state with authentication, clearing account caches and discovering the liked playlist as needed.
+    /// 同步官方账户或自建 Kikoeru 服务器的收藏列表状态。
     func ensureSynced() async {
-        switch auth.state {
-        case .authenticated:
+        if auth.isCloudAuthenticated {
             guard let key = currentAccountKey, !key.isEmpty else { return }
             if key != accountKey {
                 clearCaches()
                 accountKey = key
-                await discoverLikedPlaylist()
-            } else if likedPlaylistId == nil && discoverState != .discovering {
+            }
+            if auth.isSelfHostedCloudSession {
+                likedPlaylistId = Self.selfHostedMarkedPlaylistID
+                discoverState = .discovered
+            } else if likedPlaylistId == Self.selfHostedMarkedPlaylistID || (likedPlaylistId == nil && discoverState != .discovering) {
+                if likedPlaylistId == Self.selfHostedMarkedPlaylistID {
+                    likedPlaylistId = nil
+                }
                 await discoverLikedPlaylist()
             }
+            return
+        }
+        if auth.isSelfHostedCloudSession {
+            if accountKey != nil || !membership.membership.isEmpty || likedPlaylistId != nil {
+                clearCaches()
+            }
+            accountKey = nil
+            return
+        }
+        switch auth.state {
+        case .authenticated:
+            break
         case .loggedOut, .expired:
             if accountKey != nil || !membership.membership.isEmpty || likedPlaylistId != nil {
                 clearCaches()
@@ -102,7 +120,7 @@ final class UserLibraryService {
     }
 
     private func isCurrentSession(_ token: Int) -> Bool {
-        token == sessionGeneration && auth.state == .authenticated && accountKey == currentAccountKey
+        token == sessionGeneration && auth.isCloudAuthenticated && accountKey == currentAccountKey
     }
 
     // MARK: - 发现 liked playlist
@@ -153,19 +171,30 @@ final class UserLibraryService {
 
     /// Loads and caches a work's playlist membership when its detail view appears.
     func loadFavouriteStatus(workID: Int) async {
-        guard likedPlaylistId != nil else { return }
+        await ensureSynced()
+        guard auth.isCloudAuthenticated, likedPlaylistId != nil else { return }
+        if auth.isSelfHostedCloudSession {
+            let token = sessionGeneration
+            let tokenAccountKey = accountKey
+            guard let work = try? await api.getWork(id: workID),
+                  isCurrentSession(token), tokenAccountKey == accountKey else { return }
+            let isFav = work.progress == ReviewProgress.marked.rawValue
+            membership.setFavourite(workID: workID, playlistID: Self.selfHostedMarkedPlaylistID, isFavourite: isFav)
+            return
+        }
         await membership.loadMembership(workID: workID)
     }
 
     /// Optimistically toggles a favourite and persists the change to the discovered playlist.
     /// Results are applied or rolled back only while the account and playlist identity still match.
     func toggleFavourite(workID: Int) async {
-        guard auth.state == .authenticated else { return }
+        guard auth.isCloudAuthenticated else { return }
         guard let playlistID = likedPlaylistId else { return }
         guard !toggleInFlight.contains(workID) else { return }
 
         let token = sessionGeneration
         let tokenAccountKey = accountKey
+        let isSelfHosted = auth.isSelfHostedCloudSession
 
         let previous = membership.isInPlaylist(workID: workID, playlistID: playlistID) ?? false
         let newValue = !previous
@@ -181,7 +210,12 @@ final class UserLibraryService {
         }
 
         do {
-            if newValue {
+            if isSelfHosted {
+                try await api.updateReviewProgress(
+                    workId: workID,
+                    progress: newValue ? ReviewProgress.marked.rawValue : nil
+                )
+            } else if newValue {
                 try await api.addWorksToPlaylist(playlistID: playlistID, works: [workID])
             } else {
                 try await api.removeWorksFromPlaylist(playlistID: playlistID, works: [workID])
@@ -217,7 +251,7 @@ final class UserLibraryService {
     // MARK: - 收藏列表分页
 
     func loadFavourites(page: Int, pageSize: Int) async {
-        guard auth.state == .authenticated else {
+        guard auth.isCloudAuthenticated else {
             favouritesState = .idle
             return
         }
@@ -228,11 +262,28 @@ final class UserLibraryService {
         listGeneration += 1
         let gen = listGeneration
         let token = sessionGeneration
+        let isSelfHosted = auth.isSelfHostedCloudSession
         favouritesState = .loading
         favouritesPage = page
         favouritesPageSize = pageSize
 
         do {
+            if isSelfHosted {
+                let resp = try await api.getUserReviews(
+                    filter: ReviewProgress.marked.rawValue,
+                    page: page,
+                    pageSize: pageSize
+                )
+                guard gen == listGeneration, isCurrentSession(token), likedPlaylistId == playlistID else { return }
+                favouritesWorks = resp.works
+                if resp.pagination.pageSize > 0 {
+                    favouritesPageSize = resp.pagination.pageSize
+                }
+                favouritesTotalCount = resp.pagination.totalCount
+                favouritesTotalPages = max(1, Pagination.pageCount(totalCount: resp.pagination.totalCount, pageSize: favouritesPageSize))
+                favouritesState = .loaded
+                return
+            }
             let resp = try await api.getPlaylistWorks(id: playlistID, page: page, pageSize: pageSize)
             guard gen == listGeneration, isCurrentSession(token), likedPlaylistId == playlistID else { return }
             favouritesWorks = resp.works
@@ -266,6 +317,8 @@ final class UserLibraryService {
             return "登录已过期，请重新登录"
         case .transport:
             return "网络连接失败，请检查网络后重试"
+        case .custom(let msg):
+            return msg
         default:
             return "操作失败，请稍后重试"
         }

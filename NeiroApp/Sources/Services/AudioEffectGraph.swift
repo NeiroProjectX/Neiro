@@ -428,6 +428,33 @@ final class AudioEffectGraph {
 
     /// Capture is opt-in and bounded. Production passes zero and allocates no capture buffer.
     func attach(to item: AVPlayerItem, track: AVAssetTrack, captureCapacity: UInt32 = 0) throws {
+        let id = try createAndAttachTap(to: item, track: track, captureCapacity: captureCapacity)
+        displayedItemID = id
+        runtimeError = nil
+        diagnostics = AudioEffectDiagnostics()
+        sampleRate = nil
+        availability = .attached
+    }
+
+    /// 预载待机轨提前装配音效 Tap，不抢占当前播放项的 UI 展示与诊断状态。
+    func prepareStandbyAttachment(for item: AVPlayerItem, track: AVAssetTrack, captureCapacity: UInt32 = 0) throws {
+        _ = try createAndAttachTap(to: item, track: track, captureCapacity: captureCapacity)
+    }
+
+    /// 将已预装的待机 Tap 提升为当前诊断与展示焦点，失败时保持状态隔离。
+    @discardableResult
+    func promoteAttachment(for item: AVPlayerItem) -> Bool {
+        let id = ObjectIdentifier(item)
+        guard attachments[id] != nil else { return false }
+        displayedItemID = id
+        runtimeError = nil
+        diagnostics = AudioEffectDiagnostics()
+        sampleRate = nil
+        availability = .attached
+        return true
+    }
+
+    private func createAndAttachTap(to item: AVPlayerItem, track: AVAssetTrack, captureCapacity: UInt32) throws -> ObjectIdentifier {
         let id = ObjectIdentifier(item)
         guard attachments[id] == nil else { throw AudioEffectGraphError.alreadyAttached }
         guard track.mediaType == .audio else { throw AudioEffectGraphError.notAudioTrack }
@@ -449,11 +476,7 @@ final class AudioEffectGraph {
         mix.inputParameters = [input]
         item.audioMix = mix
         attachments[id] = AudioTapAttachment(context: context, item: item, tap: tap)
-        displayedItemID = id
-        runtimeError = nil
-        diagnostics = AudioEffectDiagnostics()
-        sampleRate = nil
-        availability = .attached
+        return id
     }
 
     func retireAttachment(for item: AVPlayerItem) {

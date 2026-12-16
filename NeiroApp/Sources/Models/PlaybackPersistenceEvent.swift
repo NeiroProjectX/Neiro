@@ -171,6 +171,8 @@ public struct PlaybackPlayerSnapshot: Sendable, Equatable {
     public let queueCount: Int
     /// 播放速率（仅记录，不乘入 delta）。
     public let speed: Float
+    /// 是否参与完整收听会话统计与日历/偏好雷达；本地作品为 `false`（仅写续听快照与断点）。
+    public let persistsSession: Bool
 
     public init(generation: Int,
                 workID: Int,
@@ -188,7 +190,8 @@ public struct PlaybackPlayerSnapshot: Sendable, Equatable {
                 wallDate: Date = Date(timeIntervalSince1970: 0),
                 queueIndex: Int = 0,
                 queueCount: Int = 0,
-                speed: Float = 1) {
+                speed: Float = 1,
+                persistsSession: Bool = true) {
         self.generation = generation
         self.workID = workID
         self.trackID = trackID
@@ -206,6 +209,7 @@ public struct PlaybackPlayerSnapshot: Sendable, Equatable {
         self.queueIndex = queueIndex
         self.queueCount = queueCount
         self.speed = speed
+        self.persistsSession = persistsSession
     }
 }
 

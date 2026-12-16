@@ -8,9 +8,6 @@ struct StorageView: View {
     @State private var didConfigureService = false
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .caption) private var retentionTextHeight: CGFloat = 16
-    @ScaledMetric(relativeTo: .largeTitle) private var totalFontSize: CGFloat = 38
 
     @Environment(\.audioCacheClearing) private var audioCacheClearing
     @Environment(\.audioCacheMaintenance) private var audioCacheMaintenance
@@ -19,22 +16,30 @@ struct StorageView: View {
     @Environment(AudioCacheSettings.self) private var audioCacheSettings
     @Environment(\.playbackPersistenceStore) private var persistenceStore
 
-    @State private var isRefreshing = false
+    @State private var isRefreshing = true
+    @State private var hasCompletedInitialScan = false
     @State private var isClearing = false
     @State private var isPreparingClear = false
+    @State private var clearingCategory: StorageCategory? = nil
+    @State private var preparingCategory: StorageCategory? = nil
     @State private var pendingClearCategory: StorageCategory?
     @State private var clearConfirmMessage = ""
     @State private var pendingRetainedCount = 0
     @State private var clearFeedback: StoragePresentation.ClearFeedback?
     @State private var clearFeedbackCategory: StorageCategory?
     @State private var clearTask: Task<Void, Never>?
+    @State private var prepareClearTask: Task<Void, Never>?
+    @State private var backupTask: Task<Void, Never>?
     @State private var activityGeneration: UInt64 = 0
     @State private var historyWorkCount: Int = 0
-    @State private var historyTrackCount: Int = 0
     /// 音频缓存明细由后台扫描得出；body 渲染禁止同步遍历磁盘清单。
     @State private var audioCacheDetail: (unretained: Int64, retained: Int64, ready: Bool) = (0, 0, false)
     /// 音频拾忆目录的实际磁盘占用（由后台扫描得出）。
     @State private var bookmarkBytes: Int64 = 0
+    /// 本地导入音频库的磁盘占用与数量概览（独立于试听缓存，不参与自动淘汰）。
+    @State private var localAudioBytes: Int64 = 0
+    @State private var localAudioWorksCount: Int = 0
+    @State private var localAudioTracksCount: Int = 0
 
     @State private var isExportingBackup = false
     @State private var isRestoringBackup = false
@@ -51,8 +56,7 @@ struct StorageView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
-                Color.clear.frame(height: 16)
+                Color.clear.frame(height: TransparentHeaderStyle.secondary.visualHeight + 12)
                 overviewSection
                 Color.clear.frame(height: 16)
                 clearableSection
@@ -65,10 +69,11 @@ struct StorageView: View {
         }
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
-        .transparentHeader(.secondary, NeiroLocalization.string("存储管理")) { dismiss() }
+        .transparentHeader(.secondary, NeiroLocalization.string("存储管理"), onBack: { dismiss() })
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         .neiroRefreshable { await refresh() }
         .task {
+            isRefreshing = true
             if !didConfigureService {
                 if let audioCacheClearing {
                     service.cancel()
@@ -78,17 +83,24 @@ struct StorageView: View {
             }
             await audioCacheMaintenance?.runOnceNow()
             await refresh()
-            await loadHistoryMetrics()
         }
         .onDisappear {
             activityGeneration &+= 1
             isRefreshing = false
             isClearing = false
             isPreparingClear = false
+            clearingCategory = nil
+            preparingCategory = nil
             pendingClearCategory = nil
             service.cancel()
             clearTask?.cancel()
             clearTask = nil
+            prepareClearTask?.cancel()
+            prepareClearTask = nil
+            backupTask?.cancel()
+            backupTask = nil
+            isExportingBackup = false
+            isRestoringBackup = false
             discardPendingBackupImport()
         }
         .floatingConfirmation(NeiroLocalization.string("清空缓存？"),
@@ -133,12 +145,46 @@ struct StorageView: View {
             })
             .tint(.blue)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .localAudioLibraryDidChange)) { _ in
+            Task { await loadLocalAudioMetrics() }
+        }
+    }
+
+    private var isShowingInitialSkeleton: Bool {
+        !hasCompletedInitialScan || (service.currentSnapshot == nil && isRefreshing)
+    }
+
+    private var displayedClearableCategories: [StorageCategory] {
+        [.audioCache, .imageCache, .temporaryFiles]
+    }
+
+    private func categorySemanticColor(_ category: StorageCategory) -> Color {
+        switch category {
+        case .audioCache: return NeiroTheme.storageAudioCache
+        case .imageCache: return NeiroTheme.storageImageCache
+        case .temporaryFiles: return NeiroTheme.storageTempCache
+        default: return NeiroTheme.accentCrimson
+        }
+    }
+
+    private func isCategoryBusy(_ category: StorageCategory) -> Bool {
+        isShowingInitialSkeleton || clearingCategory == category || preparingCategory == category
+    }
+
+    private var totalLocalBytes: Int64 {
+        [StorageCategory.swiftDataHistory, .avatarUserData, .subtitleUserData]
+            .reduce(bookmarkBytes + localAudioBytes) { acc, cat in
+                if let m = service.currentSnapshot?.measurements[cat], case .value(let b) = m {
+                    return acc + b
+                }
+                return acc
+            }
     }
 
     // MARK: - 存储概览
 
     private var overviewSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             sectionLabel("存储概览")
             overviewHeroCard
         }
@@ -151,43 +197,36 @@ struct StorageView: View {
         let phase = StoragePresentation.phase(
             snapshot: snap, isRefreshing: isRefreshing, isClearing: isClearing)
         let totalText = overviewTotalText(snap: snap, phase: phase)
-        let unknown = (snap == nil)
+        let showOverviewSkeleton = isShowingInitialSkeleton || isClearing
 
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("已纳管存储")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(NeiroTheme.textSecondary)
                 Spacer()
-                if isRefreshing || isClearing {
-                    NeiroSkeletonBlock(cornerRadius: 4)
-                        .frame(width: 48, height: 12)
-                }
-            }
-
-            VStack(spacing: 8) {
-                if unknown && (isRefreshing || isClearing) {
-                    NeiroSkeletonBlock(cornerRadius: 8)
-                        .frame(width: 124, height: totalFontSize)
+                if showOverviewSkeleton {
+                    NeiroSkeletonBlock(cornerRadius: 6)
+                        .frame(width: 96, height: 28)
                         .accessibilityLabel(NeiroLocalization.string("已纳管存储：正在统计"))
                 } else {
                     Text(totalText)
-                        .font(.system(size: totalFontSize, weight: .bold))
+                        .font(.system(size: 28, weight: .bold).monospacedDigit())
                         .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .foregroundStyle(unknown ? NeiroTheme.textSecondary : NeiroTheme.textPrimary)
+                        .minimumScaleFactor(0.75)
+                        .foregroundStyle(snap == nil ? NeiroTheme.textSecondary : NeiroTheme.textPrimary)
                         .accessibilityLabel(String(format: NeiroLocalization.string("已纳管存储：%@"), totalText))
                 }
-                if phase == .partial {
-                    Text("部分用量未知")
-                        .font(.caption2)
-                        .foregroundStyle(NeiroTheme.textTertiary)
-                }
             }
-            .frame(maxWidth: .infinity)
 
-            if unknown && (isRefreshing || isClearing) {
-                NeiroSkeletonBlock(cornerRadius: 4)
+            if !showOverviewSkeleton, phase == .partial {
+                Text("部分用量未知")
+                    .font(.caption2)
+                    .foregroundStyle(NeiroTheme.textTertiary)
+            }
+
+            if showOverviewSkeleton {
+                NeiroSkeletonBlock(cornerRadius: 4.5)
                     .frame(height: 9)
             } else {
                 storageBar(snapshot: snap)
@@ -205,85 +244,80 @@ struct StorageView: View {
             return NeiroLocalization.string("用量未知")
         case .clearing, .success, .partial:
             guard let snap else { return NeiroLocalization.string("用量未知") }
-            return ByteFormatter.humanReadable(snap.aggregate().knownBytes + bookmarkBytes)
+            return ByteFormatter.humanReadable(snap.aggregate().knownBytes + bookmarkBytes + localAudioBytes)
         }
     }
 
     /// 四段存储容量条，按类别语义着色。
     @ViewBuilder
     private func storageBar(snapshot: StorageSnapshot?) -> some View {
-        let tempBytes = (snapshot?.measurements[.temporaryFiles]).flatMap { m -> Int64? in
-            if case .value(let b) = m { return b } else { return nil }
-        } ?? 0
         let audioBytes = (snapshot?.measurements[.audioCache]).flatMap { m -> Int64? in
             if case .value(let b) = m { return b } else { return nil }
         } ?? 0
+        let localBytes = totalLocalBytes
         let imageBytes = (snapshot?.measurements[.imageCache]).flatMap { m -> Int64? in
             if case .value(let b) = m { return b } else { return nil }
         } ?? 0
-        let localBytes: Int64 = [StorageCategory.swiftDataHistory, .avatarUserData, .subtitleUserData].reduce(bookmarkBytes) { acc, cat in
-            if let m = snapshot?.measurements[cat], case .value(let b) = m { return acc + b }
-            return acc
-        }
-        let total = (snapshot?.aggregate().knownBytes ?? 0) + bookmarkBytes
+        let tempBytes = (snapshot?.measurements[.temporaryFiles]).flatMap { m -> Int64? in
+            if case .value(let b) = m { return b } else { return nil }
+        } ?? 0
+        let total = (snapshot?.aggregate().knownBytes ?? 0) + bookmarkBytes + localAudioBytes
 
         GeometryReader { geo in
             let spacing: CGFloat = 1.5
-            let nonZeroSegmentCount = [tempBytes, localBytes, audioBytes, imageBytes].filter { $0 > 0 }.count
+            let nonZeroSegmentCount = [audioBytes, localBytes, imageBytes, tempBytes].filter { $0 > 0 }.count
             let usableWidth = max(0, geo.size.width - spacing * CGFloat(max(0, nonZeroSegmentCount - 1)))
             let safeTotal = max(total, 1)
-            let tempW = total > 0 ? (CGFloat(tempBytes) / CGFloat(safeTotal)) * usableWidth : 0
-            let localW = total > 0 ? (CGFloat(localBytes) / CGFloat(safeTotal)) * usableWidth : 0
             let audioW = total > 0 ? (CGFloat(audioBytes) / CGFloat(safeTotal)) * usableWidth : 0
+            let localW = total > 0 ? (CGFloat(localBytes) / CGFloat(safeTotal)) * usableWidth : 0
             let imageW = total > 0 ? (CGFloat(imageBytes) / CGFloat(safeTotal)) * usableWidth : 0
+            let tempW = total > 0 ? (CGFloat(tempBytes) / CGFloat(safeTotal)) * usableWidth : 0
 
             HStack(spacing: spacing) {
-                if tempW > 0 {
-                    NeiroTheme.storageTempCache
-                        .frame(width: tempW)
+                if audioW > 0 {
+                    NeiroTheme.storageAudioCache
+                        .frame(width: audioW)
                 }
                 if localW > 0 {
                     NeiroTheme.accentCrimson
                         .frame(width: localW)
                 }
-                if audioW > 0 {
-                    NeiroTheme.storageAudioCache
-                        .frame(width: audioW)
-                }
                 if imageW > 0 {
                     NeiroTheme.storageImageCache
                         .frame(width: imageW)
                 }
+                if tempW > 0 {
+                    NeiroTheme.storageTempCache
+                        .frame(width: tempW)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .background(NeiroTheme.controlFill)
-            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
         }
         .frame(height: 9)
     }
 
-    /// 仅展示数值图例，不在图例内重复百分比。
     @ViewBuilder
     private func storageLegends(snapshot: StorageSnapshot?) -> some View {
-        let tempText = StoragePresentation.localizedMeasurementText(snapshot?.measurements[.temporaryFiles])
         let audioText = StoragePresentation.localizedMeasurementText(snapshot?.measurements[.audioCache])
+        let localText = ByteFormatter.humanReadable(totalLocalBytes)
         let imageText = StoragePresentation.localizedMeasurementText(snapshot?.measurements[.imageCache])
-        let localBytes: Int64 = [StorageCategory.swiftDataHistory, .avatarUserData, .subtitleUserData].reduce(bookmarkBytes) { acc, cat in
-            if let m = snapshot?.measurements[cat], case .value(let b) = m { return acc + b }
-            return acc
-        }
-        let localText = ByteFormatter.humanReadable(localBytes)
+        let tempText = StoragePresentation.localizedMeasurementText(snapshot?.measurements[.temporaryFiles])
 
-        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-            legendItem(name: "临时缓存", value: tempText, color: NeiroTheme.storageTempCache)
-            legendItem(name: "本机数据", value: localText, color: NeiroTheme.accentCrimson)
-            legendItem(name: "音频缓存", value: audioText, color: NeiroTheme.storageAudioCache)
-            legendItem(name: "图片缓存", value: imageText, color: NeiroTheme.storageImageCache)
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 18), GridItem(.flexible(), spacing: 18)], spacing: 8) {
+            legendItem(name: "音频缓存", value: audioText, color: NeiroTheme.storageAudioCache,
+                       isSkeleton: isShowingInitialSkeleton || clearingCategory == .audioCache)
+            legendItem(name: "本机数据", value: localText, color: NeiroTheme.accentCrimson,
+                       isSkeleton: isShowingInitialSkeleton)
+            legendItem(name: "图片缓存", value: imageText, color: NeiroTheme.storageImageCache,
+                       isSkeleton: isShowingInitialSkeleton || clearingCategory == .imageCache)
+            legendItem(name: "临时缓存", value: tempText, color: NeiroTheme.storageTempCache,
+                       isSkeleton: isShowingInitialSkeleton || clearingCategory == .temporaryFiles)
         }
-        .padding(.top, 2)
     }
 
-    private func legendItem(name: LocalizedStringKey, value: String, color: Color) -> some View {
+    private func legendItem(name: LocalizedStringKey, value: String, color: Color, isSkeleton: Bool) -> some View {
         HStack(spacing: 7) {
             RoundedRectangle(cornerRadius: 2, style: .continuous)
                 .fill(color)
@@ -291,17 +325,22 @@ struct StorageView: View {
             Text(name)
                 .font(.caption)
                 .foregroundStyle(NeiroTheme.textSecondary)
-            Spacer()
-            Text(value)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(NeiroTheme.textPrimary)
+            Spacer(minLength: 4)
+            if isSkeleton {
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(width: 44, height: 12)
+            } else {
+                Text(value)
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(NeiroTheme.textPrimary)
+            }
         }
     }
 
     // MARK: - 可清理缓存
 
     private var clearableSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             sectionLabel("可清理缓存")
             cacheListCard
             if let feedback = clearFeedback {
@@ -313,10 +352,10 @@ struct StorageView: View {
 
     private var cacheListCard: some View {
         VStack(spacing: 0) {
-            ForEach(Array(StoragePresentation.clearableCategories.enumerated()), id: \.element) { idx, category in
+            ForEach(Array(displayedClearableCategories.enumerated()), id: \.element) { idx, category in
                 cacheRow(category)
-                if idx < StoragePresentation.clearableCategories.count - 1 {
-                    Divider().padding(.leading, 52)
+                if idx < displayedClearableCategories.count - 1 {
+                    Divider().padding(.horizontal, 16)
                 }
             }
         }
@@ -326,61 +365,66 @@ struct StorageView: View {
     @ViewBuilder
     private func cacheRow(_ category: StorageCategory) -> some View {
         let measurement = service.currentSnapshot?.measurements[category]
-        let ratioText = StoragePresentation.ratioText(snapshot: service.currentSnapshot, category: category)
-        let clearability = service.clearability(of: category)
-        let isClearable = clearability == .clearable
-        let hasBytes: Bool = {
+        let isClearable = service.clearability(of: category) == .clearable
+        let rowBusy = isCategoryBusy(category)
+        let canClear: Bool = {
+            if category == .audioCache {
+                return audioCacheDetail.ready && audioCacheDetail.unretained > 0
+            }
             if let measurement, case .value(let b) = measurement { return b > 0 }
             return false
         }()
 
-        HStack(spacing: 12) {
-            Image(systemName: StoragePresentation.categoryIcon(category))
-                .font(.system(size: 20))
-                .foregroundStyle(NeiroTheme.accentText)
-                .frame(width: 24, height: 24)
+        HStack(spacing: 10) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(categorySemanticColor(category))
+                .frame(width: 7, height: 7)
 
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(StoragePresentation.localizedCategoryLabel(category))
-                        .font(.body.weight(.semibold))
+                        .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(NeiroTheme.textPrimary)
-                    Text(cacheRowDetail(measurement, ratioText: ratioText))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(NeiroTheme.textSecondary)
+                    if rowBusy {
+                        NeiroSkeletonBlock(cornerRadius: 4)
+                            .frame(width: 48, height: 13)
+                    } else {
+                        Text(cacheRowDetail(measurement))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                    }
                 }
-                if let subtitle = cacheRowSubtitle(category) {
-                    Text(subtitle)
-                        .font(.caption2)
+                if category == .audioCache {
+                    if rowBusy || !audioCacheDetail.ready {
+                        NeiroSkeletonBlock(cornerRadius: 4)
+                            .frame(width: 132, height: 11)
+                            .padding(.top, 2)
+                    } else {
+                        Text(String(
+                            format: NeiroLocalization.string("试听 %@ · 离线 %@"),
+                            ByteFormatter.humanReadable(audioCacheDetail.unretained),
+                            ByteFormatter.humanReadable(audioCacheDetail.retained)
+                        ))
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(NeiroTheme.textTertiary)
                         .lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if isClearable {
-                cacheRowActionButton(category, isEnabled: hasBytes)
+                if rowBusy {
+                    NeiroSkeletonBlock(cornerRadius: 6)
+                        .frame(width: 54, height: 28)
+                } else {
+                    cacheRowActionButton(category, isEnabled: canClear)
+                }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-        .frame(minHeight: 52)
-    }
-
-    private func cacheRowSubtitle(_ category: StorageCategory) -> String? {
-        switch category {
-        case .audioCache:
-            let detail = audioCacheDetail
-            guard detail.ready else {
-                // 扫描完成前占位，避免在 SwiftUI body 中同步遍历磁盘清单造成主线程卡顿。
-                return String(format: NeiroLocalization.string("试听缓存 %@ • 离线下载 %@"), "—", "—")
-            }
-            return String(format: NeiroLocalization.string("试听缓存 %@ • 离线下载 %@"),
-                          ByteFormatter.humanReadable(detail.unretained),
-                          ByteFormatter.humanReadable(detail.retained))
-        default:
-            return nil
-        }
+        .padding(.vertical, 12)
+        .frame(minHeight: 50)
     }
 
     private func cacheRowActionButton(_ category: StorageCategory, isEnabled: Bool) -> some View {
@@ -391,22 +435,22 @@ struct StorageView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(isEnabled ? Color.white : NeiroTheme.textTertiary)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 6)
+                .frame(height: 28)
                 .background(
                     isEnabled ? NeiroTheme.accentCrimson : NeiroTheme.controlFill,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(!isEnabled || isClearing || isRefreshing || isPreparingClear)
+        .allowsHitTesting(isEnabled && !isClearing && !isRefreshing && !isPreparingClear)
         .accessibilityLabel(String(format: NeiroLocalization.string("清理%@"),
                                    StoragePresentation.localizedCategoryLabel(category)))
     }
 
-    private func cacheRowDetail(_ measurement: CategoryMeasurement?, ratioText: String?) -> String {
+    private func cacheRowDetail(_ measurement: CategoryMeasurement?) -> String {
         if case .failed? = measurement { return NeiroLocalization.string("扫描失败，用量未知") }
-        let m = StoragePresentation.localizedMeasurementText(measurement)
-        return ratioText.map { "\(m) · \($0)" } ?? m
+        return StoragePresentation.localizedMeasurementText(measurement)
     }
 
     @ViewBuilder
@@ -452,254 +496,194 @@ struct StorageView: View {
     // MARK: - 本机数据
 
     private var localDataSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionLabel("本机数据")
-            localDataGrid
-            backupMigrationCard
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                sectionLabel("本机数据")
+                Spacer()
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(NeiroTheme.accentCrimson)
+                        .frame(width: 7, height: 7)
+                    if isShowingInitialSkeleton {
+                        NeiroSkeletonBlock(cornerRadius: 4)
+                            .frame(width: 40, height: 12)
+                    } else {
+                        Text(ByteFormatter.humanReadable(totalLocalBytes))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                    }
+                }
+                .padding(.trailing, 2)
+            }
+            localDataUnifiedCard
         }
         .padding(.horizontal, 20)
     }
 
-    @ViewBuilder
-    private var localDataGrid: some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(spacing: 10) {
-                localDataCard(
-                    title: "收听历史",
-                    category: .swiftDataHistory,
-                    subtitle: historySubtitleText
-                )
-                localDataBookmarkCard
-                localDataCard(
-                    title: "账户头像",
-                    category: .avatarUserData,
-                    subtitle: NeiroLocalization.string("本地隔离 • 裁切头像")
-                )
-                localDataSubtitleCard
-            }
-        } else {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                localDataCard(
-                    title: "收听历史",
-                    category: .swiftDataHistory,
-                    subtitle: historySubtitleText
-                )
-                localDataBookmarkCard
-                localDataCard(
-                    title: "账户头像",
-                    category: .avatarUserData,
-                    subtitle: NeiroLocalization.string("本地隔离 • 裁切头像")
-                )
-                localDataSubtitleCard
-            }
+    private var localDataUnifiedCard: some View {
+        let subtitleFolders = SubtitleLibraryStore.shared.browseProjection.folders.count
+        return VStack(spacing: 0) {
+            localMetricRow(
+                title: "本地字幕",
+                countText: String(format: NeiroLocalization.string("%lld 部"), Int64(subtitleFolders)),
+                valueText: StoragePresentation.localizedMeasurementText(service.currentSnapshot?.measurements[.subtitleUserData]),
+                isSkeleton: isShowingInitialSkeleton
+            )
+            Divider().padding(.horizontal, 16)
+            localMetricRow(
+                title: "本地音频",
+                countText: String(format: NeiroLocalization.string("%lld 部 · %lld 轨"),
+                                  Int64(localAudioWorksCount), Int64(localAudioTracksCount)),
+                valueText: ByteFormatter.humanReadable(localAudioBytes),
+                isSkeleton: isShowingInitialSkeleton
+            )
+            Divider().padding(.horizontal, 16)
+            localMetricRow(
+                title: "收听历史",
+                countText: String(format: NeiroLocalization.string("%lld 部"), Int64(historyWorkCount)),
+                valueText: StoragePresentation.localizedMeasurementText(service.currentSnapshot?.measurements[.swiftDataHistory]),
+                isSkeleton: isShowingInitialSkeleton
+            )
+            Divider().padding(.horizontal, 16)
+            localMetricRow(
+                title: "账户头像",
+                countText: nil,
+                valueText: StoragePresentation.localizedMeasurementText(service.currentSnapshot?.measurements[.avatarUserData]),
+                isSkeleton: isShowingInitialSkeleton
+            )
+            Divider().padding(.horizontal, 16)
+            localMetricRow(
+                title: "音频拾忆",
+                countText: nil,
+                valueText: ByteFormatter.humanReadable(bookmarkBytes),
+                isSkeleton: isShowingInitialSkeleton
+            )
+            Divider()
+            backupActionsFooter
         }
-    }
-
-    private func localDataCard(title: LocalizedStringKey,
-                               category: StorageCategory,
-                               subtitle: String) -> some View {
-        let measurement = service.currentSnapshot?.measurements[category]
-        let ratioText = StoragePresentation.ratioText(snapshot: service.currentSnapshot, category: category) ?? "0%"
-        let mText = StoragePresentation.localizedMeasurementText(measurement)
-        let ratio = service.currentSnapshot?.categoryRatio(category) ?? 0
-
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                Spacer()
-                Text(ratioText)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(NeiroTheme.accentCrimson, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            }
-
-            Text(mText)
-                .font(.system(size: 19, weight: .bold).monospacedDigit())
-                .foregroundStyle(NeiroTheme.textPrimary)
-                .padding(.top, 4)
-                .padding(.bottom, 2)
-
-            Text(subtitle)
-                .font(.system(size: 10))
-                .foregroundStyle(NeiroTheme.textTertiary)
-                .lineLimit(1)
-
-            Spacer(minLength: 8)
-
-            GeometryReader { geo in
-                let w = geo.size.width
-                HStack(spacing: 0) {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(NeiroTheme.accentCrimson)
-                        .frame(width: max(0, min(w, w * CGFloat(ratio))), height: 2)
-                    Spacer(minLength: 0)
-                }
-            }
-            .frame(height: 2)
-            .background(NeiroTheme.controlFill)
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 13)
-        .padding(.bottom, 12)
-        .frame(minHeight: 96)
         .neiroCardSurface(cornerRadius: 12)
     }
 
-    private var localDataBookmarkCard: some View {
-        let byteCount = bookmarkBytes
-        let total = (service.currentSnapshot?.aggregate().knownBytes ?? 0) + byteCount
-        let ratio = total > 0 ? Double(byteCount) / Double(total) : 0
-        let pct = Int((ratio * 100).rounded())
-        let ratioText = "\(max(pct, byteCount > 0 ? 1 : 0))%"
-
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("音频拾忆")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                Spacer()
-                Text(ratioText)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(NeiroTheme.accentCrimson, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            }
-
-            Text(ByteFormatter.humanReadable(byteCount))
-                .font(.system(size: 19, weight: .bold).monospacedDigit())
+    private func localMetricRow(
+        title: LocalizedStringKey,
+        countText: String?,
+        valueText: String,
+        isSkeleton: Bool
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .font(.system(size: 14.5, weight: .medium))
                 .foregroundStyle(NeiroTheme.textPrimary)
-                .padding(.top, 4)
-                .padding(.bottom, 2)
-
-            Text(NeiroLocalization.string("片段循环 • 拾忆收藏"))
-                .font(.system(size: 10))
-                .foregroundStyle(NeiroTheme.textTertiary)
-                .lineLimit(1)
-
-            Spacer(minLength: 8)
-
-            GeometryReader { geo in
-                let w = geo.size.width
-                HStack(spacing: 0) {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(NeiroTheme.accentCrimson)
-                        .frame(width: max(0, min(w, w * CGFloat(ratio))), height: 2)
-                    Spacer(minLength: 0)
+            if let countText {
+                if isSkeleton {
+                    NeiroSkeletonBlock(cornerRadius: 4)
+                        .frame(width: 48, height: 11)
+                } else {
+                    Text(countText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .lineLimit(1)
                 }
             }
-            .frame(height: 2)
-            .background(NeiroTheme.controlFill)
+            Spacer(minLength: 8)
+            if isSkeleton {
+                NeiroSkeletonBlock(cornerRadius: 4)
+                    .frame(width: 46, height: 14)
+            } else {
+                Text(valueText)
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(NeiroTheme.textPrimary)
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 13)
-        .padding(.bottom, 12)
-        .frame(minHeight: 96)
-        .neiroCardSurface(cornerRadius: 12)
-    }
-
-    private var localDataSubtitleCard: some View {
-        let folders = SubtitleLibraryStore.shared.browseProjection.folders.count
-        let assets = SubtitleLibraryStore.shared.snapshot.assets.count
-        let subtitleText = String(format: NeiroLocalization.string("%lld部 • %lld份"),
-                                  Int64(folders), Int64(assets))
-        return localDataCard(
-            title: "本地字幕",
-            category: .subtitleUserData,
-            subtitle: subtitleText
-        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     // MARK: - 备份恢复
 
-    private var backupMigrationCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text(NeiroLocalization.string("备份恢复"))
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-
-                if let message = backupFeedbackMessage {
-                    Spacer()
-                    Text(message)
-                        .font(.caption2)
-                        .foregroundStyle(NeiroTheme.textTertiary)
-                        .lineLimit(1)
-                }
+    private var backupActionsFooter: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let message = backupFeedbackMessage {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(NeiroTheme.textTertiary)
+                    .lineLimit(1)
             }
 
             HStack(spacing: 10) {
                 Button {
                     performExportBackup()
                 } label: {
-                    HStack(spacing: 4) {
+                    Group {
                         if isExportingBackup {
                             NeiroSkeletonBlock(cornerRadius: 4)
-                                .frame(width: 10, height: 10)
+                                .frame(width: 48, height: 12)
                         } else {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 11, weight: .bold))
+                            Text(NeiroLocalization.string("导出备份"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
                         }
-                        Text(NeiroLocalization.string("导出备份"))
-                            .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .frame(height: 32)
                     .background(
                         NeiroTheme.accentCrimson,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(isExportingBackup || isRestoringBackup)
+                .allowsHitTesting(!isExportingBackup && !isRestoringBackup)
 
                 Button {
                     showFileImporter = true
                 } label: {
-                    HStack(spacing: 4) {
+                    Group {
                         if isRestoringBackup {
                             NeiroSkeletonBlock(cornerRadius: 4)
-                                .frame(width: 10, height: 10)
+                                .frame(width: 48, height: 12)
                         } else {
-                            Image(systemName: "square.and.arrow.down")
-                                .font(.system(size: 11, weight: .bold))
+                            Text(NeiroLocalization.string("导入恢复"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(NeiroTheme.textPrimary)
                         }
-                        Text(NeiroLocalization.string("导入恢复"))
-                            .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(NeiroTheme.textPrimary)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .frame(height: 32)
                     .background(
                         NeiroTheme.controlFill,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                     )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(NeiroTheme.hairline, lineWidth: 0.5)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(isExportingBackup || isRestoringBackup)
+                .allowsHitTesting(!isExportingBackup && !isRestoringBackup)
             }
         }
-        .padding(14)
-        .neiroCardSurface(cornerRadius: 12)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     private func performExportBackup() {
-        guard !isExportingBackup else { return }
+        guard !isExportingBackup, !isRestoringBackup else { return }
         isExportingBackup = true
         backupFeedbackMessage = nil
-        Task {
+        backupTask?.cancel()
+        backupTask = Task {
             do {
                 let result = try await NeiroDataBackupService.shared.createBackup(persistenceStore: persistenceStore)
+                guard !Task.isCancelled else { return }
                 self.backupFileURL = result.fileURL
                 self.isExportingBackup = false
                 self.showShareSheet = true
                 self.backupFeedbackMessage = String(format: NeiroLocalization.string("备份完成 (%@)"),
                                                    ByteFormatter.humanReadable(result.fileSize))
+            } catch is CancellationError {
+                self.isExportingBackup = false
             } catch {
                 self.isExportingBackup = false
                 self.backupFeedbackMessage = NeiroLocalization.string("导出失败，请重试")
@@ -708,14 +692,20 @@ struct StorageView: View {
     }
 
     private func handleImportBackup(_ url: URL) {
+        guard !isRestoringBackup, !isExportingBackup else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
         isRestoringBackup = true
         backupFeedbackMessage = nil
-        Task {
+        backupTask?.cancel()
+        backupTask = Task {
             defer {
                 try? FileManager.default.removeItem(at: url)
             }
             do {
                 let restoreResult = try await NeiroDataBackupService.shared.restore(from: url, persistenceStore: persistenceStore)
+                guard !Task.isCancelled else { return }
                 self.isRestoringBackup = false
                 self.backupFeedbackMessage = String(
                     format: NeiroLocalization.string("已恢复 %d 项打点 · %d 条历史"),
@@ -723,7 +713,8 @@ struct StorageView: View {
                     restoreResult.restoredHistories
                 )
                 await refresh()
-                await loadHistoryMetrics()
+            } catch is CancellationError {
+                self.isRestoringBackup = false
             } catch {
                 self.isRestoringBackup = false
                 self.backupFeedbackMessage = NeiroLocalization.string("导入恢复失败，文件可能已损坏")
@@ -741,21 +732,13 @@ struct StorageView: View {
     private func loadHistoryMetrics() async {
         guard let store = persistenceStore else { return }
         let workCount = (try? await store.countHistories().get()) ?? 0
-        let histories = await store.fetchRecentHistories(limit: 500)
-        let trackCount = histories.reduce(0) { $0 + ($1.queueCount > 0 ? $1.queueCount : 1) }
         historyWorkCount = max(workCount, 0)
-        historyTrackCount = max(trackCount, historyWorkCount)
-    }
-
-    private var historySubtitleText: String {
-        String(format: NeiroLocalization.string("%lld部 • %lld轨"),
-                      Int64(historyWorkCount), Int64(historyTrackCount))
     }
 
     // MARK: - 缓存策略
 
     private var policySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             sectionLabel("缓存策略")
             policyCard
         }
@@ -765,10 +748,9 @@ struct StorageView: View {
     private var policyCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             capacityBlock
-            Divider().padding(.horizontal, 16)
+            Divider()
             retentionRow
         }
-        .padding(16)
         .neiroCardSurface(cornerRadius: 12)
     }
 
@@ -777,15 +759,16 @@ struct StorageView: View {
         let options = AudioCacheCapacity.optionsBytes
         let lastIndex = max(options.count - 1, 1)
         let currentIndex = AudioCacheCapacity.optionIndexOrDefault(forBytes: audioCacheSettings.capacity.bytes)
-        VStack(spacing: 8) {
-            Text("缓存容量上限")
-                .font(.body.weight(.semibold))
-                .foregroundStyle(NeiroTheme.textPrimary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text(AudioCacheSettingsPresentation.capacityText(audioCacheSettings.capacity.bytes))
-                .font(.system(size: 26, weight: .bold))
-                .foregroundStyle(NeiroTheme.accentText)
-                .frame(maxWidth: .infinity)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("缓存上限")
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                Spacer()
+                Text(AudioCacheSettingsPresentation.capacityText(audioCacheSettings.capacity.bytes))
+                    .font(.system(size: 14.5, weight: .bold).monospacedDigit())
+                    .foregroundStyle(NeiroTheme.accentText)
+            }
             Slider(value: Binding(
                 get: { Double(currentIndex) },
                 set: { newValue in
@@ -799,30 +782,30 @@ struct StorageView: View {
             .tint(NeiroTheme.accentCrimson)
             HStack {
                 Text(AudioCacheSettingsPresentation.capacityText(AudioCacheCapacity.minimumOptionBytes))
-                    .font(.caption2)
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(NeiroTheme.textTertiary)
                 Spacer()
                 Text(AudioCacheSettingsPresentation.capacityText(AudioCacheCapacity.maximumOptionBytes))
-                    .font(.caption2)
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(NeiroTheme.textTertiary)
             }
         }
-        .padding(.vertical, 4)
+        .padding(16)
     }
 
     @ViewBuilder
     private var retentionRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("缓存保留期")
-                .font(.body.weight(.semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            Text("保留时长")
+                .font(.system(size: 14.5, weight: .medium))
                 .foregroundStyle(NeiroTheme.textPrimary)
             retentionButtons
         }
-        .padding(.vertical, 12)
+        .padding(16)
     }
 
     private var retentionButtons: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             ForEach(AudioCacheSettingsPresentation.retentionOptions, id: \.self) { option in
                 let isSelected = audioCacheSettings.retention == option
                 Button {
@@ -830,42 +813,62 @@ struct StorageView: View {
                     audioCacheSettings.setRetention(option)
                 } label: {
                     Text(AudioCacheSettingsPresentation.localizedRetentionText(option))
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(isSelected ? .white : NeiroTheme.textSecondary)
                         .lineLimit(1)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, minHeight: 32)
-                        .background(isSelected ? NeiroTheme.accent : NeiroTheme.controlFill,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 28)
+                        .background(
+                            isSelected ? NeiroTheme.accentCrimson : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(3)
+        .background(NeiroTheme.controlFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func sectionLabel(_ key: LocalizedStringKey) -> some View {
         Text(key)
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(NeiroTheme.textSecondary)
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 2)
     }
 
     // MARK: - 生命周期动作
 
     private func refresh() async {
+        guard !isClearing else { return }
         isRefreshing = true
         let gen = activityGeneration
         defer {
-            if gen == activityGeneration { isRefreshing = false }
+            if gen == activityGeneration {
+                isRefreshing = false
+                hasCompletedInitialScan = true
+            }
         }
         async let scan: Void = { _ = await service.refresh() }()
         async let metrics: Void = loadHistoryMetrics()
         async let audioDetail: Void = loadAudioCacheDetail()
         async let bookmarks: Void = loadBookmarkBytes()
-        _ = await (scan, metrics, audioDetail, bookmarks)
+        async let localAudio: Void = loadLocalAudioMetrics()
+        _ = await (scan, metrics, audioDetail, bookmarks, localAudio)
+    }
+
+    private func loadLocalAudioMetrics() async {
+        let gen = activityGeneration
+        let store = LocalAudioLibraryStore.shared
+        localAudioWorksCount = store.works.count
+        localAudioTracksCount = store.totalTracksCount
+        let measured = await Task.detached(priority: .utility) {
+            StorageAccountingService.measureLocalAudioLibraryBytes()
+        }.value
+        guard gen == activityGeneration else { return }
+        localAudioBytes = max(0, measured)
     }
 
     private func loadBookmarkBytes() async {
@@ -902,11 +905,15 @@ struct StorageView: View {
             return
         }
         isPreparingClear = true
+        preparingCategory = category
         let gen = activityGeneration
-        Task {
+        prepareClearTask?.cancel()
+        prepareClearTask = Task {
+            defer { prepareClearTask = nil }
             let estimate = await Task.detached(priority: .utility) { cache.clearEstimate() }.value
-            guard gen == activityGeneration else { return }
+            guard !Task.isCancelled, gen == activityGeneration else { return }
             isPreparingClear = false
+            preparingCategory = nil
             guard let estimate else {
                 clearConfirmMessage = StoragePresentation.localizedClearConfirmTitle(category)
                 pendingRetainedCount = 0
@@ -924,11 +931,13 @@ struct StorageView: View {
     private func performClear(_ category: StorageCategory, generation gen: UInt64) async {
         guard !Task.isCancelled, gen == activityGeneration else { return }
         isClearing = true
+        clearingCategory = category
         clearFeedback = nil
         clearFeedbackCategory = category
         defer {
             if !Task.isCancelled, gen == activityGeneration {
                 isClearing = false
+                clearingCategory = nil
             }
         }
         do {
@@ -957,8 +966,10 @@ struct StorageView: View {
         }.value
         let freed = try await Task.detached(priority: .utility) { try cache.clearAllUnretained() }.value
         audioCacheProgressStore?.remove(keys: clearedKeys)
-        _ = await service.refresh()
-        await loadAudioCacheDetail()
+        if !Task.isCancelled {
+            _ = await service.refresh()
+            await loadAudioCacheDetail()
+        }
         return .cleared(freed)
     }
 }

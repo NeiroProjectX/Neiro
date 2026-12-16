@@ -21,6 +21,19 @@ struct SourceRequestContext: Hashable, Sendable {
         referer: nil,
         additionalHeaders: [:])
 
+    /// 自建 Kikoeru 服务器上下文：附带服务器所需鉴权与反代头，不携带官方站点 Referer。
+    static func selfHosted(headers: [String: String]) -> SourceRequestContext {
+        SourceRequestContext(
+            userAgent: "Neiro",
+            referer: nil,
+            additionalHeaders: headers
+        )
+    }
+
+    var isSelfHosted: Bool {
+        userAgent == "Neiro" && referer == nil
+    }
+
     /// 将来源上下文写入请求头；若 `additionalHeaders` 包含同名键会覆盖既有字段。
     func apply(to request: inout URLRequest) {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -54,7 +67,20 @@ struct SourceImageRequest: Hashable, Sendable {
 extension AudioTrack {
     /// 封面不继承音频签名头，也不依赖播放器所在页面的来源环境。
     var imageRequestContext: SourceRequestContext {
-        mediaRoute.isExternal ? .external : .asmrOne
+        switch mediaRoute {
+        case .asmrOne, .local: return .asmrOne
+        case .external: return .external
+        case .selfHosted(let headers): return .selfHosted(headers: headers)
+        }
+    }
+
+    /// 供主视图树与浮层在主隔离读取实时自建凭据头（兼容冷启动恢复时仅含空头的待命轨道）。
+    @MainActor
+    var liveImageRequestContext: SourceRequestContext {
+        if case .selfHosted(let headers) = mediaRoute, headers.isEmpty {
+            return SelfHostedServerStore.shared.activeImageRequestContext
+        }
+        return imageRequestContext
     }
 }
 

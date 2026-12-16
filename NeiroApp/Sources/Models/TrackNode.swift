@@ -2,7 +2,7 @@ import Foundation
 
 /// 表示作品文件树中的文件夹或资源节点，供媒体识别与 URL 构造。
 /// 普通元数据容错解码；时长校验和子节点解码错误仍向上传播。
-struct TrackNode: Codable, Identifiable, Equatable, Hashable {
+struct TrackNode: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: String {
         let key = hash ?? title
         return sourceTrackMount == nil ? key : ExternalSourceIdentity.keyComponent(key)
@@ -218,6 +218,12 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
         type == .video || ["mp4", "m4v", "mov", "webm", "mkv", "avi", "flv", "wmv", "ts"].contains(fileExtension)
     }
 
+    /// iOS 原生 AVPlayer 可直接播放的视频格式；其余封装直接走信息/外部打开兜底，避免转圈失败。
+    var isNativelyPlayableVideoFile: Bool {
+        guard isVideoFile else { return false }
+        return ["mp4", "m4v", "mov", "m3u8"].contains(fileExtension)
+    }
+
     var isImageFile: Bool {
         type == .image || ["jpg", "jpeg", "png", "gif", "webp", "bmp"].contains(fileExtension)
     }
@@ -257,7 +263,7 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable {
 }
 
 /// 文件节点中的作品引用；各字段独立容错解码。
-struct WorkRef: Codable, Equatable, Hashable {
+struct WorkRef: Codable, Equatable, Hashable, Sendable {
     let id: Int?
     let sourceId: String?
     let sourceType: String?

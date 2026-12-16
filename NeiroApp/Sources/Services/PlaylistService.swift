@@ -103,19 +103,30 @@ final class PlaylistService {
 
     // MARK: - 账户生命周期
 
-    private var currentAccountKey: String? { auth.authenticatedSessionKey }
+    private var currentAccountKey: String? { auth.effectiveCloudSessionKey }
 
-    /// 同步缓存与认证状态；认证成功时绑定账户身份，退出或会话过期时清空账户数据。
+    /// 同步缓存与认证或自建服身份；切换时清空旧源数据。
     /// 不主动加载列表，页面按需发起请求。
     func ensureSynced() async {
-        switch auth.state {
-        case .authenticated:
+        if auth.isCloudAuthenticated {
             let key = currentAccountKey
             guard let key, !key.isEmpty else { return }
             if key != accountKey {
                 clearCaches()
                 accountKey = key
             }
+            return
+        }
+        if auth.isSelfHostedCloudSession {
+            if accountKey != nil || !listPartitions.isEmpty || !detailPartitions.isEmpty {
+                clearCaches()
+            }
+            accountKey = nil
+            return
+        }
+        switch auth.state {
+        case .authenticated:
+            break
         case .loggedOut, .expired:
             if accountKey != nil || !listPartitions.isEmpty || !detailPartitions.isEmpty {
                 clearCaches()
@@ -156,12 +167,12 @@ final class PlaylistService {
     // MARK: - 列表加载
 
     private var currentUserName: String {
-        auth.user?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        auth.effectiveCloudUserName
     }
 
     /// 加载筛选分区的指定页，并丢弃过期的请求结果。
     func loadList(filter: PlaylistFilter, page: Int, pageSize: Int) async {
-        guard auth.state == .authenticated else {
+        guard auth.isCloudAuthenticated else {
             listPartitions[filter] = ListPartition(page: page, pageSize: pageSize)
             listPartitions[filter]?.state = .idle
             return
@@ -210,7 +221,7 @@ final class PlaylistService {
 
     /// 并行加载列表元数据与指定页作品；作品失败会阻断详情，元数据失败仅产生警告。
     func loadDetail(playlistID: String, page: Int, pageSize: Int) async {
-        guard auth.state == .authenticated else { return }
+        guard auth.isCloudAuthenticated else { return }
         guard isCurrentIdentity(accountKey) else { return }
         detailGeneration[playlistID, default: 0] += 1
         let gen = detailGeneration[playlistID] ?? 0
@@ -282,7 +293,7 @@ final class PlaylistService {
     @discardableResult
     func createPlaylist(name: String, privacy: Int, locale: String,
                         description: String?, works: [Int]) async -> String? {
-        guard auth.state == .authenticated else { return nil }
+        guard auth.isCloudAuthenticated else { return nil }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedLocale = locale.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !trimmedLocale.isEmpty else { return nil }
@@ -346,7 +357,7 @@ final class PlaylistService {
 
     @discardableResult
     private func mutateWorks(playlistID: String, workIDs: [Int], op: String) async -> Bool {
-        guard auth.state == .authenticated else { return false }
+        guard auth.isCloudAuthenticated else { return false }
         let ids = Array(Set(workIDs)).sorted()
         guard !ids.isEmpty, ids.allSatisfy({ $0 > 0 }) else { return false }
         let keys = ids.map { mutationKey(playlistID: playlistID, workID: $0, op: op) }
@@ -498,7 +509,7 @@ final class PlaylistService {
 
     /// 加载他人列表的关注状态；失败时保留已有值，并拒绝身份或列表标识不匹配的响应。
     func loadLikedStatus(playlistID: String) async {
-        guard auth.state == .authenticated else { return }
+        guard auth.isCloudAuthenticated else { return }
         guard !likedLoading.contains(playlistID) else { return }
         guard isCurrentIdentity(accountKey) else { return }
         let token = sessionGeneration
@@ -532,7 +543,7 @@ final class PlaylistService {
     @discardableResult
     func editMetadata(playlistID: String, name: String,
                       description: String?, privacy: Int) async -> Bool {
-        guard auth.state == .authenticated else { return false }
+        guard auth.isCloudAuthenticated else { return false }
         let key = mutationKey(op: "edit", playlistID: playlistID)
         guard !inFlightMutations.contains(key) else { return false }
         guard let summary = playlistSummary(for: playlistID) else {
@@ -588,7 +599,7 @@ final class PlaylistService {
     /// 仅接受与请求列表标识匹配的成功响应；失败时保留缓存并记录错误。
     @discardableResult
     func deletePlaylist(playlistID: String) async -> Bool {
-        guard auth.state == .authenticated else { return false }
+        guard auth.isCloudAuthenticated else { return false }
         let key = mutationKey(op: "delete", playlistID: playlistID)
         guard !inFlightMutations.contains(key) else { return false }
         guard let summary = playlistSummary(for: playlistID) else {
@@ -641,7 +652,7 @@ final class PlaylistService {
     /// 乐观切换已知的关注状态，失败时回滚；成功后刷新已加载的关注与全部分区。
     @discardableResult
     func toggleLike(playlistID: String) async -> Bool {
-        guard auth.state == .authenticated else { return false }
+        guard auth.isCloudAuthenticated else { return false }
         let key = mutationKey(op: "like", playlistID: playlistID)
         guard !inFlightMutations.contains(key) else { return false }
         guard isCurrentIdentity(accountKey) else { return false }
@@ -714,6 +725,8 @@ final class PlaylistService {
             return "登录已过期，请重新登录"
         case .transport:
             return "网络连接失败，请检查网络后重试"
+        case .custom(let msg):
+            return msg
         default:
             return "操作失败，请稍后重试"
         }

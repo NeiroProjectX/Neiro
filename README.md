@@ -202,7 +202,7 @@ tools/                 依赖编译、无签名打包与本地校验脚本
 <h2 align="center">✦&nbsp; 安装与构建 &nbsp;✦</h2>
 
 <p align="center">
-  <strong>直接安装</strong>：前往 <a href="https://github.com/NeiroProjectX/Neiro/releases"><strong>Releases</strong></a> 下载最新无签名 IPA，使用 <strong>SideStore</strong>、<strong>AltStore</strong>、<strong>TrollStore</strong> 或其他自签工具安装，并在安装前核对随附的 <code>SHA256SUMS.txt</code>。<br>
+  <strong>直接安装</strong>：前往 <a href="https://github.com/NeiroProjectX/Neiro/releases"><strong>Releases</strong></a> 下载最新无签名 IPA（或在 <strong>AltStore</strong> / <strong>SideStore</strong> 中订阅发布页附带的 <code>altstore-source.json</code>），安装前可按发布页展示的 <code>SHA-256</code> 校验文件完整性。<br>
   <strong>源码构建</strong>：需要 macOS、Xcode 16+ 与 XcodeGen，首次构建前需先编译归档解压依赖。
 </p>
 

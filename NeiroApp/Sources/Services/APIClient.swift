@@ -204,10 +204,31 @@ final class APIClient: ObservableObject {
     /// 自动选择过期或缺失时回退到 `baseURL`；手动选择始终使用固定端点。
     /// 调用方应在操作开始时读取一次，避免测速更新导致同一操作内 URL 漂移。
     var effectiveBaseURL: URL {
-        if let policy = routingPolicy {
-            if let id = policy.resolveCurrentEndpointID() { return id.endpoint.baseURL }
+        if let policy = routingPolicy, let url = policy.resolveCurrentBaseURL() {
+            return url
         }
         return baseURL
+    }
+
+    var isSelfHostedActive: Bool {
+        routingPolicy?.currentSelfHostedOverride() != nil
+    }
+
+    var selfHostedOwnerName: String? {
+        guard let override = routingPolicy?.currentSelfHostedOverride() else { return nil }
+        let trimmed = override.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "admin" : trimmed
+    }
+
+    var activeCapabilities: ServerCapabilities {
+        isSelfHostedActive ? .selfHostedKikoeru : .official
+    }
+
+    var preferredMediaRoute: AudioMediaRoute {
+        if let custom = routingPolicy?.currentSelfHostedOverride() {
+            return .selfHosted(headers: custom.additionalHeaders)
+        }
+        return .asmrOne
     }
 
     /// 按请求能力解析候选端点；未配置路由策略时只返回初始化时提供的端点。
@@ -305,14 +326,20 @@ final class APIClient: ObservableObject {
         if Self.isPureOfflineMode {
             throw AsmrAPIError.transport(URLError(.notConnectedToInternet))
         }
-        if capability.allowsMirrorFallback { await prepareRouting?() }
+        let selfHostedOverride = routingPolicy?.currentSelfHostedOverride()
+        if capability.allowsMirrorFallback && selfHostedOverride == nil { await prepareRouting?() }
         try Task.checkCancellation()
         let candidates: [APIEndpoint]
         let authSnapshot: AuthHandlers.Snapshot?
         if let candidateOverride {
             candidates = candidateOverride
-            authSnapshot = capability.requiresAuth
+            let useOfficialAuth = capability.requiresAuth && !candidateOverride.contains(where: { $0.kind == .selfHosted })
+            authSnapshot = useOfficialAuth
                 ? authHandlers.capture { candidateOverride }.0 : nil
+        } else if let selfHostedOverride {
+            // 自建服走独立 Token 与 Cookie，不触发官方站 401 注销流程。
+            candidates = [selfHostedOverride.endpoint]
+            authSnapshot = nil
         } else if capability.requiresAuth {
             let context = authHandlers.capture { routingCandidates(for: capability) }
             authSnapshot = context.0
@@ -334,7 +361,9 @@ final class APIClient: ObservableObject {
             do {
                 let url = try urlBuilder(endpoint)
                 let result = try await sendOnce(url: url, method: method, bodyData: bodyData,
-                                                 as: type, authSnapshot: authSnapshot)
+                                                 as: type, authSnapshot: authSnapshot,
+                                                 endpoint: endpoint,
+                                                 selfHostedOverride: endpoint.kind == .selfHosted ? selfHostedOverride : nil)
                 let elapsed = startedAt.duration(to: .now)
                 let elapsedMs = Int(elapsed.components.seconds * 1000)
                     + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
@@ -428,25 +457,37 @@ final class APIClient: ObservableObject {
                                          method: String,
                                          bodyData: Data?,
                                          as type: T.Type,
-                                         authSnapshot: AuthHandlers.Snapshot?) async throws -> T {
+                                         authSnapshot: AuthHandlers.Snapshot?,
+                                         endpoint: APIEndpoint,
+                                         selfHostedOverride: SelfHostedRouteOverride?) async throws -> T {
         if Self.isPureOfflineMode {
             throw AsmrAPIError.transport(URLError(.notConnectedToInternet))
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 15
-        // 官方服务器要求浏览器来源标识。
-        req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("https://www.asmr.one/", forHTTPHeaderField: "Referer")
-        req.setValue("https://www.asmr.one", forHTTPHeaderField: "Origin")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        if let authSnapshot {
-            guard let token = await authSnapshot.tokenProvider(), !token.isEmpty else {
-                throw AsmrAPIError.unauthorized
+        if endpoint.kind == .selfHosted {
+            req.setValue("Neiro", forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let selfHostedOverride {
+                for (key, value) in selfHostedOverride.additionalHeaders {
+                    req.setValue(value, forHTTPHeaderField: key)
+                }
             }
-            guard authHandlers.ifCurrent(authSnapshot) else { throw CancellationError() }
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        } else {
+            // 官方服务器要求浏览器来源标识。
+            req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://www.asmr.one/", forHTTPHeaderField: "Referer")
+            req.setValue("https://www.asmr.one", forHTTPHeaderField: "Origin")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+            if let authSnapshot {
+                guard let token = await authSnapshot.tokenProvider(), !token.isEmpty else {
+                    throw AsmrAPIError.unauthorized
+                }
+                guard authHandlers.ifCurrent(authSnapshot) else { throw CancellationError() }
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
         }
 
         if let bodyData {
@@ -454,12 +495,22 @@ final class APIClient: ObservableObject {
             req.httpBody = bodyData
         }
 
-        let (data, response) = try await AppNetworkSessions.shared.current(session).data(for: req)
-        return try await self.finish(data: data, response: response, as: type, authSnapshot: authSnapshot)
+        let (data, response) = try await AppNetworkSessions.shared.current(
+            session,
+            bypassProxy: endpoint.kind == .selfHosted
+        ).data(for: req)
+        return try await self.finish(
+            data: data,
+            response: response,
+            as: type,
+            authSnapshot: authSnapshot,
+            selfHostedOverride: endpoint.kind == .selfHosted ? selfHostedOverride : nil
+        )
     }
 
     private func finish<T: Decodable>(data: Data, response: URLResponse, as type: T.Type,
-                                      authSnapshot: AuthHandlers.Snapshot?) async throws -> T {
+                                      authSnapshot: AuthHandlers.Snapshot?,
+                                      selfHostedOverride: SelfHostedRouteOverride? = nil) async throws -> T {
         guard let http = response as? HTTPURLResponse else {
             throw AsmrAPIError.custom("无 HTTP 响应")
         }
@@ -467,15 +518,39 @@ final class APIClient: ObservableObject {
         if http.statusCode == 401 {
             // 登录请求的 401 表示凭据错误；只有携带会话认证的请求才清除现有会话。
             if let authSnapshot { await notifyUnauthorized(authSnapshot) }
+            if let selfHostedOverride {
+                let serverID = selfHostedOverride.serverID
+                let bearerToken = selfHostedOverride.bearerToken
+                await MainActor.run {
+                    SelfHostedServerStore.shared.markTokenInvalidated(
+                        forServerID: serverID,
+                        matchingToken: bearerToken
+                    )
+                }
+            }
             throw AsmrAPIError.unauthorized
         }
         guard (200..<300).contains(http.statusCode) else {
             let body = String(data: data, encoding: .utf8) ?? ""
             // 仅认证请求的响应体可表明令牌失效；普通服务错误与登录失败不应注销会话。
             let lower = body.lowercased()
-            if let authSnapshot, (lower.contains("jwt expired") || lower.contains("no authorization token was found")) {
-                await notifyUnauthorized(authSnapshot)
-                throw AsmrAPIError.unauthorized
+            if lower.contains("jwt expired") || lower.contains("no authorization token was found") {
+                if let authSnapshot {
+                    await notifyUnauthorized(authSnapshot)
+                }
+                if let selfHostedOverride {
+                    let serverID = selfHostedOverride.serverID
+                    let bearerToken = selfHostedOverride.bearerToken
+                    await MainActor.run {
+                        SelfHostedServerStore.shared.markTokenInvalidated(
+                            forServerID: serverID,
+                            matchingToken: bearerToken
+                        )
+                    }
+                }
+                if authSnapshot != nil || selfHostedOverride != nil {
+                    throw AsmrAPIError.unauthorized
+                }
             }
             if http.statusCode == 429 {
                 throw AsmrAPIError.rateLimited(retryAfter: HTTPRetryAfter.deadline(http.value(forHTTPHeaderField: "Retry-After")))
@@ -591,6 +666,16 @@ final class APIClient: ObservableObject {
         return base
             .appendingPathComponent("api/cover/\(workId)")
             .appendingQueryItem(URLQueryItem(name: "type", value: type))
+    }
+
+    /// 构造自建 Kikoeru 自定义播放列表封面 URL。
+    func playlistCustomCoverURL(id: String, version: String? = nil, baseURL: URL? = nil) -> URL {
+        let base = baseURL ?? effectiveBaseURL
+        var url = base.appendingPathComponent("api/playlists/\(id)/cover")
+        if let version, !version.isEmpty {
+            url = url.appendingQueryItem(URLQueryItem(name: "v", value: version))
+        }
+        return url
     }
 
     /// 构造流式播放 URL；可指定端点以固定 URL 的服务来源。

@@ -95,14 +95,19 @@ final class ExternalSourcesViewModel {
     private(set) var directoryNodes: [TrackNode] = []
     private(set) var isLoadingDirectoryNodes = false
     private(set) var directoryNodesError: String?
-    /// 保留外源弹窗关闭前最后查看的作品，供重开外源时展示「继续查看」恢复条。
-    private(set) var lastViewedWork: Work?
+    /// 按当前外源站点隔离保存最后查看的作品，切换站点时不串显其他站点条目。
+    var lastViewedWork: Work? {
+        lastViewedWorkByProvider[selectedProviderID]
+    }
+    private var lastViewedWorkByProvider: [String: Work] = [:]
 
     static let defaultPageSize = 20
 
     var totalPages: Int { pagination.totalPages(pageSize: pageSize) }
     var allowsPageSizeSelection: Bool { pagination.allowsPageSizeSelection }
     var isBrowsing: Bool { keyword.isEmpty && selectedKeywordFilters.isEmpty }
+    /// 仅在检索型来源或网盘搜索结果态展示「X 部」，目录树浏览态混合文件夹与文件故隐藏顶部总数。
+    var showsResultCountLabel: Bool { !(isDirectorySource && isBrowsing) }
     var showsAudienceFilter: Bool { selectedProviderID == ExternalSourceID.asmr18Fans }
     var showsJapaneseAsmrFilters: Bool { selectedProviderID == ExternalSourceID.japaneseAsmr }
     var showsJasmrFilters: Bool { selectedProviderID == ExternalSourceID.jasmr }
@@ -123,6 +128,47 @@ final class ExternalSourcesViewModel {
     var inlineDirectoryFiles: [TrackNode] {
         guard visibleDirectoryWork != nil else { return [] }
         return directoryNodes.filter { !$0.isFolder }
+    }
+
+    /// 目录浏览态把子文件夹与当前目录文件合并为统一分页切片，避免作者/合集目录一次铺开数百条文件。
+    func directoryFilesForCurrentPage(hidingSubtitles: Bool) -> [TrackNode] {
+        guard visibleDirectoryWork != nil else { return [] }
+        let allFiles = hidingSubtitles ? inlineDirectoryFiles.filter { !$0.isSubtitleFile } : inlineDirectoryFiles
+        guard isDirectorySource && isBrowsing else { return allFiles }
+        let folderTotal = pagination.totalCount ?? works.count
+        let size = max(1, pageSize)
+        let clampedPage = min(max(1, page), effectiveTotalPages(hidingSubtitles: hidingSubtitles))
+        let windowStart = (clampedPage - 1) * size
+        let windowEnd = windowStart + size
+        let fileStart = max(0, windowStart - folderTotal)
+        let fileEnd = min(allFiles.count, windowEnd - folderTotal)
+        guard fileStart < fileEnd else { return [] }
+        return Array(allFiles[fileStart..<fileEnd])
+    }
+
+    func effectiveTotalPages(hidingSubtitles: Bool) -> Int {
+        guard isDirectorySource && isBrowsing, visibleDirectoryWork != nil else {
+            return totalPages
+        }
+        let folderTotal = pagination.totalCount ?? works.count
+        let fileCount = (hidingSubtitles ? inlineDirectoryFiles.filter { !$0.isSubtitleFile } : inlineDirectoryFiles).count
+        return Pagination.pageCount(totalCount: folderTotal + fileCount, pageSize: max(1, pageSize))
+    }
+
+    func effectivePaginationTotalCount(hidingSubtitles: Bool) -> Int? {
+        guard isDirectorySource && isBrowsing, visibleDirectoryWork != nil else {
+            return totalCount
+        }
+        let folderTotal = pagination.totalCount ?? works.count
+        let fileCount = (hidingSubtitles ? inlineDirectoryFiles.filter { !$0.isSubtitleFile } : inlineDirectoryFiles).count
+        return folderTotal + fileCount
+    }
+
+    func effectiveAllowsPageSizeSelection() -> Bool {
+        if isDirectorySource && isBrowsing && visibleDirectoryWork != nil {
+            return true
+        }
+        return allowsPageSizeSelection
     }
 
     var isDirectoryRoot: Bool {
@@ -162,11 +208,15 @@ final class ExternalSourcesViewModel {
     @ObservationIgnored private(set) var metadataTask: Task<Void, Never>?
     @ObservationIgnored private var visibleEnrichDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var directoryNodesTask: Task<Void, Never>?
+    @ObservationIgnored private var directoryDurationTask: Task<[TrackNode], Never>?
+    private var attemptedDurationKeys: Set<String> = []
     private var appearedWorkKeys: Set<String> = []
     private var attemptedRichWorkKeys: Set<String> = []
     private var refreshingWorkKeys: Set<String> = []
+    private var metricsPrefetchedLocationKeys: Set<CacheKey> = []
     private static let metadataLogger = Logger(subsystem: "Neiro", category: "ExternalListMetadata")
     private static let metadataConcurrency = 3
+    private static let visibleEnrichChunkSize = 6
 
     private struct MetadataFetch: Sendable {
         let reference: SourceWorkRef
@@ -298,6 +348,13 @@ final class ExternalSourcesViewModel {
         selectedSortOrder = Self.defaultSortOrder(for: initial)
     }
 
+    deinit {
+        metadataTask?.cancel()
+        visibleEnrichDebounceTask?.cancel()
+        directoryNodesTask?.cancel()
+        directoryDurationTask?.cancel()
+    }
+
     static func defaultSortOrder(for providerID: String) -> ExternalSourceSortOrder {
         providerID == ExternalSourceID.asmrHentai ? .latestRelease : .latest
     }
@@ -323,7 +380,6 @@ final class ExternalSourcesViewModel {
     func beginProviderSwitch(_ providerID: String, keyword raw: String? = nil) {
         guard ExternalSourceID.allProviderIDs.contains(providerID),
               providerID != selectedProviderID else { return }
-        lastViewedWork = nil
         let location = resolvedLocation(forProvider: providerID, keyword: raw)
         metadataTask?.cancel()
         metadataTask = nil
@@ -333,6 +389,8 @@ final class ExternalSourcesViewModel {
         directoryLoadGeneration &+= 1
         directoryNodesTask?.cancel()
         directoryNodesTask = nil
+        directoryDurationTask?.cancel()
+        directoryDurationTask = nil
         isLoadingDirectoryNodes = false
         loadGeneration &+= 1
         failure = nil
@@ -353,7 +411,6 @@ final class ExternalSourcesViewModel {
     func selectProvider(_ providerID: String, keyword raw: String? = nil, forceReload: Bool = false) async {
         guard ExternalSourceID.allProviderIDs.contains(providerID),
               forceReload || providerID != selectedProviderID else { return }
-        lastViewedWork = nil
         let location = resolvedLocation(forProvider: providerID, keyword: raw)
         settings.setSelectedProviderID(providerID)
         _ = await perform(PageOperation(location: location, opensContentDirectly: false),
@@ -681,6 +738,8 @@ final class ExternalSourcesViewModel {
         directoryLoadGeneration &+= 1
         directoryNodesTask?.cancel()
         directoryNodesTask = nil
+        directoryDurationTask?.cancel()
+        directoryDurationTask = nil
         isLoadingDirectoryNodes = false
         isLoading = false
     }
@@ -755,11 +814,12 @@ final class ExternalSourcesViewModel {
     }
 
     func recordOpenedWork(_ work: Work) {
-        lastViewedWork = work
+        let key = work.sourceMount.map { "\($0.providerID)|\($0.instanceID)" } ?? selectedProviderID
+        lastViewedWorkByProvider[key] = work
     }
 
     func clearLastViewedWork() {
-        lastViewedWork = nil
+        lastViewedWorkByProvider.removeValue(forKey: selectedProviderID)
     }
 
     // MARK: - 浏览与检索
@@ -859,9 +919,22 @@ final class ExternalSourcesViewModel {
         do {
             try validateFilters(in: location, descriptor: provider.descriptor)
             if refreshCache {
+                let targetRJs = Array(Set(
+                    works.compactMap { $0.sourceMount?.catalogRJ }
+                    + cache.values
+                        .filter { $0.location.providerID == location.providerID }
+                        .flatMap { $0.works.compactMap { $0.sourceMount?.catalogRJ } }
+                ))
+                if !targetRJs.isEmpty {
+                    await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: targetRJs)
+                }
                 cache = cache.filter { $0.key.providerID != location.providerID }
+                metricsPrefetchedLocationKeys = metricsPrefetchedLocationKeys.filter { $0.providerID != location.providerID }
                 let providerPrefix = location.providerID + "::"
                 directoryNodeCache = directoryNodeCache.filter { !$0.key.hasPrefix(providerPrefix) }
+                attemptedDurationKeys = attemptedDurationKeys.filter { !$0.hasPrefix(providerPrefix) }
+                directoryDurationTask?.cancel()
+                directoryDurationTask = nil
                 categoryOptions.removeValue(forKey: location.providerID)
                 await provider.invalidateDirectoryCache()
                 guard isCurrent(generation, provider: provider) else { return nil }
@@ -887,6 +960,13 @@ final class ExternalSourcesViewModel {
             let response = try await provider.list(location.request)
             guard isCurrent(generation, provider: provider) else { return nil }
             let cached = try mappedPage(response, location: location, descriptor: provider.descriptor)
+            if refreshCache && provider.requiresListMetadataEnrichment {
+                let refreshedRJs = Array(Set(cached.works.compactMap { $0.sourceMount?.catalogRJ }))
+                if !refreshedRJs.isEmpty {
+                    await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: refreshedRJs)
+                    guard isCurrent(generation, provider: provider) else { return nil }
+                }
+            }
             let detail = try consume(cached, opensContentDirectly: operation.opensContentDirectly)
             cache[location.cacheKey] = cached
             if detail == nil {
@@ -1000,13 +1080,7 @@ final class ExternalSourcesViewModel {
         let location = cached.location
 
         if isBatchEnriched {
-            let visibleSubset = pendingWorks.filter { work in
-                guard let key = work.sourceMount?.identityKey else { return false }
-                return appearedWorkKeys.contains(key)
-            }
-            // 未触发滚屏可见回调前仅预加载首屏前 4 张卡片，其余保持扫光骨架并在滑入视口停留后按需拉取
-            let initialTargets = visibleSubset.isEmpty ? Array(pendingWorks.prefix(4)) : visibleSubset
-            startBatchEnrichment(targets: initialTargets, location: location, provider: provider, generation: generation)
+            startBatchEnrichment(location: location, provider: provider, generation: generation)
             return
         }
 
@@ -1061,7 +1135,8 @@ final class ExternalSourcesViewModel {
         let generation = loadGeneration
         visibleEnrichDebounceTask?.cancel()
         visibleEnrichDebounceTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(180))
+            // 放宽滚屏停留防抖至 380ms，避免百条大页快速滑动途中给一闪而过的卡片发请求。
+            try? await Task.sleep(for: .milliseconds(380))
             guard let self, !Task.isCancelled,
                   self.isCurrent(generation, provider: provider),
                   self.currentLocation(page: self.page) == location,
@@ -1069,20 +1144,19 @@ final class ExternalSourcesViewModel {
                 return
             }
             let currentWorks = self.cache[location.cacheKey]?.works ?? self.works
-            let targets = currentWorks.filter { work in
+            let hasVisibleTargets = currentWorks.contains { work in
                 guard let key = work.sourceMount?.identityKey else { return false }
                 return self.appearedWorkKeys.contains(key)
                     && !self.attemptedRichWorkKeys.contains(key)
                     && work.externalMetadata?.hasCatalogEnrichment != true
             }
-            guard !targets.isEmpty else { return }
-            self.startBatchEnrichment(targets: targets, location: location, provider: provider, generation: generation)
+            guard hasVisibleTargets else { return }
+            self.startBatchEnrichment(location: location, provider: provider, generation: generation)
         }
     }
 
-    private func startBatchEnrichment(targets: [Work], location: PageLocation,
+    private func startBatchEnrichment(location: PageLocation,
                                       provider: any ExternalSourceProvider, generation: UInt64) {
-        guard !targets.isEmpty else { return }
         isEnrichingMetadata = true
         metadataTask = Task { [weak self] in
             defer {
@@ -1092,22 +1166,59 @@ final class ExternalSourcesViewModel {
                     self.scheduleVisibleEnrichmentDebounce()
                 }
             }
-            let maxCooldownRetries = 2
-            for attempt in 0...maxCooldownRetries {
-                guard let self, self.isCurrent(generation, provider: provider),
-                      self.currentLocation(page: self.page) == location else { return }
-                let targetKeys = Set(targets.compactMap { $0.sourceMount?.identityKey })
-                let currentWorks = self.cache[location.cacheKey]?.works ?? self.works
-                let stepTargets = attempt == 0 ? targets : currentWorks.filter { work in
+            guard let self, self.isCurrent(generation, provider: provider),
+                  self.currentLocation(page: self.page) == location else { return }
+
+            // 阶段一：整页最多 1~2 次批量请求先补齐价格、销量、评分与评论数（最多 100 条/批）。
+            if !self.metricsPrefetchedLocationKeys.contains(location.cacheKey) {
+                let pageWorks = (self.cache[location.cacheKey]?.works ?? self.works).filter { work in
                     guard let key = work.sourceMount?.identityKey else { return false }
-                    return targetKeys.contains(key) && work.externalMetadata?.hasCatalogEnrichment != true
+                    return !self.attemptedRichWorkKeys.contains(key)
+                        && work.externalMetadata?.hasCatalogEnrichment != true
                 }
+                if !pageWorks.isEmpty {
+                    let metricsBatch = await provider.enrichCatalogBatchMetrics(pageWorks)
+                    guard self.isCurrent(generation, provider: provider),
+                          self.currentLocation(page: self.page) == location else { return }
+                    for detail in metricsBatch where detail.externalMetadata != nil {
+                        guard let mount = detail.sourceMount else { continue }
+                        let reference = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
+                        try? self.mergeListMetadata(detail, reference: reference, location: location)
+                    }
+                    self.metricsPrefetchedLocationKeys.insert(location.cacheKey)
+                }
+            }
+
+            // 阶段二：按 6 张卡片一小批补齐当前屏幕可见项的标签与声优，每批前重算视野以淘汰已滑走的卡片。
+            let maxCooldownRetries = 2
+            var cooldownRetries = 0
+            while !Task.isCancelled {
+                guard self.isCurrent(generation, provider: provider),
+                      self.currentLocation(page: self.page) == location else { return }
+                let currentWorks = self.cache[location.cacheKey]?.works ?? self.works
+                let allPending = currentWorks.filter { work in
+                    guard let key = work.sourceMount?.identityKey else { return false }
+                    return !self.attemptedRichWorkKeys.contains(key)
+                        && work.externalMetadata?.hasCatalogEnrichment != true
+                }
+                let visiblePending: [Work]
+                if self.appearedWorkKeys.isEmpty {
+                    visiblePending = Array(allPending.prefix(4))
+                } else {
+                    visiblePending = allPending.filter { work in
+                        guard let key = work.sourceMount?.identityKey else { return false }
+                        return self.appearedWorkKeys.contains(key)
+                    }
+                }
+                let stepTargets = Array(visiblePending.prefix(Self.visibleEnrichChunkSize))
                 guard !stepTargets.isEmpty else { return }
+
+                let targetKeys = Set(stepTargets.compactMap { $0.sourceMount?.identityKey })
                 self.isEnrichingMetadata = true
                 let enriched = await provider.enrichWorks(stepTargets)
                 guard self.isCurrent(generation, provider: provider),
                       self.currentLocation(page: self.page) == location else { return }
-                for detail in enriched {
+                for detail in enriched where detail.externalMetadata != nil {
                     guard let mount = detail.sourceMount else { continue }
                     let reference = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
                     try? self.mergeListMetadata(detail, reference: reference, location: location)
@@ -1120,13 +1231,15 @@ final class ExternalSourcesViewModel {
                 }
                 if remainingTargets.isEmpty {
                     targetKeys.forEach { self.attemptedRichWorkKeys.insert($0) }
-                    return
+                    cooldownRetries = 0
+                    continue
                 }
-                guard attempt < maxCooldownRetries, let cooldownSeconds = cooldown else {
-                    // DLsite 正常无返回值时不永久锁死在骨架态，允许渲染源站原有信息或长按手动再刷新
+                guard cooldownRetries < maxCooldownRetries, let cooldownSeconds = cooldown else {
+                    // DLsite 正常无返回值时不永久锁死在骨架态，允许渲染源站原有信息或长按手动再刷新。
                     targetKeys.forEach { self.attemptedRichWorkKeys.insert($0) }
                     return
                 }
+                cooldownRetries += 1
                 self.isEnrichingMetadata = false
                 let delaySeconds = min(max(cooldownSeconds, 1) + 1, 95)
                 try? await Task.sleep(for: .seconds(delaySeconds))
@@ -1223,8 +1336,92 @@ final class ExternalSourcesViewModel {
         if visibleDirectoryWork == nil {
             directoryNodes = []
             directoryNodesError = nil
+            directoryDurationTask?.cancel()
+            directoryDurationTask = nil
             isLoadingDirectoryNodes = false
         }
+    }
+
+    /// 懒探测当前可见分页内的音视频时长并回写节点缓存，不阻塞列表首屏展示或播放起播。
+    func enrichVisibleDirectoryDurationsIfNeeded(for visibleNodes: [TrackNode]) async {
+        guard isDirectorySource,
+              !isLoadingDirectoryNodes,
+              let work = visibleDirectoryWork,
+              let mount = work.sourceMount,
+              let provider = registry.provider(for: mount) else {
+            return
+        }
+        let cacheKey = selectedProviderID + "::" + ExternalSourceIdentity.keyComponent(mount.rawWorkKey)
+        let pending = visibleNodes.filter { node in
+            guard !node.isFolder,
+                  node.isAudio || node.fileExtension == "m3u8",
+                  (node.duration ?? 0) <= 0,
+                  ExternalAudioDurationParser.supportsExtension(node.fileExtension),
+                  let rawKey = node.sourceTrackMount?.rawTrackKey,
+                  !rawKey.isEmpty else {
+                return false
+            }
+            let attemptKey = "\(cacheKey)::\(ExternalSourceIdentity.keyComponent(rawKey))"
+            return !attemptedDurationKeys.contains(attemptKey)
+        }
+        guard !pending.isEmpty else { return }
+
+        directoryDurationTask?.cancel()
+        let expectedGeneration = directoryLoadGeneration
+        let expectedIdentity = mount.identityKey
+        let ref = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
+        let task = Task<[TrackNode], Never> { [provider] in
+            await provider.enrichTracks(pending, ref: ref)
+        }
+        directoryDurationTask = task
+        let enriched = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        guard !Task.isCancelled,
+              directoryLoadGeneration == expectedGeneration,
+              visibleDirectoryWork?.sourceMount?.identityKey == expectedIdentity else {
+            return
+        }
+        for node in pending {
+            if let rawKey = node.sourceTrackMount?.rawTrackKey {
+                attemptedDurationKeys.insert("\(cacheKey)::\(ExternalSourceIdentity.keyComponent(rawKey))")
+            }
+        }
+        var durationsByTrackKey: [String: Double] = [:]
+        for node in enriched {
+            if let rawKey = node.sourceTrackMount?.rawTrackKey,
+               let duration = node.duration, duration > 0 {
+                durationsByTrackKey[ExternalSourceIdentity.keyComponent(rawKey)] = duration
+            }
+        }
+        guard !durationsByTrackKey.isEmpty else { return }
+        let updatedNodes: [TrackNode] = directoryNodes.map { node in
+            guard let rawKey = node.sourceTrackMount?.rawTrackKey,
+                  let duration = durationsByTrackKey[ExternalSourceIdentity.keyComponent(rawKey)],
+                  (node.duration ?? 0) <= 0,
+                  let patched = try? TrackNode(
+                      type: node.type,
+                      title: node.title,
+                      hash: node.hash,
+                      work: node.work,
+                      workTitle: node.workTitle,
+                      mediaStreamUrl: node.mediaStreamUrl,
+                      mediaDownloadUrl: node.mediaDownloadUrl,
+                      size: node.size,
+                      duration: duration,
+                      children: node.children,
+                      sourceTrackMount: node.sourceTrackMount,
+                      sourceModifiedAt: node.sourceModifiedAt,
+                      formatHint: node.formatHint
+                  ) else {
+                return node
+            }
+            return patched
+        }
+        directoryNodes = updatedNodes
+        directoryNodeCache[cacheKey] = updatedNodes
     }
 
     private func scheduleInlineDirectoryNodesLoadIfNeeded() {
@@ -1246,7 +1443,12 @@ final class ExternalSourcesViewModel {
             return
         }
         let cacheKey = selectedProviderID + "::" + ExternalSourceIdentity.keyComponent(mount.rawWorkKey)
-        if !forceRefresh, let cachedNodes = directoryNodeCache[cacheKey] {
+        if forceRefresh {
+            let attemptPrefix = cacheKey + "::"
+            attemptedDurationKeys = attemptedDurationKeys.filter { !$0.hasPrefix(attemptPrefix) }
+            directoryDurationTask?.cancel()
+            directoryDurationTask = nil
+        } else if let cachedNodes = directoryNodeCache[cacheKey] {
             directoryNodes = cachedNodes
             directoryNodesError = nil
             isLoadingDirectoryNodes = false

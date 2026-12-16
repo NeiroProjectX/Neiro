@@ -18,6 +18,8 @@ enum SettingsSymbol: CaseIterable {
     case language
     case playerSettings
     case playerPaging
+    case systemVolume
+    case blockSpeaker
     case networkMirror
     case storage
     case disguise
@@ -31,6 +33,8 @@ enum SettingsSymbol: CaseIterable {
     case hideWorkSubtitles
     case checkUpdates
     case runtimeLogs
+    case interactionPresets
+    case localAudio
 
     /// 保持向前兼容的别名
     static var playerSection: SettingsSymbol { .playerSettings }
@@ -51,6 +55,8 @@ enum SettingsSymbol: CaseIterable {
         case .language: "界面语言"
         case .playerSettings: "播放器设置"
         case .playerPaging: "音频拾忆"
+        case .systemVolume: "系统音量"
+        case .blockSpeaker: "禁用扬声器"
         case .networkMirror: "网络代理"
         case .storage: "存储管理"
         case .disguise: "锁屏伪装"
@@ -64,6 +70,8 @@ enum SettingsSymbol: CaseIterable {
         case .hideWorkSubtitles: "隐藏详情字幕"
         case .checkUpdates: "检查更新"
         case .runtimeLogs: "运行日志"
+        case .interactionPresets: "交互预设"
+        case .localAudio: "本地音频"
         }
     }
 
@@ -87,6 +95,8 @@ enum SettingsSymbol: CaseIterable {
         case .language: "character.bubble"
         case .playerSettings: "play.square"
         case .playerPaging: "sparkles.rectangle.stack"
+        case .systemVolume: "speaker.wave.2"
+        case .blockSpeaker: "speaker.slash"
         case .networkMirror: "arrow.triangle.swap"
         case .storage: "internaldrive"
         case .disguise: "lock.shield"
@@ -101,6 +111,8 @@ enum SettingsSymbol: CaseIterable {
         case .hideWorkSubtitles: "text.badge.minus"
         case .checkUpdates: "arrow.down.circle"
         case .runtimeLogs: "list.bullet.rectangle"
+        case .interactionPresets: "slider.horizontal.2.square"
+        case .localAudio: "music.note.house"
         }
     }
 }

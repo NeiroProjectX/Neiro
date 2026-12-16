@@ -84,16 +84,39 @@ actor JasmrSourceProvider: ExternalSourceProvider {
         )
     }
 
+    func enrichCatalogBatchMetrics(_ works: [Work]) async -> [Work] {
+        let rjs = catalogRJs(in: works)
+        guard !rjs.isEmpty else { return works }
+        var ajaxMap: [String: ExternalDLsiteProduct] = [:]
+        for start in stride(from: 0, to: rjs.count, by: 100) {
+            let chunk = Array(rjs[start..<min(start + 100, rjs.count)])
+            if let fetched = try? await dlsiteClient.products(for: chunk) {
+                for (k, v) in fetched { ajaxMap[k] = v }
+            }
+        }
+        guard !ajaxMap.isEmpty else { return works }
+        return works.map { work in
+            guard let mount = work.sourceMount, mount.belongs(to: descriptor),
+                  let rj = mount.catalogRJ, let ajax = ajaxMap[rj] else {
+                return work
+            }
+            return mergeHybridMetadata(
+                into: work,
+                ajax: ajax,
+                rich: nil,
+                deferEnrichmentCompletion: false,
+                marksCatalogEnriched: false
+            )
+        }
+    }
+
     /// 列表批量丰富：用 DLsite 补齐封面/评分/销量/售价/发售日与缺失标签，保留 JASMR 三语标题与章节。
     func enrichWorks(_ works: [Work]) async -> [Work] {
-        let rjs = Array(Set(works.compactMap { work -> String? in
-            guard work.sourceMount?.belongs(to: descriptor) == true else { return nil }
-            return work.sourceMount?.catalogRJ
-        })).sorted()
+        let rjs = catalogRJs(in: works)
         guard !rjs.isEmpty else { return works }
 
         let ajaxMap = (try? await dlsiteClient.products(for: Array(rjs.prefix(100)))) ?? [:]
-        let richMap = await fetchRichProducts(for: rjs)
+        let richMap = await fetchRichProducts(for: rjs, allowHTMLFallback: false)
         let isCooldownActive = await dlsiteClient.isCooldownActive
 
         return works.map { work in
@@ -105,9 +128,16 @@ actor JasmrSourceProvider: ExternalSourceProvider {
                 into: work,
                 ajax: ajaxMap[rj],
                 rich: richMap[rj],
-                deferEnrichmentCompletion: richMap[rj] == nil && isCooldownActive
+                deferEnrichmentCompletion: (richMap[rj] == nil || (ajaxMap[rj] == nil && richMap[rj]?.needsMetricsSupplement == true)) && isCooldownActive
             )
         }
+    }
+
+    private func catalogRJs(in works: [Work]) -> [String] {
+        Array(Set(works.compactMap { work -> String? in
+            guard work.sourceMount?.belongs(to: descriptor) == true else { return nil }
+            return work.sourceMount?.catalogRJ
+        })).sorted()
     }
 
     func fetchWork(ref: SourceWorkRef) async throws -> Work {
@@ -279,19 +309,19 @@ actor JasmrSourceProvider: ExternalSourceProvider {
         return data
     }
 
-    private func fetchRichProducts(for rjs: [String]) async -> [String: ExternalDLsiteRichProduct] {
+    private func fetchRichProducts(for rjs: [String], allowHTMLFallback: Bool = false) async -> [String: ExternalDLsiteRichProduct] {
         await withTaskGroup(of: (String, ExternalDLsiteRichProduct?).self) { group in
             var iterator = rjs.makeIterator()
             for _ in 0..<3 {
                 if let rj = iterator.next() {
-                    group.addTask { [dlsiteClient] in (rj, try? await dlsiteClient.richProduct(for: rj)) }
+                    group.addTask { [dlsiteClient] in (rj, try? await dlsiteClient.richProduct(for: rj, allowHTMLFallback: allowHTMLFallback)) }
                 }
             }
             var result: [String: ExternalDLsiteRichProduct] = [:]
             for await (rj, rich) in group {
                 if let rich { result[rj] = rich }
                 if let next = iterator.next() {
-                    group.addTask { [dlsiteClient] in (next, try? await dlsiteClient.richProduct(for: next)) }
+                    group.addTask { [dlsiteClient] in (next, try? await dlsiteClient.richProduct(for: next, allowHTMLFallback: allowHTMLFallback)) }
                 }
             }
             return result
@@ -335,7 +365,8 @@ actor JasmrSourceProvider: ExternalSourceProvider {
     private func mergeHybridMetadata(into work: Work,
                                      ajax: ExternalDLsiteProduct?,
                                      rich: ExternalDLsiteRichProduct?,
-                                     deferEnrichmentCompletion: Bool = false) -> Work {
+                                     deferEnrichmentCompletion: Bool = false,
+                                     marksCatalogEnriched: Bool = true) -> Work {
         let existing = work.externalMetadata
         let existingVariants = existing?.localizedVariants ?? [:]
         var mergedVariants: [ExternalSourceContentLanguage: ExternalLocalizedVariant] = [:]
@@ -391,9 +422,10 @@ actor JasmrSourceProvider: ExternalSourceProvider {
             officialPrice: ajax?.officialPrice ?? rich?.officialPrice ?? existing?.officialPrice,
             isOnSale: ajax?.isSale ?? rich?.isSale ?? existing?.isOnSale ?? false,
             discountRate: ajax?.discountRate ?? rich?.discountRate ?? existing?.discountRate,
-            rating: ajax?.rateAverage2dp ?? ajax?.rateAverage ?? existing?.rating,
-            ratingCount: ajax?.rateCount ?? existing?.ratingCount,
-            salesCount: ajax?.dlCount ?? existing?.salesCount,
+            rating: ajax?.rateAverage2dp ?? ajax?.rateAverage ?? rich?.rateAverage2dp ?? rich?.rateAverage ?? existing?.rating,
+            ratingCount: ajax?.rateCount ?? rich?.rateCount ?? existing?.ratingCount,
+            reviewCount: ajax?.reviewCount ?? rich?.reviewCount ?? existing?.reviewCount,
+            salesCount: ajax?.dlCount ?? rich?.dlCount ?? existing?.salesCount,
             releaseDate: ajax?.registDate ?? rich?.registDate ?? existing?.releaseDate,
             publishedDate: existing?.publishedDate,
             updatedDate: existing?.updatedDate,
@@ -406,9 +438,11 @@ actor JasmrSourceProvider: ExternalSourceProvider {
             voiceActors: defaultVAs,
             ageRating: resolvedAge,
             totalDurationSeconds: existing?.totalDurationSeconds,
-            hasCatalogEnrichment: deferEnrichmentCompletion
-                ? (rich != nil || existing?.hasCatalogEnrichment == true)
-                : (ajax != nil || rich != nil || existing?.hasCatalogEnrichment == true),
+            hasCatalogEnrichment: !marksCatalogEnriched
+                ? (existing?.hasCatalogEnrichment == true)
+                : (deferEnrichmentCompletion
+                    ? ((rich != nil && (ajax != nil || rich?.needsMetricsSupplement != true)) || existing?.hasCatalogEnrichment == true)
+                    : (ajax != nil || rich != nil || existing?.hasCatalogEnrichment == true)),
             localizedVariants: mergedVariants
         )
 
@@ -419,7 +453,7 @@ actor JasmrSourceProvider: ExternalSourceProvider {
                 rawWorkKey: $0.rawWorkKey,
                 catalogRJ: $0.catalogRJ,
                 sourcePageURL: $0.sourcePageURL,
-                coverURL: $0.coverURL ?? ExternalDLsiteArtwork.coverURL(catalogRJ: $0.catalogRJ),
+                coverURL: $0.coverURL ?? rich?.normalizedCoverURL ?? ExternalDLsiteArtwork.coverURL(catalogRJ: $0.catalogRJ),
                 displayTitle: defaultTitle.isEmpty ? $0.displayTitle : defaultTitle,
                 sourceBadge: $0.sourceBadge
             )

@@ -31,8 +31,44 @@ final class MediaDataLoader {
 
     /// 加载数据；请求头由来源上下文提供，默认与 asmr.one 既有行为一致。
     func load(from urlString: String, context: SourceRequestContext = .asmrOne) async {
-        guard let url = URL(string: urlString) else {
+        let resolvedBase = context.isSelfHosted ? SelfHostedServerStore.shared.activeServer?.baseURL : nil
+        guard let url = SelfHostedServerStore.resolveURLString(urlString, against: resolvedBase) else {
             state = .error("无效的地址")
+            return
+        }
+        if url.isFileURL {
+            state = .loading
+            elapsedSeconds = 0
+            let resolvedPath = LocalAudioPathResolver.resolveExistingPath(url.path) ?? url.path
+            let canonical = URL(fileURLWithPath: resolvedPath).standardizedFileURL.resolvingSymlinksInPath().path
+            var allowedRoots: [String] = []
+            if let sharedWorks = LocalAudioLibraryStore.shared.worksDirectoryURL {
+                allowedRoots.append(sharedWorks.standardizedFileURL.resolvingSymlinksInPath().path + "/")
+            }
+            if let defaultWorks = LocalAudioPathResolver.defaultWorksDirectory() {
+                allowedRoots.append(defaultWorks.standardizedFileURL.resolvingSymlinksInPath().path + "/")
+            }
+            guard allowedRoots.contains(where: { canonical.hasPrefix($0) }) else {
+                state = .error("无效的地址")
+                return
+            }
+            do {
+                let data = try await Task.detached(priority: .utility) {
+                    let targetURL = URL(fileURLWithPath: canonical)
+                    let fileSize = (try? targetURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    if fileSize > 128 * 1024 * 1024 {
+                        throw CocoaError(.fileReadTooLarge)
+                    }
+                    return try Data(contentsOf: targetURL, options: .mappedIfSafe)
+                }.value
+                guard !data.isEmpty else {
+                    state = .error("空响应")
+                    return
+                }
+                state = .loaded(data)
+            } catch {
+                state = .error(NetworkErrorText.message(for: error, fallback: "读取本地文件失败"))
+            }
             return
         }
         state = .loading
@@ -41,7 +77,7 @@ final class MediaDataLoader {
         do {
             var req = URLRequest(url: url)
             context.apply(to: &req)
-            let (data, response) = try await AppNetworkSessions.shared.current(Self.session).data(for: req)
+            let (data, response) = try await AppNetworkSessions.shared.current(Self.session, bypassProxy: context.isSelfHosted).data(for: req)
             stopTimer()
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 state = .error("HTTP \(http.statusCode)")

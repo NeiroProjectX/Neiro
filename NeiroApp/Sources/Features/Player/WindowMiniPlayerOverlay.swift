@@ -21,6 +21,7 @@ final class WindowMiniPlayerOverlay {
     @ObservationIgnored private let playbackAvailable: @MainActor () -> Bool
     @ObservationIgnored private var isRefreshing = false
     @ObservationIgnored private var sceneActive = true
+    @ObservationIgnored private var wasHiddenForSplash = false
 
     init(player: AudioPlayerService? = nil, playbackAvailable: (@MainActor () -> Bool)? = nil) {
         let player = player ?? .shared
@@ -52,16 +53,17 @@ final class WindowMiniPlayerOverlay {
         var coordinator: PlayerPresentationCoordinator
         var environment: Appearance
         var blocked: Bool
+        var hiddenForSplash: Bool
         var canActivate: Bool
         var activate: (CGRect) -> Void
         var anchor: PlayerTransitionSourceAnchor?
         var onFrame: ((CGRect) -> Void)?
         var revision = 0
         init(controller: WindowMiniPlayerRegistrationController, coordinator: PlayerPresentationCoordinator,
-             environment: EnvironmentValues, blocked: Bool, canActivate: Bool,
+             environment: EnvironmentValues, blocked: Bool, hiddenForSplash: Bool, canActivate: Bool,
              anchor: PlayerTransitionSourceAnchor?, onFrame: ((CGRect) -> Void)?, activate: @escaping (CGRect) -> Void) {
             self.controller = controller; self.coordinator = coordinator; self.environment = Appearance(environment)
-            self.blocked = blocked; self.canActivate = canActivate; self.anchor = anchor
+            self.blocked = blocked; self.hiddenForSplash = hiddenForSplash; self.canActivate = canActivate; self.anchor = anchor
             self.onFrame = onFrame; self.activate = activate
         }
     }
@@ -79,20 +81,39 @@ final class WindowMiniPlayerOverlay {
 
     fileprivate func update(_ controller: WindowMiniPlayerRegistrationController,
                             coordinator: PlayerPresentationCoordinator, environment: EnvironmentValues,
-                            blocked: Bool, canActivate: Bool, anchor: PlayerTransitionSourceAnchor?,
+                            blocked: Bool, hiddenForSplash: Bool = false, canActivate: Bool, anchor: PlayerTransitionSourceAnchor?,
                             onFrame: ((CGRect) -> Void)?, activate: @escaping (CGRect) -> Void) {
         let id = ObjectIdentifier(controller)
         let appearance = Appearance(environment)
         let entry = entries[id] ?? Entry(controller: controller, coordinator: coordinator, environment: environment,
-                                         blocked: blocked, canActivate: canActivate, anchor: anchor,
+                                         blocked: blocked, hiddenForSplash: hiddenForSplash, canActivate: canActivate, anchor: anchor,
                                          onFrame: onFrame, activate: activate)
         let contentChanged = entry.coordinator !== coordinator || entry.environment != appearance
         entry.coordinator = coordinator; entry.environment = appearance; entry.blocked = blocked
-        entry.canActivate = canActivate; entry.activate = activate; entry.anchor = anchor; entry.onFrame = onFrame
+        entry.hiddenForSplash = hiddenForSplash; entry.canActivate = canActivate
+        entry.activate = activate; entry.anchor = anchor; entry.onFrame = onFrame
         // 生命周期和布局重算不重新配置玻璃内容，避免回前台时重建材质产生闪烁。
         if contentChanged { entry.revision += 1 }
         entries[id] = entry
+        // 弹窗关闭过渡期推迟交接，等转场 completion 统一刷新，避免松手瞬间跨容器抢帧。
+        guard !hasActiveDismissalTransition else { return }
         refresh()
+    }
+
+    private var hasActiveDismissalTransition: Bool {
+        if !transitionIDs.isEmpty { return true }
+        var current = window?.rootViewController?.presentedViewController
+        while let modal = current {
+            if Self.isModalDismissing(modal) { return true }
+            current = modal.presentedViewController
+        }
+        return false
+    }
+
+    private static func isModalDismissing(_ modal: UIViewController) -> Bool {
+        if modal.isBeingDismissed { return true }
+        guard let coordinator = modal.transitionCoordinator else { return false }
+        return coordinator.isInteractive || coordinator.viewController(forKey: .from) === modal
     }
 
     fileprivate func remove(_ controller: WindowMiniPlayerRegistrationController) {
@@ -105,14 +126,16 @@ final class WindowMiniPlayerOverlay {
 
     fileprivate func observeTransition(_ controller: UIViewController) {
         guard let transition = controller.transitionCoordinator, transition.isAnimated else { refresh(); return }
+        let dismissing = isControllerOrAncestorBeingDismissed(controller)
+            || Self.isTransitionDismissingAncestor(of: controller, transition: transition)
         let id = ObjectIdentifier(transition as AnyObject)
         guard transitionIDs.insert(id).inserted else {
-            if !transition.isInteractive { refresh() }
+            if !transition.isInteractive, !dismissing { refresh() }
             return
         }
         let registered = transition.animate(alongsideTransition: { [weak self] context in
-            // 交互式手势中跳过同步刷新，待转场完成后再核对状态。
-            if !context.isInteractive {
+            // 交互期及关闭动画首帧跳过刷新与跨容器搬移，待转场完成后再统一交接。
+            if !context.isInteractive, !dismissing {
                 self?.refresh()
             }
         }) { [weak self] context in
@@ -125,9 +148,31 @@ final class WindowMiniPlayerOverlay {
             DispatchQueue.main.async { [weak self] in self?.refresh() }
         }
         if !registered { transitionIDs.remove(id) }
-        if !transition.isInteractive {
+        if !transition.isInteractive, !dismissing {
             refresh()
         }
+    }
+
+    private static func isTransitionDismissingAncestor(
+        of controller: UIViewController,
+        transition: UIViewControllerTransitionCoordinator
+    ) -> Bool {
+        guard let fromVC = transition.viewController(forKey: .from) else { return false }
+        var current: UIViewController? = controller
+        while let c = current {
+            if c === fromVC { return true }
+            current = c.parent ?? c.presentingViewController
+        }
+        return false
+    }
+
+    private func isControllerOrAncestorBeingDismissed(_ controller: UIViewController) -> Bool {
+        var current: UIViewController? = controller
+        while let c = current {
+            if c.isBeingDismissed { return true }
+            current = c.parent
+        }
+        return false
     }
 
     fileprivate func refresh() {
@@ -192,9 +237,30 @@ final class WindowMiniPlayerOverlay {
             // 后续未登记的原生 modal 仍位于整个当前呈现之上。
             if ownsTopPresentation, container.subviews.last !== bar { container.bringSubviewToFront(bar) }
         }
-        // 浮层只隔离交互，不能把底下的播放条从视觉或系统快照中撤掉。
-        bar.isHidden = false
-        bar.accessibilityElementsHidden = !sceneActive || !ownsTopPresentation || selected.blocked || !selected.canActivate
+        let hideForSplash = selected.hiddenForSplash || entries.values.contains { $0.hiddenForSplash }
+        if hideForSplash {
+            // 开屏期间彻底隐藏窗口级播放条，结束后再淡出显露，避免压盖开屏视觉。
+            wasHiddenForSplash = true
+            bar.isHidden = true
+            bar.alpha = 0
+        } else {
+            // 浮层只隔离交互，不能把底下的播放条从视觉或系统快照中撤掉。
+            bar.isHidden = false
+            if wasHiddenForSplash {
+                wasHiddenForSplash = false
+                let reduceMotion = UIAccessibility.isReduceMotionEnabled || selected.coordinator.reduceMotion
+                if reduceMotion || bar.window == nil {
+                    bar.alpha = 1
+                } else {
+                    UIView.animate(withDuration: 0.24, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                        self.bar.alpha = 1
+                    }
+                }
+            } else {
+                bar.alpha = 1
+            }
+        }
+        bar.accessibilityElementsHidden = hideForSplash || !sceneActive || !ownsTopPresentation || selected.blocked || !selected.canActivate
         bar.canReceiveTouch = { [weak self, weak selected] in
             guard let self, let selected else { return false }
             return self.canUsePlaybackControls(selected)
@@ -241,7 +307,7 @@ final class WindowMiniPlayerOverlay {
     }
 
     private func canUsePlaybackControls(_ entry: Entry) -> Bool {
-        guard active === entry, sceneActive, !entry.blocked, entry.coordinator.phase == .mini,
+        guard active === entry, sceneActive, !entry.blocked, !entry.hiddenForSplash, entry.coordinator.phase == .mini,
               playbackAvailable(), let controller = entry.controller,
               entries[ObjectIdentifier(controller)] === entry, let window,
               window.windowScene?.activationState == .foregroundActive else { return false }
@@ -324,7 +390,8 @@ struct WindowMiniPlayerRegistration: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: WindowMiniPlayerRegistrationController, context: Context) {
         overlay.update(controller, coordinator: coordinator, environment: context.environment,
-                       blocked: blocked, canActivate: canActivate, anchor: anchor, onFrame: onFrame, activate: onActivate)
+                       blocked: blocked, hiddenForSplash: context.environment.isLaunchSplashActive,
+                       canActivate: canActivate, anchor: anchor, onFrame: onFrame, activate: onActivate)
     }
     static func dismantleUIViewController(_ controller: WindowMiniPlayerRegistrationController, coordinator: ()) {
         controller.overlay?.remove(controller)
@@ -363,13 +430,19 @@ final class WindowMiniPlayerRegistrationController: UIViewController {
         var current: UIViewController? = self
         while let c = current {
             if c.isBeingDismissed { return true }
-            if let transition = c.transitionCoordinator, transition.isInteractive { return true }
+            if let transition = c.transitionCoordinator,
+               transition.isInteractive || transition.viewController(forKey: .from) === c {
+                return true
+            }
             current = c.parent ?? c.presentingViewController
         }
         var presented = owner?.presentedViewController
         while let modal = presented {
             if modal.isBeingDismissed { return true }
-            if let transition = modal.transitionCoordinator, transition.isInteractive { return true }
+            if let transition = modal.transitionCoordinator,
+               transition.isInteractive || transition.viewController(forKey: .from) === modal {
+                return true
+            }
             presented = modal.presentedViewController
         }
         return false

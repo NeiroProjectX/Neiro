@@ -416,6 +416,7 @@ struct AnnualListeningHeatmap: View {
                     }
                     .padding(.leading, 2)
                     .padding(.trailing, 18)
+                    .padding(.vertical, 2)
                 }
                 .onAppear {
                     guard positionedYear != year else { return }
@@ -565,8 +566,8 @@ struct AnnualListeningHeatmap: View {
                 .frame(width: cellSize, height: cellSize)
                 .overlay(
                     RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                        .stroke(AnnualHeatPalette.selectionStroke(isDark: colorScheme == .dark),
-                                lineWidth: isSel ? 1.5 : 0)
+                        .strokeBorder(AnnualHeatPalette.selectionStroke(isDark: colorScheme == .dark),
+                                      lineWidth: isSel ? 1.5 : 0)
                 )
                 .contentShape(Rectangle())
                 .onTapGesture { selectedDay = cell.date }

@@ -100,4 +100,26 @@ final class NetworkRouteManagerTests: XCTestCase {
         XCTAssertEqual(siteMap["asmrmoon"], "https://asmrmoon.com")
         XCTAssertEqual(siteMap["asmrgay"], "https://www.asmrgay.com")
     }
+
+    @MainActor
+    func testExternalSiteSingleProbeAndClearRespectOfflineMode() throws {
+        let manager = NetworkRouteManager.shared
+        let defaults = UserDefaults.standard
+        let previousOffline = defaults.object(forKey: APIClient.pureOfflineModeKey)
+        defaults.set(true, forKey: APIClient.pureOfflineModeKey)
+        defer {
+            manager.clearExternalLatencies()
+            if let previousOffline {
+                defaults.set(previousOffline, forKey: APIClient.pureOfflineModeKey)
+            } else {
+                defaults.removeObject(forKey: APIClient.pureOfflineModeKey)
+            }
+        }
+
+        manager.clearExternalLatencies()
+        let firstSite = try XCTUnwrap(ExternalSourcePingItem.allSites.first)
+        manager.measureExternalSite(firstSite)
+        XCTAssertFalse(manager.isMeasuringExternalSite(firstSite.id))
+        XCTAssertTrue(manager.externalLatencies.isEmpty)
+    }
 }

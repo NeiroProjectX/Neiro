@@ -10,6 +10,8 @@ struct AListInstanceProfile: Sendable, Equatable {
     let instanceID: String
     let displayName: String
     let baseURL: URL
+    /// 同一后端的备选镜像基址；按顺序与 `baseURL` 组成轮换列表。
+    let mirrorBaseURLs: [URL]
     /// DLsite 图床基址，用于目录名含番号时补封面。
     let coverBaseURL: URL?
     /// 站点提供的缺省作品封面；不用于判断目录是否为作品。
@@ -19,7 +21,42 @@ struct AListInstanceProfile: Sendable, Equatable {
     /// 目录列表是否要求路径带前导斜杠。
     let requiresLeadingSlash: Bool
 
+    init(providerID: String,
+         instanceID: String,
+         displayName: String,
+         baseURL: URL,
+         mirrorBaseURLs: [URL] = [],
+         coverBaseURL: URL?,
+         fallbackCoverURL: URL?,
+         mediaURLIsSigned: Bool,
+         requiresLeadingSlash: Bool) {
+        self.providerID = providerID
+        self.instanceID = instanceID
+        self.displayName = displayName
+        self.baseURL = baseURL
+        self.mirrorBaseURLs = mirrorBaseURLs
+        self.coverBaseURL = coverBaseURL
+        self.fallbackCoverURL = fallbackCoverURL
+        self.mediaURLIsSigned = mediaURLIsSigned
+        self.requiresLeadingSlash = requiresLeadingSlash
+    }
+
     var identityKey: String { "\(providerID)|\(instanceID)" }
+
+    /// 去重后的 HTTPS 候选域名列表（主基址优先，依次接镜像基址）。
+    var candidateBaseURLs: [URL] {
+        var seen: Set<String> = []
+        var result: [URL] = []
+        for url in [baseURL] + mirrorBaseURLs {
+            guard url.scheme?.lowercased() == "https",
+                  let host = url.host?.lowercased(), !host.isEmpty else { continue }
+            let key = "\(host):\(url.port ?? 443)"
+            if seen.insert(key).inserted {
+                result.append(url)
+            }
+        }
+        return result.isEmpty ? [baseURL] : result
+    }
 
     /// asmrmoon.com（AList V3）：`raw_url` 带 `sign`，同域 `/p/` 代理每次重签。
     static let asmrMoon = AListInstanceProfile(
@@ -40,6 +77,12 @@ struct AListInstanceProfile: Sendable, Equatable {
         instanceID: ExternalSourceID.alistGayInstance,
         displayName: ExternalSourceID.displayName(for: ExternalSourceID.alistGay),
         baseURL: URL(string: "https://www.asmrgay.com")!,
+        mirrorBaseURLs: [
+            URL(string: "https://asmr.gay")!,
+            URL(string: "https://www.asmr.pw")!,
+            URL(string: "https://www.asmr.date")!,
+            URL(string: "https://www.asmrgay.net")!,
+        ],
         coverBaseURL: nil,
         fallbackCoverURL: nil,
         mediaURLIsSigned: false,
@@ -181,6 +224,11 @@ enum AListPaths {
 final class AListSourceProvider: ExternalSourceProvider {
     static let audioExtensions: Set<String> = ["mp3", "m4a", "wav", "flac", "aac", "ogg", "opus"]
     static let videoExtensions: Set<String> = ["m3u8", "mp4", "m4v", "mov", "webm"]
+    /// 多镜像轮换期间单次探测预算，避免失效域名长时间阻塞切向可用镜像。
+    private static let mirrorFailoverTimeout: TimeInterval = 8
+    private static let durationProbeConcurrency = 2
+    /// 单次按页或详情补全的探测数量上限，避免大目录触发过多并发请求。
+    private static let maximumDurationProbesPerBatch = 40
 
     let profile: AListInstanceProfile
     let descriptor: ExternalSourceDescriptor
@@ -189,9 +237,14 @@ final class AListSourceProvider: ExternalSourceProvider {
     private let dlsiteClient: ExternalDLsiteMetadataClient?
     /// 同一目录的浏览、详情与文件树共用列表，显式刷新时统一失效。
     private let directoryCache = AListDirectoryCache()
+    /// 缓存已探测出的单轨时长，避免分页回翻或重复进目录重新发 Range 请求。
+    private let durationCache = AListDurationCache()
+    /// 维护多镜像实例的活动域名索引，请求失败时自动轮换至下一可用镜像。
+    private let mirrorPool: AListMirrorPool
 
     init(profile: AListInstanceProfile, session: URLSession? = nil) {
         self.profile = profile
+        self.mirrorPool = AListMirrorPool(candidates: profile.candidateBaseURLs)
         self.dlsiteClient = session == nil ? ExternalDLsiteMetadataClient.shared : nil
         self.descriptor = ExternalSourceDescriptor(
             providerID: profile.providerID,
@@ -234,10 +287,11 @@ final class AListSourceProvider: ExternalSourceProvider {
         }
         let key = try AListPaths.checked(rawWorkKey)
         let entries = try await directoryEntries(for: key)
+        let activeBaseURL = await mirrorPool.currentBaseURL
         let directories = childDirectories(in: entries)
         let currentDirectoryWork: Work?
         if entries.contains(where: { !$0.isDirectory }) {
-            currentDirectoryWork = await enrichWorkMetadataIfAvailable(try makeWork(rawWorkKey: key))
+            currentDirectoryWork = await enrichWorkMetadataIfAvailable(try makeWork(rawWorkKey: key, baseURL: activeBaseURL))
         } else {
             currentDirectoryWork = nil
         }
@@ -249,7 +303,9 @@ final class AListSourceProvider: ExternalSourceProvider {
         }
         let slice = directories[start..<(start + min(pageSize, directories.count - start))]
         let works = try slice.map {
-            try makeDirectoryWork(rawWorkKey: $0.fullPath(inside: key), sourceModifiedAt: $0.sourceModifiedAt)
+            try makeDirectoryWork(rawWorkKey: $0.fullPath(inside: key),
+                                  sourceModifiedAt: $0.sourceModifiedAt,
+                                  baseURL: activeBaseURL)
         }
         return ExternalSourcePage(items: works,
                                   page: max(page, 1), pageSize: pageSize,
@@ -261,13 +317,17 @@ final class AListSourceProvider: ExternalSourceProvider {
     func fetchChildWorks(ref: SourceWorkRef) async throws -> [Work] {
         let key = try workKey(for: ref)
         let entries = try await directoryEntries(for: key)
+        let activeBaseURL = await mirrorPool.currentBaseURL
         return try childDirectories(in: entries).map {
-            try makeDirectoryWork(rawWorkKey: $0.fullPath(inside: key), sourceModifiedAt: $0.sourceModifiedAt)
+            try makeDirectoryWork(rawWorkKey: $0.fullPath(inside: key),
+                                  sourceModifiedAt: $0.sourceModifiedAt,
+                                  baseURL: activeBaseURL)
         }
     }
 
     func invalidateDirectoryCache() async {
         await directoryCache.invalidate()
+        await durationCache.invalidate()
     }
 
     // MARK: - 搜索
@@ -290,6 +350,7 @@ final class AListSourceProvider: ExternalSourceProvider {
         guard let total = payload.total, total >= entries.count else {
             throw ExternalSourceError.malformedResponse(endpoint: "api/fs/search", field: "total")
         }
+        let activeBaseURL = await mirrorPool.currentBaseURL
         var seen = Set<String>()
         var works: [Work] = []
         for entry in entries {
@@ -300,9 +361,11 @@ final class AListSourceProvider: ExternalSourceProvider {
                 : try AListPaths.checked(entry.parent ?? "")
             guard seen.insert(ExternalSourceIdentity.keyComponent(key)).inserted else { continue }
             if entry.isDirectory {
-                works.append(try makeDirectoryWork(rawWorkKey: key, sourceModifiedAt: entry.sourceModifiedAt))
+                works.append(try makeDirectoryWork(rawWorkKey: key,
+                                                   sourceModifiedAt: entry.sourceModifiedAt,
+                                                   baseURL: activeBaseURL))
             } else {
-                works.append(try makeWork(rawWorkKey: key))
+                works.append(try makeWork(rawWorkKey: key, baseURL: activeBaseURL))
             }
         }
         // API 统计的是文件命中数，同目录文件会合并为一个作品，不能作为作品总数展示。
@@ -317,7 +380,8 @@ final class AListSourceProvider: ExternalSourceProvider {
     func fetchWork(ref: SourceWorkRef) async throws -> Work {
         let key = try workKey(for: ref)
         _ = try await directoryEntries(for: key)
-        return await enrichWorkMetadataIfAvailable(try makeWork(rawWorkKey: key))
+        let activeBaseURL = await mirrorPool.currentBaseURL
+        return await enrichWorkMetadataIfAvailable(try makeWork(rawWorkKey: key, baseURL: activeBaseURL))
     }
 
     // MARK: - 文件树
@@ -379,7 +443,120 @@ final class AListSourceProvider: ExternalSourceProvider {
 
     // MARK: - 媒体解析
 
-    /// 播放或预览时解析该文件的直链，不在浏览目录时逐个访问媒体。
+    /// 按需探测音视频轨时长并复用本地缓存；以有限并发请求降低列表首屏等待开销。
+    func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode] {
+        guard !tracks.isEmpty, ref.descriptor.identityKey == descriptor.identityKey else { return tracks }
+        var updated = tracks
+        var pendingIndices: [Int] = []
+        for index in updated.indices {
+            let node = updated[index]
+            guard !node.isFolder,
+                  node.isAudio || node.fileExtension == "m3u8",
+                  (node.duration ?? 0) <= 0,
+                  ExternalAudioDurationParser.supportsExtension(node.fileExtension),
+                  let rawKey = node.sourceTrackMount?.rawTrackKey,
+                  !rawKey.isEmpty else {
+                continue
+            }
+            let cacheKey = Self.durationCacheKey(rawTrackKey: rawKey, size: node.size)
+            if let cachedDuration = await durationCache.duration(for: cacheKey) {
+                if let patched = Self.nodeWithDuration(node, duration: cachedDuration) {
+                    updated[index] = patched
+                }
+            } else {
+                pendingIndices.append(index)
+            }
+        }
+        guard !pendingIndices.isEmpty else { return updated }
+        let limitedIndices = Array(pendingIndices.prefix(Self.maximumDurationProbesPerBatch))
+
+        await withTaskGroup(of: (Int, Double?).self) { group in
+            var iterator = limitedIndices.makeIterator()
+            for _ in 0..<Self.durationProbeConcurrency {
+                guard !Task.isCancelled else { break }
+                if let idx = iterator.next() {
+                    let node = updated[idx]
+                    group.addTask {
+                        (idx, await self.probeDuration(for: node, ref: ref))
+                    }
+                }
+            }
+            for await (idx, probedDuration) in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let probedDuration, probedDuration > 0,
+                   let patched = Self.nodeWithDuration(updated[idx], duration: probedDuration) {
+                    updated[idx] = patched
+                }
+                if let next = iterator.next() {
+                    let node = updated[next]
+                    group.addTask {
+                        (next, await self.probeDuration(for: node, ref: ref))
+                    }
+                }
+            }
+        }
+        return updated
+    }
+
+    private func probeDuration(for node: TrackNode, ref: SourceWorkRef) async -> Double? {
+        guard !Task.isCancelled,
+              let rawKey = node.sourceTrackMount?.rawTrackKey,
+              !rawKey.isEmpty else {
+            return nil
+        }
+        let cacheKey = Self.durationCacheKey(rawTrackKey: rawKey, size: node.size)
+        if let cached = await durationCache.duration(for: cacheKey) {
+            return cached
+        }
+        let media: ResolvedExternalMedia
+        do {
+            media = try await resolveMedia(track: SourceTrackRef(work: ref, rawTrackKey: rawKey))
+        } catch {
+            return nil
+        }
+        guard !Task.isCancelled,
+              let activeSession = try? AppNetworkSessions.shared.current(session) else {
+            return nil
+        }
+        let probed = await ExternalAudioDurationParser.probeDuration(
+            for: media.url,
+            fileExtension: node.fileExtension,
+            fileSize: node.size,
+            session: activeSession
+        )
+        if let probed, probed.isFinite, probed > 0 {
+            await durationCache.store(probed, for: cacheKey)
+            return probed
+        }
+        return nil
+    }
+
+    private static func durationCacheKey(rawTrackKey: String, size: Int?) -> String {
+        "\(ExternalSourceIdentity.keyComponent(rawTrackKey))|\(size ?? -1)"
+    }
+
+    private static func nodeWithDuration(_ node: TrackNode, duration: Double) -> TrackNode? {
+        try? TrackNode(
+            type: node.type,
+            title: node.title,
+            hash: node.hash,
+            work: node.work,
+            workTitle: node.workTitle,
+            mediaStreamUrl: node.mediaStreamUrl,
+            mediaDownloadUrl: node.mediaDownloadUrl,
+            size: node.size,
+            duration: duration,
+            children: node.children,
+            sourceTrackMount: node.sourceTrackMount,
+            sourceModifiedAt: node.sourceModifiedAt,
+            formatHint: node.formatHint
+        )
+    }
+
+    /// 解析单个文件的直链，供播放、预览及按页懒探测时长复用。
     func resolveMedia(track: SourceTrackRef) async throws -> ResolvedExternalMedia {
         let root = try workKey(for: track.work)
         let filePath = try AListPaths.checked(track.rawTrackKey)
@@ -500,47 +677,122 @@ final class AListSourceProvider: ExternalSourceProvider {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private enum MirrorAttemptOutcome<T> {
+        case succeeded(T)
+        case businessFailure(Error)
+        case mirrorFailure(Error)
+    }
+
     private func post<T: Decodable>(_ path: String, body: [String: Any]) async throws -> T {
-        let url = descriptor.baseURL.appendingPathComponent(path)
         let data = try JSONSerialization.data(withJSONObject: body)
-        let request = try ExternalSourceRequestFactory.makePOST(url, body: data, accept: "application/json")
-        let (responseData, response) = try await AppNetworkSessions.shared.current(session).data(for: request)
+        let (epoch, candidates) = await mirrorPool.orderedCandidates()
+        var lastError: Error?
+        for (offset, candidateBaseURL) in candidates.enumerated() {
+            try Task.checkCancellation()
+            let hasRemainingMirrors = offset < candidates.count - 1
+            let timeout = (candidates.count > 1 && hasRemainingMirrors) ? Self.mirrorFailoverTimeout : nil
+            let outcome: MirrorAttemptOutcome<T> = try await performPostAttempt(
+                path,
+                body: body,
+                bodyData: data,
+                baseURL: candidateBaseURL,
+                timeoutInterval: timeout
+            )
+            switch outcome {
+            case .succeeded(let payload):
+                await mirrorPool.markSucceeded(candidateBaseURL, epoch: epoch)
+                return payload
+            case .businessFailure(let error):
+                await mirrorPool.markSucceeded(candidateBaseURL, epoch: epoch)
+                throw error
+            case .mirrorFailure(let error):
+                lastError = error
+                if hasRemainingMirrors {
+                    let host = candidateBaseURL.host ?? candidateBaseURL.absoluteString
+                    NeiroLogger(category: "ExternalSource").warning("AList 镜像请求失败，轮换下一镜像: \(host)")
+                }
+            }
+        }
+        throw lastError ?? ExternalSourceError.invalidResponse
+    }
+
+    private func performPostAttempt<T: Decodable>(
+        _ path: String,
+        body: [String: Any],
+        bodyData: Data,
+        baseURL: URL,
+        timeoutInterval: TimeInterval?
+    ) async throws -> MirrorAttemptOutcome<T> {
+        let url = baseURL.appendingPathComponent(path)
+        var request = try ExternalSourceRequestFactory.makePOST(url, body: bodyData, accept: "application/json")
+        if let timeoutInterval {
+            request.timeoutInterval = timeoutInterval
+        }
+        let responseData: Data
+        let response: URLResponse
+        do {
+            try Task.checkCancellation()
+            (responseData, response) = try await AppNetworkSessions.shared.current(session).data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            return .mirrorFailure(error)
+        }
+
         let status = ExternalHTTPValidator.statusCode(response)
         let contentType = ExternalHTTPValidator.header(response, name: "Content-Type")?.lowercased() ?? ""
-        let isJSONAccessResponse = (status == 401 || status == 403) && contentType.hasPrefix("application/json")
-        if !isJSONAccessResponse {
-            try ExternalHTTPValidator.validate(response, expectedContentTypePrefix: "application/json")
+        let isJSONStatusEnvelope = status.map { [400, 401, 403, 404, 422].contains($0) } == true
+            && contentType.hasPrefix("application/json")
+        do {
+            if !isJSONStatusEnvelope {
+                try ExternalHTTPValidator.validate(response, expectedContentTypePrefix: "application/json")
+            }
+            try ExternalHTTPValidator.validateBodySize(responseData)
+        } catch {
+            return .mirrorFailure(error)
         }
-        try ExternalHTTPValidator.validateBodySize(responseData)
 
         let envelope: AListEnvelope<T>
         do {
             envelope = try JSONDecoder().decode(AListEnvelope<T>.self, from: responseData)
         } catch let error as DecodingError {
-            throw Self.decodingFailure(error, endpoint: path)
+            return .mirrorFailure(Self.decodingFailure(error, endpoint: path))
+        } catch {
+            return .mirrorFailure(error)
         }
+
         if envelope.code == 401 || envelope.code == 403 {
             // 业务拒绝已经确定；只读取可选的结构化原因，不按英文错误文案猜会员等级。
-            let object = try JSONSerialization.jsonObject(with: responseData) as? [String: Any]
+            let object = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any]
             let details = object?["data"] as? [String: Any]
             let requirement: ExternalSourceAccessRequirement = details?["reason"] as? String == "tier"
                 ? .membership : .permission
             let pagePath = AListPaths.normalize(body["path"] as? String ?? "")
-            throw ExternalSourceError.accessRestricted(
+            return .businessFailure(ExternalSourceError.accessRestricted(
                 requirement: requirement,
-                sourcePageURL: descriptor.baseURL.appendingPathComponent(pagePath))
-        }
-        if isJSONAccessResponse {
-            try ExternalHTTPValidator.validate(response)
+                sourcePageURL: baseURL.appendingPathComponent(pagePath)
+            ))
         }
         guard envelope.code == 200 else {
-            throw ExternalSourceError.remoteApplicationError(code: envelope.code,
-                                                             message: envelope.message ?? "")
+            return .businessFailure(ExternalSourceError.remoteApplicationError(
+                code: envelope.code,
+                message: envelope.message ?? ""
+            ))
+        }
+        if isJSONStatusEnvelope {
+            do {
+                try ExternalHTTPValidator.validate(response)
+            } catch {
+                return .businessFailure(error)
+            }
         }
         guard let payload = envelope.data else {
-            throw ExternalSourceError.malformedResponse(endpoint: path, field: "data")
+            return .businessFailure(ExternalSourceError.malformedResponse(endpoint: path, field: "data"))
         }
-        return payload
+        return .succeeded(payload)
     }
 
     private static func decodingFailure(_ error: DecodingError, endpoint: String) -> ExternalSourceError {
@@ -562,7 +814,7 @@ final class AListSourceProvider: ExternalSourceProvider {
     }
 
     /// 目录名即标题；独立作品封面优先，其次使用站点提供的缺省封面。
-    private func makeWork(rawWorkKey: String) throws -> Work {
+    private func makeWork(rawWorkKey: String, baseURL: URL) throws -> Work {
         let key = rawWorkKey.isEmpty ? "/" : rawWorkKey
         let raw = rawWorkKey.isEmpty ? descriptor.displayName : AListPaths.lastComponent(rawWorkKey)
         let title = AListDisplayName.presented(rawName: raw)
@@ -580,7 +832,7 @@ final class AListSourceProvider: ExternalSourceProvider {
                 instanceID: profile.instanceID,
                 rawWorkKey: key,
                 catalogRJ: rj,
-                sourcePageURL: descriptor.baseURL.appendingPathComponent(key),
+                sourcePageURL: baseURL.appendingPathComponent(key),
                 coverURL: coverURL(forRJ: rj) ?? profile.fallbackCoverURL,
                 displayTitle: title,
                 sourceBadge: descriptor.badgeName
@@ -604,6 +856,9 @@ final class AListSourceProvider: ExternalSourceProvider {
             officialPrice: rich.officialPrice ?? existing?.officialPrice,
             isOnSale: rich.isSale ?? existing?.isOnSale ?? false,
             discountRate: rich.discountRate ?? existing?.discountRate,
+            rating: rich.rateAverage2dp ?? rich.rateAverage ?? existing?.rating,
+            ratingCount: rich.rateCount ?? existing?.ratingCount,
+            salesCount: rich.dlCount ?? existing?.salesCount,
             releaseDate: rich.registDate ?? existing?.releaseDate,
             publishedDate: existing?.publishedDate,
             updatedDate: existing?.updatedDate,
@@ -625,7 +880,7 @@ final class AListSourceProvider: ExternalSourceProvider {
                 rawWorkKey: $0.rawWorkKey,
                 catalogRJ: $0.catalogRJ,
                 sourcePageURL: $0.sourcePageURL,
-                coverURL: $0.coverURL,
+                coverURL: rich.normalizedCoverURL ?? $0.coverURL,
                 displayTitle: resolvedTitle.isEmpty ? $0.displayTitle : resolvedTitle,
                 sourceBadge: $0.sourceBadge
             )
@@ -649,8 +904,8 @@ final class AListSourceProvider: ExternalSourceProvider {
         return updated
     }
 
-    private func makeDirectoryWork(rawWorkKey: String, sourceModifiedAt: Date? = nil) throws -> Work {
-        var work = try makeWork(rawWorkKey: rawWorkKey)
+    private func makeDirectoryWork(rawWorkKey: String, sourceModifiedAt: Date? = nil, baseURL: URL) throws -> Work {
+        var work = try makeWork(rawWorkKey: rawWorkKey, baseURL: baseURL)
         work.isSourceDirectory = true
         work.externalMetadata = sourceModifiedAt.map { ExternalWorkMetadata(sourceModifiedAt: $0) }
         return work
@@ -721,5 +976,68 @@ private actor AListDirectoryCache {
         storage.removeAll()
         for request in pending.values { request.task.cancel() }
         pending.removeAll()
+    }
+}
+
+// MARK: - 镜像域名轮换池
+
+/// 维护同一后端的候选镜像顺序；优先尝试最近连通成功的域名，失败时按序自动轮换。
+/// `generation` 用于阻止慢速过期响应将已切换的可用镜像回退为故障域名。
+private actor AListMirrorPool {
+    private let candidates: [URL]
+    private var activeIndex: Int = 0
+    private var generation: UInt64 = 0
+
+    init(candidates: [URL]) {
+        self.candidates = candidates
+    }
+
+    var currentBaseURL: URL {
+        candidates[activeIndex]
+    }
+
+    func orderedCandidates() -> (epoch: UInt64, urls: [URL]) {
+        guard candidates.count > 1 else { return (generation, candidates) }
+        let ordered = (0..<candidates.count).map { offset in
+            candidates[(activeIndex + offset) % candidates.count]
+        }
+        return (generation, ordered)
+    }
+
+    func markSucceeded(_ url: URL, epoch: UInt64) {
+        guard epoch == generation, let index = candidates.firstIndex(of: url) else { return }
+        if index != activeIndex {
+            activeIndex = index
+            generation &+= 1
+        }
+    }
+}
+
+// MARK: - 时长缓存
+
+/// 缓存单轨时长探测结果，容量满时按插入顺序淘汰，避免重复请求。
+private actor AListDurationCache {
+    private static let capacity = 2_048
+    private var storage: [String: Double] = [:]
+    private var order: [String] = []
+
+    func duration(for key: String) -> Double? {
+        storage[key]
+    }
+
+    func store(_ value: Double, for key: String) {
+        if storage[key] == nil {
+            order.append(key)
+            if order.count > Self.capacity, let evicted = order.first {
+                order.removeFirst()
+                storage.removeValue(forKey: evicted)
+            }
+        }
+        storage[key] = value
+    }
+
+    func invalidate() {
+        storage.removeAll()
+        order.removeAll()
     }
 }

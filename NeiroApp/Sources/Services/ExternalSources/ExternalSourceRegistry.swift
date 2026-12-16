@@ -27,7 +27,7 @@ final class ExternalSourceRegistry {
     var isAvailable: Bool { settings.isEnabled && !providers.isEmpty }
 
     var enabledProviders: [any ExternalSourceProvider] {
-        ExternalSourceID.allProviderIDs.compactMap { providers[$0] }
+        settings.orderedProviderIDs.compactMap { providers[$0] }
     }
 
     /// 按 `providerID|instanceID` 注册来源；同标识重复注册时后者覆盖。
@@ -45,13 +45,14 @@ final class ExternalSourceRegistry {
         return providers[providerID]
     }
 
-    /// 跨关闭复用常规外部音源浏览状态与列表缓存，避免每次重开重复请求站点。
+    /// 跨关闭复用常规外源网站浏览状态与列表缓存，避免每次重开重复请求站点。
     func browsingViewModel(settings: ExternalSourcesSettings) -> ExternalSourcesViewModel {
         if let retained = retainedBrowsingViewModel { return retained }
+        let initial = settings.activeHomeProviderID ?? settings.orderedProviderIDs.first ?? ExternalSourceID.defaultProviderID
         let viewModel = ExternalSourcesViewModel(
             registry: self,
             settings: settings,
-            initialProviderID: ExternalSourceID.defaultProviderID
+            initialProviderID: initial
         )
         retainedBrowsingViewModel = viewModel
         return viewModel

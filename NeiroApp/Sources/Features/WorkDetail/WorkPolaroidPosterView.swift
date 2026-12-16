@@ -552,7 +552,20 @@ struct WorkPolaroidExportSheet: View {
 
         var decodedImage: UIImage?
 
-        if let api {
+        if work.isLocalImported,
+           let localCoverURL = LocalAudioLibraryStore.shared.coverURL(forWorkID: work.id) {
+            if localCoverURL.isFileURL,
+               let data = try? Data(contentsOf: localCoverURL, options: .mappedIfSafe) {
+                decodedImage = UIImage(data: data)
+            } else {
+                let req = ImageLoader.makeImageRequest(localCoverURL, sourceContext: .external)
+                if let data = try? await ImageLoader.imageData(for: req, session: ImageLoader.imageSession) {
+                    decodedImage = UIImage(data: data)
+                }
+            }
+        }
+
+        if decodedImage == nil, !work.isLocalImported, let api {
             let url = api.coverURL(workId: work.id, type: "main")
             let req = ImageLoader.makeImageRequest(url, sourceContext: .asmrOne)
             if let data = try? await ImageLoader.imageData(for: req, session: ImageLoader.imageSession) {

@@ -41,8 +41,9 @@ final class PublicRecommendationService {
 
     let api: AsmrAPI
 
-    init(api: AsmrAPI) {
+    init(api: AsmrAPI, defaults: UserDefaults = .standard) {
         self.api = api
+        self.pageSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
     }
 
     // MARK: - 加载

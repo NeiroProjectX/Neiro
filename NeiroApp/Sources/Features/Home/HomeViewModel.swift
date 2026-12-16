@@ -25,6 +25,9 @@ final class HomeViewModel {
     var sort: WorkSort = .desc
     var subtitle: Bool = false
 
+    var localOrder: LocalWorksOrder = .importedAt
+    var localSort: WorkSort = .desc
+
     var feed: HomeFeed = .latest
 
     var density: CardDensity = .detail
@@ -38,8 +41,15 @@ final class HomeViewModel {
     private var randomSeed = 21
     private var lastRequestedRandomSeed = 21
 
-    init(api: AsmrAPI) {
+    init(api: AsmrAPI, defaults: UserDefaults = .standard) {
         self.api = api
+        let savedOrder = InteractionPreferences.defaultHomeOrder(defaults: defaults)
+        self.feed = InteractionPreferences.defaultHomeFeed(defaults: defaults)
+        self.order = savedOrder
+        self.sort = InteractionPreferences.defaultHomeSort(for: savedOrder, defaults: defaults)
+        self.pageSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
+        self.subtitle = InteractionPreferences.defaultSubtitleOnly(defaults: defaults)
+        self.density = InteractionPreferences.cardTagDensity(defaults: defaults)
     }
 
     func bootstrap() async {
@@ -52,6 +62,10 @@ final class HomeViewModel {
 
     /// 显式刷新随机排序时换批；翻页与调整每页数量沿用已成功加载的批次。
     func loadFirst() async {
+        if feed == .local {
+            reloadLocalWorks(page: 1)
+            return
+        }
         var seed = randomSeed
         if feed == .latest && order == .random {
             seed = WorkRandomSeed.next(after: lastRequestedRandomSeed)
@@ -63,7 +77,50 @@ final class HomeViewModel {
     /// 替换为指定页。分页控件先更新绑定，因此页码相同仍须请求。
     func goToPage(_ page: Int) async {
         let target = min(max(1, page), totalPages)
+        if feed == .local {
+            reloadLocalWorks(page: target)
+            return
+        }
         await loadPage(target, seed: randomSeed)
+    }
+
+    /// 从本地作品库同步刷新列表与本地封面，不发起网络请求。
+    func reloadLocalWorks(page: Int? = nil) {
+        requestGeneration += 1
+        let items = LocalAudioLibraryStore.shared.sortedWorkItems(
+            order: localOrder,
+            sort: localSort,
+            query: "",
+            subtitleOnly: subtitle
+        )
+        let total = items.count
+        let targetPage = max(1, min(page ?? currentPage, max(1, Pagination.pageCount(totalCount: total, pageSize: pageSize))))
+        let startIndex = (targetPage - 1) * pageSize
+        let endIndex = min(total, startIndex + pageSize)
+        let slice = startIndex < endIndex ? Array(items[startIndex..<endIndex]) : []
+        works = slice.map(\.work)
+        totalCount = total
+        currentPage = targetPage
+        var nextCovers: [Int: URL] = [:]
+        for item in slice {
+            if let url = item.coverURL {
+                nextCovers[item.work.id] = url
+            }
+        }
+        coverURLs = nextCovers
+        error = nil
+        isLoading = false
+        hasLoadedOnce = true
+    }
+
+    func selectLocalOrder(_ order: LocalWorksOrder) {
+        if localOrder == order {
+            localSort = (localSort == .desc ? .asc : .desc)
+        } else {
+            localOrder = order
+            localSort = (order == .title ? .asc : .desc)
+        }
+        reloadLocalWorks(page: 1)
     }
 
     private func loadPage(_ page: Int, seed: Int) async {
@@ -96,14 +153,22 @@ final class HomeViewModel {
     func changePageSize(_ size: Int) async {
         guard size > 0 else { return }
         pageSize = size
+        if feed == .local {
+            reloadLocalWorks(page: 1)
+            return
+        }
         await loadPage(1, seed: randomSeed)
     }
 
-    /// 同步切换频道并在请求落盘前清空旧频道列表，让界面零延迟切入扫光骨架屏。
+    /// 同步切换频道：本地频道立即刷新本地库，常规在线频道清空旧列表并切入加载骨架（个性化频道由独立服务驱动）。
     func beginFeedSwitch(_ newFeed: HomeFeed) {
         guard feed != newFeed else { return }
         requestGeneration += 1
         feed = newFeed
+        if newFeed == .local {
+            reloadLocalWorks(page: 1)
+            return
+        }
         works = []
         coverURLs = [:]
         currentPage = 1
@@ -114,7 +179,9 @@ final class HomeViewModel {
 
     func changeFeed(_ newFeed: HomeFeed) async {
         beginFeedSwitch(newFeed)
-        await loadFirst()
+        if newFeed != .local {
+            await loadFirst()
+        }
     }
 
     private func fetchFeed(page: Int, seed: Int) async throws -> WorksResponse {
@@ -125,8 +192,8 @@ final class HomeViewModel {
                                           order: order, sort: sort, subtitle: sub, seed: seed)
         case .popular:
             return try await api.getPopularWorks(page: page, pageSize: pageSize, subtitle: sub)
-        case .personalized:
-            // 个性化频道由 HomeView 使用 RecommendationService 加载，此处不发起替代查询。
+        case .personalized, .local:
+            // 个性化与本地频道各自使用独立通道，此处不发起替代查询。
             return WorksResponse(works: [],
                                  pagination: Pagination(currentPage: 1,
                                                         pageSize: pageSize,
@@ -173,6 +240,9 @@ final class HomeViewModel {
     private func applyResponse(_ resp: WorksResponse) {
         works = resp.works
         totalCount = resp.pagination.totalCount
+        if api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
+            pageSize = resp.pagination.pageSize
+        }
         cacheCovers(for: resp.works)
     }
 
@@ -189,7 +259,9 @@ final class HomeViewModel {
 
 /// 首页频道。
 enum HomeFeed: String, CaseIterable, Identifiable {
-    case latest, popular, personalized
+    case latest, popular, personalized, local
+
+    static var onlineCases: [HomeFeed] { [.latest, .popular, .personalized] }
 
     var id: String { rawValue }
 
@@ -199,6 +271,7 @@ enum HomeFeed: String, CaseIterable, Identifiable {
         case .latest:       return "最新"
         case .popular:      return "热门"
         case .personalized: return "推荐"
+        case .local:        return "本地"
         }
     }
 }

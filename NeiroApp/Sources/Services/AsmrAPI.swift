@@ -33,6 +33,71 @@ final class AsmrAPI: ObservableObject {
 
     // MARK: - 作品列表
 
+    private struct SelfHostedWorksSortAttempt {
+        let orderValue: String
+        let extraQuery: [URLQueryItem]
+    }
+
+    /// 针对自建 Kikoeru 多分支后端统一适配排序与年龄过滤参数，命中 400/500 时顺延回退。
+    private static func selfHostedSortAttempts(order: WorkOrder, sort: WorkSort) -> [SelfHostedWorksSortAttempt] {
+        let candidates: [SelfHostedWorksSortAttempt]
+        switch order {
+        case .createdAt:
+            candidates = [
+                SelfHostedWorksSortAttempt(orderValue: "created_at", extraQuery: []),
+                SelfHostedWorksSortAttempt(orderValue: "create_date", extraQuery: []),
+                SelfHostedWorksSortAttempt(orderValue: "release", extraQuery: [])
+            ]
+        case .nsfw:
+            let nsfwFlag = sort == .asc ? "1" : "2"
+            candidates = [
+                SelfHostedWorksSortAttempt(orderValue: "release", extraQuery: [URLQueryItem(name: "nsfw", value: nsfwFlag)]),
+                SelfHostedWorksSortAttempt(orderValue: "nsfw", extraQuery: []),
+                SelfHostedWorksSortAttempt(orderValue: "release", extraQuery: [])
+            ]
+        case .userRating:
+            candidates = [
+                SelfHostedWorksSortAttempt(orderValue: "rating", extraQuery: []),
+                SelfHostedWorksSortAttempt(orderValue: "release", extraQuery: [])
+            ]
+        default:
+            candidates = [
+                SelfHostedWorksSortAttempt(orderValue: order.apiValue, extraQuery: []),
+                SelfHostedWorksSortAttempt(orderValue: "release", extraQuery: [])
+            ]
+        }
+        var seen = Set<String>()
+        return candidates.filter { attempt in
+            let suffix = attempt.extraQuery.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&")
+            return seen.insert("\(attempt.orderValue)|\(suffix)").inserted
+        }
+    }
+
+    private func fetchWorksResilient(
+        order: WorkOrder,
+        sort: WorkSort,
+        operation: (String, [URLQueryItem]) async throws -> WorksResponse
+    ) async throws -> WorksResponse {
+        guard client.isSelfHostedActive else {
+            return try await operation(order.apiValue, [])
+        }
+        let attempts = Self.selfHostedSortAttempts(order: order, sort: sort)
+        var lastError: Error?
+        for (index, attempt) in attempts.enumerated() {
+            do {
+                return try await operation(attempt.orderValue, attempt.extraQuery)
+            } catch AsmrAPIError.httpStatus(let code, let body)
+                        where (code == 400 || code == 500) && index + 1 < attempts.count {
+                lastError = AsmrAPIError.httpStatus(code, body)
+                continue
+            } catch {
+                throw error
+            }
+        }
+        if let lastError { throw lastError }
+        return try await operation(order.apiValue, [])
+    }
+
     /// 获取作品列表；subtitle 为 1 时仅包含带字幕作品。
     func getWorks(page: Int = 1,
                   pageSize: Int = 40,
@@ -40,18 +105,29 @@ final class AsmrAPI: ObservableObject {
                   sort: WorkSort = .desc,
                   subtitle: Int = 0,
                   includeTranslation: Bool = true,
-                  seed: Int = 21) async throws -> WorksResponse {
-        try await client.get("/api/works", query: [
-            URLQueryItem(name: "page", value: "\(page)"),
-            URLQueryItem(name: "pageSize", value: "\(pageSize)"),
-            URLQueryItem(name: "order", value: order.apiValue),
-            URLQueryItem(name: "sort", value: order.normalizedSort(sort).rawValue),
-            URLQueryItem(name: "subtitle", value: "\(subtitle)"),
-            URLQueryItem(name: "includeTranslationWorks", value: "\(includeTranslation)"),
-            URLQueryItem(name: "seed", value: "\(seed)")
-        ], as: WorksResponse.self,
-           capability: order.requiresAccount ? .accountRead : .publicMetadataRead,
-           validator: worksListValidator(requestedPage: page))
+                  seed: Int = 21,
+                  nsfw: Int? = nil) async throws -> WorksResponse {
+        try await fetchWorksResilient(order: order, sort: sort) { orderValue, extraQuery in
+            var query = [
+                URLQueryItem(name: "page", value: "\(page)"),
+                URLQueryItem(name: "pageSize", value: "\(pageSize)"),
+                URLQueryItem(name: "order", value: orderValue),
+                URLQueryItem(name: "sort", value: order.normalizedSort(sort).rawValue),
+                URLQueryItem(name: "subtitle", value: "\(subtitle)"),
+                URLQueryItem(name: "includeTranslationWorks", value: "\(includeTranslation)"),
+                URLQueryItem(name: "seed", value: "\(seed)")
+            ]
+            if let nsfw {
+                query.append(URLQueryItem(name: "nsfw", value: "\(nsfw)"))
+                query.append(contentsOf: extraQuery.filter { $0.name != "nsfw" })
+            } else {
+                query.append(contentsOf: extraQuery)
+            }
+            return try await client.get("/api/works", query: query,
+                                        as: WorksResponse.self,
+                                        capability: order.requiresAccount ? .accountRead : .publicMetadataRead,
+                                        validator: worksListValidator(requestedPage: page))
+        }
     }
 
     /// 获取无需登录的分页随机推荐。
@@ -101,25 +177,61 @@ final class AsmrAPI: ObservableObject {
                 subtitle: Int = 0,
                 includeTranslation: Bool = true,
                 withPlaylistStatus: [String] = [],
-                endpoint: APIEndpoint? = nil) async throws -> WorksResponse {
-        var query = [
-            URLQueryItem(name: "order", value: order.apiValue),
-            URLQueryItem(name: "sort", value: sort.rawValue),
-            URLQueryItem(name: "page", value: "\(page)"),
-            URLQueryItem(name: "pageSize", value: "\(pageSize)"),
-            URLQueryItem(name: "subtitle", value: "\(subtitle)"),
-            URLQueryItem(name: "includeTranslationWorks", value: "\(includeTranslation)")
-        ]
-        if !withPlaylistStatus.isEmpty {
-            for uuid in withPlaylistStatus {
-                query.append(URLQueryItem(name: "withPlaylistStatus[]", value: uuid))
+                seed: Int? = nil,
+                endpoint: APIEndpoint? = nil,
+                isAdvance: Bool = false) async throws -> WorksResponse {
+        try await fetchWorksResilient(order: order, sort: sort) { orderValue, extraQuery in
+            var query = [
+                URLQueryItem(name: "order", value: orderValue),
+                URLQueryItem(name: "sort", value: sort.rawValue),
+                URLQueryItem(name: "page", value: "\(page)"),
+                URLQueryItem(name: "pageSize", value: "\(pageSize)"),
+                URLQueryItem(name: "subtitle", value: "\(subtitle)"),
+                URLQueryItem(name: "includeTranslationWorks", value: "\(includeTranslation)")
+            ]
+            query.append(contentsOf: extraQuery)
+            if let seed, order == .random {
+                query.append(URLQueryItem(name: "seed", value: "\(seed)"))
+            }
+            if !withPlaylistStatus.isEmpty {
+                for uuid in withPlaylistStatus {
+                    query.append(URLQueryItem(name: "withPlaylistStatus[]", value: uuid))
+                }
+            }
+            let capability: RequestCapability = order.requiresAccount ? .accountRead : .publicMetadataRead
+            let validator = worksListValidator(requestedPage: page)
+            if isAdvance && client.isSelfHostedActive {
+                var queryAdvance = [
+                    URLQueryItem(name: "keyword", value: expression),
+                    URLQueryItem(name: "isAdvance", value: "1")
+                ]
+                queryAdvance.append(contentsOf: query)
+                return try await client.get("/api/search", query: queryAdvance,
+                                            as: WorksResponse.self,
+                                            capability: capability,
+                                            validator: validator,
+                                            pinnedEndpoint: endpoint)
+            }
+            do {
+                return try await client.search(expression: expression, query: query,
+                                               as: WorksResponse.self,
+                                               capability: capability,
+                                               validator: validator,
+                                               pinnedEndpoint: endpoint)
+            } catch AsmrAPIError.httpStatus(let code, _) where client.isSelfHostedActive && (code == 404 || code == 405) {
+                // Number178 等新版 Kikoeru 后端使用 GET /api/search?keyword=...&isAdvance=0。
+                var queryFallback = [
+                    URLQueryItem(name: "keyword", value: expression),
+                    URLQueryItem(name: "isAdvance", value: "0")
+                ]
+                queryFallback.append(contentsOf: query)
+                return try await client.get("/api/search", query: queryFallback,
+                                            as: WorksResponse.self,
+                                            capability: capability,
+                                            validator: validator,
+                                            pinnedEndpoint: endpoint)
             }
         }
-        return try await client.search(expression: expression, query: query,
-                                        as: WorksResponse.self,
-                                        capability: .publicMetadataRead,
-                                        validator: worksListValidator(requestedPage: page),
-                                        pinnedEndpoint: endpoint)
     }
 
     /// 当前路由策略下可用的公开读取端点；字幕匹配以它建立并发 lane。
@@ -134,7 +246,8 @@ final class AsmrAPI: ObservableObject {
                     subtitle: Int = 0,
                     localSubtitledWorks: [String] = [],
                     includeTranslation: Bool = true,
-                    withPlaylistStatus: [String] = []) async throws -> WorksResponse {
+                    withPlaylistStatus: [String] = [],
+                    seed: Int? = nil) async throws -> WorksResponse {
         struct Body: Encodable {
             let keyword: String
             let order: String
@@ -145,6 +258,7 @@ final class AsmrAPI: ObservableObject {
             let localSubtitledWorks: [String]
             let includeTranslationWorks: Bool
             let withPlaylistStatus: [String]
+            let seed: Int?
         }
         return try await client.post("/api/search/",
             body: Body(keyword: expression,
@@ -155,9 +269,10 @@ final class AsmrAPI: ObservableObject {
                        subtitle: subtitle,
                        localSubtitledWorks: localSubtitledWorks,
                        includeTranslationWorks: includeTranslation,
-                       withPlaylistStatus: withPlaylistStatus),
+                       withPlaylistStatus: withPlaylistStatus,
+                       seed: (order == .random ? seed : nil)),
             as: WorksResponse.self,
-            capability: .publicReadOnlyPost,
+            capability: order.requiresAccount ? .accountRead : .publicReadOnlyPost,
             validator: worksListValidator(requestedPage: page))
     }
 
@@ -197,16 +312,21 @@ final class AsmrAPI: ObservableObject {
     func getWorksByTag(tagId: Int, page: Int = 1, pageSize: Int = 40,
                        order: WorkOrder = .release, sort: WorkSort = .desc,
                        subtitle: Int = 0) async throws -> WorksResponse {
-        try await client.get("/api/tags/\(tagId)/works", query: [
-            URLQueryItem(name: "page", value: "\(page)"),
-            URLQueryItem(name: "pageSize", value: "\(pageSize)"),
-            URLQueryItem(name: "order", value: order.apiValue),
-            URLQueryItem(name: "sort", value: sort.rawValue),
-            URLQueryItem(name: "subtitle", value: "\(subtitle)"),
-            URLQueryItem(name: "seed", value: "21")
-        ], as: WorksResponse.self,
-           capability: .publicMetadataRead,
-           validator: worksListValidator(requestedPage: page))
+        try await fetchWorksResilient(order: order, sort: sort) { orderValue, extraQuery in
+            var query = [
+                URLQueryItem(name: "page", value: "\(page)"),
+                URLQueryItem(name: "pageSize", value: "\(pageSize)"),
+                URLQueryItem(name: "order", value: orderValue),
+                URLQueryItem(name: "sort", value: sort.rawValue),
+                URLQueryItem(name: "subtitle", value: "\(subtitle)"),
+                URLQueryItem(name: "seed", value: "21")
+            ]
+            query.append(contentsOf: extraQuery)
+            return try await client.get("/api/tags/\(tagId)/works", query: query,
+                                        as: WorksResponse.self,
+                                        capability: .publicMetadataRead,
+                                        validator: worksListValidator(requestedPage: page))
+        }
     }
 
     // MARK: - 标签投票
@@ -250,31 +370,41 @@ final class AsmrAPI: ObservableObject {
     func getWorksByVa(vaId: String, page: Int = 1, pageSize: Int = 40,
                       order: WorkOrder = .release, sort: WorkSort = .desc,
                       subtitle: Int = 0) async throws -> WorksResponse {
-        try await client.get("/api/vas/\(vaId)/works", query: [
-            URLQueryItem(name: "page", value: "\(page)"),
-            URLQueryItem(name: "pageSize", value: "\(pageSize)"),
-            URLQueryItem(name: "order", value: order.apiValue),
-            URLQueryItem(name: "sort", value: sort.rawValue),
-            URLQueryItem(name: "subtitle", value: "\(subtitle)"),
-            URLQueryItem(name: "seed", value: "21")
-        ], as: WorksResponse.self,
-           capability: .publicMetadataRead,
-           validator: worksListValidator(requestedPage: page))
+        try await fetchWorksResilient(order: order, sort: sort) { orderValue, extraQuery in
+            var query = [
+                URLQueryItem(name: "page", value: "\(page)"),
+                URLQueryItem(name: "pageSize", value: "\(pageSize)"),
+                URLQueryItem(name: "order", value: orderValue),
+                URLQueryItem(name: "sort", value: sort.rawValue),
+                URLQueryItem(name: "subtitle", value: "\(subtitle)"),
+                URLQueryItem(name: "seed", value: "21")
+            ]
+            query.append(contentsOf: extraQuery)
+            return try await client.get("/api/vas/\(vaId)/works", query: query,
+                                        as: WorksResponse.self,
+                                        capability: .publicMetadataRead,
+                                        validator: worksListValidator(requestedPage: page))
+        }
     }
 
     func getWorksByCircle(circleId: Int, page: Int = 1, pageSize: Int = 40,
                           order: WorkOrder = .release, sort: WorkSort = .desc,
                           subtitle: Int = 0) async throws -> WorksResponse {
-        try await client.get("/api/circles/\(circleId)/works", query: [
-            URLQueryItem(name: "page", value: "\(page)"),
-            URLQueryItem(name: "pageSize", value: "\(pageSize)"),
-            URLQueryItem(name: "order", value: order.apiValue),
-            URLQueryItem(name: "sort", value: sort.rawValue),
-            URLQueryItem(name: "subtitle", value: "\(subtitle)"),
-            URLQueryItem(name: "seed", value: "21")
-        ], as: WorksResponse.self,
-           capability: .publicMetadataRead,
-           validator: worksListValidator(requestedPage: page))
+        try await fetchWorksResilient(order: order, sort: sort) { orderValue, extraQuery in
+            var query = [
+                URLQueryItem(name: "page", value: "\(page)"),
+                URLQueryItem(name: "pageSize", value: "\(pageSize)"),
+                URLQueryItem(name: "order", value: orderValue),
+                URLQueryItem(name: "sort", value: sort.rawValue),
+                URLQueryItem(name: "subtitle", value: "\(subtitle)"),
+                URLQueryItem(name: "seed", value: "21")
+            ]
+            query.append(contentsOf: extraQuery)
+            return try await client.get("/api/circles/\(circleId)/works", query: query,
+                                        as: WorksResponse.self,
+                                        capability: .publicMetadataRead,
+                                        validator: worksListValidator(requestedPage: page))
+        }
     }
 
     /// 热门推荐。
@@ -375,6 +505,43 @@ final class AsmrAPI: ObservableObject {
                        pageSize: Int = 20,
                        order: ReviewOrder = .markedAt,
                        sort: WorkSort = .desc) async throws -> WorksResponse {
+        if client.isSelfHostedActive {
+            let candidates: [String]
+            switch order {
+            case .markedAt:
+                candidates = ["updated_at", "release"]
+            case .r18, .allAges:
+                candidates = ["release", "nsfw"]
+            case .userRating:
+                candidates = ["rating", "release"]
+            default:
+                candidates = [order.apiValue, "release"]
+            }
+            var seen = Set<String>()
+            let uniqueOrders = candidates.filter { seen.insert($0).inserted }
+            var lastError: Error?
+            for (index, orderValue) in uniqueOrders.enumerated() {
+                var query = [
+                    URLQueryItem(name: "order", value: orderValue),
+                    URLQueryItem(name: "sort", value: order.sortOnSelection(from: sort).rawValue),
+                    URLQueryItem(name: "page", value: "\(page)"),
+                    URLQueryItem(name: "pageSize", value: "\(pageSize)")
+                ]
+                if let filter {
+                    query.append(URLQueryItem(name: "filter", value: filter))
+                }
+                do {
+                    return try await client.get("/api/review", query: query, as: WorksResponse.self,
+                                                capability: .accountRead,
+                                                validator: worksListValidator(requestedPage: page))
+                } catch AsmrAPIError.httpStatus(let code, let body)
+                            where (code == 400 || code == 500) && index + 1 < uniqueOrders.count {
+                    lastError = AsmrAPIError.httpStatus(code, body)
+                    continue
+                }
+            }
+            if let lastError { throw lastError }
+        }
         var query = [
             URLQueryItem(name: "order", value: order.apiValue),
             URLQueryItem(name: "sort", value: sort.rawValue),
@@ -403,6 +570,10 @@ final class AsmrAPI: ObservableObject {
             return url
         }
         return URL(string: raw, relativeTo: client.effectiveBaseURL)?.absoluteURL
+    }
+
+    func playlistCustomCoverURL(id: String, version: String? = nil) -> URL {
+        client.playlistCustomCoverURL(id: id, version: version)
     }
 
     func streamURL(workId: Int, fileId: String) -> URL {
@@ -444,12 +615,31 @@ final class AsmrAPI: ObservableObject {
                             capability: .accountRead)
     }
 
-    // MARK: - 系统收藏播放列表
+    // MARK: - 系统收藏与播放列表
 
-    /// 获取当前用户的播放列表；filterBy 支持 all、owned、liked，可据此发现系统收藏列表 UUID。
+    private func selfHostedPlaylistCall<T>(_ operation: () async throws -> T) async throws -> T {
+        do {
+            return try await operation()
+        } catch AsmrAPIError.httpStatus(404, _) {
+            throw AsmrAPIError.custom(NeiroLocalization.string("当前自建服务器暂不支持播放列表"))
+        }
+    }
+
+    /// 获取当前用户的播放列表；官方主站走 `/api/playlist/get-playlists`，自建服走 RESTful `/api/playlists`。
     func getUserPlaylists(page: Int = 1, pageSize: Int = 20,
                           filterBy: String = "all") async throws -> PlaylistsResponse {
-        try await client.get("/api/playlist/get-playlists", query: [
+        if client.isSelfHostedActive {
+            let owner = client.selfHostedOwnerName
+            let resp = try await selfHostedPlaylistCall {
+                try await client.get("/api/playlists", as: SelfHostedPlaylistsResponse.self, capability: .accountRead)
+            }
+            let mapped = resp.playlists.map { $0.summary.withOwnerIfMissing(owner) }
+            return PlaylistsResponse(
+                playlists: mapped,
+                pagination: PlaylistPagination(currentPage: 1, pageSize: max(20, mapped.count), totalCount: mapped.count)
+            )
+        }
+        return try await client.get("/api/playlist/get-playlists", query: [
             URLQueryItem(name: "page", value: "\(page)"),
             URLQueryItem(name: "pageSize", value: "\(pageSize)"),
             URLQueryItem(name: "filterBy", value: filterBy)
@@ -457,10 +647,24 @@ final class AsmrAPI: ObservableObject {
            capability: .accountRead)
     }
 
-    /// 获取指定播放列表的分页作品；id 为列表 UUID。
+    /// 获取指定播放列表的分页作品。
     func getPlaylistWorks(id: String, page: Int = 1,
                           pageSize: Int = 20) async throws -> PlaylistWorksResponse {
-        try await client.get("/api/playlist/get-playlist-works", query: [
+        if client.isSelfHostedActive {
+            let detail = try await selfHostedPlaylistCall {
+                try await client.get("/api/playlists/\(id)", as: SelfHostedPlaylistDetailResponse.self, capability: .accountRead)
+            }
+            let allWorks = detail.works
+            let safeSize = max(1, pageSize)
+            let startIndex = max(0, (page - 1) * safeSize)
+            let endIndex = min(allWorks.count, startIndex + safeSize)
+            let slice = startIndex < endIndex ? Array(allWorks[startIndex..<endIndex]) : []
+            return PlaylistWorksResponse(
+                works: slice,
+                pagination: PlaylistPagination(currentPage: page, pageSize: safeSize, totalCount: allWorks.count)
+            )
+        }
+        return try await client.get("/api/playlist/get-playlist-works", query: [
             URLQueryItem(name: "id", value: id),
             URLQueryItem(name: "page", value: "\(page)"),
             URLQueryItem(name: "pageSize", value: "\(pageSize)")
@@ -469,7 +673,14 @@ final class AsmrAPI: ObservableObject {
     }
 
     func getPlaylistMetadata(id: String) async throws -> PlaylistMetadata {
-        try await client.get("/api/playlist/get-playlist-metadata", query: [
+        if client.isSelfHostedActive {
+            let owner = client.selfHostedOwnerName
+            let detail = try await selfHostedPlaylistCall {
+                try await client.get("/api/playlists/\(id)", as: SelfHostedPlaylistDetailResponse.self, capability: .accountRead)
+            }
+            return detail.playlist.withOwnerIfMissing(owner)
+        }
+        return try await client.get("/api/playlist/get-playlist-metadata", query: [
             URLQueryItem(name: "id", value: id)
         ], as: PlaylistMetadata.self,
            capability: .accountRead)
@@ -481,6 +692,28 @@ final class AsmrAPI: ObservableObject {
                         locale: String = "zh-CN",
                         description: String? = nil,
                         works: [Int] = []) async throws -> CreatePlaylistResponse {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLocale = locale.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDesc = description?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalDesc = (trimmedDesc?.isEmpty ?? true) ? nil : trimmedDesc
+
+        if client.isSelfHostedActive {
+            struct SelfHostedBody: Encodable {
+                let name: String
+                let description: String?
+            }
+            let created = try await selfHostedPlaylistCall {
+                try await client.post("/api/playlists",
+                                      body: SelfHostedBody(name: trimmedName, description: finalDesc),
+                                      as: CreatePlaylistResponse.self,
+                                      capability: .accountMutation)
+            }
+            if !works.isEmpty {
+                try await addWorksToPlaylist(playlistID: created.id, works: works)
+            }
+            return created
+        }
+
         struct Body: Encodable {
             let name: String
             let privacy: Int
@@ -488,10 +721,6 @@ final class AsmrAPI: ObservableObject {
             let description: String?
             let works: [Int]
         }
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedLocale = locale.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedDesc = description?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalDesc = (trimmedDesc?.isEmpty ?? true) ? nil : trimmedDesc
         return try await client.post("/api/playlist/create-playlist",
                                      body: Body(name: trimmedName,
                                                 privacy: privacy,
@@ -506,7 +735,22 @@ final class AsmrAPI: ObservableObject {
     func getWorkPlaylistMembership(workID: Int, page: Int = 1,
                                    pageSize: Int = 100,
                                    version: Int = 2) async throws -> WorkPlaylistMembershipResponse {
-        try await client.get("/api/playlist/get-work-exist-status-in-my-playlists", query: [
+        if client.isSelfHostedActive {
+            let resp = try await selfHostedPlaylistCall {
+                try await client.get("/api/playlists",
+                                     query: [URLQueryItem(name: "workId", value: "\(workID)")],
+                                     as: SelfHostedPlaylistsResponse.self,
+                                     capability: .accountRead)
+            }
+            let entries = resp.playlists.map {
+                PlaylistMembershipEntry(id: $0.summary.id, name: $0.summary.name, exist: $0.containsWork ?? false)
+            }
+            return WorkPlaylistMembershipResponse(
+                playlists: entries,
+                pagination: PlaylistPagination(currentPage: 1, pageSize: max(1, entries.count), totalCount: entries.count)
+            )
+        }
+        return try await client.get("/api/playlist/get-work-exist-status-in-my-playlists", query: [
             URLQueryItem(name: "workID", value: "\(workID)"),
             URLQueryItem(name: "page", value: "\(page)"),
             URLQueryItem(name: "pageSize", value: "\(pageSize)"),
@@ -516,6 +760,18 @@ final class AsmrAPI: ObservableObject {
     }
 
     func addWorksToPlaylist(playlistID: String, works: [Int]) async throws {
+        if client.isSelfHostedActive {
+            struct SelfHostedBody: Encodable {
+                let workIds: [Int]
+            }
+            _ = try await selfHostedPlaylistCall {
+                try await client.post("/api/playlists/\(playlistID)/works",
+                                      body: SelfHostedBody(workIds: works),
+                                      as: EmptyResponse.self,
+                                      capability: .accountMutation)
+            }
+            return
+        }
         struct Body: Encodable {
             let id: String
             let works: [Int]
@@ -527,6 +783,16 @@ final class AsmrAPI: ObservableObject {
     }
 
     func removeWorksFromPlaylist(playlistID: String, works: [Int]) async throws {
+        if client.isSelfHostedActive {
+            for workID in works {
+                _ = try await selfHostedPlaylistCall {
+                    try await client.delete("/api/playlists/\(playlistID)/works/\(workID)",
+                                            as: EmptyResponse.self,
+                                            capability: .accountMutation)
+                }
+            }
+            return
+        }
         struct Body: Encodable {
             let id: String
             let works: [Int]
@@ -544,6 +810,22 @@ final class AsmrAPI: ObservableObject {
     func editPlaylistMetadata(id: String, name: String,
                               privacy: Int,
                               description: String?) async throws -> PlaylistMetadata {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalDesc = description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if client.isSelfHostedActive {
+            let owner = client.selfHostedOwnerName
+            struct SelfHostedBody: Encodable {
+                let name: String
+                let description: String
+            }
+            let updated = try await selfHostedPlaylistCall {
+                try await client.put("/api/playlists/\(id)",
+                                     body: SelfHostedBody(name: trimmedName, description: finalDesc),
+                                     as: SelfHostedPlaylistEnvelope.self,
+                                     capability: .accountMutation)
+            }
+            return updated.playlist.withOwnerIfMissing(owner)
+        }
         struct Payload: Encodable {
             let name: String
             let privacy: Int
@@ -553,8 +835,6 @@ final class AsmrAPI: ObservableObject {
             let id: String
             let data: Payload
         }
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalDesc = description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return try await client.post("/api/playlist/edit-playlist-metadata",
                                      body: Body(id: id,
                                                 data: Payload(name: trimmedName,
@@ -565,6 +845,14 @@ final class AsmrAPI: ObservableObject {
     }
 
     func deletePlaylist(id: String) async throws -> PlaylistIDResponse {
+        if client.isSelfHostedActive {
+            _ = try await selfHostedPlaylistCall {
+                try await client.delete("/api/playlists/\(id)",
+                                        as: EmptyResponse.self,
+                                        capability: .accountMutation)
+            }
+            return PlaylistIDResponse(id: id)
+        }
         struct Body: Encodable { let id: String }
         return try await client.post("/api/playlist/delete-playlist",
                                      body: Body(id: id),

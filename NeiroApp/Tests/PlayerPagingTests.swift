@@ -262,7 +262,10 @@ final class PlayerPagingTests: XCTestCase {
             screenHeight: screenHeight,
             effectivePredictedY: PlayerVerticalDragMetrics.predictedDismissThreshold + 10
         )
-        try? await Task.sleep(for: .milliseconds(450))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while c.phase != .mini, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         XCTAssertEqual(c.phase, .mini, "功能页下滑释放后应成功收起播放器至 mini")
         XCTAssertEqual(c.currentPageIndex, 0, "收起后复位至第 0 页")
     }

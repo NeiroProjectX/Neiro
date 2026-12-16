@@ -76,15 +76,10 @@ struct NeiroDockedTransitionHost<Content: View>: View {
 }
 
 extension View {
-    /// 保留系统下拉刷新的异步生命周期，仅隐藏当前滚动视口的刷新图标。
+    /// 保留系统下拉刷新的异步生命周期，仅隐藏当前滚动视口的刷新图标；
+    /// 处于 `.sheet` 弹窗容器内时不挂载 `UIRefreshControl`，启用顶部回弹稳定器以保障下滑关闭。
     func neiroRefreshable(action: @escaping @Sendable () async -> Void) -> some View {
-        refreshable(action: action)
-            .background {
-                NeiroRefreshControlReader(content: self)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+        modifier(NeiroConditionalRefreshableModifier(action: action, ownerContent: self))
     }
 
     /// 锁定部分页面过度的顶部越界高度，保留回弹弹簧手感的同时防止顶栏下方拉出大片空白。
@@ -113,23 +108,32 @@ extension View {
         controller: NeiroScrollViewportController? = nil,
         onOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)?
     ) -> some View {
-        background {
-            NeiroScrollViewportReader(
+        modifier(
+            NeiroScrollViewportModifier(
                 topOverscrollPolicy: topOverscrollPolicy,
                 controller: controller,
                 onOffsetChange: onOffsetChange
             )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
+        )
     }
 }
 
-/// 持有当前宿主 `UIScrollView` 弱引用，用于在惯性滑动中同步打断减速并执行精准滚动定位。
+/// 持有当前宿主 `UIScrollView` 弱引用，用于在惯性滑动中同步打断减速并执行定位。
 @MainActor
 final class NeiroScrollViewportController {
     fileprivate weak var scrollView: UIScrollView?
+
+    /// 当前距内容底部的剩余距离；尚未绑定或内容未超出视口时返回无穷大。
+    var distanceToBottom: CGFloat {
+        guard let scroll = scrollView,
+              scroll.window != nil,
+              scroll.contentSize.height > scroll.bounds.height else {
+            return .greatestFiniteMagnitude
+        }
+        let minY = -scroll.adjustedContentInset.top
+        let maxY = max(minY, scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
+        return max(0, maxY - scroll.contentOffset.y)
+    }
 
     /// 先终止惯性减速再滚动到顶部；未绑定底层滚动视图时返回 `false` 以便回退 SwiftUI 锚点。
     @discardableResult
@@ -162,6 +166,32 @@ enum NeiroTopOverscrollPolicy: Equatable, Sendable {
     case bounded(maxDistance: CGFloat)
 }
 
+private struct NeiroScrollViewportModifier: ViewModifier {
+    @Environment(\.transparentHeaderContext) private var headerContext
+    let topOverscrollPolicy: NeiroTopOverscrollPolicy
+    let controller: NeiroScrollViewportController?
+    let onOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let base = content.background {
+            NeiroScrollViewportReader(
+                topOverscrollPolicy: topOverscrollPolicy,
+                controller: controller,
+                onOffsetChange: onOffsetChange
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        if case .native = topOverscrollPolicy, headerContext != .sheet {
+            base.scrollBounceBehavior(.always, axes: .vertical)
+        } else {
+            base
+        }
+    }
+}
+
 private struct NeiroScrollViewportReader: UIViewRepresentable {
     let topOverscrollPolicy: NeiroTopOverscrollPolicy
     let controller: NeiroScrollViewportController?
@@ -190,20 +220,30 @@ private struct NeiroScrollViewportReader: UIViewRepresentable {
 
 /// 绑定宿主 UIScrollView：通过真实安全区视口匹配避免零高度与安全区偏差，兼顾有界顶部弹性与稳定偏移上报。
 @MainActor
-private final class NeiroScrollViewportAnchor: UIView {
-    private weak var scrollView: UIScrollView?
+final class NeiroScrollViewportAnchor: UIView {
+    private(set) weak var scrollView: UIScrollView?
     private weak var trackedPanGesture: UIPanGestureRecognizer?
     private weak var controller: NeiroScrollViewportController?
     private var offsetObservation: NSKeyValueObservation?
+    private var bounceObservation: NSKeyValueObservation?
+    private var alwaysBounceObservation: NSKeyValueObservation?
     private var topOverscrollPolicy: NeiroTopOverscrollPolicy
     private var onOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)?
     private var lastReportedOffset: CGFloat = 0
     private var lastObservedOffsetY: CGFloat = 0
     private var isActive = true
+    private var isInSheet = false
+    private weak var cachedSheetVC: UIViewController?
+    private var cachedHasSheetStabilizer = false
     private var isUpdatingLayout = false
     private var isApplyingClamp = false
+    private var isApplyingBouncePolicy = false
     private var isReturningFromOverscroll = false
+    private var lastAttemptedBoundsSize: CGSize = .zero
+    private var hasExhaustedAttachRetry = false
     private var pendingRecoveryTask: Task<Void, Never>?
+    private var pendingAttachTask: Task<Void, Never>?
+    private var pendingAnimatedReturnTask: Task<Void, Never>?
     private lazy var scrollLifecycle = QuietRefreshScrollLifecycleView { [weak self] in
         self?.setNeedsLayout()
     }
@@ -228,8 +268,10 @@ private final class NeiroScrollViewportAnchor: UIView {
         controller: NeiroScrollViewportController?,
         onOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)?
     ) {
+        let policyChanged = self.topOverscrollPolicy != topOverscrollPolicy
+        let controllerChanged = self.controller !== controller
         self.topOverscrollPolicy = topOverscrollPolicy
-        if self.controller !== controller {
+        if controllerChanged {
             if self.controller?.scrollView === scrollView {
                 self.controller?.scrollView = nil
             }
@@ -237,22 +279,48 @@ private final class NeiroScrollViewportAnchor: UIView {
             controller?.scrollView = scrollView
         }
         self.onOffsetChange = onOffsetChange
-        setNeedsLayout()
+        // 仅当策略/控制器切换或尚未绑定到有效 UIScrollView 时触发重布局，避免常规滚动重绘打断原生回弹惯性。
+        if policyChanged || controllerChanged || scrollView == nil || scrollView?.window == nil {
+            setNeedsLayout()
+        }
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { detach() } else { setNeedsLayout() }
+        if window == nil {
+            detach()
+        } else {
+            hasExhaustedAttachRetry = false
+            setNeedsLayout()
+            scheduleAttachRetry()
+        }
     }
 
     override func didMoveToSuperview() {
         super.didMoveToSuperview()
-        if superview == nil { detach() } else { setNeedsLayout() }
+        if superview == nil {
+            detach()
+        } else {
+            hasExhaustedAttachRetry = false
+            setNeedsLayout()
+            if window != nil {
+                scheduleAttachRetry()
+            }
+        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard isActive, window != nil, !bounds.isEmpty else { return }
+        guard isActive, window != nil else { return }
+        if abs(bounds.width - lastAttemptedBoundsSize.width) > 1
+            || abs(bounds.height - lastAttemptedBoundsSize.height) > 1 {
+            lastAttemptedBoundsSize = bounds.size
+            hasExhaustedAttachRetry = false
+        }
+        guard !bounds.isEmpty else {
+            scheduleAttachRetry()
+            return
+        }
         isUpdatingLayout = true
         defer { isUpdatingLayout = false }
         attachIfNeeded()
@@ -266,33 +334,79 @@ private final class NeiroScrollViewportAnchor: UIView {
     private func detach() {
         pendingRecoveryTask?.cancel()
         pendingRecoveryTask = nil
+        pendingAttachTask?.cancel()
+        pendingAttachTask = nil
+        pendingAnimatedReturnTask?.cancel()
+        pendingAnimatedReturnTask = nil
         trackedPanGesture?.removeTarget(self, action: #selector(handlePanGesture(_:)))
         trackedPanGesture = nil
         offsetObservation?.invalidate()
         offsetObservation = nil
+        bounceObservation?.invalidate()
+        bounceObservation = nil
+        alwaysBounceObservation?.invalidate()
+        alwaysBounceObservation = nil
         scrollLifecycle.removeFromSuperview()
         if controller?.scrollView === scrollView {
             controller?.scrollView = nil
         }
         scrollView = nil
+        isInSheet = false
+        cachedSheetVC = nil
+        cachedHasSheetStabilizer = false
+        hasExhaustedAttachRetry = false
         lastReportedOffset = 0
         lastObservedOffsetY = 0
         isApplyingClamp = false
+        isApplyingBouncePolicy = false
         isReturningFromOverscroll = false
     }
 
-    private func attachIfNeeded() {
+    private func scheduleAttachRetry() {
+        guard isActive, scrollView == nil, !hasExhaustedAttachRetry, pendingAttachTask == nil else { return }
+        pendingAttachTask = Task { @MainActor [weak self] in
+            defer { self?.pendingAttachTask = nil }
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(30))
+                guard !Task.isCancelled, let self, self.isActive, self.window != nil else { return }
+                if self.bounds.isEmpty {
+                    self.setNeedsLayout()
+                }
+                if self.scrollView == nil, !self.bounds.isEmpty {
+                    self.attachIfNeeded(allowScheduleRetry: false)
+                }
+                if self.scrollView != nil { return }
+            }
+            self?.hasExhaustedAttachRetry = true
+        }
+    }
+
+    private func attachIfNeeded(allowScheduleRetry: Bool = true) {
         guard let target = findOwningScrollView() else {
             if scrollView != nil { detach() }
+            if allowScheduleRetry, isActive, window != nil, !bounds.isEmpty {
+                scheduleAttachRetry()
+            }
             return
         }
+        pendingAttachTask?.cancel()
+        pendingAttachTask = nil
+        hasExhaustedAttachRetry = false
+        let sheetVC = neiroOwningSheetViewController()
+        let hasStabilizer = target.subviews.contains(where: { $0 is SheetStabilizerLifecycleView })
         if scrollView === target {
+            cachedSheetVC = sheetVC
+            isInSheet = sheetVC != nil
+            cachedHasSheetStabilizer = hasStabilizer
             controller?.scrollView = target
             handleScrollUpdate(for: target)
             return
         }
         detach()
         scrollView = target
+        cachedSheetVC = sheetVC
+        isInSheet = sheetVC != nil
+        cachedHasSheetStabilizer = hasStabilizer
         controller?.scrollView = target
         lastObservedOffsetY = target.contentOffset.y
         target.panGestureRecognizer.addTarget(self, action: #selector(handlePanGesture(_:)))
@@ -305,6 +419,22 @@ private final class NeiroScrollViewportAnchor: UIView {
             MainActor.assumeIsolated {
                 guard let self, let scroll = self.scrollView else { return }
                 self.handleScrollUpdate(for: scroll)
+            }
+        }
+        if !isInSheet {
+            bounceObservation = target.observe(\.bounces, options: [.new]) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isApplyingBouncePolicy, let scroll = self.scrollView else { return }
+                    self.syncBouncePolicy(for: scroll)
+                }
+            }
+            if case .native = topOverscrollPolicy {
+                alwaysBounceObservation = target.observe(\.alwaysBounceVertical, options: [.new]) { [weak self] _, _ in
+                    MainActor.assumeIsolated {
+                        guard let self, !self.isApplyingBouncePolicy, let scroll = self.scrollView else { return }
+                        self.syncBouncePolicy(for: scroll)
+                    }
+                }
             }
         }
     }
@@ -328,14 +458,20 @@ private final class NeiroScrollViewportAnchor: UIView {
         pendingRecoveryTask = Task { @MainActor [weak self, weak scroll] in
             await Task.yield()
             guard !Task.isCancelled, let self, let scroll, self.scrollView === scroll else { return }
-            self.recoverOverscrollIfNeeded(for: scroll, force: false)
+            self.recoverOverscrollIfNeeded(for: scroll, force: false, snapIfStalled: false)
             try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled, let scroll = self.scrollView, !self.isReturningFromOverscroll || scroll.contentOffset.y < -scroll.adjustedContentInset.top - 0.5 else { return }
-            self.recoverOverscrollIfNeeded(for: scroll, force: true)
+            guard !Task.isCancelled, let scroll = self.scrollView,
+                  !self.isReturningFromOverscroll || scroll.contentOffset.y < -scroll.adjustedContentInset.top - 0.5 else { return }
+            self.recoverOverscrollIfNeeded(for: scroll, force: true, snapIfStalled: false)
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, let scroll = self.scrollView,
+                  scroll.contentOffset.y < -scroll.adjustedContentInset.top - 0.5 else { return }
+            // 若 UIKit 吞掉了带动画的回弹（例如宿主在非 key 窗口或重入约束中），兜底直接复位顶部避免滞留留白。
+            self.recoverOverscrollIfNeeded(for: scroll, force: true, snapIfStalled: true)
         }
     }
 
-    private func recoverOverscrollIfNeeded(for scroll: UIScrollView, force: Bool) {
+    private func recoverOverscrollIfNeeded(for scroll: UIScrollView, force: Bool, snapIfStalled: Bool) {
         guard case .bounded = topOverscrollPolicy,
               !scroll.isDragging, !scroll.isTracking, !scroll.isDecelerating else { return }
         let minY = -scroll.adjustedContentInset.top
@@ -346,8 +482,41 @@ private final class NeiroScrollViewportAnchor: UIView {
         guard force || !isReturningFromOverscroll else { return }
         isReturningFromOverscroll = true
         isApplyingClamp = true
-        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: minY), animated: true)
+        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: minY), animated: !snapIfStalled)
         isApplyingClamp = false
+        if snapIfStalled {
+            isReturningFromOverscroll = false
+        }
+    }
+
+    private func syncBouncePolicy(for scroll: UIScrollView) {
+        guard !isApplyingBouncePolicy else { return }
+        if isInSheet {
+            // 与稳定器共存或手指仍在拖动/惯性滑动时立即让出，避免每帧在 responder 链与子视图数组上重复开销。
+            guard !cachedHasSheetStabilizer,
+                  !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating,
+                  scroll.panGestureRecognizer.state == .possible,
+                  scroll.refreshControl == nil,
+                  !isSheetTransitioning() else {
+                return
+            }
+            let minY = -scroll.adjustedContentInset.top
+            let shouldBounce = scroll.contentOffset.y > minY + 2
+            if scroll.bounces != shouldBounce {
+                isApplyingBouncePolicy = true
+                defer { isApplyingBouncePolicy = false }
+                scroll.bounces = shouldBounce
+            }
+        } else {
+            isApplyingBouncePolicy = true
+            defer { isApplyingBouncePolicy = false }
+            if !scroll.bounces {
+                scroll.bounces = true
+            }
+            if case .native = topOverscrollPolicy, !scroll.alwaysBounceVertical {
+                scroll.alwaysBounceVertical = true
+            }
+        }
     }
 
     private func handleScrollUpdate(for scroll: UIScrollView) {
@@ -362,13 +531,12 @@ private final class NeiroScrollViewportAnchor: UIView {
         if scroll.showsHorizontalScrollIndicator {
             scroll.showsHorizontalScrollIndicator = false
         }
-        if !scroll.bounces {
-            scroll.bounces = true
-        }
-        if currentY >= minY - 0.5 || scroll.isDragging {
+        syncBouncePolicy(for: scroll)
+        let inSheet = isInSheet
+        if scroll.isDragging || (inSheet && currentY <= minY + 2) {
             isReturningFromOverscroll = false
         }
-        if case .bounded(let maxDistance) = topOverscrollPolicy {
+        if case .bounded(let maxDistance) = topOverscrollPolicy, !inSheet || currentY > minY + 2 {
             let floorY = minY - max(0, maxDistance)
             if currentY < floorY - 0.5 {
                 if scroll.isDragging {
@@ -378,14 +546,27 @@ private final class NeiroScrollViewportAnchor: UIView {
                     scroll.setContentOffset(clamped, animated: false)
                     isApplyingClamp = false
                 } else if !isReturningFromOverscroll || currentY < lastObservedOffsetY - 0.1 {
-                    // 越界回弹或惯性触顶时不能只用 animated: false 截停，须接续回弹到顶部避免滞留留白。
+                    // 越界回弹或惯性触顶时不能只用 animated: false 截停；须退到下轮主队列触发动画回位，避免在 KVO 内重入被 UIKit 吞掉动画。
                     isReturningFromOverscroll = true
                     var clamped = scroll.contentOffset
                     clamped.y = floorY
                     isApplyingClamp = true
                     scroll.setContentOffset(clamped, animated: false)
-                    scroll.setContentOffset(CGPoint(x: clamped.x, y: minY), animated: true)
                     isApplyingClamp = false
+                    pendingAnimatedReturnTask?.cancel()
+                    pendingAnimatedReturnTask = Task { @MainActor [weak self, weak scroll] in
+                        await Task.yield()
+                        guard !Task.isCancelled, let self, let scroll,
+                              self.scrollView === scroll,
+                              !scroll.isDragging, !scroll.isTracking else { return }
+                        let targetMinY = -scroll.adjustedContentInset.top
+                        if scroll.contentOffset.y < targetMinY - 0.5 {
+                            self.isApplyingClamp = true
+                            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: targetMinY), animated: true)
+                            self.isApplyingClamp = false
+                        }
+                    }
+                    scheduleOverscrollRecovery(for: scroll)
                 }
             }
         }
@@ -401,6 +582,12 @@ private final class NeiroScrollViewportAnchor: UIView {
                 callback(offset)
             }
         }
+    }
+
+    private func isSheetTransitioning() -> Bool {
+        guard let vc = cachedSheetVC ?? neiroOwningSheetViewController() else { return false }
+        return vc.isBeingPresented || vc.isBeingDismissed || vc.transitionCoordinator != nil
+            || (vc.viewIfLoaded?.transform.ty ?? 0) > 1
     }
 
     private func findOwningScrollView() -> UIScrollView? {
@@ -486,6 +673,7 @@ final class QuietRefreshControlAnchor: UIView {
         self?.setNeedsLayout()
     }
     private var isActive = true
+    private var pendingReconcileTask: Task<Void, Never>?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -526,11 +714,28 @@ final class QuietRefreshControlAnchor: UIView {
     }
 
     private func detach() {
+        pendingReconcileTask?.cancel()
+        pendingReconcileTask = nil
         binding.restore()
         scrollLifecycle.removeFromSuperview()
     }
 
-    private func reconcile() {
+    private func scheduleReconcileRetry() {
+        guard isActive, pendingReconcileTask == nil else { return }
+        pendingReconcileTask = Task { @MainActor [weak self] in
+            defer { self?.pendingReconcileTask = nil }
+            for _ in 0..<25 {
+                try? await Task.sleep(for: .milliseconds(20))
+                guard !Task.isCancelled, let self, self.isActive, self.window != nil else { return }
+                self.reconcile(allowScheduleRetry: false)
+                if self.binding.scrollView?.refreshControl?.tintColor?.isEqual(UIColor.clear) == true {
+                    return
+                }
+            }
+        }
+    }
+
+    private func reconcile(allowScheduleRetry: Bool = true) {
         guard window != nil, !bounds.isEmpty, let owner = owningViewController(),
               let ownerView = owner.viewIfLoaded, isDescendant(of: ownerView) else {
             binding.restore()
@@ -538,14 +743,23 @@ final class QuietRefreshControlAnchor: UIView {
         }
         if let scroll = binding.scrollView, scroll.isDescendant(of: ownerView), matchesViewport(scroll) {
             binding.apply(to: scroll)
+            if scroll.refreshControl == nil, allowScheduleRetry {
+                scheduleReconcileRetry()
+            }
             return
         }
         let scroll = resolveScrollView(in: ownerView)
         binding.apply(to: scroll)
         if let scroll {
             if scrollLifecycle.superview !== scroll { scroll.addSubview(scrollLifecycle) }
+            if scroll.refreshControl == nil, allowScheduleRetry {
+                scheduleReconcileRetry()
+            }
         } else {
             scrollLifecycle.removeFromSuperview()
+            if allowScheduleRetry {
+                scheduleReconcileRetry()
+            }
         }
     }
 
@@ -597,7 +811,7 @@ private struct NeiroSheetScrollStabilizerReader: UIViewRepresentable {
     }
 
     func updateUIView(_ view: NeiroSheetScrollStabilizerAnchor, context: Context) {
-        view.setNeedsLayout()
+        view.scheduleAttachIfNeeded()
     }
 
     static func dismantleUIView(_ view: NeiroSheetScrollStabilizerAnchor, coordinator: ()) {
@@ -608,10 +822,18 @@ private struct NeiroSheetScrollStabilizerReader: UIViewRepresentable {
 @MainActor
 private final class NeiroSheetScrollStabilizerAnchor: UIView {
     private weak var scrollView: UIScrollView?
+    private weak var cachedSheetVC: UIViewController?
+    private weak var trackedPanGesture: UIPanGestureRecognizer?
     private var offsetObservation: NSKeyValueObservation?
+    private var pendingSettleTask: Task<Void, Never>?
+    private var pendingAttachTask: Task<Void, Never>?
+    private var cachedHasQuietRefresh = false
+    private var lastAttemptedBoundsSize: CGSize = .zero
+    private var hasExhaustedAttachRetry = false
+    private var isAwaitingTransitionCompletion = false
     private var isActive = true
     private lazy var scrollLifecycle = SheetStabilizerLifecycleView { [weak self] in
-        self?.setNeedsLayout()
+        self?.resetAttachRetryAndLayout()
     }
 
     override init(frame: CGRect) {
@@ -624,17 +846,44 @@ private final class NeiroSheetScrollStabilizerAnchor: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { detach() } else { setNeedsLayout() }
+        if window == nil {
+            detach()
+        } else {
+            resetAttachRetryAndLayout()
+        }
     }
 
     override func didMoveToSuperview() {
         super.didMoveToSuperview()
-        if superview == nil { detach() } else { setNeedsLayout() }
+        if superview == nil {
+            detach()
+        } else if window != nil {
+            resetAttachRetryAndLayout()
+        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         guard isActive, window != nil, !bounds.isEmpty else { return }
+        if abs(bounds.width - lastAttemptedBoundsSize.width) > 1
+            || abs(bounds.height - lastAttemptedBoundsSize.height) > 1 {
+            lastAttemptedBoundsSize = bounds.size
+            hasExhaustedAttachRetry = false
+        }
+        if let sheetVC = cachedSheetVC ?? neiroOwningSheetViewController(),
+           Self.isTransitioning(sheetVC) {
+            cachedSheetVC = sheetVC
+            if let coordinator = sheetVC.transitionCoordinator, !isAwaitingTransitionCompletion {
+                isAwaitingTransitionCompletion = true
+                coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.isAwaitingTransitionCompletion = false
+                        self?.setNeedsLayout()
+                    }
+                }
+            }
+            return
+        }
         attachIfNeeded()
     }
 
@@ -643,41 +892,117 @@ private final class NeiroSheetScrollStabilizerAnchor: UIView {
         detach()
     }
 
+    func scheduleAttachIfNeeded() {
+        guard isActive, !hasExhaustedAttachRetry, scrollView == nil || scrollView?.window == nil else { return }
+        setNeedsLayout()
+    }
+
+    private func resetAttachRetryAndLayout() {
+        hasExhaustedAttachRetry = false
+        setNeedsLayout()
+    }
+
+    private func scheduleAttachRetry() {
+        guard isActive, !hasExhaustedAttachRetry, pendingAttachTask == nil else { return }
+        pendingAttachTask = Task { @MainActor [weak self] in
+            defer { self?.pendingAttachTask = nil }
+            for _ in 0..<6 {
+                try? await Task.sleep(for: .milliseconds(40))
+                guard !Task.isCancelled, let self, self.isActive, self.window != nil else { return }
+                guard !self.bounds.isEmpty else { continue }
+                if let sheetVC = self.cachedSheetVC ?? self.neiroOwningSheetViewController(),
+                   Self.isTransitioning(sheetVC) {
+                    continue
+                }
+                self.attachIfNeeded(allowScheduleRetry: false)
+                if self.scrollView != nil { return }
+            }
+            self?.hasExhaustedAttachRetry = true
+        }
+    }
+
     private func detach() {
+        pendingSettleTask?.cancel()
+        pendingSettleTask = nil
+        pendingAttachTask?.cancel()
+        pendingAttachTask = nil
+        trackedPanGesture?.removeTarget(self, action: #selector(handlePanGesture(_:)))
+        trackedPanGesture = nil
         offsetObservation?.invalidate()
         offsetObservation = nil
         scrollLifecycle.removeFromSuperview()
         scrollView = nil
+        cachedSheetVC = nil
+        cachedHasQuietRefresh = false
+        isAwaitingTransitionCompletion = false
     }
 
-    private func attachIfNeeded() {
-        guard hasOwningSheetPresentation(),
+    private func attachIfNeeded(allowScheduleRetry: Bool = true) {
+        guard let sheetVC = cachedSheetVC ?? neiroOwningSheetViewController(),
               let target = findTargetScrollView() else {
             if scrollView != nil { detach() }
+            if allowScheduleRetry, isActive, window != nil, !bounds.isEmpty, !hasExhaustedAttachRetry {
+                scheduleAttachRetry()
+            }
             return
         }
+        pendingAttachTask?.cancel()
+        pendingAttachTask = nil
+        hasExhaustedAttachRetry = false
+        cachedSheetVC = sheetVC
+        cachedHasQuietRefresh = target.subviews.contains(where: { $0 is QuietRefreshScrollLifecycleView })
         if scrollView === target {
-            updateBounce(for: target)
+            updateBounce(for: target, sheetVC: sheetVC)
             return
         }
         detach()
         scrollView = target
+        cachedSheetVC = sheetVC
+        cachedHasQuietRefresh = target.subviews.contains(where: { $0 is QuietRefreshScrollLifecycleView })
+        target.panGestureRecognizer.addTarget(self, action: #selector(handlePanGesture(_:)))
+        trackedPanGesture = target.panGestureRecognizer
         if scrollLifecycle.superview !== target {
             target.addSubview(scrollLifecycle)
         }
-        updateBounce(for: target)
+        updateBounce(for: target, sheetVC: sheetVC)
         offsetObservation = target.observe(\.contentOffset, options: [.initial, .new]) { [weak self] _, _ in
             MainActor.assumeIsolated {
                 guard let self, let scroll = self.scrollView else { return }
-                self.updateBounce(for: scroll)
+                self.updateBounce(for: scroll, sheetVC: self.cachedSheetVC)
             }
         }
     }
 
-    private func updateBounce(for scroll: UIScrollView) {
-        guard scroll.refreshControl == nil,
-              !scroll.subviews.contains(where: { $0 is QuietRefreshScrollLifecycleView }) else {
+    @objc private func handlePanGesture(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            pendingSettleTask?.cancel()
+            pendingSettleTask = nil
+        case .ended, .cancelled, .failed:
+            pendingSettleTask?.cancel()
+            pendingSettleTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                guard !Task.isCancelled, let self,
+                      let scroll = self.scrollView else { return }
+                self.updateBounce(for: scroll, sheetVC: self.cachedSheetVC)
+            }
+        default:
+            break
+        }
+    }
+
+    private func updateBounce(for scroll: UIScrollView, sheetVC: UIViewController? = nil) {
+        // 手势追踪与惯性减速期立即返回，避免滚动热路径上反复读取视图层级与呈现控制器状态。
+        guard !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating,
+              scroll.panGestureRecognizer.state == .possible else {
+            return
+        }
+        guard !cachedHasQuietRefresh, scroll.refreshControl == nil else {
             detach()
+            return
+        }
+        guard let activeSheetVC = sheetVC ?? cachedSheetVC ?? neiroOwningSheetViewController(),
+              !Self.isTransitioning(activeSheetVC) else {
             return
         }
         let minY = -scroll.adjustedContentInset.top
@@ -688,13 +1013,14 @@ private final class NeiroSheetScrollStabilizerAnchor: UIView {
         }
     }
 
-    private func hasOwningSheetPresentation() -> Bool {
-        var responder: UIResponder? = next
-        while let current = responder {
-            if let vc = current as? UIViewController, vc.sheetPresentationController != nil {
-                return true
-            }
-            responder = current.next
+    private static func isTransitioning(_ vc: UIViewController) -> Bool {
+        if vc.isBeingPresented || vc.isBeingDismissed || vc.transitionCoordinator != nil {
+            return true
+        }
+        // SwiftUI sheet 下拉交互初始阶段 transitionCoordinator 可能尚未同步标记，检查容器纵向位移作为补充守卫。
+        if let presentedView = vc.presentationController?.presentedView,
+           presentedView.transform.ty > 1 {
+            return true
         }
         return false
     }
@@ -709,7 +1035,8 @@ private final class NeiroSheetScrollStabilizerAnchor: UIView {
                       scroll.refreshControl == nil,
                       !scroll.alwaysBounceHorizontal,
                       scroll.contentSize.width <= scroll.bounds.width + 2,
-                      !scroll.subviews.contains(where: { $0 is QuietRefreshScrollLifecycleView }) else { return false }
+                      !scroll.subviews.contains(where: { $0 is QuietRefreshScrollLifecycleView }),
+                      !scroll.subviews.contains(where: { $0 is SheetStabilizerLifecycleView && $0 !== scrollLifecycle }) else { return false }
                 let isVerticalCandidate = scroll.bounds.height > 120
                     || scroll.alwaysBounceVertical
                     || scroll.contentSize.height > scroll.bounds.height + 4
@@ -771,5 +1098,46 @@ private final class QuietRefreshScrollLifecycleView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         onWindowChange()
+    }
+}
+
+private struct NeiroConditionalRefreshableModifier<OwnerContent: View>: ViewModifier {
+    @Environment(\.transparentHeaderContext) private var headerContext
+    let action: @Sendable () async -> Void
+    let ownerContent: OwnerContent
+
+    func body(content: Content) -> some View {
+        if headerContext == .sheet {
+            content.neiroSheetScrollStabilizer()
+        } else {
+            content
+                .refreshable(action: action)
+                .background {
+                    NeiroRefreshControlReader(content: ownerContent)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+        }
+    }
+}
+
+private extension UIView {
+    func neiroOwningSheetViewController() -> UIViewController? {
+        var fallbackPresentedVC: UIViewController?
+        var responder: UIResponder? = next
+        while let current = responder {
+            // 未呈现在模态堆栈中的根控制器也会因默认 .automatic 样式懒创建 sheetPresentationController，须先校验 presentingViewController。
+            if let vc = current as? UIViewController, vc.presentingViewController != nil {
+                if vc.presentationController is UISheetPresentationController {
+                    return vc
+                }
+                if fallbackPresentedVC == nil, vc.sheetPresentationController != nil {
+                    fallbackPresentedVC = vc
+                }
+            }
+            responder = current.next
+        }
+        return fallbackPresentedVC
     }
 }

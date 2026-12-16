@@ -7,7 +7,17 @@ struct SeriesTimelineSection: View {
     let onSelectWork: (Work) -> Void
     let onContextAction: ((Work, WorkContextAction) -> Void)?
     let favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))?
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+    @AppStorage(InteractionPreferencesKeys.cardTagDensity) private var storedDensityRaw = CardDensity.detail.rawValue
     @ScaledMetric(relativeTo: .footnote) private var preferredCardWidth: CGFloat = 184
+
+    private var effectiveLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
+
+    private var effectiveListDensity: CardDensity {
+        CardDensity(rawValue: storedDensityRaw) ?? .detail
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -68,14 +78,17 @@ struct SeriesTimelineSection: View {
                     WorkCard(
                         work: item.primaryWork,
                         coverURL: coverURL(item.primaryWork.id),
-                        density: .compact,
+                        density: effectiveLayoutMode == .list ? effectiveListDensity : .compact,
+                        layoutMode: effectiveLayoutMode,
                         onTap: { if !item.isCurrent { onSelectWork(item.primaryWork) } },
                         onContextAction: onContextAction,
                         favouriteLabel: favouriteLabel,
                         artworkTopLeading: AnyView(seriesBadge(item))
                     )
                     .containerRelativeFrame(.horizontal) { width, _ in
-                        min(preferredCardWidth, max(0, width - 40))
+                        effectiveLayoutMode == .list
+                            ? min(308, max(0, width - 56))
+                            : min(preferredCardWidth, max(0, width - 40))
                     }
                 }
             }

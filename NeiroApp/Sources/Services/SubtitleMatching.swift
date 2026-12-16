@@ -542,6 +542,10 @@ enum SubtitleMatching {
             || discExpression.firstMatch(in: lower, range: NSRange(lower.startIndex..<lower.endIndex, in: lower)) != nil
     }
 
+    static func isSubtitleWrapperDirectoryName(_ value: String) -> Bool {
+        subtitleWrapperDirectories.contains(normalized(value))
+    }
+
     private static func isSubtitleWrapperDirectory(_ value: String) -> Bool {
         subtitleWrapperDirectories.contains(value)
     }

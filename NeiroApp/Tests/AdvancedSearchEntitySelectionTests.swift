@@ -58,6 +58,38 @@ final class AdvancedSearchEntitySelectionTests: XCTestCase {
                        "\"RJ910001 耳语\"\n$tag:纯爱$")
     }
 
+    @MainActor
+    func testSearchViewModelSortAndSubtitleFilterState() async {
+        let vm = SearchViewModel(api: AsmrAPI())
+        XCTAssertEqual(vm.order, .createdAt)
+        XCTAssertEqual(vm.sort, .desc)
+        XCTAssertFalse(vm.subtitle)
+
+        await vm.selectOrder(.nsfw)
+        XCTAssertEqual(vm.order, .nsfw)
+        XCTAssertEqual(vm.sort, .asc)
+
+        await vm.toggleSortDirection()
+        XCTAssertEqual(vm.sort, .desc)
+
+        await vm.selectOrder(.random)
+        XCTAssertEqual(vm.order, .random)
+        XCTAssertEqual(vm.sort, .desc)
+
+        await vm.toggleSubtitle()
+        XCTAssertTrue(vm.subtitle)
+
+        await vm.selectOrder(.userRating)
+        await vm.resetForAccountChange(isAuthenticated: false)
+        XCTAssertEqual(vm.order, .createdAt)
+        XCTAssertEqual(vm.sort, .desc)
+
+        vm.reset()
+        XCTAssertEqual(vm.order, .createdAt)
+        XCTAssertEqual(vm.sort, .desc)
+        XCTAssertFalse(vm.subtitle)
+    }
+
     private func entity(id: String, name: String, count: Int = 1) throws -> SearchEntity {
         let object: [String: Any] = ["id": id, "name": name, "count": count]
         let data = try JSONSerialization.data(withJSONObject: object)

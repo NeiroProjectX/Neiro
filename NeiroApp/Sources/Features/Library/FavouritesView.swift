@@ -38,7 +38,7 @@ struct FavouritesView: View {
             let key = taskKey
             page = paginationContext.page(for: key, retaining: page)
             await library.ensureSynced()
-            guard !Task.isCancelled, taskKey == key, auth.state == .authenticated,
+            guard !Task.isCancelled, taskKey == key, auth.isCloudAuthenticated,
                   library.likedPlaylistId != nil else { return }
             guard library.favouritesState != .loaded || library.favouritesPage != page
                     || library.favouritesPageSize != pageSize else { return }
@@ -67,7 +67,7 @@ struct FavouritesView: View {
     }
 
     private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
-        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingAccount
+        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingCloudSession
         return (contextRouter.favouriteTitle(for: work.id),
                 contextRouter.favouriteImage(for: work.id),
                 disabled)
@@ -78,40 +78,46 @@ struct FavouritesView: View {
         let coverURLs = buildCoverURLs()
         let s = library.favouritesState
         let isEmpty = library.favouritesWorks.isEmpty
-        if auth.state != .authenticated {
-            notAuthenticatedView
-        } else if library.discoverState == .notFound {
-            discoverUnavailableView(message: "未找到系统收藏列表")
-        } else if case .error(let msg) = library.discoverState {
-            discoverUnavailableView(message: msg, retryable: true)
-        } else if library.likedPlaylistId == nil || s == .loading || (isEmpty && s == .idle) {
+        let isLoadingSkeleton = auth.isCloudAuthenticated
+            && library.discoverState != .notFound
+            && { if case .error = library.discoverState { return false }; return true }()
+            && (library.likedPlaylistId == nil || s == .loading || (isEmpty && s == .idle))
+        NeiroSkeletonCrossfade(isLoading: isLoadingSkeleton) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 300, alignment: .top)
-        } else if isEmpty, case .error(let msg) = s {
-            errorRetryView(message: msg)
-        } else if isEmpty, case .loaded = s {
-            emptyStateView
-        } else {
-            PaginatedWorkListContent(
-                works: library.favouritesWorks,
-                coverURLs: coverURLs,
-                page: $page,
-                totalPages: library.favouritesTotalPages,
-                pageSize: $pageSize,
-                totalCount: library.favouritesTotalCount,
-                onTapWork: { work in selectedWork = work },
-                onContextAction: contextRouter.handle,
-                favouriteLabel: favouriteLabel,
-                onApply: { Task { await library.loadFavourites(page: page, pageSize: pageSize) } },
-                showsEmptyState: false,
-                appliesBlocklist: false
-            )
+        } content: {
+            if !auth.isCloudAuthenticated {
+                notAuthenticatedView
+            } else if library.discoverState == .notFound {
+                discoverUnavailableView(message: "未找到系统收藏列表")
+            } else if case .error(let msg) = library.discoverState {
+                discoverUnavailableView(message: msg, retryable: true)
+            } else if isEmpty, case .error(let msg) = s {
+                errorRetryView(message: msg)
+            } else if isEmpty, case .loaded = s {
+                emptyStateView
+            } else {
+                PaginatedWorkListContent(
+                    works: library.favouritesWorks,
+                    coverURLs: coverURLs,
+                    page: $page,
+                    totalPages: library.favouritesTotalPages,
+                    pageSize: $pageSize,
+                    totalCount: library.favouritesTotalCount,
+                    onTapWork: { work in selectedWork = work },
+                    onContextAction: contextRouter.handle,
+                    favouriteLabel: favouriteLabel,
+                    onApply: { Task { await library.loadFavourites(page: page, pageSize: pageSize) } },
+                    showsEmptyState: false,
+                    appliesBlocklist: false
+                )
+            }
         }
     }
 
     private var taskKey: String {
-        "\(library.likedPlaylistId ?? "")|\(auth.state)|\(auth.sessionRevision)"
+        "\(library.likedPlaylistId ?? "")|\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
     }
 
     private func buildCoverURLs() -> [Int: URL] {
@@ -130,12 +136,21 @@ struct FavouritesView: View {
             Image(systemName: "person.crop.circle.badge.questionmark")
                 .font(.system(size: 48))
                 .foregroundStyle(NeiroTheme.textSecondary)
-            Text("请先登录 asmr.one 账户")
+            Text(LocalizedStringKey(auth.isSelfHostedCloudSession ? "请登录当前自建服务器" : "请先登录 asmr.one 账户"))
                 .font(.headline)
                 .foregroundStyle(NeiroTheme.textPrimary)
-            Text("登录后可同步收藏的系统播放列表")
-                .font(.subheadline)
-                .foregroundStyle(NeiroTheme.textSecondary)
+            if !auth.isSelfHostedCloudSession {
+                Text("登录后可同步收藏的系统播放列表")
+                    .font(.subheadline)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+            } else {
+                Button("登录") { SelfHostedLoginPresenter.presentActiveServerEditor() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(NeiroTheme.accentCrimson))
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 260)
     }

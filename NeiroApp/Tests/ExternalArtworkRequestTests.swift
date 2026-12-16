@@ -22,13 +22,14 @@ final class ExternalArtworkRequestTests: XCTestCase {
     }
 
     func testFilledArtworkCropsAroundCenterAndCoversEveryEdge() throws {
-        let source = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 200)).image { renderer in
+        // 100×116（纵横比 0.86）在常规铺满裁切区间内，4:3 容器居中缩放后仅露出中间绿色带（y = 20.5...95.5）。
+        let source = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 116)).image { renderer in
             UIColor.red.setFill()
-            renderer.fill(CGRect(x: 0, y: 0, width: 100, height: 50))
+            renderer.fill(CGRect(x: 0, y: 0, width: 100, height: 18))
             UIColor.green.setFill()
-            renderer.fill(CGRect(x: 0, y: 50, width: 100, height: 100))
+            renderer.fill(CGRect(x: 0, y: 18, width: 100, height: 80))
             UIColor.blue.setFill()
-            renderer.fill(CGRect(x: 0, y: 150, width: 100, height: 50))
+            renderer.fill(CGRect(x: 0, y: 98, width: 100, height: 18))
         }
         let url = try XCTUnwrap(URL(string: "https://artwork.invalid/centered-crop.jpg"))
         let content = WorkArtworkImage(url: url, isExternal: true,
@@ -169,6 +170,39 @@ final class ExternalArtworkRequestTests: XCTestCase {
                                              additionalHeaders: ["X-B": "two", "X-A": "one"])
         XCTAssertEqual(SourceImageRequest(url: url, context: first).cacheIdentity,
                        SourceImageRequest(url: url, context: reordered).cacheIdentity)
+    }
+
+    func testAListFallbackArtworkMatchesMountAndRecordsShortCircuitFailures() throws {
+        let moonMount = SourceMountIdentity(
+            providerID: ExternalSourceID.alistProvider,
+            instanceID: ExternalSourceID.alistMoonInstance,
+            rawWorkKey: "moon/1",
+            catalogRJ: nil,
+            sourcePageURL: nil,
+            coverURL: URL(string: "https://asmrmoon.com/img/cover.jpeg")
+        )
+        let gayMount = SourceMountIdentity(
+            providerID: ExternalSourceID.alistProvider,
+            instanceID: ExternalSourceID.alistGayInstance,
+            rawWorkKey: "gay/1",
+            catalogRJ: nil,
+            sourcePageURL: nil,
+            coverURL: nil
+        )
+        XCTAssertEqual(ExternalFallbackArtwork.assetName(for: moonMount), "NeiroLogo")
+        XCTAssertEqual(ExternalFallbackArtwork.assetName(for: gayMount), "AsmrGayLogo")
+        XCTAssertNotNil(ExternalFallbackArtwork.image(for: moonMount))
+        XCTAssertNotNil(ExternalFallbackArtwork.image(for: gayMount))
+
+        let failedURL = try XCTUnwrap(URL(string: "https://artwork.invalid/recent-failure-\(UUID().uuidString).jpg"))
+        let req = SourceImageRequest(url: failedURL, context: .external)
+        let now = Date()
+        ImageLoader.recordRecentFailure(for: req, now: now)
+        XCTAssertTrue(ImageLoader.hasRecentFailure(for: req, now: now.addingTimeInterval(5)))
+        XCTAssertFalse(ImageLoader.hasRecentFailure(for: req, now: now.addingTimeInterval(20)))
+        ImageLoader.recordRecentFailure(for: req, now: now)
+        ImageLoader.clearRecentFailure(for: req)
+        XCTAssertFalse(ImageLoader.hasRecentFailure(for: req, now: now.addingTimeInterval(1)))
     }
 
     private func load(_ loader: ImageLoader, url: URL, context: SourceRequestContext) async {

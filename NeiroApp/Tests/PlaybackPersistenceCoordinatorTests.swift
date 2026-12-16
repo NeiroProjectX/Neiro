@@ -1222,4 +1222,59 @@ final class PlaybackPersistenceCoordinatorTests: XCTestCase {
         XCTAssertNotNil(fetched2, "work 2 checkpoint 不受 work 1 清理影响")
         XCTAssertEqual(fetched2?.position, 20, "work 2 checkpoint 原值不变")
     }
+
+    /// 本地作品（无论无 RJ 编号或已关联 RJ）仅保留断点续听与继续收听，不写入收听统计会话。
+    func testLocalPlaybackPersistsCheckpointAndContinueListeningWithoutSessions() async throws {
+        let (coordinator, store, cpStore) = try await makeCoordinator()
+        let localNegID = -512345678
+        let hash = "local/uuid/track01.mp3"
+        let start = PlaybackPlayerSnapshot(
+            generation: 1, workID: localNegID, trackID: "\(localNegID)-\(hash)",
+            trackHash: hash, trackTitle: "01.mp3", workTitle: "纯本地测试",
+            isActuallyPlaying: true, position: 0, duration: 300,
+            monotonicUptimeMs: 1000, wallDate: baseDate, speed: 1, persistsSession: false
+        )
+        let rStart = await coordinator.apply(.started(start))
+        XCTAssertTrue(rStart.isAllStoresSuccessful)
+        let activeSessionsAfterStart = await store.fetchRecentSessions(limit: 20)
+        XCTAssertTrue(activeSessionsAfterStart.isEmpty, "本地作品不应产生收听统计会话")
+
+        let tick = PlaybackPlayerSnapshot(
+            generation: 1, workID: localNegID, trackID: "\(localNegID)-\(hash)",
+            trackHash: hash, trackTitle: "01.mp3", workTitle: "纯本地测试",
+            isActuallyPlaying: true, position: 42, duration: 300,
+            monotonicUptimeMs: 43_000, wallDate: baseDate.addingTimeInterval(42),
+            speed: 1, persistsSession: false
+        )
+        let rTick = await coordinator.apply(.tick(tick))
+        XCTAssertTrue(rTick.isAllStoresSuccessful)
+        let sessionsAfterTick = await store.fetchRecentSessions(limit: 20)
+        XCTAssertTrue(sessionsAfterTick.isEmpty, "本地作品 tick 后仍不应写入收听统计/日历会话")
+
+        let paused = PlaybackPlayerSnapshot(
+            generation: 1, workID: localNegID, trackID: "\(localNegID)-\(hash)",
+            trackHash: hash, trackTitle: "01.mp3", workTitle: "纯本地测试",
+            isActuallyPlaying: false, position: 42, duration: 300,
+            monotonicUptimeMs: 43_000, wallDate: baseDate.addingTimeInterval(42),
+            speed: 1, persistsSession: false
+        )
+        _ = await coordinator.apply(.paused(paused))
+
+        let cp = await cpStore.fetch(workID: localNegID, trackHash: hash)
+        XCTAssertEqual(cp?.position, 42, "无编号负 ID 本地作品应正常保存断点")
+        let continueList = try await store.fetchContinueListening(limit: 4).get()
+        XCTAssertTrue(continueList.contains(where: { $0.workID == localNegID && $0.lastPosition == 42 }),
+                      "无编号负 ID 本地作品应进入继续收听")
+
+        let ended = PlaybackPlayerSnapshot(
+            generation: 1, workID: localNegID, trackID: "\(localNegID)-\(hash)",
+            trackHash: hash, trackTitle: "01.mp3", workTitle: "纯本地测试",
+            isActuallyPlaying: false, position: 300, duration: 300,
+            monotonicUptimeMs: 300_000, wallDate: baseDate.addingTimeInterval(300),
+            speed: 1, persistsSession: false
+        )
+        _ = await coordinator.apply(.trackEnded(ended))
+        let cpAfterEnd = await cpStore.fetch(workID: localNegID, trackHash: hash)
+        XCTAssertNil(cpAfterEnd, "曲末结束应正常清除本地断点")
+    }
 }

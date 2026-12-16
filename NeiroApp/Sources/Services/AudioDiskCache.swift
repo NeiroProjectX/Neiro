@@ -80,6 +80,27 @@ final class AudioDiskCache: @unchecked Sendable {
         self.writeOperations = writeOperations
         try? fileManager.createDirectory(at: self.rootURL.appendingPathComponent("shards"),
                                          withIntermediateDirectories: true)
+        self.writeEpoch = Self.loadPersistedWriteEpoch(at: self.epochFileURL, fileManager: fileManager)
+    }
+
+    private var epochFileURL: URL {
+        rootURL.appendingPathComponent(".write_epoch")
+    }
+
+    private static func loadPersistedWriteEpoch(at url: URL, fileManager: FileManager) -> UInt64 {
+        guard fileManager.fileExists(atPath: url.path),
+              let raw = try? String(contentsOf: url, encoding: .utf8),
+              let parsed = UInt64(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return 0
+        }
+        return parsed
+    }
+
+    private func advanceAndPersistWriteEpochLocked() {
+        writeEpoch = writeEpoch &+ 1
+        if let data = String(writeEpoch).data(using: .utf8) {
+            try? data.write(to: epochFileURL, options: .atomic)
+        }
     }
 
     static func makeForTesting(fileManager: FileManager = .default,
@@ -216,6 +237,61 @@ final class AudioDiskCache: @unchecked Sendable {
         try encodeManifest(newManifest, to: mURL)
     }
 
+    /// 零拷贝原子提交系统后台下载完成的完整音频文件，不将整文件载入内存。
+    func commitDownloadedFile(key: AudioCacheKey,
+                              sourceFileURL: URL,
+                              contentLength: Int64?,
+                              expectedEpoch: UInt64,
+                              isUserRetained: Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if expectedEpoch != writeEpoch {
+            throw AudioDiskCacheError.staleEpoch
+        }
+        let avail = availableDiskBytes()
+        if avail == nil { throw AudioDiskCacheError.availabilityUnknown }
+        if let free = avail, free < lowDiskThresholdBytes {
+            throw AudioDiskCacheError.lowDiskDegraded
+        }
+        guard fileManager.fileExists(atPath: sourceFileURL.path) else {
+            throw AudioDiskCacheError.contentLengthInvalid
+        }
+        let actualSize = fileSizeOf(sourceFileURL)
+        guard actualSize > 0 else {
+            throw AudioDiskCacheError.contentLengthInvalid
+        }
+        if let expected = contentLength, expected > 0, actualSize != expected {
+            throw AudioDiskCacheError.contentLengthMismatch
+        }
+        guard let fullRange = ByteRange(lower: 0, upper: actualSize - 1) else {
+            throw AudioDiskCacheError.contentLengthInvalid
+        }
+
+        let mURL = manifestURL(for: key)
+        var existing: AudioCacheManifest? = nil
+        if fileManager.fileExists(atPath: mURL.path) {
+            existing = try? decodeManifest(at: mURL)
+        }
+
+        let shardDir = shardDirURL(for: key)
+        try fileManager.createDirectory(at: shardDir, withIntermediateDirectories: true)
+
+        let dURL = dataURL(for: key)
+        if fileManager.fileExists(atPath: dURL.path) {
+            try fileManager.removeItem(at: dURL)
+        }
+        try fileManager.moveItem(at: sourceFileURL, to: dURL)
+
+        let manifest = AudioCacheManifest(
+            key: key,
+            contentLength: actualSize,
+            cachedRanges: RangeSet([fullRange]),
+            createdAt: existing?.createdAt ?? now(),
+            lastAccessedAt: now(),
+            isUserRetained: (existing?.isUserRetained ?? false) || isUserRetained)
+        try encodeManifest(manifest, to: mURL)
+    }
+
     // MARK: - 读取
 
     /// 读取完整缓存区间；未覆盖或数据不足时返回 nil，由调用方回源。
@@ -294,7 +370,7 @@ final class AudioDiskCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !keys.isEmpty else { return 0 }
-        writeEpoch = writeEpoch &+ 1
+        advanceAndPersistWriteEpochLocked()
         return try clearKeysLocked(keys)
     }
 
@@ -306,7 +382,7 @@ final class AudioDiskCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !workIds.isEmpty else { return 0 }
-        writeEpoch = writeEpoch &+ 1
+        advanceAndPersistWriteEpochLocked()
         let keys = try listAllManifestsLocked()
             .filter { workIds.contains($0.key.workId) }
             .map(\.key)
@@ -347,7 +423,7 @@ final class AudioDiskCache: @unchecked Sendable {
     }
 
     private func clearAllLocked() throws -> Int64 {
-        writeEpoch = writeEpoch &+ 1
+        advanceAndPersistWriteEpochLocked()
         let shardsDir = rootURL.appendingPathComponent("shards")
         // 先统计再删除；统计失败时中止，避免报告虚假的释放量。
         let freed = try currentCachedBytesLocked()
@@ -369,7 +445,7 @@ final class AudioDiskCache: @unchecked Sendable {
 
     /// 持锁枚举清单后逐个删除未锁定条目；累加释放量由 clearKeysLocked 饱和到 Int64.max。
     private func clearAllUnretainedLocked() throws -> Int64 {
-        writeEpoch = writeEpoch &+ 1
+        advanceAndPersistWriteEpochLocked()
         let keys = try listAllManifestsLocked()
             .filter { !$0.isUserRetained }
             .map(\.key)

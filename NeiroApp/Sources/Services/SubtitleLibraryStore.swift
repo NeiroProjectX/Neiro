@@ -38,6 +38,7 @@ final class SubtitleLibraryStore {
     }
 
     @ObservationIgnored private let directory: URL
+    @ObservationIgnored private let localWorksDirectoryOverride: URL?
     @ObservationIgnored private let importService: SubtitleImportService
     @ObservationIgnored private let writeIndex: (Data, URL) throws -> Void
     @ObservationIgnored private let reclaimAssets: ((URL, SubtitleLibrarySnapshot) throws -> Void)?
@@ -72,11 +73,13 @@ final class SubtitleLibraryStore {
 
     init(directory: URL? = nil, importService: SubtitleImportService = SubtitleImportService(),
          deferInitialLoad: Bool = false,
+         localWorksDirectory: URL? = nil,
          reclaimAssets: ((URL, SubtitleLibrarySnapshot) throws -> Void)? = nil,
          writeIndex: @escaping (Data, URL) throws -> Void = { data, url in
              try data.write(to: url, options: .atomic)
          }) {
         self.directory = directory ?? SubtitleLibraryPaths.directory(in: .applicationSupportDirectory)
+        self.localWorksDirectoryOverride = localWorksDirectory
         self.importService = importService
         self.writeIndex = writeIndex
         self.reclaimAssets = reclaimAssets
@@ -419,8 +422,9 @@ final class SubtitleLibraryStore {
         switch selection {
         case .disabled: return result(nil, .disabled)
         case .remote:
+            let isBundledLocal = (context?.workID ?? 0) < 0 || remoteURL?.lowercased().hasPrefix("file://") == true
             return result(remote, remote == nil ? .unavailable : .ready,
-                          remote == nil ? "当前音轨没有可用的在线字幕。" : nil)
+                          remote == nil ? (isBundledLocal ? "当前音轨没有可用的随附字幕。" : "当前音轨没有可用的在线字幕。") : nil)
         case .asset(let id):
             guard match.candidates.contains(where: { $0.assetID == id }) else {
                 return result(nil, .missingAsset, "手动选择的字幕已没有当前作品的有效来源。")
@@ -978,7 +982,15 @@ final class SubtitleLibraryStore {
     }
 
     private func remoteSource(_ value: String?, encoding: SubtitleTextEncoding) -> SubtitleSource? {
-        guard let value, let url = URL(string: value), let scheme = url.scheme?.lowercased(),
+        guard let value, let url = URL(string: value) else { return nil }
+        if url.isFileURL {
+            let worksRoot = localWorksDirectoryOverride ?? LocalAudioLibraryStore.shared.worksDirectoryURL
+            guard let resolvedURL = LocalAudioPathResolver.resolveAllowedWorksFileURL(url, extraRoot: worksRoot) else {
+                return nil
+            }
+            return .remote(resolvedURL.absoluteString, encoding: encoding)
+        }
+        guard let scheme = url.scheme?.lowercased(),
               ["https", "http"].contains(scheme), url.host != nil else { return nil }
         return .remote(value, encoding: encoding)
     }

@@ -20,7 +20,7 @@ final class SoundBookmarkStore {
     @ObservationIgnored private let writeOperations: (Data, URL) throws -> Void
     @ObservationIgnored private var observerToken: NSObjectProtocol?
 
-    private struct Envelope: Codable {
+    private struct Envelope: Codable, Sendable {
         let version: Int
         let items: [SoundBookmark]
     }
@@ -99,12 +99,12 @@ final class SoundBookmarkStore {
 
     // MARK: - 存储读写
 
-    private struct ReadResult {
+    private struct ReadResult: Sendable {
         let items: [SoundBookmark]
         let failure: String?
     }
 
-    private static func readBookmarks(at url: URL, decoder: JSONDecoder) -> ReadResult {
+    private nonisolated static func readBookmarks(at url: URL, decoder: JSONDecoder) -> ReadResult {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return ReadResult(items: [], failure: nil)
         }
@@ -122,6 +122,54 @@ final class SoundBookmarkStore {
         } catch {
             return ReadResult(items: [], failure: "读取声音打点失败：\(error.localizedDescription)")
         }
+    }
+
+    /// 从指定作用域目录同步读取打点收藏（供跨作用域迁移备份扫描）。
+    nonisolated static func readBookmarks(inDirectory directory: URL) -> [SoundBookmark] {
+        let url = directory.appendingPathComponent("sound_bookmarks_v1.json", isDirectory: false)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return readBookmarks(at: url, decoder: decoder).items
+    }
+
+    /// 同步将打点收藏写入指定作用域目录（供多作用域数据恢复）。
+    @discardableResult
+    nonisolated static func writeBookmarks(
+        _ items: [SoundBookmark],
+        toDirectory directory: URL,
+        overwriteExisting: Bool
+    ) -> Int {
+        let url = directory.appendingPathComponent("sound_bookmarks_v1.json", isDirectory: false)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var targetItems = overwriteExisting ? [] : readBookmarks(at: url, decoder: decoder).items
+        var existingIDs = Set(targetItems.map(\.id))
+        var inserted = 0
+        for item in items {
+            guard !existingIDs.contains(item.id) else { continue }
+            guard targetItems.count < maximumEntries else { break }
+            let isDuplicateRange = targetItems.contains {
+                $0.workID == item.workID &&
+                $0.trackHash == item.trackHash &&
+                abs($0.startMs - item.startMs) <= 500 &&
+                (($0.endMs == nil && item.endMs == nil) ||
+                 ($0.endMs != nil && item.endMs != nil && abs(($0.endMs ?? 0) - (item.endMs ?? 0)) <= 500))
+            }
+            guard !isDuplicateRange else { continue }
+            targetItems.append(item)
+            existingIDs.insert(item.id)
+            inserted += 1
+        }
+        targetItems.sort { $0.createdAt > $1.createdAt }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        let envelope = Envelope(version: 1, items: targetItems)
+        if let data = try? encoder.encode(envelope), data.count <= maximumFileBytes {
+            try? data.write(to: url, options: .atomic)
+        }
+        return inserted
     }
 
     private func persist() {

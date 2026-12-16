@@ -17,7 +17,7 @@ settings:
     DEAD_CODE_STRIPPING: "YES"
     ENABLE_USER_SCRIPT_SANDBOXING: "NO"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "0.8.9"
+    MARKETING_VERSION: "0.9.0"
     NEIRO_RELEASE_LABEL: "$(MARKETING_VERSION)"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: ""
@@ -152,7 +152,8 @@ targets:
           - en
           - ja
         LSRequiresIPhoneOS: true
-        UILaunchScreen: {}
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -170,6 +171,68 @@ targets:
         CADisableMinimumFrameDurationOnPhone: true
         UIRequiredDeviceCapabilities:
           - arm64
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Audio Archive
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.zip-archive
+              - com.rarlab.rar-archive
+              - org.7-zip.7-zip-archive
+              - public.tar-archive
+              - org.gnu.gnu-zip-archive
+              - org.tukaani.xz-archive
+              - com.neiro.split-archive
+              - public.archive
+          - CFBundleTypeName: Audio File
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.audio
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.rarlab.rar-archive
+            UTTypeDescription: RAR Archive
+            UTTypeConformsTo:
+              - public.archive
+              - public.data
+              - public.item
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - rar
+                - cbr
+          - UTTypeIdentifier: org.7-zip.7-zip-archive
+            UTTypeDescription: 7-Zip Archive
+            UTTypeConformsTo:
+              - public.archive
+              - public.data
+              - public.item
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - 7z
+                - cb7
+          - UTTypeIdentifier: org.tukaani.xz-archive
+            UTTypeDescription: XZ Archive
+            UTTypeConformsTo:
+              - public.archive
+              - public.data
+              - public.item
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - xz
+                - txz
+          - UTTypeIdentifier: com.neiro.split-archive
+            UTTypeDescription: Split Archive Volume
+            UTTypeConformsTo:
+              - public.archive
+              - public.data
+              - public.item
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - "001"
+                - z01
+                - r00
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.neiro.app

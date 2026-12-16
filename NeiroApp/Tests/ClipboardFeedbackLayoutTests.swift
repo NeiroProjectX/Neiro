@@ -13,6 +13,20 @@ final class ClipboardFeedbackLayoutTests: XCTestCase {
         coordinator.dismiss()
     }
 
+    func testUnchangedClipboardChangeCountIsSkippedAcrossCoordinatorRestarts() throws {
+        let suite = "com.neiro.tests.clipboard-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let firstLaunch = ClipboardWorkCoordinator(defaults: defaults)
+        XCTAssertTrue(firstLaunch.shouldReadClipboard(forChangeCount: 17))
+        XCTAssertFalse(firstLaunch.shouldReadClipboard(forChangeCount: 17))
+
+        let coldRelaunch = ClipboardWorkCoordinator(defaults: defaults)
+        XCTAssertFalse(coldRelaunch.shouldReadClipboard(forChangeCount: 17))
+        XCTAssertTrue(coldRelaunch.shouldReadClipboard(forChangeCount: 18))
+    }
+
     func testCenteredSheetFeedbackStaysAbovePlayerWhenSheetMovesAndResizes() throws {
         try withWindow { window, root in
             let sheet = UIView()

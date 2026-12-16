@@ -238,19 +238,14 @@ struct ColorModeView: View {
         let lowContrast = AccentColorContrast.contrast(foreground: resolved.text, background: resolved.background) < 3.0
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                sectionTitle("悬浮歌词")
-                Spacer()
+            NeiroSectionHeader("悬浮歌词") {
                 if !appearance.pipFollowsAppearance {
                     Button("重置") {
                         appearance.resetPiPColors()
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(NeiroTheme.accentText)
-                    .buttonStyle(.plain)
+                    .buttonStyle(NeiroCompactTextActionStyle())
                 }
             }
-            .frame(minHeight: 22)
 
             VStack(spacing: 0) {
                 pipBannerPreview(background: resolved.background, text: resolved.text)

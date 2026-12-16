@@ -8,19 +8,27 @@ struct PlayerProgressBar: View {
     let tint: Color
     /// 当前封面取出的已播放段花色；空数组表示回退到 `tint` 单色。
     var playedPalette: ArtworkPlayedPalette = .empty
+    var onPreviewProgress: ((Double?) -> Void)? = nil
     let onSeek: (Double) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var dragProgress: Double?
+    @State private var isScrubbing = false
+    @State private var scrubSession = TimelineScrubSession()
+
+    private let tapTolerance: CGFloat = 4
+    private let verticalDismissTolerance: CGFloat = 12
 
     init(progress: Double, bufferedProgress: Double = 0,
          tint: Color = NeiroTheme.mediaPrimary,
          playedPalette: ArtworkPlayedPalette = .empty,
+         onPreviewProgress: ((Double?) -> Void)? = nil,
          onSeek: @escaping (Double) -> Void) {
         self.progress = progress
         self.bufferedProgress = bufferedProgress
         self.tint = tint
         self.playedPalette = playedPalette
+        self.onPreviewProgress = onPreviewProgress
         self.onSeek = onSeek
     }
 
@@ -69,21 +77,69 @@ struct PlayerProgressBar: View {
                     .offset(x: max(0, fillWidth - 6))
             }
             .contentShape(Rectangle())
-            // 捕获进度条水平拖拽与定位。
+            // 捕获进度条水平拖拽与定位，支持垂直偏离轨道切入 0.5x / 0.25x 精细微调。
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        dragProgress = min(max(0, value.location.x / w), 1)
-                    }
-                    .onEnded { value in
-                        let p = min(max(0, value.location.x / w), 1)
-                        onSeek(p)
-                        dragProgress = nil
-                    }
+                    .onChanged { value in handleDragChanged(value, width: w) }
+                    .onEnded { value in handleDragEnded(value, width: w) }
             )
+            .onDisappear {
+                isScrubbing = false
+                dragProgress = nil
+                scrubSession.reset()
+                onPreviewProgress?(nil)
+            }
         }
         // 限制 GeometryReader 的高度，避免其占用父 VStack 的全部剩余空间。
         .frame(height: 22)
+    }
+
+    private func handleDragChanged(_ value: DragGesture.Value, width: CGFloat) {
+        guard width > 0 else { return }
+        if isScrubbing {
+            let result = scrubSession.update(location: value.location, width: width)
+            if result.precisionChanged {
+                TimelineScrubHaptics.notifyPrecisionChanged()
+            }
+            dragProgress = result.ratio
+            onPreviewProgress?(result.ratio)
+            return
+        }
+        let horizontal = abs(value.translation.width)
+        let vertical = abs(value.translation.height)
+        if vertical > verticalDismissTolerance, vertical > horizontal {
+            return
+        }
+        if horizontal >= tapTolerance {
+            isScrubbing = true
+            TimelineScrubHaptics.prepare()
+            let initial = min(max(0, Double(value.location.x / width)), 1)
+            scrubSession.begin(at: CGPoint(x: value.location.x, y: value.startLocation.y), initialRatio: initial)
+            dragProgress = scrubSession.ratio
+            onPreviewProgress?(scrubSession.ratio)
+        }
+    }
+
+    private func handleDragEnded(_ value: DragGesture.Value, width: CGFloat) {
+        guard width > 0 else { return }
+        if isScrubbing {
+            let result = scrubSession.update(location: value.location, width: width)
+            isScrubbing = false
+            dragProgress = nil
+            scrubSession.reset()
+            onPreviewProgress?(nil)
+            onSeek(result.ratio)
+            return
+        }
+        let horizontal = abs(value.translation.width)
+        let vertical = abs(value.translation.height)
+        if vertical > verticalDismissTolerance, vertical > horizontal {
+            return
+        }
+        let p = min(max(0, Double(value.location.x / width)), 1)
+        dragProgress = nil
+        onPreviewProgress?(nil)
+        onSeek(p)
     }
 
     /// 已播放填充：有花色时用横向多色渐变，否则退回强调色单色。

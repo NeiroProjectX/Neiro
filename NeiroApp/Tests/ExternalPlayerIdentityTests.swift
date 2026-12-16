@@ -9,9 +9,9 @@ import XCTest
 final class ExternalPlayerIdentityTests: XCTestCase {
     func testExternalPlayerSubtitleUsesSiteNameBeforeAndAfterDetailLoad() throws {
         let sites = [
-            (ExternalSourceID.hentaiAsmrProvider, ExternalSourceID.hentaiAsmrInstance, "HentaiASMR"),
-            (ExternalSourceID.alistProvider, ExternalSourceID.alistMoonInstance, "ASMRMoon"),
-            (ExternalSourceID.alistProvider, ExternalSourceID.alistGayInstance, "ASMRGay")
+            (ExternalSourceID.hentaiAsmrProvider, ExternalSourceID.hentaiAsmrInstance, "HENTAIASMR.MOE"),
+            (ExternalSourceID.alistProvider, ExternalSourceID.alistMoonInstance, "ASMRMOON.COM"),
+            (ExternalSourceID.alistProvider, ExternalSourceID.alistGayInstance, "ASMRGAY.COM")
         ]
         for (providerID, instanceID, siteName) in sites {
             let mount = SourceMountIdentity(providerID: providerID, instanceID: instanceID,

@@ -15,6 +15,7 @@ struct HomeView: View {
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
     @Environment(RecommendationService.self) private var recommendation
     @Environment(AvatarStore.self) private var avatarStore
+    @Environment(EndpointSettingsStore.self) private var endpointStore
     /// 分页控件的本地绑定值随服务响应同步，服务仍是页码的权威来源。
     @State private var personalizedPage: Int = 1
     @State private var personalizedPageSize: Int = 20
@@ -32,6 +33,11 @@ struct HomeView: View {
     @State private var contextWork: Work?
     @AppStorage("showRankingEntryOnHome") private var showRankingEntryOnHome = true
     @AppStorage("showBlindBoxEntryOnHome") private var showBlindBoxEntryOnHome = true
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+    @AppStorage(InteractionPreferencesKeys.cardTagDensity) private var storedCardDensityRaw = CardDensity.detail.rawValue
+    @AppStorage(InteractionPreferencesKeys.recordSearchHistory) private var recordSearchHistory = true
+    @AppStorage(LocalAudioSource.homeVisibilityStorageKey) private var showLocalAudioEntryOnHome = false
+    @State private var importCoordinator = LocalAudioImportCoordinator.shared
     @State private var showRanking = false
     @State private var rankingService: RankingService
     @State private var settingsPresentation = SettingsPresentation()
@@ -39,7 +45,56 @@ struct HomeView: View {
     @State private var scrollTopTrigger: Int = 0
     @State private var logTitleTapCount: Int = 0
     @State private var lastLogTitleTapAt: Date = .distantPast
+    @State private var selfHostedStore = SelfHostedServerStore.shared
+    @State private var showSourceSwitcherSheet = false
     @Environment(ClipboardWorkCoordinator.self) private var clipboardCoordinator
+    @Environment(ExternalSourcesSettings.self) private var externalSettings: ExternalSourcesSettings?
+    @Environment(ExternalSourceRegistry.self) private var externalRegistry: ExternalSourceRegistry?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var externalVM: ExternalSourcesViewModel?
+    @State private var externalBrowseState = ExternalSourceBrowseState()
+    @State private var externalHomeSubTab: ExternalHomeSubTab = .online
+    @State private var externalViewportHeight: CGFloat = 0
+    @State private var rjCoordinator = HomeRJSearchCoordinator()
+    @State private var externalHistoryPresented: Bool = false
+    @State private var rjVerificationPage: HomeRJSearchCoordinator.VerificationSheetRequest?
+    @State private var pendingRJVerificationRetry: HomeRJSearchCoordinator.VerificationSheetRequest?
+
+    private enum ExternalHomeSubTab: Hashable {
+        case online
+        case local
+    }
+
+    private var resolvedExternalSettings: ExternalSourcesSettings {
+        externalSettings ?? ExternalSourcesSettings.shared
+    }
+
+    private var resolvedExternalRegistry: ExternalSourceRegistry {
+        externalRegistry ?? ExternalSourceRegistry(settings: resolvedExternalSettings)
+    }
+
+    private var isExternalHomeActive: Bool {
+        resolvedExternalSettings.isHomeExternalActive
+    }
+
+    private var isExternalLocalActive: Bool {
+        isExternalHomeActive && showLocalAudioEntryOnHome && externalHomeSubTab == .local
+    }
+
+    private var isExternalOnlineActive: Bool {
+        isExternalHomeActive && !isExternalLocalActive
+    }
+
+    private var headerActiveSourceName: String {
+        if let extID = resolvedExternalSettings.activeHomeProviderID, isExternalHomeActive {
+            return ExternalSourceID.displayName(for: extID)
+        }
+        return selfHostedStore.activeServer?.displayName ?? "ASMR.ONE"
+    }
+
+    private var isUsingAccentSourceName: Bool {
+        isExternalHomeActive || selfHostedStore.isSelfHostedActive
+    }
 
     /// 包含会话代次，覆盖同一账户重新登录及离线恢复重试。
     private var accountSyncKey: String {
@@ -57,7 +112,7 @@ struct HomeView: View {
 
     /// 从收藏服务读取菜单状态；未登录时仍可点击，以进入登录流程。
     private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
-        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingAccount
+        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingCloudSession
         return (contextRouter.favouriteTitle(for: work.id),
                 contextRouter.favouriteImage(for: work.id),
                 disabled)
@@ -71,6 +126,10 @@ struct HomeView: View {
     init(api: AsmrAPI, path: Binding<[RootRoute]>) {
         self.api = api
         _path = path
+        let defaultPageSize = InteractionPreferences.defaultHomePageSize()
+        _personalizedPageSize = State(initialValue: defaultPageSize)
+        _publicPageSize = State(initialValue: defaultPageSize)
+        _searchPageSize = State(initialValue: defaultPageSize)
         _vm = State(initialValue: HomeViewModel(api: api))
         _searchVM = State(initialValue: SearchViewModel(api: api))
         _publicRecommendation = State(initialValue: PublicRecommendationService(api: api))
@@ -78,10 +137,37 @@ struct HomeView: View {
     }
 
     private var hasActiveSearch: Bool { searchVM.hasActiveQuery }
+    private var isDraftEmpty: Bool {
+        searchVM.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    private var isRJMultiSiteActiveOnOfficial: Bool {
+        !isExternalHomeActive
+            && hasActiveSearch
+            && rjCoordinator.isActive
+            && rjCoordinator.activeScope == .officialMain
+    }
+
+    private var isRJMultiSiteActiveOnExternal: Bool {
+        isExternalOnlineActive
+            && rjCoordinator.isActive
+            && rjCoordinator.activeScope == .externalHome(resolvedExternalSettings.activeHomeProviderID ?? "")
+    }
+
+    private var canShowExternalHistoryPanel: Bool {
+        isExternalOnlineActive
+            && resolvedExternalSettings.isHomeEntryAvailable
+            && recordSearchHistory
+            && !searchVM.history.isEmpty
+    }
+
+    /// 仅当存在输入草稿（显示候选）或开启「记录搜索历史」（显示历史面板）时才弹出搜索浮窗。
+    private var canPresentCandidatePanel: Bool {
+        !isDraftEmpty || recordSearchHistory
+    }
 
     @ViewBuilder
     private func candidateOverlay(anchor: Anchor<CGRect>?) -> some View {
-        if candidatePanelPresented, let anchor {
+        if candidatePanelPresented, canPresentCandidatePanel, let anchor {
             GeometryReader { proxy in
                 let searchRect = proxy[anchor]
                 let geometry = candidatePanelGeometry(for: searchRect)
@@ -159,79 +245,77 @@ struct HomeView: View {
     }
 
     var body: some View {
+        applyHomeSheets(
+            to: applyHomePaginationObservers(
+                to: applyHomeLifecycle(
+                    to: homePagedScrollContent
+                )
+            )
+        )
+    }
+
+    private var homePagedScrollContent: some View {
         PagedScrollView(
-            page: [vm.currentPage, vm.pageSize, personalizedPage, personalizedPageSize, publicPage, publicPageSize, searchPage, searchPageSize],
+            page: [
+                vm.feed.hashValue,
+                vm.currentPage,
+                vm.pageSize,
+                personalizedPage,
+                personalizedPageSize,
+                publicPage,
+                publicPageSize,
+                searchPage,
+                searchPageSize,
+                Int(truncatingIfNeeded: resolvedExternalSettings.switchRevision),
+                externalVM?.page ?? 1,
+                externalVM?.pageSize ?? 20,
+                externalHomeSubTab.hashValue
+            ],
             showsQuickScrollButtons: true,
             topOverscrollPolicy: .native,
             scrollToTopTrigger: scrollTopTrigger,
             scrollTracker: scrollTracker
         ) {
-            VStack(spacing: 0) {
-                headerSection
-                searchSection
-                    .anchorPreference(key: SearchFieldBoundsKey.self, value: .bounds) { $0 }
-                if clipboardCoordinator.isBannerVisible, let match = clipboardCoordinator.detectedMatch {
-                    RJClipboardBanner(rjCode: match.rjCode) {
-                        clipboardCoordinator.dismiss()
-                        if let work = clipboardCoordinator.detectedWork,
-                           work.id == match.id {
-                            if path.last != .work(work) { path.append(.work(work)) }
-                        } else if let stub = try? Work(id: match.id, title: match.rjCode, sourceId: match.rjCode) {
-                            if path.last != .work(stub) { path.append(.work(stub)) }
-                        }
+            homeFeedStack
+        }
+        .coordinateSpace(name: "homeExternalMasonryViewport")
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { externalViewportHeight = proxy.size.height }
+                    .onChange(of: proxy.size.height) { _, newHeight in
+                        externalViewportHeight = newHeight
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 6)
-                    .transition(.opacity)
-                }
-                if !searchVM.tokens.isEmpty {
-                    chipsSection
-                }
-                if hasActiveSearch {
-                    searchResultsSection
-                } else {
-                    feedSelector
-                        .modifier(NeiroScrollFadeOutModifier(
-                            tracker: scrollTracker,
-                            fadeStart: 118 + stickyExtraOffset,
-                            fadeEnd: 144 + stickyExtraOffset
-                        ))
-                    filterRow
-                        .modifier(NeiroScrollFadeOutModifier(
-                            tracker: scrollTracker,
-                            fadeStart: 152 + stickyExtraOffset,
-                            fadeEnd: 172 + stickyExtraOffset
-                        ))
-                    if vm.feed == .personalized {
-                        recommendationListSection
-                    } else {
-                        feedListSection
-                    }
-                }
             }
-            .miniPlayerContentPadding()
         }
         .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(
             DragGesture(minimumDistance: 6).onChanged { _ in
-                if candidatePanelPresented {
+                if candidatePanelPresented || externalHistoryPresented {
                     candidatePanelPresented = false
+                    externalHistoryPresented = false
                     searchFocused = false
                 }
-            }
+            },
+            including: (candidatePanelPresented || externalHistoryPresented || searchFocused) ? .all : .subviews
         )
         // 用搜索框锚点定位覆盖层，避免候选面板挤压作品列表或随滚动坐标漂移。
         // 宽度按可用空间收缩，过窄时不渲染，防止过渡帧出现非法尺寸。
         .overlayPreferenceValue(SearchFieldBoundsKey.self) { anchor in
-            candidateOverlay(anchor: anchor)
+            if isExternalHomeActive {
+                if isExternalOnlineActive {
+                    externalHistoryOverlay(anchor: anchor)
+                }
+            } else {
+                candidateOverlay(anchor: anchor)
+            }
         }
         .overlay(alignment: .top) {
-            if !candidatePanelPresented && !searchFocused {
+            if !candidatePanelPresented && !externalHistoryPresented && !searchFocused {
                 NeiroDockedTransitionHost(
                     tracker: scrollTracker,
-                    dockStart: (hasActiveSearch ? 80 : 156) + stickyExtraOffset,
-                    dockEnd: (hasActiveSearch ? 110 : 176) + stickyExtraOffset
+                    dockStart: (hasActiveSearch || (isExternalHomeActive && !showLocalAudioEntryOnHome) ? 122 : 156) + stickyExtraOffset,
+                    dockEnd: (hasActiveSearch || (isExternalHomeActive && !showLocalAudioEntryOnHome) ? 148 : 176) + stickyExtraOffset
                 ) {
                     compactStickyHeader
                 }
@@ -241,21 +325,207 @@ struct HomeView: View {
         .background(NeiroTheme.background)
         .toolbar(.hidden, for: .navigationBar)
         .settingsSheet(settingsPresentation)
-        .onChange(of: searchVM.draftText) { _, newValue in
-            if searchFocused {
-                candidatePanelPresented = true
-            } else {
-                candidatePanelPresented = !newValue.isEmpty
+    }
+
+    private var homeFeedStack: some View {
+        VStack(spacing: 0) {
+                headerSection
+                if isExternalHomeActive {
+                    externalSearchSection
+                        .anchorPreference(key: SearchFieldBoundsKey.self, value: .bounds) { $0 }
+                    if showLocalAudioEntryOnHome {
+                        externalFeedSelector
+                            .modifier(NeiroScrollFadeOutModifier(
+                                tracker: scrollTracker,
+                                fadeStart: 118 + stickyExtraOffset,
+                                fadeEnd: 144 + stickyExtraOffset
+                            ))
+                    }
+                    if isExternalLocalActive {
+                        filterRow
+                            .modifier(NeiroScrollFadeOutModifier(
+                                tracker: scrollTracker,
+                                fadeStart: 152 + stickyExtraOffset,
+                                fadeEnd: 172 + stickyExtraOffset
+                            ))
+                        feedListSection
+                    } else if isRJMultiSiteActiveOnExternal {
+                        rjAggregatedResultsSection
+                    } else if let extVM = externalVM {
+                        if extVM.selectedEntity != nil || !extVM.selectedKeywordFilters.isEmpty {
+                            ExternalFilterChipsBar(
+                                vm: extVM,
+                                state: externalBrowseState,
+                                settings: resolvedExternalSettings,
+                                horizontalPadding: 16
+                            )
+                        }
+                        let sortOrders = ExternalSourceBrowseState.sortFilterOrders(for: extVM.selectedProviderID)
+                        if !sortOrders.isEmpty {
+                            ExternalSortFilterBar(
+                                vm: extVM,
+                                state: externalBrowseState,
+                                settings: resolvedExternalSettings,
+                                horizontalPadding: 16
+                            )
+                            .modifier(NeiroScrollFadeOutModifier(
+                                tracker: scrollTracker,
+                                fadeStart: (showLocalAudioEntryOnHome ? 152 : 118) + stickyExtraOffset,
+                                fadeEnd: (showLocalAudioEntryOnHome ? 172 : 144) + stickyExtraOffset
+                            ))
+                        }
+                        ExternalSourceResultsSection(
+                            vm: extVM,
+                            state: externalBrowseState,
+                            settings: resolvedExternalSettings,
+                            viewportHeight: externalViewportHeight,
+                            viewportCoordinateSpaceName: "homeExternalMasonryViewport",
+                            horizontalPadding: 16
+                        )
+                    } else {
+                        WorkGridSkeleton()
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 300, alignment: .top)
+                    }
+                } else {
+                    searchSection
+                        .anchorPreference(key: SearchFieldBoundsKey.self, value: .bounds) { $0 }
+                    if clipboardCoordinator.isBannerVisible, let match = clipboardCoordinator.detectedMatch {
+                        RJClipboardBanner(rjCode: match.rjCode) {
+                            clipboardCoordinator.dismiss()
+                            if let work = clipboardCoordinator.detectedWork,
+                               work.id == match.id {
+                                if path.last != .work(work) { path.append(.work(work)) }
+                            } else if let stub = try? Work(id: match.id, title: match.rjCode, sourceId: match.rjCode) {
+                                if path.last != .work(stub) { path.append(.work(stub)) }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 6)
+                        .transition(.opacity)
+                    }
+                    if !searchVM.tokens.isEmpty {
+                        chipsSection
+                    }
+                    if hasActiveSearch {
+                        if !isRJMultiSiteActiveOnOfficial {
+                            filterRow
+                                .modifier(NeiroScrollFadeOutModifier(
+                                    tracker: scrollTracker,
+                                    fadeStart: 108 + stickyExtraOffset,
+                                    fadeEnd: 136 + stickyExtraOffset
+                                ))
+                        }
+                        searchResultsSection
+                    } else {
+                        if availableFeeds.count > 1 {
+                            feedSelector
+                                .modifier(NeiroScrollFadeOutModifier(
+                                    tracker: scrollTracker,
+                                    fadeStart: 118 + stickyExtraOffset,
+                                    fadeEnd: 144 + stickyExtraOffset
+                                ))
+                        }
+                        filterRow
+                            .modifier(NeiroScrollFadeOutModifier(
+                                tracker: scrollTracker,
+                                fadeStart: 152 + stickyExtraOffset,
+                                fadeEnd: 172 + stickyExtraOffset
+                            ))
+                        if vm.feed == .personalized {
+                            recommendationListSection
+                        } else {
+                            feedListSection
+                        }
+                    }
+                }
             }
+            .miniPlayerContentPadding()
+    }
+
+    private func applyHomeLifecycle(to content: some View) -> some View {
+        applyHomeSourceAndAccountLifecycle(
+            to: applyHomeSearchLifecycle(to: content)
+        )
+    }
+
+    private func applyHomeSearchLifecycle(to content: some View) -> some View {
+        content
+        .onChange(of: searchVM.draftText) { _, newValue in
+            guard !isExternalHomeActive else { return }
+            let hasDraft = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            candidatePanelPresented = searchFocused ? (hasDraft || recordSearchHistory) : hasDraft
         }
         .onChange(of: searchFocused) { _, isFocused in
-            if isFocused {
-                candidatePanelPresented = true
+            if isExternalHomeActive {
+                externalHistoryPresented = isFocused && canShowExternalHistoryPanel
+            } else {
+                externalHistoryPresented = false
+                if isFocused {
+                    candidatePanelPresented = canPresentCandidatePanel
+                }
             }
         }
+        .onChange(of: recordSearchHistory) { _, enabled in
+            if !enabled {
+                externalHistoryPresented = false
+                if isDraftEmpty {
+                    candidatePanelPresented = false
+                }
+            }
+        }
+        .onChange(of: searchVM.historyRevision) { _, _ in
+            if isExternalHomeActive && searchVM.history.isEmpty {
+                externalHistoryPresented = false
+            }
+        }
+        .onChange(of: searchVM.activeExpression) { _, newValue in
+            if !searchVM.hasActiveQuery {
+                if rjCoordinator.activeScope == .officialMain {
+                    rjCoordinator.reset()
+                }
+            } else if rjCoordinator.isActive,
+                      rjCoordinator.activeScope == .officialMain,
+                      HomeRJSearchCoordinator.strictRJQuery(fromSearchExpression: newValue) == nil {
+                rjCoordinator.reset()
+            }
+        }
+    }
+
+    private func applyHomeSourceAndAccountLifecycle(to content: some View) -> some View {
+        content
         .onChange(of: auth.sessionRevision) { _, _ in
-            vm.resetForAccountChange(isAuthenticated: auth.state == .authenticated)
+            let isAuthenticated = auth.isCloudAuthenticated
+            vm.resetForAccountChange(isAuthenticated: isAuthenticated)
+            Task { await searchVM.resetForAccountChange(isAuthenticated: isAuthenticated) }
             // 推荐由自己的会话任务刷新；首页普通频道复用现有加载入口。
+            if vm.feed != .personalized && !selfHostedStore.isSelfHostedActive {
+                Task { await vm.loadFirst() }
+            }
+        }
+        .onChange(of: selfHostedStore.switchRevision) { _, _ in
+            candidatePanelPresented = false
+            externalHistoryPresented = false
+            searchFocused = false
+            rjCoordinator.reset()
+            let isAuthenticated = auth.isCloudAuthenticated
+            vm.resetForAccountChange(isAuthenticated: isAuthenticated)
+            if selfHostedStore.isSelfHostedActive && (vm.feed == .personalized || vm.feed == .popular) {
+                vm.beginFeedSwitch(.latest)
+            }
+            Task { await searchVM.resetForSourceChange(isAuthenticated: isAuthenticated) }
+            Task { await recommendation.ensureSynced() }
+            searchVM.reloadHistoryFromScope()
+            if vm.feed != .personalized {
+                Task { await vm.loadFirst() }
+            }
+        }
+        .onChange(of: selfHostedStore.tokenRevision) { _, _ in
+            guard selfHostedStore.isSelfHostedActive else { return }
+            let isAuthenticated = auth.isCloudAuthenticated
+            vm.resetForAccountChange(isAuthenticated: isAuthenticated)
+            Task { await searchVM.resetForSourceChange(isAuthenticated: isAuthenticated) }
             if vm.feed != .personalized {
                 Task { await vm.loadFirst() }
             }
@@ -263,9 +533,15 @@ struct HomeView: View {
         .onChange(of: searchVM.candidateIndex.tags, initial: true) { _, tags in
             blocklist.registerTagAliases(tags)
         }
+        .onChange(of: storedCardDensityRaw) { _, newValue in
+            let nextDensity = CardDensity(rawValue: newValue) ?? .detail
+            if vm.density != nextDensity {
+                vm.density = nextDensity
+            }
+        }
         .task {
             searchVM.configurePlaylistStatus {
-                recommendation.markedPlaylistId.map { [$0] } ?? []
+                selfHostedStore.isSelfHostedActive ? [] : (recommendation.markedPlaylistId.map { [$0] } ?? [])
             }
             if vm.works.isEmpty { await vm.bootstrap() }
             await recommendation.ensureSynced()
@@ -279,8 +555,78 @@ struct HomeView: View {
         .onReceive(NotificationCenter.default.publisher(for: .searchAddTokens)) { note in
             guard let tokens = note.object as? [SearchToken] else { return }
             searchFocused = false
+            rjCoordinator.reset()
             Task { await searchVM.addTokensToActiveSearch(tokens) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .localAudioLibraryDidChange)) { _ in
+            if vm.feed == .local {
+                vm.reloadLocalWorks()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
+            searchVM.reloadHistoryFromScope()
+        }
+        .onChange(of: showLocalAudioEntryOnHome) { _, isVisible in
+            if !isVisible {
+                if externalHomeSubTab == .local {
+                    externalHomeSubTab = .online
+                }
+                if vm.feed == .local {
+                    vm.beginFeedSwitch(.latest)
+                    Task { await vm.loadFirst() }
+                }
+            }
+        }
+        .task(id: resolvedExternalSettings.switchRevision) {
+            handleExternalSettingsSwitch()
+            await syncExternalHomeSource()
+        }
+        .onChange(of: externalVM?.keyword) { _, value in
+            if let value, externalBrowseState.keyword != value {
+                externalBrowseState.keyword = value
+            }
+        }
+    }
+
+    @MainActor
+    private func syncExternalHomeSource() async {
+        guard resolvedExternalSettings.isHomeExternalActive,
+              let providerID = resolvedExternalSettings.activeHomeProviderID else {
+            externalHomeSubTab = .online
+            if let extVM = externalVM {
+                externalBrowseState.invalidateNavigation(vm: extVM)
+            }
+            return
+        }
+        externalHomeSubTab = .online
+        candidatePanelPresented = false
+        let extVM = externalVM ?? resolvedExternalRegistry.browsingViewModel(settings: resolvedExternalSettings)
+        if externalVM !== extVM {
+            externalVM = extVM
+        }
+        if !externalBrowseState.hasStarted {
+            externalBrowseState.hasStarted = true
+            externalBrowseState.keyword = extVM.keyword
+        }
+        if extVM.selectedProviderID != providerID {
+            let query = externalBrowseState.keyword
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                extVM.beginProviderSwitch(providerID, keyword: query)
+            }
+            await extVM.selectProvider(providerID, keyword: query, forceReload: true)
+        } else if !extVM.isLoading {
+            if extVM.hasLoaded && !extVM.works.isEmpty && extVM.error == nil {
+                extVM.resumeListMetadataEnrichment()
+            } else {
+                await extVM.loadInitialContent()
+            }
+        }
+    }
+
+    private func applyHomePaginationObservers(to content: some View) -> some View {
+        content
         // 标记列表身份补全后，重新应用依赖该身份的推荐过滤。
         .onChange(of: recommendation.markedPlaylistId) { _, newMarked in
             if let newMarked, isPersonalizedFeed, recommendation.state == .loaded {
@@ -299,6 +645,10 @@ struct HomeView: View {
         .onChange(of: publicRecommendation.pageSize) { _, newPageSize in
             if publicPageSize != newPageSize { publicPageSize = newPageSize }
         }
+    }
+
+    private func applyHomeSheets(to content: some View) -> some View {
+        content
         // 等榜单完成关闭后再导航登录，避免同时修改呈现状态与根路径。
         .sheet(isPresented: $showRanking) {
             RankingSheetHost(
@@ -308,82 +658,181 @@ struct HomeView: View {
                 onLogin: { settingsPresentation.present() }
             )
         }
+        .sheet(isPresented: $showSourceSwitcherSheet) {
+            HomeSourceSwitcherSheet(endpointStore: endpointStore)
+        }
+        .sheet(isPresented: $importCoordinator.isPresented, onDismiss: {
+            if !importCoordinator.isExtracting && !importCoordinator.isCommitting {
+                importCoordinator.dismissAndCleanup()
+            }
+        }) {
+            LocalAudioImportSheet(
+                onNavigateToStorage: {
+                    importCoordinator.dismissAndCleanup()
+                    settingsPresentation.present()
+                },
+                onCommittedWork: { _ in
+                    if !showLocalAudioEntryOnHome {
+                        showLocalAudioEntryOnHome = true
+                    }
+                    if isExternalHomeActive {
+                        externalHomeSubTab = .local
+                    }
+                    if vm.feed != .local {
+                        vm.beginFeedSwitch(.local)
+                    }
+                    vm.reloadLocalWorks(page: 1)
+                }
+            )
+        }
+        .sheet(item: $rjVerificationPage, onDismiss: {
+            guard let retry = pendingRJVerificationRetry else { return }
+            pendingRJVerificationRetry = nil
+            Task {
+                await rjCoordinator.retryProvider(retry.providerID, registry: resolvedExternalRegistry)
+            }
+        }) { page in
+            if HentaiAsmrVerificationSession.isSourceURL(page.url) {
+                HentaiAsmrVerificationView(url: page.url) {
+                    pendingRJVerificationRetry = page
+                }
+            } else {
+                JapaneseAsmrVerificationView(url: page.url) {
+                    pendingRJVerificationRetry = page
+                }
+            }
+        }
+        .modifier(
+            ExternalBrowsePresentationModifier(
+                vm: externalVM,
+                state: externalBrowseState,
+                settings: resolvedExternalSettings,
+                registry: resolvedExternalRegistry
+            )
+        )
     }
 
     // MARK: - 顶栏与设置入口
 
     private var headerSection: some View {
-        HStack {
-            Text("Neiro")
-                .font(.system(size: 30, weight: .bold))
-                .foregroundStyle(NeiroTheme.textPrimary)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    handleHeaderBrandTap()
+        HStack(spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text("Neiro")
+                    .font(.system(size: 30, weight: .bold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .fixedSize()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        handleHeaderBrandTap()
+                    }
+
+                if selfHostedStore.hasConfiguredServers || resolvedExternalSettings.isHomeEntryAvailable {
+                    Button {
+                        searchFocused = false
+                        showSourceSwitcherSheet = true
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text(verbatim: "/")
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundStyle(NeiroTheme.textTertiary.opacity(0.45))
+                            Text(verbatim: headerActiveSourceName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(isUsingAccentSourceName ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .frame(minHeight: 28, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(NeiroLocalization.string("切换来源"))
                 }
-            Spacer()
-            if showBlindBoxEntryOnHome {
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            if isExternalHomeActive {
+                let isBusy = isRJMultiSiteActiveOnExternal
+                    ? (rjCoordinator.isLoading || !rjCoordinator.refreshingProviderIDs.isEmpty)
+                    : (externalVM?.isLoading == true || externalVM?.isEnrichingMetadata == true)
                 Button {
-                    searchFocused = false
-                    floatingPanel.present(
-                        BlindBoxFloatingCard(
-                            api: api,
-                            onRevealAndPlay: { work in
-                                path.append(.work(work))
-                            },
-                            onDismiss: {
-                                floatingPanel.dismiss()
-                            }
-                        )
-                    )
+                    if isRJMultiSiteActiveOnExternal, let targetRJ = rjCoordinator.targetRJ,
+                       let providerID = resolvedExternalSettings.activeHomeProviderID {
+                        let playlistStatus = selfHostedStore.isSelfHostedActive ? [] : (recommendation.markedPlaylistId.map { [$0] } ?? [])
+                        Task {
+                            await rjCoordinator.search(
+                                rj: targetRJ,
+                                scope: .externalHome(providerID),
+                                api: api,
+                                registry: resolvedExternalRegistry,
+                                settings: resolvedExternalSettings,
+                                playlistStatus: playlistStatus
+                            )
+                        }
+                    } else if let extVM = externalVM, !isExternalLocalActive {
+                        externalBrowseState.performNavigation(vm: extVM, settings: resolvedExternalSettings) {
+                            await extVM.refreshCurrentProvider()
+                            return nil
+                        }
+                    }
                 } label: {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(NeiroTheme.textPrimary)
+                    Image(systemName: "arrow.2.circlepath")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(!isExternalLocalActive && !isBusy ? NeiroTheme.textPrimary : NeiroTheme.textTertiary)
+                        .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion && !isExternalLocalActive && isBusy)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(NeiroLocalization.string("随心漫游"))
-                .accessibilityHint(NeiroLocalization.string("从声海中随心漫游作品试听与偶遇"))
+                .disabled(isExternalLocalActive || isBusy)
+                .accessibilityLabel("刷新当前网站")
+            } else {
+                if showBlindBoxEntryOnHome {
+                    Button {
+                        searchFocused = false
+                        floatingPanel.present(
+                            BlindBoxFloatingCard(
+                                api: api,
+                                onRevealAndPlay: { work in
+                                    path.append(.work(work))
+                                },
+                                onDismiss: {
+                                    floatingPanel.dismiss()
+                                }
+                            )
+                        )
+                    } label: {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(NeiroLocalization.string("随心漫游"))
+                    .accessibilityHint(NeiroLocalization.string("从声海中随心漫游作品试听与偶遇"))
+                }
+
+                if showRankingEntryOnHome && !selfHostedStore.isSelfHostedActive {
+                    Button { showRanking = true } label: {
+                        Image(systemName: "chart.bar.xaxis")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("榜单")
+                    .accessibilityHint("查看 ASMR.ONE 官方日周月榜")
+                }
             }
 
-            if showRankingEntryOnHome {
-            Button { showRanking = true } label: {
-                Image(systemName: "chart.bar.xaxis")
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("榜单")
-            .accessibilityHint("查看 ASMR.ONE 官方日周月榜")
-            }
             Button {
                 searchFocused = false
                 settingsPresentation.present()
             } label: {
-                Group {
-                    if let avatar = avatarStore.currentAvatar {
-                        AvatarView(
-                            image: avatar,
-                            size: 40,
-                            strokeWidth: 0.5,
-                            strokeColor: NeiroTheme.hairline,
-                            shadowColor: .black.opacity(0.04),
-                            shadowRadius: 2,
-                            shadowY: 1
-                        )
-                    } else {
-                        Image(systemName: "person")
-                            .symbolVariant(.none)
-                            .font(.system(size: 22, weight: .medium))
-                            .foregroundStyle(NeiroTheme.textPrimary)
-                    }
-                }
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+                homeAccountAvatar(size: 40, iconFontSize: 20, iconWeight: .medium)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("我的")
@@ -403,18 +852,22 @@ struct HomeView: View {
         logTitleTapCount += 1
         guard logTitleTapCount >= 5 else { return }
         logTitleTapCount = 0
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        NeiroHaptics.impact(.light)
         let enabled = NeiroLogCenter.shared.toggleEntryVisibility()
         ClipboardFeedback.showToast(message: enabled ? "已启用运行日志" : "已隐藏运行日志入口")
     }
 
     private var stickyExtraOffset: CGFloat {
+        if isExternalHomeActive {
+            guard isExternalOnlineActive, let extVM = externalVM else { return 0 }
+            return (extVM.selectedEntity != nil || !extVM.selectedKeywordFilters.isEmpty) ? 42 : 0
+        }
         let clipboardOffset: CGFloat = (clipboardCoordinator.isBannerVisible && clipboardCoordinator.detectedMatch != nil) ? 52 : 0
         let chipsOffset: CGFloat = searchVM.tokens.isEmpty ? 0 : 46
         return clipboardOffset + chipsOffset
     }
 
-    /// 上滑浏览作品时在顶部显现的单行渐变吸顶栏：左 Neiro + 频道/排序，右纯图标筛选、放大镜与头像。
+    /// 上滑浏览作品时在顶部显现的单行渐变吸顶栏。
     private var compactStickyHeader: some View {
         HStack(spacing: 8) {
             Text("Neiro")
@@ -425,114 +878,10 @@ struct HomeView: View {
                 .background(NeiroTheme.accentCrimson,
                             in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
 
-            if !hasActiveSearch {
-                NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
-                    ForEach(availableFeeds) { feed in
-                        NeiroMenuButton(feed.label, isSelected: vm.feed == feed) {
-                            guard vm.feed != feed else { return }
-                            if feed == .personalized {
-                                vm.beginFeedSwitch(.personalized)
-                            } else {
-                                vm.beginFeedSwitch(feed)
-                                Task { await vm.loadFirst() }
-                            }
-                        }
-                        if feed != availableFeeds.last {
-                            Divider().padding(.horizontal, 14)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(vm.feed.label)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(NeiroTheme.textPrimary)
-                    .frame(minHeight: 32)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if vm.feed == .latest {
-                    NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
-                        ForEach(WorkOrder.displayCases) { o in
-                            NeiroMenuButton(LocalizedStringKey(o.menuLabel), isSelected: vm.order == o) {
-                                Task { await vm.selectOrder(o) }
-                            }
-                            .disabled(o.requiresAccount && auth.state != .authenticated)
-                            if o != WorkOrder.displayCases.last {
-                                Divider().padding(.horizontal, 14)
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(LocalizedStringKey(vm.order.displayLabel(sort: vm.sort)))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8.5, weight: .semibold))
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(NeiroTheme.textSecondary)
-                        .frame(minHeight: 32)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 2) {
-                if !hasActiveSearch {
-                    if vm.feed == .latest {
-                        compactOrderDirectionButton
-                    }
-                    compactSubtitleButton
-                    compactDensityButton
-                }
-                Button {
-                    scrollTopTrigger &+= 1
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                        searchFocused = true
-                    }
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(NeiroTheme.textPrimary)
-                        .frame(width: 30, height: 34)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("搜索")
-
-                Button {
-                    searchFocused = false
-                    settingsPresentation.present()
-                } label: {
-                    Group {
-                        if let avatar = avatarStore.currentAvatar {
-                            AvatarView(
-                                image: avatar,
-                                size: 28,
-                                strokeWidth: 0.5,
-                                strokeColor: NeiroTheme.hairline,
-                                shadowColor: .black.opacity(0.04),
-                                shadowRadius: 2,
-                                shadowY: 1
-                            )
-                        } else {
-                            Image(systemName: "person")
-                                .symbolVariant(.none)
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(NeiroTheme.textPrimary)
-                        }
-                    }
-                    .frame(width: 32, height: 34)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("我的")
+            if isExternalHomeActive {
+                compactStickyHeaderExternalContent
+            } else {
+                compactStickyHeaderStandardContent
             }
         }
         .padding(.horizontal, 16)
@@ -541,16 +890,314 @@ struct HomeView: View {
         .background(NeiroTopFadeGradient())
     }
 
+    @ViewBuilder
+    private var compactStickyHeaderExternalContent: some View {
+        if showLocalAudioEntryOnHome {
+            NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                NeiroMenuButton("在线", isSelected: externalHomeSubTab == .online) {
+                    externalHomeSubTab = .online
+                }
+                Divider().padding(.horizontal, 14)
+                NeiroMenuButton("本地", isSelected: externalHomeSubTab == .local) {
+                    switchExternalToLocalTab()
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(externalHomeSubTab == .local ? "本地" : "在线")
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+
+        if isExternalLocalActive {
+            NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                ForEach(LocalWorksOrder.allCases) { o in
+                    NeiroMenuButton(LocalizedStringKey(o.menuLabel), isSelected: vm.localOrder == o) {
+                        vm.selectLocalOrder(o)
+                    }
+                    if o != LocalWorksOrder.allCases.last {
+                        Divider().padding(.horizontal, 14)
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(LocalizedStringKey(vm.localOrder.menuLabel))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else if isRJMultiSiteActiveOnExternal {
+            Spacer(minLength: 0)
+        } else if let extVM = externalVM {
+            let sortOrders = ExternalSourceBrowseState.sortFilterOrders(for: extVM.selectedProviderID)
+            if !sortOrders.isEmpty {
+                NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                    ForEach(sortOrders, id: \.self) { order in
+                        let selected = extVM.selectedSortOrder == order
+                            && (extVM.selectedProviderID != ExternalSourceID.asmr18Fans || order != .latest || extVM.selectedCategory == nil)
+                        let title = ExternalSourceBrowseState.sortOrderTitle(order, for: extVM.selectedProviderID)
+                        NeiroMenuButton(LocalizedStringKey(title), isSelected: selected) {
+                            guard !selected else { return }
+                            let query = externalBrowseState.keyword
+                            externalBrowseState.performNavigation(vm: extVM, settings: resolvedExternalSettings) {
+                                await extVM.selectSortOrder(order, keyword: query)
+                                return nil
+                            }
+                        }
+                        if order != sortOrders.last {
+                            Divider().padding(.horizontal, 14)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(LocalizedStringKey(ExternalSourceBrowseState.sortOrderTitle(extVM.selectedSortOrder, for: extVM.selectedProviderID)))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+
+        Spacer(minLength: 4)
+
+        HStack(spacing: 2) {
+            if isExternalLocalActive {
+                compactOrderDirectionButton
+                compactLocalImportButton
+                compactSubtitleButton
+                compactDensityButton
+            } else if isRJMultiSiteActiveOnExternal {
+                Text("\(rjCoordinator.mergedWorks.count) 部")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(NeiroTheme.textTertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.trailing, 4)
+            } else if let extVM = externalVM, extVM.showsResultCountLabel, let totalCount = extVM.totalCount {
+                Text("\(totalCount) 部")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(NeiroTheme.textTertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.trailing, 4)
+            }
+            compactHeaderSearchAndAvatarButtons
+        }
+    }
+
+    @ViewBuilder
+    private var compactStickyHeaderStandardContent: some View {
+                if !hasActiveSearch && availableFeeds.count > 1 {
+                    NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                        ForEach(availableFeeds) { feed in
+                            NeiroMenuButton(feedTitleKey(for: feed), isSelected: vm.feed == feed) {
+                                guard vm.feed != feed else { return }
+                                if feed == .personalized || feed == .local {
+                                    vm.beginFeedSwitch(feed)
+                                } else {
+                                    vm.beginFeedSwitch(feed)
+                                    Task { await vm.loadFirst() }
+                                }
+                            }
+                            if feed != availableFeeds.last {
+                                Divider().padding(.horizontal, 14)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(feedTitleKey(for: vm.feed))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if showsSortControls {
+                    if isLocalFeedActive {
+                        NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                            ForEach(LocalWorksOrder.allCases) { o in
+                                NeiroMenuButton(LocalizedStringKey(o.menuLabel), isSelected: vm.localOrder == o) {
+                                    vm.selectLocalOrder(o)
+                                }
+                                if o != LocalWorksOrder.allCases.last {
+                                    Divider().padding(.horizontal, 14)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(LocalizedStringKey(vm.localOrder.menuLabel))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .frame(minHeight: 32)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                            ForEach(WorkOrder.displayCases) { o in
+                                NeiroMenuButton(LocalizedStringKey(o.menuLabel), isSelected: activeOrder == o) {
+                                    Task { await selectActiveOrder(o) }
+                                }
+                                .disabled(o.requiresAccount && !auth.isCloudAuthenticated)
+                                if o != WorkOrder.displayCases.last {
+                                    Divider().padding(.horizontal, 14)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(LocalizedStringKey(activeOrder.displayLabel(sort: activeSort)))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .frame(minHeight: 32)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 2) {
+                if showsSortControls {
+                    compactOrderDirectionButton
+                }
+                if isLocalFeedActive {
+                    compactLocalImportButton
+                }
+                compactSubtitleButton
+                compactDensityButton
+                compactHeaderSearchAndAvatarButtons
+            }
+    }
+
+    @ViewBuilder
+    private var compactHeaderSearchAndAvatarButtons: some View {
+        Button {
+            scrollTopTrigger &+= 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                searchFocused = true
+            }
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .frame(width: 30, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("搜索")
+
+        Button {
+            searchFocused = false
+            settingsPresentation.present()
+        } label: {
+            homeAccountAvatar(size: 28, iconFontSize: 16, iconWeight: .medium)
+                .frame(width: 32, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("我的")
+    }
+
+    /// 右上角头像：主站为圆形、自建服为正六边形、外源网站为方圆角；未上传时统一展示纯线性图标。
+    @ViewBuilder
+    private func homeAccountAvatar(size: CGFloat, iconFontSize: CGFloat, iconWeight: Font.Weight) -> some View {
+        let _ = avatarStore.avatarRevision
+        if let extID = resolvedExternalSettings.activeHomeProviderID, isExternalHomeActive {
+            if let extAvatar = avatarStore.exositeAvatar(preferredLegacyProviderID: extID) {
+                AvatarView(
+                    image: extAvatar,
+                    size: size,
+                    cornerRadius: size >= 36 ? 11 : 7.5,
+                    shapeKind: .roundedSquare(size >= 36 ? 11 : 7.5),
+                    strokeWidth: 0.5,
+                    strokeColor: NeiroTheme.hairline,
+                    shadowColor: .black.opacity(0.04),
+                    shadowRadius: 2,
+                    shadowY: 1
+                )
+            } else {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .font(.system(size: iconFontSize, weight: iconWeight))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+            }
+        } else if let activeServer = selfHostedStore.activeServer {
+            if let serverAvatar = avatarStore.avatar(forSelfHostedServerID: activeServer.id) {
+                AvatarView(
+                    image: serverAvatar,
+                    size: size,
+                    shapeKind: .roundedHexagon,
+                    strokeWidth: 0.5,
+                    strokeColor: NeiroTheme.hairline,
+                    shadowColor: .black.opacity(0.04),
+                    shadowRadius: 2,
+                    shadowY: 1
+                )
+            } else {
+                Image(systemName: "server.rack")
+                    .font(.system(size: iconFontSize, weight: iconWeight))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+            }
+        } else if let avatar = avatarStore.currentAvatar {
+            AvatarView(
+                image: avatar,
+                size: size,
+                strokeWidth: 0.5,
+                strokeColor: NeiroTheme.hairline,
+                shadowColor: .black.opacity(0.04),
+                shadowRadius: 2,
+                shadowY: 1
+            )
+        } else {
+            Image(systemName: "person")
+                .symbolVariant(.none)
+                .font(.system(size: iconFontSize, weight: iconWeight))
+                .foregroundStyle(NeiroTheme.textPrimary)
+        }
+    }
+
     private var compactOrderDirectionButton: some View {
         Button {
-            if vm.order.supportsDirection {
-                vm.sort = (vm.sort == .desc ? .asc : .desc)
-            }
-            Task { await vm.applyFilters() }
+            Task { await toggleActiveSortDirection() }
         } label: {
-            Image(systemName: vm.order.supportsDirection ? "arrow.up.arrow.down" : "shuffle")
+            Image(systemName: (isLocalFeedActive || activeOrder.supportsDirection) ? "arrow.up.arrow.down" : "shuffle")
                 .font(.system(size: 13))
-                .foregroundStyle(vm.order.supportsDirection && vm.sort == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .foregroundStyle(
+                    isLocalFeedActive
+                        ? (vm.localSort == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                        : (activeOrder.supportsDirection && activeSort == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                )
                 .frame(width: 28, height: 34)
                 .contentShape(Rectangle())
         }
@@ -559,14 +1206,11 @@ struct HomeView: View {
 
     private var compactSubtitleButton: some View {
         Button {
-            vm.subtitle.toggle()
-            if vm.feed != .personalized {
-                Task { await vm.applyFilters() }
-            }
+            Task { await toggleActiveSubtitle() }
         } label: {
-            Image(systemName: vm.subtitle ? "captions.bubble.fill" : "captions.bubble")
+            Image(systemName: activeSubtitle ? "captions.bubble.fill" : "captions.bubble")
                 .font(.system(size: 13))
-                .foregroundStyle(vm.subtitle ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .foregroundStyle(activeSubtitle ? NeiroTheme.accentText : NeiroTheme.textSecondary)
                 .frame(width: 28, height: 34)
                 .contentShape(Rectangle())
         }
@@ -598,14 +1242,13 @@ struct HomeView: View {
                 .submitLabel(.search)
                 .focused($searchFocused)
                 .onSubmit {
-                    candidatePanelPresented = false
-                    Task { await searchVM.submit() }
+                    submitMainHomeSearch()
                 }
                 // 清空输入只影响编辑草稿；退出搜索由独立操作重置已提交条件。
             if !searchVM.draftText.isEmpty {
                 Button {
                     searchVM.draftText = ""
-                    candidatePanelPresented = true
+                    candidatePanelPresented = recordSearchHistory
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 16))
@@ -617,6 +1260,7 @@ struct HomeView: View {
             if hasActiveSearch {
                 Button {
                     searchVM.reset()
+                    rjCoordinator.reset()
                 } label: {
                     Text("退出搜索")
                 }
@@ -651,6 +1295,184 @@ struct HomeView: View {
         .neiroCardSurface(cornerRadius: 12)
         .padding(.horizontal, 16)
         .padding(.bottom, 14)
+    }
+
+    private var externalSearchSection: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(NeiroTheme.textSecondary)
+            TextField("搜索或留空浏览", text: $externalBrowseState.keyword)
+                .font(.subheadline)
+                .submitLabel(.search)
+                .focused($searchFocused)
+                .onSubmit {
+                    submitHomeExternalSearch()
+                }
+            if !externalBrowseState.keyword.isEmpty {
+                Button {
+                    externalBrowseState.keyword = ""
+                    externalHistoryPresented = false
+                    submitHomeExternalSearch()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空输入")
+            }
+            Button {
+                submitHomeExternalSearch()
+            } label: {
+                Text("搜索")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.accentText)
+                    .frame(minWidth: 36, minHeight: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("搜索")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(minHeight: 40)
+        .neiroCardSurface(cornerRadius: 12)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
+    }
+
+    private func submitMainHomeSearch() {
+        searchFocused = false
+        candidatePanelPresented = false
+        let expr = searchVM.buildExpression()
+        if HomeRJSearchCoordinator.shouldAggregateOfficialHome(
+            settings: resolvedExternalSettings,
+            isSelfHosted: selfHostedStore.isSelfHostedActive
+        ), let rj = HomeRJSearchCoordinator.strictRJQuery(fromSearchExpression: expr) {
+            searchVM.commitExternalHandledQuery(expr)
+            let playlistStatus = recommendation.markedPlaylistId.map { [$0] } ?? []
+            Task {
+                await rjCoordinator.search(
+                    rj: rj,
+                    scope: .officialMain,
+                    api: api,
+                    registry: resolvedExternalRegistry,
+                    settings: resolvedExternalSettings,
+                    playlistStatus: playlistStatus
+                )
+            }
+        } else {
+            rjCoordinator.reset()
+            Task { await searchVM.submit() }
+        }
+    }
+
+    private func submitMainHistoryItem(_ item: String) {
+        candidatePanelPresented = false
+        searchFocused = false
+        if HomeRJSearchCoordinator.shouldAggregateOfficialHome(
+            settings: resolvedExternalSettings,
+            isSelfHosted: selfHostedStore.isSelfHostedActive
+        ), let rj = HomeRJSearchCoordinator.strictRJQuery(fromSearchExpression: item) {
+            searchVM.draftText = ""
+            searchVM.commitExternalHandledQuery(item)
+            let playlistStatus = recommendation.markedPlaylistId.map { [$0] } ?? []
+            Task {
+                await rjCoordinator.search(
+                    rj: rj,
+                    scope: .officialMain,
+                    api: api,
+                    registry: resolvedExternalRegistry,
+                    settings: resolvedExternalSettings,
+                    playlistStatus: playlistStatus
+                )
+            }
+        } else {
+            rjCoordinator.reset()
+            Task { await searchVM.searchHistoryItem(item) }
+        }
+    }
+
+    private func submitHomeExternalSearch() {
+        searchFocused = false
+        externalHistoryPresented = false
+        guard let extVM = externalVM else { return }
+        externalHomeSubTab = .online
+        let trimmed = externalBrowseState.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedExternalSettings.isHomeEntryAvailable && !trimmed.isEmpty {
+            searchVM.recordSharedHistoryQuery(trimmed)
+        }
+        if let providerID = resolvedExternalSettings.activeHomeProviderID,
+           HomeRJSearchCoordinator.shouldAggregateExternalHome(settings: resolvedExternalSettings, providerID: providerID),
+           let rj = HomeRJSearchCoordinator.strictRJQuery(trimmed) {
+            externalBrowseState.invalidateNavigation(vm: extVM)
+            let playlistStatus = selfHostedStore.isSelfHostedActive ? [] : (recommendation.markedPlaylistId.map { [$0] } ?? [])
+            Task {
+                await rjCoordinator.search(
+                    rj: rj,
+                    scope: .externalHome(providerID),
+                    api: api,
+                    registry: resolvedExternalRegistry,
+                    settings: resolvedExternalSettings,
+                    playlistStatus: playlistStatus
+                )
+            }
+        } else {
+            rjCoordinator.reset()
+            externalBrowseState.submitSearch(vm: extVM, settings: resolvedExternalSettings)
+        }
+    }
+
+    private func submitExternalHistoryItem(_ item: String) {
+        externalHistoryPresented = false
+        searchFocused = false
+        let extracted = HomeRJSearchCoordinator.externalSearchQuery(fromHistoryItem: item)
+        guard !extracted.isEmpty else { return }
+        externalBrowseState.keyword = extracted
+        submitHomeExternalSearch()
+    }
+
+    @MainActor
+    private func handleExternalSettingsSwitch() {
+        candidatePanelPresented = false
+        externalHistoryPresented = false
+        searchFocused = false
+
+        if !resolvedExternalSettings.isHomeEntryAvailable {
+            if rjCoordinator.isActive {
+                rjCoordinator.reset()
+                if hasActiveSearch && !selfHostedStore.isSelfHostedActive {
+                    Task { await searchVM.reloadActive() }
+                }
+            }
+            return
+        }
+
+        if let providerID = resolvedExternalSettings.activeHomeProviderID, isExternalHomeActive {
+            if rjCoordinator.isActive && rjCoordinator.activeScope != .externalHome(providerID) {
+                rjCoordinator.reset()
+            }
+        } else if !selfHostedStore.isSelfHostedActive {
+            if rjCoordinator.isActive && rjCoordinator.activeScope != .officialMain {
+                rjCoordinator.reset()
+            }
+            if hasActiveSearch,
+               !rjCoordinator.isActive,
+               let rj = HomeRJSearchCoordinator.strictRJQuery(fromSearchExpression: searchVM.activeExpression) {
+                let playlistStatus = recommendation.markedPlaylistId.map { [$0] } ?? []
+                Task {
+                    await rjCoordinator.search(
+                        rj: rj,
+                        scope: .officialMain,
+                        api: api,
+                        registry: resolvedExternalRegistry,
+                        settings: resolvedExternalSettings,
+                        playlistStatus: playlistStatus
+                    )
+                }
+            }
+        }
     }
 
     // MARK: - 结构化条件
@@ -718,7 +1540,7 @@ struct HomeView: View {
             if case .error = state { return true }
             return false
         } ?? false
-        let isDraftEmpty = searchVM.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isDraftEmpty = self.isDraftEmpty
         let history = searchVM.history
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -766,7 +1588,7 @@ struct HomeView: View {
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         Button("重试") { Task { await searchVM.candidateIndex.retry(kind) } }
-                            .buttonStyle(NeiroTextActionStyle())
+                            .buttonStyle(NeiroCompactTextActionStyle(font: .caption.weight(.semibold)))
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -790,7 +1612,7 @@ struct HomeView: View {
                     FlowLayout(spacing: 8) {
                         ForEach(history, id: \.self) { item in
                             HStack(spacing: 4) {
-                                Text(item)
+                                Text(verbatim: HomeRJSearchCoordinator.historyChipDisplayText(for: item))
                                     .font(.caption)
                                     .foregroundStyle(NeiroTheme.textPrimary)
                                     .lineLimit(1)
@@ -816,11 +1638,7 @@ struct HomeView: View {
                             )
                             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .onTapGesture {
-                                Task {
-                                    await searchVM.searchHistoryItem(item)
-                                    candidatePanelPresented = false
-                                    searchFocused = false
-                                }
+                                submitMainHistoryItem(item)
                             }
                         }
                     }
@@ -937,8 +1755,66 @@ struct HomeView: View {
 
     // MARK: - 频道选择
 
+    private var isLocalFeedActive: Bool {
+        if isExternalHomeActive {
+            return isExternalLocalActive
+        }
+        return !hasActiveSearch && vm.feed == .local
+    }
+
+    private func feedTitleKey(for feed: HomeFeed) -> LocalizedStringKey {
+        if selfHostedStore.isSelfHostedActive && feed == .latest {
+            return "在线"
+        }
+        return feed.label
+    }
+
+    private func switchExternalToLocalTab() {
+        externalHomeSubTab = .local
+        if vm.feed != .local {
+            vm.beginFeedSwitch(.local)
+        } else {
+            vm.reloadLocalWorks()
+        }
+    }
+
+    private var externalFeedSelector: some View {
+        HStack(spacing: 8) {
+            Button {
+                externalHomeSubTab = .online
+            } label: {
+                Text("在线")
+                    .frame(maxWidth: .infinity)
+                    .neiroSelection(isSelected: externalHomeSubTab == .online)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("在线")
+            .accessibilityAddTraits(externalHomeSubTab == .online ? .isSelected : [])
+
+            Button {
+                switchExternalToLocalTab()
+            } label: {
+                Text("本地")
+                    .frame(maxWidth: .infinity)
+                    .neiroSelection(isSelected: externalHomeSubTab == .local)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("本地")
+            .accessibilityAddTraits(externalHomeSubTab == .local ? .isSelected : [])
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 5)
+    }
+
     private var availableFeeds: [HomeFeed] {
-        HomeFeed.allCases
+        if selfHostedStore.isSelfHostedActive {
+            return showLocalAudioEntryOnHome ? [.latest, .local] : [.latest]
+        }
+        return showLocalAudioEntryOnHome ? HomeFeed.allCases : HomeFeed.onlineCases
     }
 
     private var feedSelector: some View {
@@ -954,7 +1830,10 @@ struct HomeView: View {
     private func feedTab(_ feed: HomeFeed) -> some View {
         let isCurrent = vm.feed == feed
         return Button {
-            if hasActiveSearch { searchVM.reset() }
+            if hasActiveSearch {
+                searchVM.reset()
+                rjCoordinator.reset()
+            }
             guard vm.feed != feed else { return }
             if feed == .personalized {
                 vm.beginFeedSwitch(.personalized)
@@ -963,26 +1842,77 @@ struct HomeView: View {
                 Task { await vm.loadFirst() }
             }
         } label: {
-            Text(feed.label)
+            Text(feedTitleKey(for: feed))
                 .frame(maxWidth: .infinity)
                 .neiroSelection(isSelected: isCurrent)
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(Text(feed.label))
+        .accessibilityLabel(Text(feedTitleKey(for: feed)))
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
     // MARK: - 筛选
 
+    private var activeOrder: WorkOrder {
+        hasActiveSearch ? searchVM.order : vm.order
+    }
+
+    private var activeSort: WorkSort {
+        hasActiveSearch ? searchVM.sort : vm.sort
+    }
+
+    private var activeSubtitle: Bool {
+        hasActiveSearch ? searchVM.subtitle : vm.subtitle
+    }
+
+    private var showsSortControls: Bool {
+        (hasActiveSearch && !isRJMultiSiteActiveOnOfficial) || vm.feed == .latest || vm.feed == .local
+    }
+
+    private func selectActiveOrder(_ order: WorkOrder) async {
+        if hasActiveSearch {
+            await searchVM.selectOrder(order)
+        } else {
+            await vm.selectOrder(order)
+        }
+    }
+
+    private func toggleActiveSortDirection() async {
+        if hasActiveSearch {
+            await searchVM.toggleSortDirection()
+        } else if vm.feed == .local {
+            vm.localSort = (vm.localSort == .desc ? .asc : .desc)
+            vm.reloadLocalWorks(page: 1)
+        } else {
+            if vm.order.supportsDirection {
+                vm.sort = (vm.sort == .desc ? .asc : .desc)
+            }
+            await vm.applyFilters()
+        }
+    }
+
+    private func toggleActiveSubtitle() async {
+        if hasActiveSearch {
+            await searchVM.toggleSubtitle()
+        } else {
+            vm.subtitle.toggle()
+            if vm.feed != .personalized {
+                await vm.applyFilters()
+            }
+        }
+    }
+
     private var currentFilterTargetWorks: [Work] {
+        if hasActiveSearch { return searchVM.results }
         if isPersonalizedFeed { return recommendation.works }
         if isPublicRecommendFeed { return publicRecommendation.works }
         return vm.works
     }
 
     private var currentFilterTotalCount: Int {
+        if hasActiveSearch { return searchVM.totalCount }
         if isPersonalizedFeed { return recommendation.totalCount }
         if isPublicRecommendFeed { return publicRecommendation.totalCount }
         return vm.totalCount
@@ -992,24 +1922,28 @@ struct HomeView: View {
         let count = currentFilterTotalCount
         let targetWorks = currentFilterTargetWorks
         let hasHidden = targetWorks.count > blocklist.filter(targetWorks).count
+        let showsTotalCount = !hasHidden && (!hasActiveSearch || !searchVM.isLoading || count > 0)
         return HStack(spacing: 8) {
-            if !hasHidden {
+            if showsTotalCount {
                 Text("\(count) 部")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(NeiroTheme.textSecondary)
                     .fixedSize()
             }
 
-            // 热门与推荐使用固定排序，仅最新频道提供排序控件。
-            if vm.feed == .latest {
+            // 热门与推荐使用固定排序，最新、本地频道与搜索态提供排序控件。
+            if showsSortControls {
                 sortFieldButton
             }
 
             Spacer(minLength: 0)
 
             HStack(spacing: 0) {
-                if vm.feed == .latest {
+                if showsSortControls {
                     sortDirectionButton
+                }
+                if isLocalFeedActive {
+                    localImportButton
                 }
                 subtitleButton
                 densityButton
@@ -1020,82 +1954,144 @@ struct HomeView: View {
         .padding(.bottom, 0)
     }
 
-    private var sortFieldButton: some View {
-        NeiroCompactMenu {
-            ForEach(WorkOrder.displayCases) { o in
-                let title = o.menuLabel
-                NeiroMenuButton(LocalizedStringKey(title),
-                                isSelected: vm.order == o) {
-                    Task { await vm.selectOrder(o) }
-                }
-                .disabled(o.requiresAccount && auth.state != .authenticated)
-                .accessibilityHint(o == .nsfw ? "选择后优先显示全年龄作品" : "")
-                if o != WorkOrder.displayCases.last {
-                    Divider().padding(.horizontal, 14)
-                }
-            }
+    private var localImportButton: some View {
+        Button {
+            importCoordinator.presentSheet()
         } label: {
-            sortLabel(text: LocalizedStringKey(vm.order.displayLabel(sort: vm.sort)))
+            Image(systemName: "folder.badge.plus")
+                .font(.subheadline)
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .frame(width: NeiroLayout.filterControlWidth, height: 44)
+                .contentShape(Rectangle())
         }
-        .accessibilityLabel(String(format: NeiroLocalization.string("排序字段：%@"),
-                                   NeiroLocalization.string(vm.order.displayLabel(sort: vm.sort))))
+        .buttonStyle(.plain)
+        .accessibilityLabel("导入本地音频")
+    }
+
+    private var compactLocalImportButton: some View {
+        Button {
+            importCoordinator.presentSheet()
+        } label: {
+            Image(systemName: "folder.badge.plus")
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .frame(width: 30, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("导入本地音频")
+    }
+
+    @ViewBuilder
+    private var sortFieldButton: some View {
+        if isLocalFeedActive {
+            NeiroCompactMenu {
+                ForEach(LocalWorksOrder.allCases) { o in
+                    NeiroMenuButton(LocalizedStringKey(o.menuLabel), isSelected: vm.localOrder == o) {
+                        vm.selectLocalOrder(o)
+                    }
+                    if o != LocalWorksOrder.allCases.last {
+                        Divider().padding(.horizontal, 14)
+                    }
+                }
+            } label: {
+                sortLabel(text: LocalizedStringKey(vm.localOrder.menuLabel))
+            }
+            .accessibilityLabel(String(format: NeiroLocalization.string("排序字段：%@"),
+                                       NeiroLocalization.string(vm.localOrder.menuLabel)))
+        } else {
+            NeiroCompactMenu {
+                ForEach(WorkOrder.displayCases) { o in
+                    let title = o.menuLabel
+                    NeiroMenuButton(LocalizedStringKey(title),
+                                    isSelected: activeOrder == o) {
+                        Task { await selectActiveOrder(o) }
+                    }
+                    .disabled(o.requiresAccount && !auth.isCloudAuthenticated)
+                    .accessibilityHint(o == .nsfw ? "选择后优先显示全年龄作品" : "")
+                    if o != WorkOrder.displayCases.last {
+                        Divider().padding(.horizontal, 14)
+                    }
+                }
+            } label: {
+                sortLabel(text: LocalizedStringKey(activeOrder.displayLabel(sort: activeSort)))
+            }
+            .accessibilityLabel(String(format: NeiroLocalization.string("排序字段：%@"),
+                                       NeiroLocalization.string(activeOrder.displayLabel(sort: activeSort))))
+        }
     }
 
     private var sortDirectionButton: some View {
         Button {
-            if vm.order.supportsDirection {
-                vm.sort = (vm.sort == .desc ? .asc : .desc)
-            }
-            Task { await vm.applyFilters() }
+            Task { await toggleActiveSortDirection() }
         } label: {
             Group {
-                if vm.order.supportsDirection {
+                if isLocalFeedActive || activeOrder.supportsDirection {
                     Image(systemName: "arrow.up.arrow.down")
                 } else {
                     Image(systemName: "shuffle")
                 }
             }
-                .foregroundStyle(vm.order.supportsDirection && vm.sort == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .foregroundStyle(
+                    isLocalFeedActive
+                        ? (vm.localSort == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                        : (activeOrder.supportsDirection && activeSort == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                )
                 .font(.subheadline)
                 .frame(minWidth: NeiroLayout.filterControlWidth, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(NeiroLocalization.string(vm.order.supportsDirection ? vm.sort.label : "换一批"))
-        .accessibilityHint(NeiroLocalization.string(vm.order.supportsDirection ? "点击切换排序方向" : "重新随机排列作品并回到第一页"))
+        .accessibilityLabel(NeiroLocalization.string((isLocalFeedActive || activeOrder.supportsDirection) ? (isLocalFeedActive ? vm.localSort.label : activeSort.label) : "换一批"))
+        .accessibilityHint(NeiroLocalization.string((isLocalFeedActive || activeOrder.supportsDirection) ? "点击切换排序方向" : "重新随机排列作品并回到第一页"))
     }
 
     /// 将字幕筛选提交给当前内容源，避免修改非活跃推荐服务。
     private var subtitleButton: some View {
         return Button {
-            vm.subtitle.toggle()
-            if vm.feed != .personalized {
-                Task { await vm.applyFilters() }
-            }
+            Task { await toggleActiveSubtitle() }
         } label: {
-            Image(systemName: vm.subtitle ? "captions.bubble.fill" : "captions.bubble")
+            Image(systemName: activeSubtitle ? "captions.bubble.fill" : "captions.bubble")
                 .font(.subheadline)
-                .foregroundStyle(vm.subtitle ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .foregroundStyle(activeSubtitle ? NeiroTheme.accentText : NeiroTheme.textSecondary)
                 .frame(width: NeiroLayout.filterControlWidth, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("字幕筛选")
-        .accessibilityHint(NeiroLocalization.string(vm.subtitle ? "当前仅显示有字幕作品，点击关闭" : "点击仅显示有字幕作品"))
+        .accessibilityHint(NeiroLocalization.string(activeSubtitle ? "当前仅显示有字幕作品，点击关闭" : "点击仅显示有字幕作品"))
+    }
+
+    private var activeLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
+
+    private var layoutButtonIconName: String {
+        activeLayoutMode == .list ? "rectangle.grid.1x2" : "rectangle.grid.2x2"
+    }
+
+    private var layoutButtonAccessibilityLabel: String {
+        activeLayoutMode == .list ? "切换为卡片模式" : "切换为列表模式"
+    }
+
+    private func toggleWorkLayoutMode() {
+        storedLayoutModeRaw = activeLayoutMode == .list
+            ? WorkCardLayoutMode.grid.rawValue
+            : WorkCardLayoutMode.list.rawValue
+        NeiroHaptics.selectionChanged()
     }
 
     private var densityButton: some View {
         Button {
-            vm.density = vm.density == .detail ? .compact : .detail
+            toggleWorkLayoutMode()
         } label: {
-            Image(systemName: vm.density == .detail ? "rectangle.grid.1x2" : "rectangle.grid.2x2")
+            Image(systemName: layoutButtonIconName)
                 .font(.subheadline)
                 .frame(width: NeiroLayout.filterControlWidth, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: vm.density)
-        .accessibilityLabel(NeiroLocalization.string(vm.density == .detail ? "切换为紧凑布局" : "切换为详细布局"))
+        .accessibilityLabel(NeiroLocalization.string(layoutButtonAccessibilityLabel))
     }
 
     /// `key` 用 `LocalizedStringKey`：`Text(String)` 是原样显示的重载，不会查语言表。
@@ -1112,51 +2108,156 @@ struct HomeView: View {
     // MARK: - 作品列表
 
     private var feedListSection: some View {
-        VStack(spacing: 0) {
-            if !vm.hasLoadedOnce || (vm.isLoading && vm.works.isEmpty) {
-                WorkGridSkeleton()
+        let isSkeleton = vm.feed != .local && (!vm.hasLoadedOnce || (vm.isLoading && vm.works.isEmpty))
+        return NeiroSkeletonCrossfade(isLoading: isSkeleton) {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
+        } content: {
+            VStack(spacing: 0) {
+                if vm.feed == .local && vm.works.isEmpty {
+                    localEmptyStateView
+                } else if let error = vm.error, vm.works.isEmpty {
+                    EmptyStateView(
+                        title: "加载失败",
+                        systemImage: "wifi.exclamationmark",
+                        message: LocalizedStringKey(error),
+                        actionTitle: "重试",
+                        action: { Task { await vm.loadFirst() } }
+                    )
+                    .frame(minHeight: 260)
+                } else {
+                    MasonryWorkGrid(
+                        works: vm.works,
+                        coverURLs: vm.coverURLs,
+                        density: vm.density,
+                        onTapWork: { work in path.append(.work(work)) },
+                        onContextAction: handleContextAction,
+                        favouriteLabel: favouriteLabel,
+                        onRefreshWorkMetadata: { work in
+                            guard work.isLocalImported else { return }
+                            Task { _ = await LocalAudioLibraryStore.shared.refreshWork(workID: work.id) }
+                        },
+                        onRematchLocalWork: { work in
+                            presentLocalRematchPanel(for: work)
+                        },
+                        onRemoveLocalWork: { work in
+                            presentLocalDeletePanel(for: work)
+                        },
+                        appliesBlocklist: vm.feed != .local,
+                        showsBlockedNotice: vm.feed != .local,
+                        blockedNoticeTotalCount: vm.totalCount
+                    )
                     .padding(.horizontal, 16)
-                    .frame(minHeight: 260, alignment: .top)
-            } else if let error = vm.error, vm.works.isEmpty {
-                EmptyStateView(
-                    title: "加载失败",
-                    systemImage: "wifi.exclamationmark",
-                    message: LocalizedStringKey(error),
-                    actionTitle: "重试",
-                    action: { Task { await vm.loadFirst() } }
-                )
-                .frame(minHeight: 260)
-            } else {
-                MasonryWorkGrid(
-                    works: vm.works,
-                    coverURLs: vm.coverURLs,
-                    density: vm.density,
-                    onTapWork: { work in path.append(.work(work)) },
-                    onContextAction: handleContextAction,
-                    favouriteLabel: favouriteLabel,
-                    blockedNoticeTotalCount: vm.totalCount
-                )
-                .padding(.horizontal, 16)
 
-                NumericPaginationBar(
-                    page: $vm.currentPage,
-                    totalPages: vm.computedTotalPages,
-                    pageSize: $vm.pageSize,
-                    totalCount: vm.totalCount,
-                    onApply: { Task { await vm.goToPage(vm.currentPage) } }
-                )
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+                    NumericPaginationBar(
+                        page: $vm.currentPage,
+                        totalPages: vm.computedTotalPages,
+                        pageSize: $vm.pageSize,
+                        totalCount: vm.totalCount,
+                        onApply: { Task { await vm.goToPage(vm.currentPage) } }
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                }
             }
         }
+    }
+
+    private var localEmptyStateView: some View {
+        let isSubtitleFiltered = vm.subtitle && !LocalAudioLibraryStore.shared.works.isEmpty
+        let titleKey: LocalizedStringKey = isSubtitleFiltered ? "暂无带字幕的本地作品" : "暂无本地作品"
+        let actionKey: LocalizedStringKey = isSubtitleFiltered ? "显示全部" : "导入音频"
+        return VStack(spacing: 14) {
+            Image(systemName: isSubtitleFiltered ? "captions.bubble" : "music.note.house")
+                .symbolVariant(.none)
+                .font(.system(size: 48, weight: .light))
+                .foregroundStyle(NeiroTheme.textTertiary)
+
+            VStack(spacing: 6) {
+                Text(titleKey)
+                    .font(.system(size: 16.5, weight: .semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+
+                if !isSubtitleFiltered {
+                    Text("导入音频后即可离线收听")
+                        .font(.subheadline)
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                }
+            }
+
+            Button {
+                if isSubtitleFiltered {
+                    Task { await toggleActiveSubtitle() }
+                } else {
+                    importCoordinator.presentSheet()
+                }
+            } label: {
+                Text(actionKey)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 9)
+                    .background(
+                        NeiroTheme.accentCrimson,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, minHeight: 360)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 32)
+    }
+
+    private func presentLocalRematchPanel(for work: Work) {
+        guard let record = LocalAudioLibraryStore.shared.record(forWorkID: work.id) else { return }
+        floatingPanel.present(
+            LocalWorkRematchPanel(
+                record: record,
+                onApply: { metadata in
+                    _ = try? LocalAudioLibraryStore.shared.rematchWork(
+                        workID: record.effectiveWorkID,
+                        metadata: metadata
+                    )
+                },
+                onDismiss: { floatingPanel.dismiss() }
+            )
+        )
+    }
+
+    private func presentLocalDeletePanel(for work: Work) {
+        guard let record = LocalAudioLibraryStore.shared.record(forWorkID: work.id) else { return }
+        floatingPanel.present(
+            LocalWorkDeleteConfirmPanel(
+                title: NeiroLocalization.string("移除本地作品"),
+                message: NeiroLocalization.string("确认移除此本地音频？操作不可撤销。"),
+                confirmLabel: NeiroLocalization.string("确认移除"),
+                onConfirm: {
+                    await LocalAudioLibraryStore.shared.deleteWork(workID: record.effectiveWorkID)
+                },
+                onCancel: { floatingPanel.dismiss() }
+            )
+        )
     }
 
     // MARK: - 个性化推荐列表
 
     private var recommendationListSection: some View {
-        VStack(spacing: 0) {
-            if isWaitingForRecommendationAccount {
-                if auth.isOffline {
+        let isWaitingSkeleton = isWaitingForRecommendationAccount && !auth.isOffline
+        return NeiroSkeletonCrossfade(isLoading: isWaitingSkeleton) {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
+        } content: {
+            VStack(spacing: 0) {
+                if isWaitingForRecommendationAccount && auth.isOffline {
                     EmptyStateView(
                         title: "暂时无法验证账户",
                         systemImage: "wifi.exclamationmark",
@@ -1165,15 +2266,11 @@ struct HomeView: View {
                         action: { Task { await auth.restoreSession() } }
                     )
                     .frame(minHeight: 260)
+                } else if usePersonalizedRecommend {
+                    personalizedListSection
                 } else {
-                    WorkGridSkeleton()
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: 260, alignment: .top)
+                    publicRecommendationListSection
                 }
-            } else if usePersonalizedRecommend {
-                personalizedListSection
-            } else {
-                publicRecommendationListSection
             }
         }
         // 频道进入、认证就绪和筛选变更共用入口，不监听请求结果，避免失败重试循环。
@@ -1186,41 +2283,42 @@ struct HomeView: View {
     /// 加载中展示网格骨架占位；失败后在无旧作品时展示错误态并允许重试或切至公开推荐。
     private var personalizedListSection: some View {
         let sub = recommendSubtitle
-        return VStack(spacing: 0) {
-            switch recommendation.state {
-            case .idle:
-                WorkGridSkeleton()
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 260, alignment: .top)
-            case .unavailable:
-                EmptyStateView(
-                    title: "推荐不可用",
-                    systemImage: "sparkles",
-                    message: "登录后可查看为你推荐",
-                    actionTitle: "去登录",
-                    action: { settingsPresentation.present() }
-                )
-                .frame(minHeight: 260)
-            case .loading:
-                WorkGridSkeleton()
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 260, alignment: .top)
-            case .error(let msg):
-                if recommendation.works.isEmpty {
-                    personalizedErrorView(msg, sub: sub)
-                } else {
-                    personalizedWorksContent(sub: sub, errorBanner: msg)
-                }
-            case .loaded:
-                if recommendation.works.isEmpty {
+        let isSkeleton = recommendation.state == .idle || recommendation.state == .loading
+        return NeiroSkeletonCrossfade(isLoading: isSkeleton) {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
+        } content: {
+            VStack(spacing: 0) {
+                switch recommendation.state {
+                case .idle, .loading:
+                    EmptyView()
+                case .unavailable:
                     EmptyStateView(
-                        title: "暂无推荐",
+                        title: "推荐不可用",
                         systemImage: "sparkles",
-                        message: "稍后再来看看"
+                        message: "登录后可查看为你推荐",
+                        actionTitle: "去登录",
+                        action: { settingsPresentation.present() }
                     )
                     .frame(minHeight: 260)
-                } else {
-                    personalizedWorksContent(sub: sub, errorBanner: nil)
+                case .error(let msg):
+                    if recommendation.works.isEmpty {
+                        personalizedErrorView(msg, sub: sub)
+                    } else {
+                        personalizedWorksContent(sub: sub, errorBanner: msg)
+                    }
+                case .loaded:
+                    if recommendation.works.isEmpty {
+                        EmptyStateView(
+                            title: "暂无推荐",
+                            systemImage: "sparkles",
+                            message: "稍后再来看看"
+                        )
+                        .frame(minHeight: 260)
+                    } else {
+                        personalizedWorksContent(sub: sub, errorBanner: nil)
+                    }
                 }
             }
         }
@@ -1297,11 +2395,11 @@ struct HomeView: View {
                 .lineLimit(2)
             Spacer(minLength: 4)
             Button("重试") { Task { await recommendation.loadFirst(subtitle: sub) } }
-                .buttonStyle(NeiroTextActionStyle())
+                .buttonStyle(NeiroCompactTextActionStyle(font: .caption.weight(.semibold)))
             Button("公开") {
                 publicRecommendationAccountKey = accountSyncKey
             }
-            .buttonStyle(NeiroTextActionStyle())
+            .buttonStyle(NeiroCompactTextActionStyle(font: .caption.weight(.semibold)))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -1318,32 +2416,33 @@ struct HomeView: View {
     /// 未登录或缺少推荐身份时的公开推荐内容，失败时提供重试。
     private var publicRecommendationListSection: some View {
         let sub = recommendSubtitle
-        return VStack(spacing: 0) {
-            switch publicRecommendation.state {
-            case .idle:
-                WorkGridSkeleton()
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 260, alignment: .top)
-            case .loading:
-                WorkGridSkeleton()
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 260, alignment: .top)
-            case .error(let msg):
-                if publicRecommendation.works.isEmpty {
-                    publicRecommendationErrorView(msg, sub: sub)
-                } else {
-                    publicRecommendationWorksContent(sub: sub, errorBanner: msg)
-                }
-            case .loaded:
-                if publicRecommendation.works.isEmpty {
-                    EmptyStateView(
-                        title: "暂无推荐",
-                        systemImage: "sparkles",
-                        message: "稍后再来看看"
-                    )
-                    .frame(minHeight: 260)
-                } else {
-                    publicRecommendationWorksContent(sub: sub, errorBanner: nil)
+        let isSkeleton = publicRecommendation.state == .idle || publicRecommendation.state == .loading
+        return NeiroSkeletonCrossfade(isLoading: isSkeleton) {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
+        } content: {
+            VStack(spacing: 0) {
+                switch publicRecommendation.state {
+                case .idle, .loading:
+                    EmptyView()
+                case .error(let msg):
+                    if publicRecommendation.works.isEmpty {
+                        publicRecommendationErrorView(msg, sub: sub)
+                    } else {
+                        publicRecommendationWorksContent(sub: sub, errorBanner: msg)
+                    }
+                case .loaded:
+                    if publicRecommendation.works.isEmpty {
+                        EmptyStateView(
+                            title: "暂无推荐",
+                            systemImage: "sparkles",
+                            message: "稍后再来看看"
+                        )
+                        .frame(minHeight: 260)
+                    } else {
+                        publicRecommendationWorksContent(sub: sub, errorBanner: nil)
+                    }
                 }
             }
         }
@@ -1414,7 +2513,7 @@ struct HomeView: View {
                 .lineLimit(2)
             Spacer(minLength: 4)
             Button("重试") { Task { await publicRecommendation.retry(subtitle: sub) } }
-                .buttonStyle(NeiroTextActionStyle())
+                .buttonStyle(NeiroCompactTextActionStyle(font: .caption.weight(.semibold)))
                 .disabled(publicRecommendation.state == .loading)
         }
         .padding(.horizontal, 12)
@@ -1427,59 +2526,295 @@ struct HomeView: View {
         .padding(.bottom, 8)
     }
 
+    @ViewBuilder
+    private func externalHistoryOverlay(anchor: Anchor<CGRect>?) -> some View {
+        if externalHistoryPresented, canShowExternalHistoryPanel, let anchor {
+            GeometryReader { proxy in
+                let searchRect = proxy[anchor]
+                let geometry = candidatePanelGeometry(for: searchRect)
+                if geometry.width > 32 {
+                    ZStack(alignment: .topLeading) {
+                        Color.black.opacity(0.001)
+                            .padding(.top, max(0, searchRect.maxY))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                externalHistoryPresented = false
+                                searchFocused = false
+                            }
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 6).onChanged { _ in
+                                    externalHistoryPresented = false
+                                    searchFocused = false
+                                }
+                            )
+                            .accessibilityHidden(true)
+
+                        externalHistoryPanel
+                            .frame(width: geometry.width, alignment: .topLeading)
+                            .padding(.top, searchRect.maxY + 8)
+                            .padding(.leading, geometry.x)
+                    }
+                }
+            }
+            .transition(.opacity)
+        }
+    }
+
+    private var externalHistoryPanel: some View {
+        let history = searchVM.history
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(NeiroLocalization.string("搜索历史"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(FloatingPanelTheme.secondaryText)
+                Spacer()
+                if !history.isEmpty {
+                    Button {
+                        searchVM.clearHistory()
+                        externalHistoryPresented = false
+                    } label: {
+                        Text("清除")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                            .frame(minHeight: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空")
+                }
+                NeiroPanelCloseButton(font: .caption.weight(.semibold)) {
+                    externalHistoryPresented = false
+                    searchFocused = false
+                }
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+
+            FlowLayout(spacing: 8) {
+                ForEach(history, id: \.self) { item in
+                    HStack(spacing: 4) {
+                        Text(verbatim: HomeRJSearchCoordinator.historyChipDisplayText(for: item))
+                            .font(.caption)
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .lineLimit(1)
+                        Button {
+                            searchVM.removeHistory(item)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                                .frame(width: 14, height: 14)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("删除")
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(NeiroTheme.controlFill)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(NeiroTheme.hairline, lineWidth: 0.5)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .onTapGesture {
+                        submitExternalHistoryItem(item)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .neiroPanelSurface(cornerRadius: 12)
+        .padding(.bottom, 14)
+    }
+
     // MARK: - 搜索结果
 
+    @ViewBuilder
     private var searchResultsSection: some View {
-        VStack(spacing: 0) {
-            if searchVM.isLoading {
-                WorkGridSkeleton()
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 260, alignment: .top)
-            } else if searchVM.results.isEmpty && searchVM.error == nil {
-                EmptyStateView(
-                    title: "没有找到作品",
-                    systemImage: "magnifyingglass",
-                    message: "换个关键词试试"
-                )
-                .frame(minHeight: 260)
-            } else if searchVM.results.isEmpty, let error = searchVM.error {
-                EmptyStateView(
-                    title: "搜索失败",
-                    systemImage: "wifi.exclamationmark",
-                    message: LocalizedStringKey(error),
-                    actionTitle: "重试",
-                    action: { Task { await searchVM.retry() } }
-                )
-                .frame(minHeight: 260)
-            } else {
-                if let error = searchVM.error {
-                    HStack(spacing: 8) {
-                        Image(systemName: "wifi.exclamationmark")
-                            .font(.caption)
-                        Text(error)
-                            .font(.caption)
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                        Button("重试") { Task { await searchVM.retry() } }
-                            .buttonStyle(NeiroTextActionStyle())
-                            .disabled(searchVM.isLoading)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(NeiroTheme.controlFill)
+        if isRJMultiSiteActiveOnOfficial {
+            rjAggregatedResultsSection
+        } else {
+            standardSearchResultsSection
+        }
+    }
+
+    private var rjAggregatedResultsSection: some View {
+        NeiroSkeletonCrossfade(isLoading: rjCoordinator.isLoading) {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
+        } content: {
+            VStack(spacing: 14) {
+                if rjCoordinator.mergedWorks.isEmpty
+                    && rjCoordinator.pendingVerifications.isEmpty
+                    && rjCoordinator.errorMessage == nil {
+                    EmptyStateView(
+                        title: "没有找到作品",
+                        systemImage: "magnifyingglass",
+                        message: "换个关键词试试"
                     )
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                    .frame(minHeight: 260)
+                } else if rjCoordinator.mergedWorks.isEmpty
+                            && rjCoordinator.pendingVerifications.isEmpty,
+                          let error = rjCoordinator.errorMessage {
+                    EmptyStateView(
+                        title: "搜索失败",
+                        systemImage: "wifi.exclamationmark",
+                        message: LocalizedStringKey(error),
+                        actionTitle: "重试",
+                        action: { retryActiveRJSearch() }
+                    )
+                    .frame(minHeight: 260)
+                } else {
+                    if !rjCoordinator.mergedWorks.isEmpty {
+                        MasonryWorkGrid(
+                            works: rjCoordinator.mergedWorks,
+                            coverURLs: rjCoordinator.mergedCoverURLs,
+                            density: vm.density,
+                            onTapWork: { work in path.append(.work(work)) },
+                            onContextAction: handleContextAction,
+                            favouriteLabel: favouriteLabel,
+                            appliesBlocklist: true,
+                            showsBlockedNotice: rjCoordinator.mergedWorks.contains { $0.sourceMount == nil },
+                            blockedNoticeTotalCount: nil,
+                            hidesLegacyUpdatedDate: true,
+                            hidesSourceBadgeInCard: true,
+                            cornerSourceCodeForWork: { work in
+                                rjCoordinator.sourceCodesByWorkID[work.id] ?? HomeRJSourceCode.sourceCode(for: work)
+                            }
+                        )
+                        .padding(.horizontal, 16)
+                    }
+                    if !rjCoordinator.pendingVerifications.isEmpty {
+                        rjPendingVerificationCard
+                            .padding(.horizontal, 16)
+                            .padding(.top, rjCoordinator.mergedWorks.isEmpty ? 8 : 0)
+                    }
                 }
-                MasonryWorkGrid(
-                    works: searchVM.results,
-                    coverURLs: searchVM.coverURLs,
-                    density: vm.density,
-                    onTapWork: { work in path.append(.work(work)) },
-                    onContextAction: handleContextAction,
-                    favouriteLabel: favouriteLabel,
+            }
+        }
+    }
+
+    private var rjPendingVerificationCard: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(rjCoordinator.pendingVerifications.enumerated()), id: \.element.id) { index, item in
+                let isRefreshing = rjCoordinator.refreshingProviderIDs.contains(item.providerID)
+                HStack(spacing: 12) {
+                    Text(verbatim: item.displayName)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        pendingRJVerificationRetry = nil
+                        rjVerificationPage = HomeRJSearchCoordinator.VerificationSheetRequest(
+                            providerID: item.providerID,
+                            url: item.url
+                        )
+                    } label: {
+                        Text(NeiroLocalization.string(isRefreshing ? "验证中…" : "验证"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                NeiroTheme.accentCrimson.opacity(isRefreshing ? 0.65 : 1),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRefreshing)
+                    .accessibilityLabel("\(item.displayName) \(NeiroLocalization.string("验证"))")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+
+                if index + 1 < rjCoordinator.pendingVerifications.count {
+                    Rectangle()
+                        .fill(NeiroTheme.hairline)
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 14)
+                }
+            }
+        }
+        .neiroCardSurface(cornerRadius: 12)
+    }
+
+    private func retryActiveRJSearch() {
+        guard let scope = rjCoordinator.activeScope,
+              let targetRJ = rjCoordinator.targetRJ else { return }
+        let playlistStatus = selfHostedStore.isSelfHostedActive ? [] : (recommendation.markedPlaylistId.map { [$0] } ?? [])
+        Task {
+            await rjCoordinator.search(
+                rj: targetRJ,
+                scope: scope,
+                api: api,
+                registry: resolvedExternalRegistry,
+                settings: resolvedExternalSettings,
+                playlistStatus: playlistStatus
+            )
+        }
+    }
+
+    private var standardSearchResultsSection: some View {
+        NeiroSkeletonCrossfade(isLoading: searchVM.isLoading) {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
+        } content: {
+            VStack(spacing: 0) {
+                if searchVM.results.isEmpty && searchVM.error == nil {
+                    EmptyStateView(
+                        title: "没有找到作品",
+                        systemImage: "magnifyingglass",
+                        message: "换个关键词试试"
+                    )
+                    .frame(minHeight: 260)
+                } else if searchVM.results.isEmpty, let error = searchVM.error {
+                    EmptyStateView(
+                        title: "搜索失败",
+                        systemImage: "wifi.exclamationmark",
+                        message: LocalizedStringKey(error),
+                        actionTitle: "重试",
+                        action: { Task { await searchVM.retry() } }
+                    )
+                    .frame(minHeight: 260)
+                } else {
+                    if let error = searchVM.error {
+                        HStack(spacing: 8) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.caption)
+                            Text(error)
+                                .font(.caption)
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            Button("重试") { Task { await searchVM.retry() } }
+                                .buttonStyle(NeiroCompactTextActionStyle(font: .caption.weight(.semibold)))
+                                .disabled(searchVM.isLoading)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(NeiroTheme.controlFill)
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                    }
+                    MasonryWorkGrid(
+                        works: searchVM.results,
+                        coverURLs: searchVM.coverURLs,
+                        density: vm.density,
+                        onTapWork: { work in path.append(.work(work)) },
+                        onContextAction: handleContextAction,
+                        favouriteLabel: favouriteLabel,
                     blockedNoticeTotalCount: searchVM.totalCount
                 )
                 .padding(.horizontal, 16)
@@ -1506,8 +2841,9 @@ struct HomeView: View {
                     searchPage = searchVM.currentPage
                     searchPageSize = searchVM.pageSize
                 }
-                .onChange(of: searchVM.currentPage) { _, new in searchPage = new }
-                .onChange(of: searchVM.pageSize) { _, new in searchPageSize = new }
+                    .onChange(of: searchVM.currentPage) { _, new in searchPage = new }
+                    .onChange(of: searchVM.pageSize) { _, new in searchPageSize = new }
+                }
             }
         }
     }
@@ -1553,6 +2889,7 @@ private struct HomePreviewHost: View {
             .environment(LyricsStore())
             .environment(LyricsPiPManager())
             .environment(blocklist)
+            .environment(EndpointSettingsStore())
             .defaultAppStorage(previewDefaults)
     }
 }
@@ -1562,6 +2899,447 @@ private struct SearchFieldBoundsKey: PreferenceKey {
     static var defaultValue: Anchor<CGRect>? = nil
     static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
         value = nextValue() ?? value
+    }
+}
+
+/// 首页来源切换半屏：统一列出官方主站、外源网站与自建音源，展示声波/电波/服务器图标、延迟、当前选中态与长按拖动排序。
+private struct HomeSourceSwitcherSheet: View {
+    let endpointStore: EndpointSettingsStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(ExternalSourcesSettings.self) private var externalSettings: ExternalSourcesSettings?
+    @State private var selfHostedStore = SelfHostedServerStore.shared
+    @State private var routeManager = NetworkRouteManager.shared
+
+    private enum ReorderZone: Equatable {
+        case external
+        case selfHosted
+    }
+
+    @State private var draggingZone: ReorderZone?
+    @State private var draggingItemKey: String?
+    @State private var dragStartIndex: Int = 0
+    @State private var dragRowStride: CGFloat = 58
+    @State private var currentDragTranslationY: CGFloat = 0
+    @State private var rowFrames: [String: CGRect] = [:]
+    @State private var lastSwapTimestamp: TimeInterval = 0
+
+    private static let reorderCoordinateSpace = "neiro.homeSourceSwitcher.reorderArea"
+
+    private var resolvedExternalSettings: ExternalSourcesSettings {
+        externalSettings ?? ExternalSourcesSettings.shared
+    }
+
+    private var isMeasuringAny: Bool {
+        endpointStore.state == .measuring
+            || selfHostedStore.isMeasuring
+            || routeManager.isMeasuringExternal
+    }
+
+    private var sheetDetents: Set<PresentationDetent> {
+        if resolvedExternalSettings.isHomeEntryAvailable {
+            return [.medium, .large]
+        }
+        let serverCount = selfHostedStore.isEnabled ? selfHostedStore.servers.count : 0
+        let count = 1 + serverCount
+        let height = min(max(CGFloat(count) * 60 + 132, 240), 440)
+        return [.height(height), .medium]
+    }
+
+    var body: some View {
+        let externalDragIDs = resolvedExternalSettings.orderedProviderIDs.map { externalDragID($0) }
+        let selfHostedDragIDs = selfHostedStore.servers.map { selfHostedDragID($0.id) }
+
+        return ScrollView {
+            VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(NeiroLocalization.string("官方主站"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .padding(.horizontal, 2)
+
+                    officialCard
+                }
+
+                if resolvedExternalSettings.isHomeEntryAvailable {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(NeiroLocalization.string("外源网站"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .padding(.horizontal, 2)
+                            .padding(.top, 6)
+
+                        ForEach(resolvedExternalSettings.orderedProviderIDs, id: \.self) { providerID in
+                            let dragID = externalDragID(providerID)
+                            let isDragging = draggingZone == .external && draggingItemKey == dragID
+                            reorderableRow(
+                                zone: .external,
+                                dragID: dragID,
+                                orderedIDs: externalDragIDs,
+                                onMove: { from, to in
+                                    resolvedExternalSettings.moveProviders(fromOffsets: from, toOffset: to)
+                                }
+                            ) {
+                                externalCard(providerID, isDragging: isDragging)
+                            }
+                        }
+                    }
+                }
+
+                if selfHostedStore.hasConfiguredServers {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(NeiroLocalization.string("自建音源"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .padding(.horizontal, 2)
+                            .padding(.top, 6)
+
+                        ForEach(selfHostedStore.servers) { server in
+                            let dragID = selfHostedDragID(server.id)
+                            let isDragging = draggingZone == .selfHosted && draggingItemKey == dragID
+                            reorderableRow(
+                                zone: .selfHosted,
+                                dragID: dragID,
+                                orderedIDs: selfHostedDragIDs,
+                                onMove: { from, to in
+                                    selfHostedStore.moveServers(fromOffsets: from, toOffset: to)
+                                }
+                            ) {
+                                serverCard(server, isDragging: isDragging)
+                            }
+                        }
+                    }
+                }
+            }
+            .coordinateSpace(name: Self.reorderCoordinateSpace)
+            .onPreferenceChange(SourceSwitcherFramePreferenceKey.self) { frames in
+                rowFrames.merge(frames) { _, new in new }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+        }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollDisabled(draggingItemKey != nil)
+        .onDisappear { resetDragState() }
+        .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+        .neiroSheetHeader(title: NeiroLocalization.string("切换来源")) {
+            Button(NeiroLocalization.string(isMeasuringAny ? "测速中…" : "测速")) {
+                startAllMeasurements()
+            }
+            .buttonStyle(NeiroTextActionStyle())
+            .disabled(isMeasuringAny)
+        }
+        .neiroSheetSurface()
+        .presentationDetents(sheetDetents)
+        .presentationDragIndicator(.visible)
+    }
+
+    private func externalDragID(_ providerID: String) -> String { "ext:\(providerID)" }
+    private func selfHostedDragID(_ serverID: UUID) -> String { "sh:\(serverID.uuidString)" }
+
+    private func reorderableRow<Content: View>(
+        zone: ReorderZone,
+        dragID: String,
+        orderedIDs: [String],
+        onMove: @escaping (IndexSet, Int) -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let isDragging = draggingZone == zone && draggingItemKey == dragID
+        let currentIndex = orderedIDs.firstIndex(of: dragID) ?? dragStartIndex
+        let shiftedSlots = isDragging ? (currentIndex - dragStartIndex) : 0
+        let visualOffsetY = isDragging ? (currentDragTranslationY - CGFloat(shiftedSlots) * dragRowStride) : 0
+
+        return content()
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: SourceSwitcherFramePreferenceKey.self,
+                        value: [dragID: proxy.frame(in: .named(Self.reorderCoordinateSpace))]
+                    )
+                }
+            }
+            .scaleEffect(isDragging ? 1.02 : 1.0)
+            .shadow(
+                color: isDragging ? Color.black.opacity(0.20) : .clear,
+                radius: isDragging ? 12 : 0,
+                x: 0,
+                y: isDragging ? 6 : 0
+            )
+            .offset(y: visualOffsetY)
+            .zIndex(isDragging ? 100 : 0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.86), value: orderedIDs)
+            .animation(.easeOut(duration: 0.16), value: isDragging)
+            .scrollSafeLongPressReorder(
+                isEnabled: orderedIDs.count > 1,
+                minimumPressDuration: 0.25,
+                onDragBegan: {
+                    beginDragIfNeeded(zone: zone, dragID: dragID, orderedIDs: orderedIDs)
+                },
+                onDragChanged: { translationY in
+                    updateDragTranslation(translationY, zone: zone, dragID: dragID, orderedIDs: orderedIDs, onMove: onMove)
+                },
+                onDragEnded: {
+                    resetDragState()
+                }
+            )
+    }
+
+    private func beginDragIfNeeded(zone: ReorderZone, dragID: String, orderedIDs: [String]) {
+        guard draggingItemKey != dragID,
+              orderedIDs.count > 1,
+              let startIdx = orderedIDs.firstIndex(of: dragID) else { return }
+        draggingZone = zone
+        draggingItemKey = dragID
+        dragStartIndex = startIdx
+        let rowHeight = rowFrames[dragID]?.height ?? 50
+        dragRowStride = rowHeight + 10
+        currentDragTranslationY = 0
+        NeiroHaptics.impact(.medium)
+    }
+
+    private func updateDragTranslation(
+        _ translationY: CGFloat,
+        zone: ReorderZone,
+        dragID: String,
+        orderedIDs: [String],
+        onMove: (IndexSet, Int) -> Void
+    ) {
+        guard draggingZone == zone, draggingItemKey == dragID else { return }
+        currentDragTranslationY = translationY
+        guard let currentIndex = orderedIDs.firstIndex(of: dragID) else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastSwapTimestamp >= 0.08 else { return }
+
+        let desiredOffsetSlots = Int((translationY / max(dragRowStride, 40)).rounded())
+        let targetIndex = min(max(0, dragStartIndex + desiredOffsetSlots), orderedIDs.count - 1)
+        guard targetIndex != currentIndex else { return }
+
+        lastSwapTimestamp = now
+        let destinationOffset = targetIndex > currentIndex ? targetIndex + 1 : targetIndex
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            onMove(IndexSet(integer: currentIndex), destinationOffset)
+        }
+        NeiroHaptics.impact(.light)
+    }
+
+    private func resetDragState() {
+        guard draggingItemKey != nil || draggingZone != nil else { return }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            draggingZone = nil
+            draggingItemKey = nil
+            currentDragTranslationY = 0
+            dragStartIndex = 0
+        }
+    }
+
+    private func startAllMeasurements() {
+        if endpointStore.state != .measuring {
+            endpointStore.startMeasurement()
+        }
+        if selfHostedStore.hasConfiguredServers {
+            selfHostedStore.startMeasurement()
+        }
+        if resolvedExternalSettings.isHomeEntryAvailable {
+            routeManager.startExternalMeasurement()
+        }
+    }
+
+    private var officialCard: some View {
+        let isSelected = !selfHostedStore.isSelfHostedActive && !resolvedExternalSettings.isHomeExternalActive
+        let latency: TimeInterval? = endpointStore.effectiveEndpointID
+            .flatMap { endpointStore.snapshot(for: $0) }
+            .flatMap { $0.failure == .none ? $0.latency : nil }
+        return Button {
+            resolvedExternalSettings.clearHomeSelection()
+            selfHostedStore.selectOfficialCluster()
+            dismiss()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(isSelected ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                    .frame(width: 24, height: 24)
+
+                Text(verbatim: "ASMR.ONE")
+                    .font(.headline)
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                if endpointStore.state == .measuring {
+                    Text(NeiroLocalization.string("测速中…"))
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                } else if let latency {
+                    Text(EndpointSettingsPresentation.latencyText(latency))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(EndpointColors.bandColor(
+                            EndpointSettingsPresentation.latencyBand(latency: latency)
+                        ))
+                }
+
+                if isSelected {
+                    Image(systemName: "checkmark.seal")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(NeiroTheme.accentText)
+                        .accessibilityLabel("当前")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+            .neiroCardSurface(cornerRadius: 13)
+            .overlay {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(isSelected ? NeiroTheme.accentCrimson.opacity(0.9) : Color.clear, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func serverCard(_ server: SelfHostedServerProfile, isDragging: Bool) -> some View {
+        let isSelected = selfHostedStore.activeServerID == server.id && !resolvedExternalSettings.isHomeExternalActive
+        let snapshot = selfHostedStore.snapshots[server.id]
+        return HStack(spacing: 12) {
+            Image(systemName: "server.rack")
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(isSelected ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .frame(width: 24, height: 24)
+
+            Text(server.displayName)
+                .font(.headline)
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if selfHostedStore.isMeasuring {
+                Text(NeiroLocalization.string("测速中…"))
+                    .font(.caption)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+            } else if let snapshot, snapshot.isReachable {
+                Text(EndpointSettingsPresentation.latencyText(snapshot.latency))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(EndpointColors.bandColor(
+                        EndpointSettingsPresentation.latencyBand(latency: snapshot.latency)
+                    ))
+            } else {
+                Text(NeiroLocalization.string(snapshot?.errorKey ?? "未测速"))
+                    .font(.caption)
+                    .foregroundStyle(NeiroTheme.textTertiary)
+            }
+
+            if isSelected {
+                Image(systemName: "checkmark.seal")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(NeiroTheme.accentText)
+                    .accessibilityLabel("当前")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .neiroCardSurface(cornerRadius: 13)
+        .overlay {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(
+                    isDragging
+                        ? NeiroTheme.accentCrimson.opacity(0.65)
+                        : (isSelected ? NeiroTheme.accentCrimson.opacity(0.9) : Color.clear),
+                    lineWidth: 1.5
+                )
+                .allowsHitTesting(false)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .onTapGesture {
+            guard draggingItemKey == nil else { return }
+            resolvedExternalSettings.clearHomeSelection()
+            selfHostedStore.selectServer(server.id)
+            dismiss()
+        }
+    }
+
+    private func externalCard(_ providerID: String, isDragging: Bool) -> some View {
+        let isSelected = resolvedExternalSettings.isHomeExternalActive
+            && resolvedExternalSettings.activeHomeProviderID == providerID
+        let pingID = ExternalSourceID.pingSiteID(for: providerID)
+        let isMeasuring = pingID.map(routeManager.isMeasuringExternalSite) ?? false
+        let latencyMetric = pingID.flatMap { routeManager.externalLatencies[$0] }
+        return HStack(spacing: 12) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .font(.system(size: 16.5, weight: .regular))
+                .foregroundStyle(isSelected ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                .frame(width: 24, height: 24)
+
+            Text(verbatim: ExternalSourceID.displayName(for: providerID))
+                .font(.headline)
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if isMeasuring {
+                Text(NeiroLocalization.string("测速中…"))
+                    .font(.caption)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+            } else if let latencyMetric {
+                if latencyMetric.isOK {
+                    Text(EndpointSettingsPresentation.latencyText(latencyMetric.latency))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(EndpointColors.bandColor(
+                            EndpointSettingsPresentation.latencyBand(latency: latencyMetric.latency)
+                        ))
+                } else {
+                    Text(NeiroLocalization.string("连接失败"))
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.dangerText)
+                }
+            } else {
+                Text(NeiroLocalization.string("未测速"))
+                    .font(.caption)
+                    .foregroundStyle(NeiroTheme.textTertiary)
+            }
+
+            if isSelected {
+                Image(systemName: "checkmark.seal")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(NeiroTheme.accentText)
+                    .accessibilityLabel("当前")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .neiroCardSurface(cornerRadius: 13)
+        .overlay {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(
+                    isDragging
+                        ? NeiroTheme.accentCrimson.opacity(0.65)
+                        : (isSelected ? NeiroTheme.accentCrimson.opacity(0.9) : Color.clear),
+                    lineWidth: 1.5
+                )
+                .allowsHitTesting(false)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .onTapGesture {
+            guard draggingItemKey == nil else { return }
+            selfHostedStore.selectOfficialCluster()
+            resolvedExternalSettings.selectHomeProvider(providerID)
+            dismiss()
+        }
+    }
+}
+
+private struct SourceSwitcherFramePreferenceKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
 

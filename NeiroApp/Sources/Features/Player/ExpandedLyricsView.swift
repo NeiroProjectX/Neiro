@@ -28,6 +28,7 @@ struct ExpandedLyricsView: View {
     private let player = AudioPlayerService.shared
     @State private var controlBarHeight: CGFloat = 0
     @State private var showRawText = false
+    @State private var scrubbingPreviewRatio: Double?
 
     private var bodyMaskLayout: LyricsBodyMaskLayout {
         LyricsBodyMaskLayout(controlBarHeight: controlBarHeight)
@@ -67,6 +68,15 @@ struct ExpandedLyricsView: View {
                 )
         }
         .onPreferenceChange(LyricsControlBarHeightKey.self) { controlBarHeight = $0 }
+        .onAppear {
+            ScreenIdleTimerController.shared.surfaceAppeared(isPlaying: player.isPlaying)
+        }
+        .onDisappear {
+            ScreenIdleTimerController.shared.surfaceDisappeared()
+        }
+        .onChange(of: player.isPlaying) { _, isPlaying in
+            ScreenIdleTimerController.shared.updatePlaybackState(isPlaying: isPlaying)
+        }
         .task(id: lyricKey) {
             guard let source = request.source else { return }
             await store.ensureLoaded(key: lyricKey, source: source)
@@ -250,16 +260,19 @@ struct ExpandedLyricsView: View {
                 PlayerProgressBar(progress: progressRatio,
                                   bufferedProgress: player.bufferedProgress,
                                   tint: NeiroTheme.mediaPrimary,
-                                  playedPalette: colorScheme == .dark ? .empty : player.playedPalette) { ratio in
+                                  playedPalette: .empty,
+                                  onPreviewProgress: { ratio in
+                                      scrubbingPreviewRatio = ratio
+                                  }) { ratio in
                     player.seek(to: ratio * player.duration)
                 }
                 HStack {
-                    Text(formatTime(player.position))
+                    Text(formatTime(displayedPosition))
                     Spacer()
-                    Text("-" + formatTime(remaining))
+                    Text("-" + formatTime(displayedRemaining))
                 }
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(NeiroTheme.mediaSecondary)
+                .foregroundStyle(scrubbingPreviewRatio != nil ? NeiroTheme.mediaPrimary : NeiroTheme.mediaSecondary)
             }
 
             HStack(spacing: 48) {
@@ -310,6 +323,17 @@ struct ExpandedLyricsView: View {
 
     private var remaining: Double {
         max(0, player.duration - player.position)
+    }
+
+    private var displayedPosition: Double {
+        if let scrubbingPreviewRatio, player.duration > 0 {
+            return scrubbingPreviewRatio * player.duration
+        }
+        return player.position
+    }
+
+    private var displayedRemaining: Double {
+        max(0, player.duration - displayedPosition)
     }
 
     private func formatTime(_ seconds: Double) -> String {

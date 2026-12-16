@@ -224,7 +224,12 @@ final class JapaneseAsmrSourceProviderTests: XCTestCase {
         XCTAssertEqual(vm.audioTracks.count, 1)
         XCTAssertEqual(vm.work?.sourceMount?.identityKey, mount.identityKey)
         XCTAssertGreaterThan(fixture.requests.count, requestsBeforeRetry)
-        XCTAssertTrue(fixture.requests.allSatisfy { $0.url == detailURL })
+        let originRequests = fixture.requests.filter { $0.url?.host == "japaneseasmr.com" }
+        XCTAssertFalse(originRequests.isEmpty)
+        XCTAssertTrue(originRequests.allSatisfy { $0.url == detailURL })
+        XCTAssertTrue(fixture.requests.allSatisfy {
+            $0.url == detailURL || $0.url?.absoluteString == Self.mediaURL
+        })
     }
 
     func testFailedPagesAreNotCachedAndRefreshActuallyReloads() async throws {

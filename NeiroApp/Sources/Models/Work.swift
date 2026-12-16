@@ -44,6 +44,9 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
     let sourceType: String?
     let sourceUrl: String?
 
+    let originalWorkno: String?
+    let translationInfo: WorkTranslationMetadata?
+    let languageEditions: [WorkLanguageEdition]?
     let otherLanguageEditions: [TranslationInfo]?
 
     /// 外部音源挂载身份；asmr.one 响应没有该字段，解码为 nil。
@@ -74,6 +77,9 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         case sourceId = "source_id"
         case sourceType = "source_type"
         case sourceUrl = "source_url"
+        case originalWorkno = "original_workno"
+        case translationInfo = "translation_info"
+        case languageEditions = "language_editions"
         case otherLanguageEditions = "other_language_editions_in_db"
         case sourceMount
     }
@@ -86,6 +92,9 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
          sourceType: String? = nil,
          sourceUrl: String? = nil,
          duration: Double? = nil,
+         originalWorkno: String? = nil,
+         translationInfo: WorkTranslationMetadata? = nil,
+         languageEditions: [WorkLanguageEdition]? = nil,
          otherLanguageEditions: [TranslationInfo]? = nil,
          circleName: String? = nil,
          sourceMount: SourceMountIdentity? = nil) throws {
@@ -116,8 +125,108 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.sourceId = sourceId
         self.sourceType = sourceType
         self.sourceUrl = sourceUrl
+        self.originalWorkno = originalWorkno
+        self.translationInfo = translationInfo
+        self.languageEditions = languageEditions
         self.otherLanguageEditions = otherLanguageEditions
         self.sourceMount = sourceMount
+    }
+
+    /// 本地导入作品显式构造入口：支持无编号「本地作品」与绑定 RJ 号后从 DLsite 补全的完整元数据。
+    static func localImported(
+        id: Int,
+        title: String,
+        sourceId: String?,
+        circleName: String?,
+        voiceActors: [String],
+        tagNames: [String],
+        age: String?,
+        releaseDate: String?,
+        price: Int?,
+        rateAverage: Double?,
+        rateCount: Int?,
+        reviewCount: Int? = nil,
+        dlCount: Int?,
+        duration: Int?,
+        hasSubtitle: Bool,
+        externalMetadata: ExternalWorkMetadata? = nil
+    ) -> Work {
+        let vaModels: [Va]? = voiceActors.isEmpty ? nil : voiceActors.enumerated().map { idx, name in
+            Va(id: "local-va-\(idx)-\(name)", name: name)
+        }
+        let tagModels: [Tag]? = tagNames.isEmpty ? nil : tagNames.enumerated().map { idx, name in
+            Tag(id: 9_000_000 + idx, name: name)
+        }
+        return Work(
+            localID: id,
+            title: title,
+            sourceId: sourceId,
+            circleName: circleName,
+            vas: vaModels,
+            tags: tagModels,
+            age: age,
+            releaseDate: releaseDate,
+            price: price,
+            rateAverage: rateAverage,
+            rateCount: rateCount,
+            reviewCount: reviewCount,
+            dlCount: dlCount,
+            duration: duration,
+            hasSubtitle: hasSubtitle,
+            externalMetadata: externalMetadata
+        )
+    }
+
+    private init(
+        localID: Int,
+        title: String,
+        sourceId: String?,
+        circleName: String?,
+        vas: [Va]?,
+        tags: [Tag]?,
+        age: String?,
+        releaseDate: String?,
+        price: Int?,
+        rateAverage: Double?,
+        rateCount: Int?,
+        reviewCount: Int?,
+        dlCount: Int?,
+        duration: Int?,
+        hasSubtitle: Bool,
+        externalMetadata: ExternalWorkMetadata?
+    ) {
+        self.id = localID
+        self.title = title
+        self.circleId = nil
+        self.circleName = circleName
+        self.circle = nil
+        self.vas = vas
+        self.tags = tags.map { TagContainer(tags: $0) }
+        self.age = age
+        self.release = releaseDate
+        self.dlCount = dlCount
+        self.price = price
+        self.reviewCount = reviewCount
+        self.rateCount = rateCount
+        self.rateAverage2dp = rateAverage
+        self.hasSubtitle = hasSubtitle
+        self.duration = duration
+        self.progress = nil
+        self.userRating = nil
+        self.reviewText = nil
+        self.updatedAt = nil
+        self.rateCountDetail = nil
+        self.images = nil
+        self.description = nil
+        self.sourceId = sourceId
+        self.sourceType = LocalAudioSource.sourceType
+        self.sourceUrl = nil
+        self.originalWorkno = nil
+        self.translationInfo = nil
+        self.languageEditions = nil
+        self.otherLanguageEditions = nil
+        self.sourceMount = nil
+        self.externalMetadata = externalMetadata
     }
 
     /// 供跳转详情页使用的即时骨架占位模型，后续由详情并发请求无缝覆写完整字段。
@@ -176,6 +285,9 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.sourceId = sourceId
         self.sourceType = nil
         self.sourceUrl = nil
+        self.originalWorkno = nil
+        self.translationInfo = nil
+        self.languageEditions = nil
         self.otherLanguageEditions = nil
         self.sourceMount = nil
     }
@@ -211,6 +323,7 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
             discountRate: baseMeta.discountRate,
             rating: baseMeta.rating,
             ratingCount: baseMeta.ratingCount,
+            reviewCount: baseMeta.reviewCount,
             salesCount: baseMeta.salesCount,
             releaseDate: baseMeta.releaseDate,
             publishedDate: baseMeta.publishedDate,
@@ -262,6 +375,9 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.sourceId = other.sourceId
         self.sourceType = other.sourceType
         self.sourceUrl = other.sourceUrl
+        self.originalWorkno = other.originalWorkno
+        self.translationInfo = other.translationInfo
+        self.languageEditions = other.languageEditions
         self.otherLanguageEditions = other.otherLanguageEditions
         self.sourceMount = other.sourceMount
         self.isSourceDirectory = other.isSourceDirectory
@@ -309,6 +425,9 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         sourceId = try? c.decodeIfPresent(String.self, forKey: .sourceId)
         sourceType = try? c.decodeIfPresent(String.self, forKey: .sourceType)
         sourceUrl = try? c.decodeIfPresent(String.self, forKey: .sourceUrl)
+        originalWorkno = try? c.decodeIfPresent(String.self, forKey: .originalWorkno)
+        translationInfo = try? c.decodeIfPresent(WorkTranslationMetadata.self, forKey: .translationInfo)
+        languageEditions = try? c.decodeIfPresent([WorkLanguageEdition].self, forKey: .languageEditions)
         otherLanguageEditions = try? c.decodeIfPresent([TranslationInfo].self, forKey: .otherLanguageEditions)
         // asmr.one 响应不含该字段，缺失即为 nil。
         sourceMount = try? c.decodeIfPresent(SourceMountIdentity.self, forKey: .sourceMount)
@@ -350,11 +469,42 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(sourceId, forKey: .sourceId)
         try c.encodeIfPresent(sourceType, forKey: .sourceType)
         try c.encodeIfPresent(sourceUrl, forKey: .sourceUrl)
+        try c.encodeIfPresent(originalWorkno, forKey: .originalWorkno)
+        try c.encodeIfPresent(translationInfo, forKey: .translationInfo)
+        try c.encodeIfPresent(languageEditions, forKey: .languageEditions)
         try c.encodeIfPresent(otherLanguageEditions, forKey: .otherLanguageEditions)
         try c.encodeIfPresent(sourceMount, forKey: .sourceMount)
     }
 
     // MARK: - 便捷派生属性
+
+    /// 提取当前作品自身的主站语言标记（优先 `translation_info.lang`，缺省时按番号匹配 `language_editions`）。
+    var resolvedLanguageCode: String {
+        if let direct = translationInfo?.lang.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+            return direct
+        }
+        if let editions = languageEditions, let source = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !source.isEmpty {
+            if let matched = editions.first(where: { $0.workno.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == source }) {
+                let lang = matched.lang.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !lang.isEmpty { return lang }
+                let label = matched.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !label.isEmpty { return label }
+            }
+        }
+        return ""
+    }
+
+    /// 归一化后的原作编号，供无直连多译本关联使用。
+    var resolvedOriginalWorkno: String? {
+        for raw in [originalWorkno, translationInfo?.originalWorkno, translationInfo?.parentWorkno] {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                  !trimmed.isEmpty else {
+                continue
+            }
+            return trimmed
+        }
+        return nil
+    }
 
     var circleTitle: String { circle?.title ?? circleName ?? "" }
 
@@ -388,15 +538,36 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         return AudioTrack.normalizedVoiceActorNames(creatorVAs)
     }
 
-    /// 显示用番号：优先 sourceId，否则由 id 格式化 RJ 码。
-    /// 外部音源没有真实番号时显示来源短名与清洗后的作品名，不伪造 RJ。
+    var isLocalImported: Bool {
+        sourceType == LocalAudioSource.sourceType
+    }
+
+    var hasRealRJ: Bool {
+        guard let sid = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sid.isEmpty else { return false }
+        return sid.range(of: #"^(?:RJ|VJ|BJ)\d{6,8}$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// 显示用番号：优先 sourceId；本地未绑定作品显示「本地作品」，外部音源显示来源短名，主站由 id 格式化 RJ 码。
     var displayId: String {
         let sid = sourceId?.trimmingCharacters(in: .whitespaces)
         if let sid, !sid.isEmpty { return sid }
+        if isLocalImported { return NeiroLocalization.string("本地作品") }
         if let mount = sourceMount {
             return "\(mount.presentedBadge) · \(mount.presentedTitle)"
         }
         return String(format: "RJ%08d", id)
+    }
+
+    /// 单源浏览视角下不重复拼接外源站点短名，仅展示原始条目编号或标题。
+    func cardDisplayId(hidesSourceBadge: Bool) -> String {
+        guard hidesSourceBadge,
+              (sourceId?.trimmingCharacters(in: .whitespaces).isEmpty ?? true),
+              !isLocalImported,
+              let mount = sourceMount else {
+            return displayId
+        }
+        return mount.presentedTitle
     }
 
     /// 卡片与详情共用标签规则：隐藏反对项，默认标签排在用户标签前，组内保持服务端顺序。
@@ -559,6 +730,59 @@ struct TranslationInfo: Codable, Equatable, Hashable, Identifiable {
         sourceId = (try? c.decode(String.self, forKey: .sourceId)) ?? ""
         isOriginal = (try? c.decode(Bool.self, forKey: .isOriginal)) ?? false
         sourceType = (try? c.decode(String.self, forKey: .sourceType)) ?? ""
+    }
+}
+
+/// 主站返回的当前作品译本元信息（`translation_info`）。
+struct WorkTranslationMetadata: Codable, Equatable, Hashable, Sendable {
+    let lang: String
+    let isOriginal: Bool
+    let parentWorkno: String
+    let originalWorkno: String
+
+    enum CodingKeys: String, CodingKey {
+        case lang
+        case isOriginal = "is_original"
+        case parentWorkno = "parent_workno"
+        case originalWorkno = "original_workno"
+    }
+
+    init(lang: String = "",
+         isOriginal: Bool = false,
+         parentWorkno: String = "",
+         originalWorkno: String = "") {
+        self.lang = lang
+        self.isOriginal = isOriginal
+        self.parentWorkno = parentWorkno
+        self.originalWorkno = originalWorkno
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lang = (try? c.decode(String.self, forKey: .lang)) ?? ""
+        isOriginal = (try? c.decode(Bool.self, forKey: .isOriginal)) ?? false
+        parentWorkno = (try? c.decode(String.self, forKey: .parentWorkno)) ?? ""
+        originalWorkno = (try? c.decode(String.self, forKey: .originalWorkno)) ?? ""
+    }
+}
+
+/// 主站返回的关联语言版本摘要（`language_editions`）。
+struct WorkLanguageEdition: Codable, Equatable, Hashable, Sendable {
+    let lang: String
+    let label: String
+    let workno: String
+
+    init(lang: String = "", label: String = "", workno: String = "") {
+        self.lang = lang
+        self.label = label
+        self.workno = workno
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lang = (try? c.decode(String.self, forKey: .lang)) ?? ""
+        label = (try? c.decode(String.self, forKey: .label)) ?? ""
+        workno = (try? c.decode(String.self, forKey: .workno)) ?? ""
     }
 }
 

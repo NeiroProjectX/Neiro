@@ -19,6 +19,14 @@ final class NumericPaginationBarTests: XCTestCase {
         }
     }
 
+    func testPaginationRemainsVisibleWhenSinglePageCoversAllItemsAboveThreshold() {
+        let host = UIHostingController(rootView:
+            NumericPaginationBar(page: .constant(1), totalPages: 1, pageSize: .constant(100), totalCount: 86)
+                .environment(FloatingPanelCoordinator()))
+        let size = host.sizeThatFits(in: CGSize(width: 390, height: 1000))
+        XCTAssertGreaterThan(size.height, 44, "单页覆盖全部作品但总数超过最小分页阈值时应保留每页数量与总页数行")
+    }
+
     func testLastPageRetainsFirstAndLastPageNumbers() {
         XCTAssertEqual(NumericPaginationBar.pageSlots(current: 3123, total: 3123),
                        [.page(1), .ellipsis, .page(3120), .page(3121), .page(3122), .page(3123)])

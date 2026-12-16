@@ -102,9 +102,14 @@ actor AudioPrefetchCoordinator {
     private let resolver: AudioStreamEndpointResolver
     /// 生效并发上限：入参夹紧到 [1, 2]。
     let maxConcurrent: Int
+    /// 由协调器自建并在释放时回收的网络会话；外部注入测试会话保持原生命周期。
+    private let ownedSession: URLSession?
+    /// 真后台离线下载管理器；注入后将符合条件的整轨离线下载交由系统后台会话。
+    private let backgroundDownloadManager: BackgroundAudioDownloadManager?
 
     private let limiter: AudioPrefetchLimiter
     private var inFlight: [AudioCacheKey: Task<PrefetchOutcome, Never>] = [:]
+    private var inFlightWaiterCounts: [AudioCacheKey: Int] = [:]
     private var activeBatches: [UUID: Int] = [:]
     private var cancelledBatches: Set<UUID> = []
 
@@ -113,7 +118,9 @@ actor AudioPrefetchCoordinator {
          metadataStore: CachedWorkMetadataStore,
          httpClient: AudioCacheHTTPClient,
          resolver: AudioStreamEndpointResolver = .default,
-         maxConcurrent: Int = 2) {
+         maxConcurrent: Int = 2,
+         ownsSession: Bool = false,
+         backgroundDownloadManager: BackgroundAudioDownloadManager? = nil) {
         self.diskCache = diskCache
         self.maintenance = maintenance
         self.metadataStore = metadataStore
@@ -122,6 +129,14 @@ actor AudioPrefetchCoordinator {
         let limit = Swift.max(1, Swift.min(maxConcurrent, 2))
         self.maxConcurrent = limit
         self.limiter = AudioPrefetchLimiter(limit: limit)
+        self.ownedSession = ownsSession ? httpClient.session : nil
+        self.backgroundDownloadManager = backgroundDownloadManager
+    }
+
+    deinit {
+        if let ownedSession {
+            AppNetworkSessions.shared.invalidate(ownedSession)
+        }
     }
 
     /// 创建预取专用 HTTP 客户端（20 秒请求空闲超时 / 600 秒资源总超时），配合重定向代理保留 Range 与自定义请求头。
@@ -142,16 +157,31 @@ actor AudioPrefetchCoordinator {
     func prefetch(workID: Int, requests: [AudioPrefetchRequest]) async -> PrefetchOutcome {
         let batchID = UUID()
         activeBatches[batchID] = workID
+        let inProcessRequests: [AudioPrefetchRequest]
+        let backgroundRequests: [AudioPrefetchRequest]
+        if let backgroundDownloadManager {
+            let split = backgroundDownloadManager.splitRequests(requests)
+            backgroundRequests = split.background
+            inProcessRequests = split.inProcess
+        } else {
+            backgroundRequests = []
+            inProcessRequests = requests
+        }
         defer {
             activeBatches.removeValue(forKey: batchID)
             cancelledBatches.remove(batchID)
-            let unfinishedKeys = requests.map(\.key)
+            let unfinishedKeys = inProcessRequests.map(\.key)
             Task { @MainActor in
                 AudioCacheProgressStore.shared.cleanupUnfinished(keys: unfinishedKeys, workID: workID)
             }
         }
         var worst = PrefetchOutcome.upToDate
-        for request in requests {
+        if !backgroundRequests.isEmpty, let backgroundDownloadManager {
+            let bgOutcome = await backgroundDownloadManager.enqueueAndAwait(requests: backgroundRequests, workID: workID)
+            if bgOutcome.severity > worst.severity { worst = bgOutcome }
+            if bgOutcome == .workAborted || bgOutcome == .cancelled { return worst }
+        }
+        for request in inProcessRequests {
             if Task.isCancelled || cancelledBatches.contains(batchID) {
                 if PrefetchOutcome.cancelled.severity > worst.severity { worst = .cancelled }
                 break
@@ -167,19 +197,47 @@ actor AudioPrefetchCoordinator {
     @discardableResult
     func prefetch(_ request: AudioPrefetchRequest, workID: Int) async -> PrefetchOutcome {
         guard request.workID == workID else { return .partial }
-        if let existing = inFlight[request.key] { return await existing.value }
-        let task = Task<PrefetchOutcome, Never> { [weak self] in
-            guard let self else { return PrefetchOutcome.cancelled }
-            return await self.run(request)
+        let task: Task<PrefetchOutcome, Never>
+        if let existing = inFlight[request.key] {
+            task = existing
+            inFlightWaiterCounts[request.key, default: 0] += 1
+        } else {
+            let created = Task<PrefetchOutcome, Never> { [weak self] in
+                guard let self else { return PrefetchOutcome.cancelled }
+                return await self.run(request)
+            }
+            inFlight[request.key] = created
+            inFlightWaiterCounts[request.key] = 1
+            task = created
         }
-        inFlight[request.key] = task
         let outcome = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            task.cancel()
+            Task { await self.releaseWaiterAndCancelIfUnused(for: request.key, task: task) }
         }
-        inFlight[request.key] = nil
+        releaseWaiter(for: request.key, task: task)
         return outcome
+    }
+
+    private func releaseWaiterAndCancelIfUnused(for key: AudioCacheKey, task: Task<PrefetchOutcome, Never>) {
+        guard inFlight[key] != nil else { return }
+        let remaining = (inFlightWaiterCounts[key] ?? 1) - 1
+        if remaining <= 0 {
+            inFlightWaiterCounts[key] = 0
+            task.cancel()
+        } else {
+            inFlightWaiterCounts[key] = remaining
+        }
+    }
+
+    private func releaseWaiter(for key: AudioCacheKey, task: Task<PrefetchOutcome, Never>) {
+        guard inFlight[key] != nil else { return }
+        if let remaining = inFlightWaiterCounts[key], remaining > 1 {
+            inFlightWaiterCounts[key] = remaining - 1
+        } else {
+            inFlightWaiterCounts.removeValue(forKey: key)
+            inFlight.removeValue(forKey: key)
+        }
     }
 
     /// 取消该作品全部在途预取与外层批次并等待收尾，`clearWork` / 剪枝前调用以避免迟到写入竞态。
@@ -195,6 +253,7 @@ actor AudioPrefetchCoordinator {
         for task in tasks {
             _ = await task.value
         }
+        await backgroundDownloadManager?.cancel(workID: workID)
     }
 
     // MARK: - 单条执行
@@ -806,7 +865,7 @@ private enum ProbeOutcome {
     case failed
 }
 
-private extension PrefetchOutcome {
+extension PrefetchOutcome {
     /// 批量聚合排序：workAborted > partial > cancelled > completed > upToDate。
     var severity: Int {
         switch self {

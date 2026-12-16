@@ -147,7 +147,9 @@ final class NeiroMenuSourceController: UIViewController {
         }
         menuController = menu
         menu.view.isUserInteractionEnabled = false
-        if presentationStyle == .text { contextFeedback.impactOccurred(intensity: 0.75) }
+        if presentationStyle == .text, InteractionPreferences.isHapticFeedbackEnabled() {
+            contextFeedback.impactOccurred(intensity: 0.75)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(applicationDidEnterBackground),
                                                name: UIApplication.didEnterBackgroundNotification, object: nil)
         #if DEBUG

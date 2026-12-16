@@ -320,6 +320,7 @@ struct ExternalWorkMetadata: Hashable, Sendable {
     /// 评分（5 分制，两位小数）。
     let rating: Double?
     let ratingCount: Int?
+    let reviewCount: Int?
     let salesCount: Int?
     /// 发售日期文本，原样展示不做解析。
     let releaseDate: String?
@@ -354,6 +355,33 @@ struct ExternalWorkMetadata: Hashable, Sendable {
             ?? localizedVariants[.english]
     }
 
+    func withAudioChapters(_ chapters: [ExternalAudioChapter]) -> ExternalWorkMetadata {
+        ExternalWorkMetadata(
+            price: price,
+            officialPrice: officialPrice,
+            isOnSale: isOnSale,
+            discountRate: discountRate,
+            rating: rating,
+            ratingCount: ratingCount,
+            reviewCount: reviewCount,
+            salesCount: salesCount,
+            releaseDate: releaseDate,
+            publishedDate: publishedDate,
+            updatedDate: updatedDate,
+            sourceModifiedAt: sourceModifiedAt,
+            genres: genres,
+            audioChapters: chapters,
+            categories: categories,
+            creators: creators,
+            circleName: circleName,
+            voiceActors: voiceActors,
+            ageRating: ageRating,
+            totalDurationSeconds: totalDurationSeconds,
+            hasCatalogEnrichment: hasCatalogEnrichment,
+            localizedVariants: localizedVariants
+        )
+    }
+
     /// 只提供部分字段的构造入口：站点标签随列表响应到达，价格类字段由详情补齐。
     init(price: Int? = nil,
          officialPrice: Int? = nil,
@@ -361,6 +389,7 @@ struct ExternalWorkMetadata: Hashable, Sendable {
          discountRate: Int? = nil,
          rating: Double? = nil,
          ratingCount: Int? = nil,
+         reviewCount: Int? = nil,
          salesCount: Int? = nil,
          releaseDate: String? = nil,
          publishedDate: String? = nil,
@@ -382,6 +411,7 @@ struct ExternalWorkMetadata: Hashable, Sendable {
         self.discountRate = discountRate
         self.rating = rating
         self.ratingCount = ratingCount
+        self.reviewCount = reviewCount
         self.salesCount = salesCount
         self.releaseDate = releaseDate
         self.publishedDate = publishedDate
@@ -401,7 +431,7 @@ struct ExternalWorkMetadata: Hashable, Sendable {
 
     /// 是否含详情增强字段；目录修改时间由目录行展示，不能单独撑出空的详情区域。
     var hasContent: Bool {
-        price != nil || rating != nil || ratingCount != nil
+        price != nil || rating != nil || ratingCount != nil || reviewCount != nil
             || salesCount != nil || releaseDate != nil || publishedDate != nil || updatedDate != nil
             || !genres.isEmpty || !categories.isEmpty || !creators.isEmpty
             || circleName != nil || !voiceActors.isEmpty || ageRating != nil || totalDurationSeconds != nil
@@ -752,8 +782,12 @@ protocol ExternalSourceProvider: Sendable {
     func invalidateDirectoryCache() async
     /// 列表批量元数据补全；默认按需逐项调用 `fetchWork`，支持批量的来源可重写以减少请求次数。
     func enrichWorks(_ works: [Work]) async -> [Work]
+    /// 列表首屏前仅用单次批量数值接口（最多 100 条/批）预补全价格、销量、评分等字段，保留逐卡标签按需再补全。
+    func enrichCatalogBatchMetrics(_ works: [Work]) async -> [Work]
     /// 详情页音轨文件大小与时长按需异步探测补全；默认原样返回。
     func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode]
+    /// 详情页从音轨文件本身提取出的内嵌章节（如 ID3v2 CHAP）；默认返回空。
+    func embeddedAudioChapters(for ref: SourceWorkRef) async -> [ExternalAudioChapter]
 }
 
 extension ExternalSourceProvider {
@@ -764,7 +798,11 @@ extension ExternalSourceProvider {
 
     func enrichWorks(_ works: [Work]) async -> [Work] { works }
 
+    func enrichCatalogBatchMetrics(_ works: [Work]) async -> [Work] { works }
+
     func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode] { tracks }
+
+    func embeddedAudioChapters(for ref: SourceWorkRef) async -> [ExternalAudioChapter] { [] }
 
     func list(_ request: ExternalSourceListRequest) async throws -> ExternalSourcePage<Work> {
         guard request.category == nil, request.entity == nil, request.sortOrder == .latest else {
@@ -813,7 +851,18 @@ enum ExternalRJPattern {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard trimmed.count >= 8, trimmed.count <= 10, trimmed.hasPrefix("RJ") else { return nil }
         let digits = trimmed.dropFirst(2)
-        guard digits.allSatisfy(\.isNumber) else { return nil }
+        guard digits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return trimmed
+    }
+
+    /// 规范化 DLsite 目录编号：支持 `RJ` / `VJ` / `BJ` + 6~8 位数字（不补零）。
+    static func normalizedCatalogCode(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard trimmed.count >= 8, trimmed.count <= 10 else { return nil }
+        let prefix = trimmed.prefix(2)
+        guard prefix == "RJ" || prefix == "VJ" || prefix == "BJ" else { return nil }
+        let digits = trimmed.dropFirst(2)
+        guard digits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         return trimmed
     }
 

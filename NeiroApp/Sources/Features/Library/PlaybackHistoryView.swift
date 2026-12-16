@@ -17,6 +17,7 @@ struct PlaybackHistoryView: View {
     @State private var loadMoreFailed = false
     @State private var loadGeneration = 0
     @State private var hasLoadedInitialPage = false
+    @State private var fetchedOffset = 0
     private let pageSize = 20
     @State private var deletingWorkID: Int?
     @State private var showDeleteConfirm = false
@@ -41,21 +42,25 @@ struct PlaybackHistoryView: View {
         ScrollView {
             VStack(spacing: 0) {
                 Color.clear.frame(height: TransparentHeaderStyle.secondary.slotHeight)
-                switch status {
-                case .loading:
-                    ListeningTimelineSkeleton(count: 6, horizontalPadding: 20)
-                        .padding(.top, 12)
-                case .empty:
-                    emptyState
-                case .error:
-                    errorState
-                case .content, .end:
-                    historyList
-                    if status == .content {
-                        if loadMoreFailed {
-                            loadMoreError
-                        } else {
-                            loadMoreFooter
+                NeiroSkeletonCrossfade(isLoading: status == .loading) {
+                    PlaybackHistorySkeleton(count: 6, horizontalPadding: 20)
+                        .padding(.top, 2)
+                } content: {
+                    switch status {
+                    case .loading:
+                        EmptyView()
+                    case .empty:
+                        emptyState
+                    case .error:
+                        errorState
+                    case .content, .end:
+                        historyList
+                        if status == .content {
+                            if loadMoreFailed {
+                                loadMoreError
+                            } else {
+                                loadMoreFooter
+                            }
                         }
                     }
                 }
@@ -74,7 +79,7 @@ struct PlaybackHistoryView: View {
                         workID: $0.workID,
                         title: $0.workTitle,
                         circle: $0.circleName.isEmpty ? nil : $0.circleName,
-                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                        artworkURL: $0.workID > 0 ? api?.coverURL(workId: $0.workID, type: "main") : nil
                     )
                 }
             )
@@ -290,9 +295,10 @@ struct PlaybackHistoryView: View {
     }
 
     private func historyRow(_ record: WorkPlaybackHistoryRecord) -> some View {
-        HStack(spacing: 12) {
+        let artworkURL = record.workID > 0 ? api?.coverURL(workId: record.workID, type: "240x240") : nil
+        return HStack(spacing: 12) {
             RemoteImage(
-                url: api?.coverURL(workId: record.workID, type: "240x240"),
+                url: artworkURL,
                 contentMode: .fill,
                 targetPointSize: CGSize(width: 88, height: 88)
             )
@@ -438,17 +444,18 @@ struct PlaybackHistoryView: View {
         let gen = loadGeneration
         status = .loading
         records = []
+        fetchedOffset = 0
         loadMoreFailed = false
-        // 多读一条确认后页；未展示的记录留给下一次按已展示数量取页。
-        let result = await store.fetchRecentHistoriesPage(offset: 0, limit: pageSize + 1)
+        let result = await fetchFilteredMainSitePage(store: store, startingAt: 0)
         guard gen == loadGeneration, !Task.isCancelled else { return }
         hasLoadedInitialPage = true
         switch result {
-        case .success(let page):
-            records = Array(page.prefix(pageSize))
-            if page.isEmpty {
+        case .success(let fetched):
+            records = fetched.items
+            fetchedOffset = fetched.nextOffset
+            if fetched.items.isEmpty {
                 status = .empty
-            } else if page.count <= pageSize {
+            } else if !fetched.hasMore {
                 status = .end
             } else {
                 status = .content
@@ -462,19 +469,47 @@ struct PlaybackHistoryView: View {
         guard let store, status == .content else { return }
         loadGeneration += 1
         let gen = loadGeneration
-        let offset = records.count
-        let result = await store.fetchRecentHistoriesPage(offset: offset, limit: pageSize + 1)
+        let result = await fetchFilteredMainSitePage(store: store, startingAt: fetchedOffset)
         guard gen == loadGeneration else { return }
         switch result {
-        case .success(let page):
-            records.append(contentsOf: page.prefix(pageSize))
+        case .success(let fetched):
+            records.append(contentsOf: fetched.items)
+            fetchedOffset = fetched.nextOffset
             loadMoreFailed = false
-            if page.count <= pageSize {
+            if !fetched.hasMore {
                 status = .end
             }
         case .failure:
             loadMoreFailed = true
         }
+    }
+
+    /// 播放历史列表仅保留主站收听记录；本地作品只出现在「继续收听」中。
+    private func fetchFilteredMainSitePage(
+        store: PlaybackPersistenceStore,
+        startingAt startOffset: Int
+    ) async -> Result<(items: [WorkPlaybackHistoryRecord], nextOffset: Int, hasMore: Bool), PlaybackPersistenceError> {
+        var cursor = startOffset
+        var collected: [WorkPlaybackHistoryRecord] = []
+        var hasMore = true
+
+        while collected.count < pageSize && hasMore {
+            let result = await store.fetchRecentHistoriesPage(offset: cursor, limit: pageSize + 1)
+            switch result {
+            case .failure(let error):
+                return .failure(error)
+            case .success(let raw):
+                let slice = Array(raw.prefix(pageSize))
+                cursor += slice.count
+                hasMore = raw.count > pageSize
+                let mainSiteOnly = slice.filter {
+                    $0.workID > 0 && !($0.lastTrackHash ?? "").hasPrefix("local/")
+                }
+                collected.append(contentsOf: mainSiteOnly)
+                if slice.isEmpty { hasMore = false }
+            }
+        }
+        return .success((items: collected, nextOffset: cursor, hasMore: hasMore))
     }
 
 

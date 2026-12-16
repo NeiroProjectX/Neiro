@@ -1,5 +1,6 @@
 import XCTest
 import AVFoundation
+import SwiftData
 @testable import Neiro
 
 /// 系统媒体协调测试：恢复决策、通知解析、重复通知及媒体服务重置，不依赖 AVPlayer。
@@ -495,6 +496,91 @@ final class SystemMediaCoordinatorTests: XCTestCase {
         // 尽管快照 trackID(old) != 当前(new)，仍恢复（切轨不阻止恢复当前新轨）
         XCTAssertEqual(adapter.resumeFromInterruptionCount, 1)
         XCTAssertEqual(adapter.clearInterruptionContextCount, 0)
+    }
+
+    func testSpeakerPlaybackGuardOnlyBlocksBuiltInOutputs() {
+        XCTAssertTrue(SpeakerPlaybackGuard.isBuiltInSpeakerOnly(outputs: [.builtInSpeaker]))
+        XCTAssertTrue(SpeakerPlaybackGuard.isBuiltInSpeakerOnly(outputs: [.builtInReceiver]))
+        XCTAssertFalse(SpeakerPlaybackGuard.isBuiltInSpeakerOnly(outputs: [.headphones]))
+        XCTAssertFalse(SpeakerPlaybackGuard.isBuiltInSpeakerOnly(outputs: [.bluetoothA2DP]))
+        XCTAssertFalse(SpeakerPlaybackGuard.isBuiltInSpeakerOnly(outputs: [.airPlay]))
+        XCTAssertFalse(SpeakerPlaybackGuard.isBuiltInSpeakerOnly(outputs: [.builtInSpeaker, .bluetoothLE]))
+        XCTAssertFalse(SpeakerPlaybackGuard.isBuiltInSpeakerOnly(outputs: []))
+    }
+
+    @MainActor
+    func testAudioPlayerServiceSpeakerGuardBlocksSpeakerAndAllowsHeadphones() throws {
+        var currentOutputs: [AVAudioSession.Port] = [.builtInSpeaker]
+        let container = try ModelContainer(
+            for: PlaybackCheckpoint.self, WorkPlaybackHistory.self,
+            ListeningSession.self, PrivacyTombstone.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let service = AudioPlayerService(
+            systemIntegrationEnabled: false,
+            itemFactory: { _ in AVPlayerItem(url: URL(string: "https://example.invalid/1.mp3")!) }
+        )
+        defer { service.stopPlayback() }
+        service.persistenceCoordinator = PlaybackPersistenceCoordinator(store: PlaybackPersistenceStore(container: container))
+        service.audioOutputPortsProvider = { currentOutputs }
+        service.blockSpeakerPlaybackOverride = true
+
+        var emittedStarted = 0
+        service.persistenceEventObserver = { event in
+            if case .started = event { emittedStarted += 1 }
+        }
+
+        let track = AudioTrack(id: "t1", title: "Track", streamUrl: "https://example.invalid/1.mp3",
+                               workId: 42, mediaRoute: .asmrOne)
+        service.play(track: track)
+        XCTAssertFalse(service.wantsToPlay)
+        XCTAssertEqual(service.speakerGuardNoticeRevision, 1)
+        XCTAssertGreaterThan(service.speakerGuardNowPlayingClearCount, 0)
+        XCTAssertEqual(emittedStarted, 0)
+
+        let clearBeforeHeadphones = service.speakerGuardNowPlayingClearCount
+        currentOutputs = [.bluetoothA2DP]
+        service.play()
+        XCTAssertTrue(service.wantsToPlay)
+        XCTAssertEqual(service.speakerGuardNowPlayingClearCount, clearBeforeHeadphones)
+        XCTAssertEqual(emittedStarted, 1)
+
+        service.handleAudioRouteDidChange(currentOutputPortTypes: [.builtInSpeaker])
+        XCTAssertFalse(service.wantsToPlay)
+        XCTAssertEqual(service.speakerGuardNoticeRevision, 2)
+        XCTAssertGreaterThan(service.speakerGuardNowPlayingClearCount, clearBeforeHeadphones)
+
+        // 耳机断开先暂停后再检查路由时，若仍禁用扬声器也必须清场锁屏播放卡片。
+        currentOutputs = [.builtInSpeaker]
+        let clearBeforeRoutePause = service.speakerGuardNowPlayingClearCount
+        service.pauseForRouteChange()
+        service.handleAudioRouteDidChange(currentOutputPortTypes: [.builtInSpeaker])
+        XCTAssertGreaterThan(service.speakerGuardNowPlayingClearCount, clearBeforeRoutePause)
+    }
+
+    @MainActor
+    func testCancelSleepTimerKeepsUnityPlayerGainUnderSystemVolumeMode() {
+        let service = AudioPlayerService(
+            systemIntegrationEnabled: false,
+            itemFactory: { _ in AVPlayerItem(url: URL(string: "https://example.invalid/1.mp3")!) }
+        )
+        defer { service.stopPlayback() }
+        service.systemVolumeEnabledOverride = true
+        service.setVolume(0.25)
+        XCTAssertEqual(service.playerVolumeForTests, 1.0, accuracy: 0.001)
+
+        service.setSleepTimer(minutes: 5)
+        service.cancelSleepTimer()
+        XCTAssertEqual(service.playerVolumeForTests, 1.0, accuracy: 0.001)
+    }
+
+    func testInteractionPreferencesPlayerArtworkZoomDefaultTrue() throws {
+        let suiteName = "neiro.test.artworkZoom.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        XCTAssertTrue(InteractionPreferences.isPlayerArtworkZoomEnabled(defaults: defaults))
+        defaults.set(false, forKey: InteractionPreferencesKeys.playerArtworkZoomEnabled)
+        XCTAssertFalse(InteractionPreferences.isPlayerArtworkZoomEnabled(defaults: defaults))
     }
 }
 

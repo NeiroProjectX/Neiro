@@ -9,20 +9,29 @@ struct ProgressManagementGrid: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        MasonryLayout(columns: typeSize.isAccessibilitySize ? 1 : 2, spacing: 12) {
-            ForEach(works) { work in
-                let selected = selectedIDs.contains(work.id)
-                Button { onToggle(work) } label: {
-                    WorkCardContent(work: work, coverURL: coverURLs[work.id], artworkBottomLeading: AnyView(
-                        ProgressSelectionIndicator(isSelected: selected)
-                            .padding(6)
-                    ))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(work.title)
-                .accessibilityValue(selected ? "已选中" : "未选中")
-                .accessibilityAddTraits(selected ? .isSelected : [])
+        DualColumnLazyMasonry(
+            items: works,
+            id: \.id,
+            columns: typeSize.isAccessibilitySize ? 1 : 2,
+            spacing: 12,
+            estimatedHeightWeight: { work in
+                DualColumnLazyMasonry<Work, Int, EmptyView>.estimatedWorkCardWeight(
+                    for: work,
+                    density: .detail
+                )
             }
+        ) { work in
+            let selected = selectedIDs.contains(work.id)
+            Button { onToggle(work) } label: {
+                WorkCardContent(work: work, coverURL: coverURLs[work.id], artworkBottomLeading: AnyView(
+                    ProgressSelectionIndicator(isSelected: selected)
+                        .padding(6)
+                ))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(work.title)
+            .accessibilityValue(selected ? "已选中" : "未选中")
+            .accessibilityAddTraits(selected ? .isSelected : [])
         }
         .padding(.horizontal, 14)
     }

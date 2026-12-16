@@ -24,7 +24,7 @@ final class ExternalSystemMediaPlaybackTests: XCTestCase {
                 XCTAssertEqual(commands.skipForwardCommand.preferredIntervals, [15])
                 XCTAssertEqual(commands.skipBackwardCommand.preferredIntervals, [15])
                 XCTAssertEqual(session.nowPlayingInfoCenter.nowPlayingInfo?[MPMediaItemPropertyArtist] as? String,
-                               external ? "ASMRMoon" : "")
+                               external ? "ASMRMOON.COM" : "")
 
                 XCTAssertEqual(service.dispatchSystemRemoteCommand(.pause), .success)
                 XCTAssertEqual(player.rate, 0)

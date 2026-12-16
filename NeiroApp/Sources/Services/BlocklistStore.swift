@@ -127,7 +127,7 @@ final class BlocklistStore {
         var aliases: [Int: Set<String>] = [:]
         for entity in entities {
             guard let id = Int(entity.id), id > 0 else { continue }
-            let names = [entity.name] + Array((entity.i18n ?? [:]).values)
+            let names = entity.allNames
             let validNames = names.map(BlockRule.normalizedName).filter {
                 !$0.isEmpty && $0.count <= Self.maximumInputLength
                     && $0.rangeOfCharacter(from: .controlCharacters) == nil

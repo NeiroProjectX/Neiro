@@ -296,26 +296,26 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
     private func richProducts(for keys: [String]) async throws -> [String: ExternalDLsiteRichProduct] {
         try await withThrowingTaskGroup(of: (String, ExternalDLsiteRichProduct?).self) { group in
             var iterator = keys.makeIterator()
-            for _ in 0..<6 {
+            for _ in 0..<3 {
                 if let key = iterator.next() {
-                    group.addTask { (key, try await richProduct(for: key)) }
+                    group.addTask { (key, try await richProduct(for: key, allowHTMLFallback: false)) }
                 }
             }
             var result: [String: ExternalDLsiteRichProduct] = [:]
             for try await (key, rich) in group {
                 if let rich { result[key] = rich }
                 if let next = iterator.next() {
-                    group.addTask { (next, try await richProduct(for: next)) }
+                    group.addTask { (next, try await richProduct(for: next, allowHTMLFallback: false)) }
                 }
             }
             return result
         }
     }
 
-    private func richProduct(for key: String) async throws -> ExternalDLsiteRichProduct? {
+    private func richProduct(for key: String, allowHTMLFallback: Bool = true) async throws -> ExternalDLsiteRichProduct? {
         do {
             try Task.checkCancellation()
-            return try await catalog.richProduct(for: key)
+            return try await catalog.richProduct(for: key, allowHTMLFallback: allowHTMLFallback)
         } catch {
             try Self.rethrowCancellation(error)
             return nil
@@ -344,7 +344,7 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
                         sourceMount: SourceMountIdentity(
                             providerID: descriptor.providerID, instanceID: descriptor.instanceID,
                             rawWorkKey: key, catalogRJ: key, sourcePageURL: pageURL,
-                            coverURL: ExternalDLsiteArtwork.coverURL(catalogRJ: key),
+                            coverURL: rich?.normalizedCoverURL ?? ExternalDLsiteArtwork.coverURL(catalogRJ: key),
                             displayTitle: displayTitle, sourceBadge: descriptor.badgeName))
         if info != nil || product != nil || rich != nil {
             let publishedDate: String?
@@ -365,9 +365,10 @@ struct AsmrHentaiSourceProvider: ExternalSourceProvider {
                 officialPrice: product?.officialPrice ?? rich?.officialPrice,
                 isOnSale: product?.isSale ?? rich?.isSale ?? false,
                 discountRate: product?.discountRate ?? rich?.discountRate,
-                rating: product?.rateAverage2dp ?? product?.rateAverage,
-                ratingCount: product?.rateCount,
-                salesCount: product?.dlCount,
+                rating: product?.rateAverage2dp ?? product?.rateAverage ?? rich?.rateAverage2dp ?? rich?.rateAverage,
+                ratingCount: product?.rateCount ?? rich?.rateCount,
+                reviewCount: product?.reviewCount ?? rich?.reviewCount,
+                salesCount: product?.dlCount ?? rich?.dlCount,
                 releaseDate: product?.registDate ?? rich?.registDate,
                 publishedDate: publishedDate,
                 genres: resolvedGenres,

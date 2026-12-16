@@ -15,6 +15,11 @@ struct RankingView: View {
     @Environment(UserLibraryService.self) private var library
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+
+    private var effectiveLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
 
     @State private var selectedWork: Work?
     @State private var scrollTracker = NeiroScrollOffsetTracker()
@@ -41,7 +46,7 @@ struct RankingView: View {
         let scroll = PagedScrollView(
             page: rankingService.selectedTerm,
             showsQuickScrollButtons: true,
-            topOverscrollPolicy: .native,
+            topOverscrollPolicy: .bounded(maxDistance: 52),
             scrollTracker: scrollTracker
         ) {
             VStack(spacing: 0) {
@@ -154,29 +159,33 @@ struct RankingView: View {
 
     @ViewBuilder
     private var contentSection: some View {
-        switch rankingService.state {
-        case .idle, .loading:
+        let isRankingLoading: Bool = switch rankingService.state {
+        case .idle, .loading, .refreshing: true
+        case .error, .empty, .loaded: false
+        }
+        NeiroSkeletonCrossfade(isLoading: isRankingLoading) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 260, alignment: .top)
-        case .error(let msg):
-            EmptyStateView(title: "加载失败",
-                           systemImage: "wifi.exclamationmark",
-                           message: LocalizedStringKey(msg),
-                           actionTitle: "重试",
-                           action: { Task { await rankingService.loadFirst() } })
-                .frame(minHeight: 260)
-        case .empty:
-            EmptyStateView(title: "暂无榜单",
-                           systemImage: "chart.bar.xaxis",
-                           message: "稍后再来看看")
-                .frame(minHeight: 260)
-        case .refreshing:
-            WorkGridSkeleton()
-                .padding(.horizontal, 16)
-                .frame(minHeight: 260, alignment: .top)
-        case .loaded:
-            filterableGrid
+        } content: {
+            switch rankingService.state {
+            case .idle, .loading, .refreshing:
+                EmptyView()
+            case .error(let msg):
+                EmptyStateView(title: "加载失败",
+                               systemImage: "wifi.exclamationmark",
+                               message: LocalizedStringKey(msg),
+                               actionTitle: "重试",
+                               action: { Task { await rankingService.loadFirst() } })
+                    .frame(minHeight: 260)
+            case .empty:
+                EmptyStateView(title: "暂无榜单",
+                               systemImage: "chart.bar.xaxis",
+                               message: "稍后再来看看")
+                    .frame(minHeight: 260)
+            case .loaded:
+                filterableGrid
+            }
         }
     }
 
@@ -215,22 +224,47 @@ struct RankingView: View {
                     : group.entries.filter { !blocklist.isBlocked($0.work) }
                 BlockedWorksNotice(hiddenCount: hiddenCount, allHidden: unblockedCount == 0)
                     .padding(.horizontal, 14)
-                MasonryLayout(columns: 2, spacing: 12) {
-                    ForEach(entries, id: \.work.id) { entry in
-                        WorkCard(work: entry.work,
-                                 coverURL: rankingService.coverURLs[entry.work.id],
-                                 density: density,
-                                 onTap: { selectedWork = entry.work },
-                                 onContextAction: handleContextAction,
-                                 favouriteLabel: favouriteLabel,
-                                 artworkBottomLeading: AnyView(rankBadge(entry.rank)),
-                                 appliesBlocklistBadge: true)
-                            .frame(maxWidth: .infinity, alignment: .top)
+                if effectiveLayoutMode == .list {
+                    LazyVStack(spacing: 16) {
+                        ForEach(entries, id: \.work.id) { entry in
+                            rankingWorkCard(entry, layoutMode: .list)
+                        }
                     }
+                    .padding(.horizontal, 14)
+                } else {
+                    DualColumnLazyMasonry(
+                        items: entries,
+                        id: \.work.id,
+                        columns: 2,
+                        spacing: 12,
+                        estimatedHeightWeight: { entry in
+                            DualColumnLazyMasonry<Work, Int, EmptyView>.estimatedWorkCardWeight(
+                                for: entry.work,
+                                density: density
+                            )
+                        }
+                    ) { entry in
+                        rankingWorkCard(entry, layoutMode: .grid)
+                    }
+                    .padding(.horizontal, 14)
                 }
-                .padding(.horizontal, 14)
             }
         }
+    }
+
+    private func rankingWorkCard(_ entry: LeaderboardEntry, layoutMode: WorkCardLayoutMode) -> some View {
+        WorkCard(
+            work: entry.work,
+            coverURL: rankingService.coverURLs[entry.work.id],
+            density: density,
+            layoutMode: layoutMode,
+            onTap: { selectedWork = entry.work },
+            onContextAction: handleContextAction,
+            favouriteLabel: favouriteLabel,
+            artworkBottomLeading: AnyView(rankBadge(entry.rank)),
+            appliesBlocklistBadge: true
+        )
+        .frame(maxWidth: .infinity, alignment: .top)
     }
 
     /// 显示排名记录日期，与作品发售日期区分。
@@ -266,7 +300,7 @@ struct RankingView: View {
     /// 从收藏服务读取菜单状态；未登录时仍可点击，以进入登录流程。
     private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
         let disabled = contextRouter.favouriteInProgress(for: work.id)
-            || auth.isVerifyingAccount
+            || auth.isVerifyingCloudSession
         return (contextRouter.favouriteTitle(for: work.id),
                 contextRouter.favouriteImage(for: work.id),
                 disabled)
@@ -339,7 +373,6 @@ struct RankingSheetHost: View {
         .environment(sheetFloatingPanel)
         .environment(\.transparentHeaderContext, .sheet)
         .neiroSheetSurface()
-        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
 }

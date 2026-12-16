@@ -17,35 +17,35 @@ struct NumericPaginationBar: View {
 
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
 
-    @ScaledMetric(relativeTo: .subheadline) private var pageDigitWidth: CGFloat = 9
-    @ScaledMetric(relativeTo: .subheadline) private var pageLabelHeight: CGFloat = 36
+    @ScaledMetric(relativeTo: .footnote) private var pageDigitWidth: CGFloat = 8
+    @ScaledMetric(relativeTo: .footnote) private var pageLabelHeight: CGFloat = 28
 
     private let pageSizes: [Int] = [20, 30, 40, 60, 80, 100]
 
     var body: some View {
         if showsBar {
-            VStack(spacing: 12) {
+            VStack(spacing: 0) {
                 ViewThatFits(in: .horizontal) {
-                    pageButtons(spacing: 4, ellipsisWidth: 24).fixedSize(horizontal: true, vertical: false)
-                    pageButtons(spacing: 4, ellipsisWidth: 12).fixedSize(horizontal: true, vertical: false)
-                    HStack(spacing: 4) {
+                    pageButtons(spacing: 2, ellipsisWidth: 18).fixedSize(horizontal: true, vertical: false)
+                    pageButtons(spacing: 1, ellipsisWidth: 12).fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 2) {
                         previousPageButton
                         ScrollViewReader { proxy in
                             ScrollView(.horizontal, showsIndicators: false) {
-                                pageNumbers(spacing: 4, ellipsisWidth: 12)
+                                pageNumbers(spacing: 2, ellipsisWidth: 12)
                             }
                             .onAppear { proxy.scrollTo(page, anchor: .center) }
                             .onChange(of: page) { _, current in proxy.scrollTo(current, anchor: .center) }
                         }
                         nextPageButton
                     }
-                    .frame(height: max(44, pageLabelHeight))
+                    .frame(height: max(40, pageLabelHeight + 12))
                 }
                 .frame(maxWidth: .infinity)
                 bottomRow
                     .frame(maxWidth: .infinity)
             }
-            .padding(.top, 16)
+            .padding(.top, 12)
         }
     }
 
@@ -57,7 +57,7 @@ struct NumericPaginationBar: View {
     }
 
 
-    /// 首尾数字、邻页始终单行，按钮之间保留间隔，触摸区域至少 44pt。
+    /// 首尾数字、邻页始终单行，未选页保持无底色清爽排布，外层保留舒适触控区。
     private func pageButtons(spacing: CGFloat, ellipsisWidth: CGFloat) -> some View {
         HStack(spacing: spacing) {
             previousPageButton
@@ -74,9 +74,9 @@ struct NumericPaginationBar: View {
                     pageButton(p).id(p)
                 case .ellipsis:
                     Text("…")
-                        .font(.subheadline)
-                        .foregroundStyle(NeiroTheme.textSecondary)
-                        .frame(width: ellipsisWidth, height: 36)
+                        .font(.footnote)
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .frame(width: ellipsisWidth, height: pageLabelHeight)
                 }
             }
         }
@@ -97,36 +97,37 @@ struct NumericPaginationBar: View {
     }
 
     private func pageButton(_ p: Int) -> some View {
-        Button {
-            guard p != page else { return }
+        let isSelected = p == page
+        return Button {
+            guard !isSelected else { return }
             page = p
             onApply?()
         } label: {
             Text(String(p))
-                .font(.subheadline.weight(p == page ? .bold : .semibold).monospacedDigit())
+                .font(.footnote.weight(isSelected ? .bold : .medium).monospacedDigit())
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(NeiroTheme.selectionForeground(p == page))
-                .frame(width: pageButtonWidth(p), height: max(36, pageLabelHeight))
-                .background(NeiroTheme.selectionFill(p == page),
-                            in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
-                .frame(minHeight: 44)
+                .foregroundStyle(NeiroTheme.selectionForeground(isSelected))
+                .frame(width: pageButtonWidth(p), height: pageLabelHeight)
+                .background(isSelected ? NeiroTheme.accentCrimson : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .frame(minWidth: 34, minHeight: 40)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(p == page ? .isSelected : [])
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func pageButtonWidth(_ p: Int) -> CGFloat {
-        max(44, CGFloat(String(p).count) * pageDigitWidth + 16)
+        max(pageLabelHeight, CGFloat(String(p).count) * pageDigitWidth + 12)
     }
 
     private func pageArrow(direction: ArrowDirection, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: direction == .left ? "chevron.left" : "chevron.right")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(enabled ? NeiroTheme.textPrimary : NeiroTheme.textTertiary)
-                .frame(width: 44, height: 44)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(enabled ? NeiroTheme.textPrimary : NeiroTheme.textTertiary.opacity(0.38))
+                .frame(width: 36, height: 40)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -135,90 +136,103 @@ struct NumericPaginationBar: View {
 
     private enum ArrowDirection { case left, right }
 
-
+    /// 采用等宽双翼锁定总页数居中，单页时仅隐去右侧跳页入口保持同构。
     private var bottomRow: some View {
-        HStack(spacing: 16) {
-            if allowsPageSizeSelection {
-                NeiroCompactMenu {
-                    ForEach(pageSizes, id: \.self) { size in
-                        NeiroMenuButton("\(size) / 页", isSelected: size == pageSize) {
-                            if size != pageSize {
-                                pageSize = size
-                                page = 1
-                                onApply?()
-                            }
+        HStack(spacing: 10) {
+            HStack(spacing: 10) {
+                pageSizeControl
+                metaDot
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+
+            totalPageLabel
+                .layoutPriority(1)
+
+            Group {
+                if totalPages > 1 {
+                    HStack(spacing: 10) {
+                        metaDot
+                        jumpButton
+                    }
+                } else {
+                    Color.clear
+                        .frame(height: 1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var pageSizeControl: some View {
+        if allowsPageSizeSelection {
+            NeiroCompactMenu(minHitWidth: 0, minHitHeight: 32) {
+                ForEach(pageSizes, id: \.self) { size in
+                    NeiroMenuButton("\(size) / 页", isSelected: size == pageSize) {
+                        if size != pageSize {
+                            pageSize = size
+                            page = 1
+                            onApply?()
                         }
                     }
-                } label: {
-                    HStack(spacing: 2) {
-                        Text("\(pageSize) / 页")
-                            .font(.caption.monospacedDigit())
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9))
-                    }
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 28)
-                    .background(NeiroTheme.controlFill,
-                                in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
                 }
-            } else {
-                Text("\(pageSize) / 页")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 44)
-            }
-
-            if totalPages > 1 {
-                Button {
-                    let tp = totalPages
-                    let onApply = self.onApply
-                    floatingPanel.present(JumpToPageFloatingCard(
-                        totalPages: tp,
-                        onJump: { n in
-                            page = n
-                            onApply?()
-                            floatingPanel.dismiss()
-                        },
-                        onClose: { floatingPanel.dismiss() }
-                    ), dismissOnOutsideTap: true)
-                } label: {
-                    HStack(spacing: 2) {
-                        Text("跳转")
-                            .font(.caption)
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 9))
-                    }
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 28)
-                    .background(NeiroTheme.controlFill,
-                                in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+            } label: {
+                HStack(spacing: 3) {
+                    Text("\(pageSize) / 页")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                totalPageLabel
-            } else {
-                Spacer()
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .padding(.horizontal, 6)
             }
+        } else {
+            Text("\(pageSize) / 页")
+                .font(.caption.weight(.medium).monospacedDigit())
+                .lineLimit(1)
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 32)
         }
-        .overlay {
-            if totalPages <= 1 {
-                totalPageLabel
-            }
+    }
+
+    private var jumpButton: some View {
+        Button {
+            let tp = totalPages
+            let onApply = self.onApply
+            floatingPanel.present(JumpToPageFloatingCard(
+                totalPages: tp,
+                onJump: { n in
+                    page = n
+                    onApply?()
+                    floatingPanel.dismiss()
+                },
+                onClose: { floatingPanel.dismiss() }
+            ), dismissOnOutsideTap: true)
+        } label: {
+            Text("跳转")
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .foregroundStyle(NeiroTheme.accentText)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+    }
+
+    private var metaDot: some View {
+        Text("·")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(NeiroTheme.textTertiary.opacity(0.65))
+            .accessibilityHidden(true)
     }
 
     private var totalPageLabel: some View {
         Text(String(format: NeiroLocalization.string("共 %lld 页"), Int64(max(1, totalPages))))
-            .font(.caption)
+            .font(.caption.monospacedDigit())
+            .lineLimit(1)
             .foregroundStyle(NeiroTheme.textTertiary)
     }
 

@@ -180,14 +180,46 @@ enum SubtitleDataLoader {
             }
             return data
         case .remote(let value, _):
+            if let fileURL = URL(string: value), fileURL.isFileURL {
+                let sharedWorks = await MainActor.run(body: { LocalAudioLibraryStore.shared.worksDirectoryURL })
+                guard let canonicalURL = LocalAudioPathResolver.resolveAllowedWorksFileURL(
+                    fileURL,
+                    extraRoot: sharedWorks
+                ) else {
+                    throw SubtitleLoadingError.invalidRemoteURL
+                }
+                return try Data(contentsOf: canonicalURL, options: .mappedIfSafe)
+            }
             guard let url = URL(string: value), let scheme = url.scheme?.lowercased(),
                   ["https", "http"].contains(scheme), url.host != nil else {
                 throw SubtitleLoadingError.invalidRemoteURL
             }
             var request = URLRequest(url: url)
-            request.setValue(APIClient.browserUserAgent, forHTTPHeaderField: "User-Agent")
-            request.setValue("https://www.asmr.one/", forHTTPHeaderField: "Referer")
-            let (data, response) = try await AppNetworkSessions.shared.current(session ?? sharedSession).data(for: request)
+            let isSelfHosted: Bool
+            let selfHostedOverride = await MainActor.run { SelfHostedServerStore.shared.currentRouteOverride }
+            let normalizedPort: (URL) -> Int? = { target in
+                if let explicit = target.port { return explicit }
+                switch target.scheme?.lowercased() {
+                case "https": return 443
+                case "http": return 80
+                default: return nil
+                }
+            }
+            if let selfHostedOverride,
+               selfHostedOverride.baseURL.scheme?.lowercased() == scheme,
+               selfHostedOverride.baseURL.host?.lowercased() == url.host?.lowercased(),
+               normalizedPort(selfHostedOverride.baseURL) == normalizedPort(url) {
+                isSelfHosted = true
+                request.setValue("Neiro", forHTTPHeaderField: "User-Agent")
+                for (key, headerVal) in selfHostedOverride.additionalHeaders {
+                    request.setValue(headerVal, forHTTPHeaderField: key)
+                }
+            } else {
+                isSelfHosted = false
+                request.setValue(APIClient.browserUserAgent, forHTTPHeaderField: "User-Agent")
+                request.setValue("https://www.asmr.one/", forHTTPHeaderField: "Referer")
+            }
+            let (data, response) = try await AppNetworkSessions.shared.current(session ?? sharedSession, bypassProxy: isSelfHosted).data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw SubtitleLoadingError.invalidResponse
             }

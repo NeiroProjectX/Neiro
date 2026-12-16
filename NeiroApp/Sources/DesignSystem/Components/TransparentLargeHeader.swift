@@ -263,6 +263,8 @@ struct TransparentHeaderModifier<Trailing: View, Subbar: View>: ViewModifier {
                     }
                 }
             }
+            // 与音效调节等原生 sheet 子页统一：弹窗上下文禁用多余顶部越界回弹，让下拉直接触发 sheet 关闭。
+            .modifier(TransparentSheetScrollModifier(isSheet: context == .sheet))
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
@@ -323,5 +325,17 @@ struct NeiroTopFadeGradient: View {
         .padding(.bottom, -tailPadding)
         .ignoresSafeArea(edges: .top)
         .allowsHitTesting(false)
+    }
+}
+
+private struct TransparentSheetScrollModifier: ViewModifier {
+    let isSheet: Bool
+
+    func body(content: Content) -> some View {
+        if isSheet {
+            content.neiroSheetScrollStabilizer()
+        } else {
+            content
+        }
     }
 }

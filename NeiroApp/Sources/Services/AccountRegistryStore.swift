@@ -194,4 +194,9 @@ enum AccountSummaryFormatter {
         let count = max(0, ownedPlaylistCount ?? 0)
         return String(format: NeiroLocalization.string("收听 %@ 小时 · %lld 歌单"), hours, Int64(count))
     }
+
+    nonisolated static func compactHoursSubtitle(seconds: Double?) -> String {
+        let hours = formattedHours(fromSeconds: seconds)
+        return String(format: NeiroLocalization.string("收听 %@ 小时"), hours)
+    }
 }

@@ -49,6 +49,7 @@ foreach(capability HAVE_FORK HAVE_VFORK HAVE_POSIX_SPAWN HAVE_POSIX_SPAWNP)
     set(${capability} FALSE CACHE BOOL "" FORCE)
 endforeach()
 add_subdirectory("${NEIRO_ARCHIVE_SOURCES_DIR}/libarchive-3.8.9" libarchive EXCLUDE_FROM_ALL)
+target_include_directories(archive_static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(archive_static liblzma zlibstatic)
 
 foreach(target archive_static liblzma zlibstatic)

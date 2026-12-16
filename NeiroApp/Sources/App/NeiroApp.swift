@@ -1,10 +1,27 @@
 import SwiftUI
 import SwiftData
+import UIKit
 
 #if !NEIRO_INTERACTION_HARNESS
+/// 接收系统后台 URLSession 唤醒事件，确保杀进程或挂起期间的离线下载完成回调直达无头运行时。
+final class NeiroAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier == BackgroundAudioDownloadManager.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        AppAudioCacheRuntime.shared.backgroundDownloadManager.handleBackgroundEvents(
+            completionHandler: completionHandler
+        )
+    }
+}
+
 /// 装配应用服务，并为各窗口注入依赖与外观、隐私策略。
 @main
 struct NeiroApp: App {
+    @UIApplicationDelegateAdaptor(NeiroAppDelegate.self) private var appDelegate
     @State private var appearance = AppearanceSettings.shared
     @State private var languagePreference = LanguagePreference.shared
     @State private var apiClient: APIClient
@@ -34,12 +51,16 @@ struct NeiroApp: App {
     @State private var cacheProgressStore = AudioCacheProgressStore.shared
     @State private var externalSourceSettings: ExternalSourcesSettings
     @State private var externalSources: ExternalSourceRegistry
+    @State private var noticeStore = FirstLaunchNoticeStore.shared
+    @State private var showLaunchSplash: Bool
     @State private var didTriggerAppLaunchMaintenance = false
 
     init() {
         _ = LanguagePreference.shared
         TemporaryStorageCleaner.markApplicationStarted()
-        let routingPolicy = EndpointRoutingPolicy()
+        let cacheRuntime = AppAudioCacheRuntime.shared
+        let routingPolicy = cacheRuntime.routingPolicy
+        SelfHostedServerStore.shared.attachRoutingPolicy(routingPolicy)
         let endpointStore = EndpointSettingsStore(policy: routingPolicy)
         let client = APIClient(policy: routingPolicy, prepareRouting: { [endpointStore] in
             // 异步触发端点探测，不阻塞冷启动首个网络请求。
@@ -48,12 +69,14 @@ struct NeiroApp: App {
         let asmrAPI = AsmrAPI(client: client)
         let keychain = KeychainStore()
         let registry = AccountRegistryStore()
-        if registry.activeAccountKey == nil,
+        let activeSelfHostedKey = SelfHostedServerStore.shared.activeServer?.storageAccountKey
+        if activeSelfHostedKey == nil,
+           registry.activeAccountKey == nil,
            !keychain.hasLegacyToken(),
            !AccountStorageScope.isLegacyStorageMigrated() {
             AccountStorageScope.migrateLegacyStorageIfNeeded(toAccountKey: nil)
         }
-        let initialScopeKey = registry.activeAccountKey
+        let initialScopeKey = activeSelfHostedKey ?? registry.activeAccountKey
         let authSession = AuthSession(api: asmrAPI, keychain: keychain, registry: registry)
         // 初始化失败时保留诊断信息并禁用持久化，但不阻断启动或删除既有数据库。
         let storeURL = AccountStorageScope.playbackStoreURL(forAccountKey: initialScopeKey)
@@ -65,6 +88,7 @@ struct NeiroApp: App {
         SoundBookmarkStore.shared.switchDirectory(AccountStorageScope.bookmarksDirectory(forAccountKey: initialScopeKey))
         WorkMetadataSnapshotStore.shared.switchDirectory(AccountStorageScope.workMetadataDirectory(forAccountKey: initialScopeKey))
         FootprintsStore.shared.switchDirectory(AccountStorageScope.footprintsDirectory(forAccountKey: initialScopeKey))
+        SearchHistoryStore.shared.switchScope(initialScopeKey)
         let avatarStore = AvatarStore(auth: authSession)
         let membershipService = WorkPlaylistMembershipService(api: asmrAPI, auth: authSession)
         let library = UserLibraryService(api: asmrAPI, auth: authSession, membership: membershipService)
@@ -89,12 +113,7 @@ struct NeiroApp: App {
         let allocator = PersistentRevisionAllocator(suiteName: "neiro.p4b0.revision")
         _persistenceAllocator = State(initialValue: allocator)
         _endpointSettings = State(initialValue: endpointStore)
-        let audioStack = AudioCacheStack(
-            candidateProvider: { [routingPolicy] in
-                routingPolicy.resolveCandidates(for: .mediaRead)
-            },
-            diskCache: AudioDiskCache(),
-            settings: AudioCacheSettings())
+        let audioStack = cacheRuntime.stack
         AudioPlayerService.shared.configureAudioCache(
             store: audioStack.storeAdapter,
             resolver: audioStack.resolver,
@@ -102,18 +121,11 @@ struct NeiroApp: App {
         _audioCacheSettings = State(initialValue: audioStack.settings)
         _audioCacheMaintenance = State(initialValue: audioStack.maintenance)
         _audioCacheClearing = State(initialValue: audioStack.clearingAdapter)
-        // 预取复用同一 diskCache 与 maintenance 实例，确保保护计数与写入代次对清理可见。
-        // 元数据 store 走 `.shared`（与 SoundBookmarkStore 同模式），无需注入环境。
-        let prefetchCoordinator = AudioPrefetchCoordinator(
-            diskCache: audioStack.diskCache,
-            maintenance: audioStack.maintenance,
-            metadataStore: .shared,
-            httpClient: AudioPrefetchCoordinator.makeHTTPClient(),
-            resolver: audioStack.resolver)
+        let prefetchCoordinator = cacheRuntime.prefetchCoordinator
         _audioDiskCache = State(initialValue: audioStack.diskCache)
         _prefetchCoordinator = State(initialValue: prefetchCoordinator)
-        // 外部音源默认关闭；注册表内的 provider 只在开关打开时对外可用。
-        let sourceSettings = ExternalSourcesSettings()
+        // 外源网站默认开启且默认挂载在设置半屏，注册表内的 provider 只在总开关打开时对外可用。
+        let sourceSettings = ExternalSourcesSettings.shared
         let sourceRegistry = ExternalSourceRegistry(settings: sourceSettings)
         for profile in AListInstanceProfile.all {
             sourceRegistry.register(AListSourceProvider(profile: profile))
@@ -131,6 +143,11 @@ struct NeiroApp: App {
         // 启动时仅配置 playback 类别以兼容静音开关，不提前激活音频会话。
         AudioPlayerService.shared.setupAudioSession()
         AudioPlayerService.shared.checkpointStore = checkpoint
+        // 仅已确认首次须知且开启启动动画时在本次冷启动呈现开屏，避免后台切回重复触发。
+        _showLaunchSplash = State(
+            initialValue: FirstLaunchNoticeStore.shared.hasAccepted
+                && InteractionPreferences.isLaunchSplashEnabled()
+        )
         AudioPlayerService.shared.configureInitialStandbyDirectory(
             AccountStorageScope.standbyDirectory(forAccountKey: initialScopeKey)
         )
@@ -138,42 +155,56 @@ struct NeiroApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(api: api, auth: auth, accountRegistry: accountRegistry, library: library, review: review,
-                     playlists: playlists, recommendation: recommendation,
-                     playlistMembership: playlistMembership,
-                     resumeSettings: resumeSettings,
-                     checkpointStore: checkpointStore,
-                     avatarStore: avatarStore,
-                     similarWorks: similarWorks,
-                     creatorWorks: creatorWorks,
-                     relatedDisplay: relatedDisplay,
-                     persistenceStore: persistence,
-                     persistenceAllocator: persistenceAllocator,
-                     externalSources: externalSources)
-                .environment(\.asmrAPI, api)
-                .environment(\.checkpointStore, checkpointStore)
-                .environment(accountRegistry)
-                .environment(endpointSettings)
-                .environment(appearance)
-                .environment(languagePreference)
-                .environment(externalSourceSettings)
-                .environment(externalSources)
-                .modifier(AppAppearanceModifier(appearance: appearance))
-                .modifier(AppPrivacyModifier())
-                .environment(audioCacheSettings)
-                .environment(\.audioCacheClearing, audioCacheClearing)
-                .environment(\.audioCacheMaintenance, audioCacheMaintenance)
-                .environment(\.audioPrefetchCoordinator, prefetchCoordinator)
-                .environment(\.audioDiskCache, audioDiskCache)
-                .environment(\.audioCacheProgressStore, cacheProgressStore)
-                .scrollIndicators(.hidden)
-                // 在主执行器任务中启动维护，避免依赖 struct 初始化时的执行器隔离。
-                .task {
-                    await endpointSettings.refreshForRoutingIfNeeded()
-                    guard !didTriggerAppLaunchMaintenance else { return }
-                    didTriggerAppLaunchMaintenance = true
-                    audioCacheMaintenance.trigger(.appLaunch)
+            FirstLaunchNoticeGateView(store: noticeStore) {
+                ZStack {
+                    RootView(api: api, auth: auth, accountRegistry: accountRegistry, library: library, review: review,
+                             playlists: playlists, recommendation: recommendation,
+                             playlistMembership: playlistMembership,
+                             resumeSettings: resumeSettings,
+                             checkpointStore: checkpointStore,
+                             avatarStore: avatarStore,
+                             similarWorks: similarWorks,
+                             creatorWorks: creatorWorks,
+                             relatedDisplay: relatedDisplay,
+                             persistenceStore: persistence,
+                             persistenceAllocator: persistenceAllocator,
+                             externalSources: externalSources)
+
+                    if showLaunchSplash {
+                        LaunchSplashView {
+                            showLaunchSplash = false
+                        }
+                        .zIndex(500)
+                    }
                 }
+                .environment(\.isLaunchSplashActive, showLaunchSplash)
+            }
+            .environment(\.asmrAPI, api)
+            .environment(\.checkpointStore, checkpointStore)
+            .environment(accountRegistry)
+            .environment(endpointSettings)
+            .environment(appearance)
+            .environment(languagePreference)
+            .environment(\.locale, languagePreference.resolvedLocale)
+            .environment(externalSourceSettings)
+            .environment(externalSources)
+            .modifier(AppAppearanceModifier(appearance: appearance))
+            .modifier(AppPrivacyModifier())
+            .environment(audioCacheSettings)
+            .environment(\.audioCacheClearing, audioCacheClearing)
+            .environment(\.audioCacheMaintenance, audioCacheMaintenance)
+            .environment(\.audioPrefetchCoordinator, prefetchCoordinator)
+            .environment(\.audioDiskCache, audioDiskCache)
+            .environment(\.audioCacheProgressStore, cacheProgressStore)
+            .scrollIndicators(.hidden)
+            // 仅在用户确认首次使用须知后启动网络路由探测与磁盘维护，避免同意前产生主动网络请求。
+            .task(id: noticeStore.hasAccepted) {
+                guard noticeStore.hasAccepted else { return }
+                await endpointSettings.refreshForRoutingIfNeeded()
+                guard !didTriggerAppLaunchMaintenance else { return }
+                didTriggerAppLaunchMaintenance = true
+                audioCacheMaintenance.trigger(.appLaunch)
+            }
         }
     }
 }

@@ -18,6 +18,8 @@ final class SearchViewModel {
     var pageSize: Int = 20
     var error: String?
 
+    var order: WorkOrder = .createdAt
+    var sort: WorkSort = .desc
     var subtitle: Bool = false
 
     private(set) var coverURLs: [Int: URL] = [:]
@@ -37,8 +39,9 @@ final class SearchViewModel {
 
     let api: AsmrAPI
 
-    init(api: AsmrAPI) {
+    init(api: AsmrAPI, defaults: UserDefaults = .standard) {
         self.api = api
+        self.pageSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
         self.candidateIndex = SearchCandidateIndex(api: api)
     }
 
@@ -89,6 +92,34 @@ final class SearchViewModel {
         await runSearch(page: 1, gen: gen)
         guard gen == requestGeneration else { return }
         isLoading = false
+    }
+
+    /// 记录由首页跨站 RJ 协调器接管的提交表达式与历史，不发起重复的主站普通检索。
+    func commitExternalHandledQuery(_ expr: String) {
+        activeExpression = expr
+        hasSubmitted = true
+        requestGeneration += 1
+        isLoading = false
+        error = nil
+        results = []
+        coverURLs = [:]
+        totalCount = 0
+        currentPage = 1
+        SearchHistoryStore.shared.push(expr)
+        historyRevision += 1
+    }
+
+    /// 在外源主页共享搜索时记录关键词，避免与主站带引号格式产生重复项。
+    func recordSharedHistoryQuery(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        for existing in SearchHistoryStore.shared.entries where existing != trimmed {
+            if SearchExpressionParser.parse(existing) == [.plainText(trimmed)] {
+                SearchHistoryStore.shared.remove(existing)
+            }
+        }
+        SearchHistoryStore.shared.push(trimmed)
+        historyRevision += 1
     }
 
     /// 用最后提交的表达式替换当前结果页；加载期间拒绝重复分页，失败时恢复原页码并保留结果。
@@ -147,6 +178,69 @@ final class SearchViewModel {
         await reloadActive()
     }
 
+    /// 切换排序字段并从第一页重新请求；随机排序再次点按会更换随机种子刷新。
+    func selectOrder(_ newOrder: WorkOrder) async {
+        guard order != newOrder || newOrder == .random else { return }
+        if newOrder == .random {
+            randomSeed = Int.random(in: 1...99_999)
+        }
+        await changeSort(order: newOrder, sort: newOrder.sortOnSelection(from: sort))
+    }
+
+    /// 切换升降序或换一批随机结果，回到第一页刷新搜索。
+    func toggleSortDirection() async {
+        if order == .random {
+            randomSeed = Int.random(in: 1...99_999)
+        } else if order.supportsDirection {
+            sort = (sort == .desc ? .asc : .desc)
+        }
+        guard hasActiveQuery else { return }
+        await reloadFromFirstPage()
+    }
+
+    func toggleSubtitle() async {
+        subtitle.toggle()
+        guard hasActiveQuery else { return }
+        await reloadFromFirstPage()
+    }
+
+    func changeSort(order newOrder: WorkOrder, sort newSort: WorkSort) async {
+        order = newOrder
+        sort = newOrder.normalizedSort(newSort)
+        guard hasActiveQuery else { return }
+        await reloadFromFirstPage()
+    }
+
+    @ObservationIgnored private var randomSeed: Int = Int.random(in: 1...99_999)
+
+    /// 账户登出或切换后，撤销需登录才可用的个人排序条件。
+    func resetForAccountChange(isAuthenticated: Bool) async {
+        guard order.requiresAccount, !isAuthenticated else { return }
+        order = .createdAt
+        sort = .desc
+        guard hasActiveQuery else { return }
+        await reloadFromFirstPage()
+    }
+
+    /// 切换主站与自建服务器时清空旧源标签/声优/社团候选并重置搜索结果。
+    func resetForSourceChange(isAuthenticated: Bool) async {
+        candidateIndex.clearCache()
+        reset()
+        await resetForAccountChange(isAuthenticated: isAuthenticated)
+    }
+
+    private func reloadFromFirstPage() async {
+        guard hasActiveQuery else { return }
+        requestGeneration += 1
+        let gen = requestGeneration
+        isLoading = true
+        error = nil
+        currentPage = 1
+        await runSearch(page: 1, gen: gen)
+        guard gen == requestGeneration else { return }
+        isLoading = false
+    }
+
     /// 清除当前查询和结果；推进请求版本以阻止在途响应重新写回状态。
     func reset() {
         requestGeneration += 1
@@ -160,6 +254,9 @@ final class SearchViewModel {
         currentPage = 1
         totalCount = 0
         error = nil
+        order = .createdAt
+        sort = .desc
+        subtitle = false
     }
 
     /// 使用选中的完整历史表达式重新加载第一页。
@@ -185,6 +282,11 @@ final class SearchViewModel {
 
     func clearHistory() {
         SearchHistoryStore.shared.clear()
+        historyRevision += 1
+    }
+
+    /// 切换账号或自建服务器后刷新历史版本号。
+    func reloadHistoryFromScope() {
         historyRevision += 1
     }
 
@@ -352,17 +454,62 @@ final class SearchViewModel {
         let expr = Self.apiQueryExpression(for: activeExpression)
         let sub = subtitle ? 1 : 0
         let playlistStatus = playlistStatusProvider()
+        let seedValue: Int? = order == .random ? randomSeed : nil
         do {
             let resp: WorksResponse
-            if SearchExpression.needsPost(expression: expr) {
-                // 较长表达式通过 POST 发送，避免超出 GET URL 的长度限制。
+            if api.client.isSelfHostedActive {
+                let parsedTokens = SearchExpression.parse(expr)
+                let neededKinds = Set(parsedTokens.compactMap { token -> SearchCandidateIndex.Kind? in
+                    guard case .structured(let ns, _, false) = token else { return nil }
+                    switch ns {
+                    case .tag, .tagw: return .tag
+                    case .va: return .va
+                    case .circle: return .circle
+                    default: return nil
+                    }
+                })
+                for kind in neededKinds {
+                    await candidateIndex.ensureLoaded(kind)
+                }
+                guard gen == requestGeneration else { return }
+                if let advanceJSON = Self.selfHostedAdvanceSearchJSON(
+                    tokens: parsedTokens,
+                    tags: candidateIndex.tags,
+                    vas: candidateIndex.vas,
+                    circles: candidateIndex.circles
+                ) {
+                    do {
+                        resp = try await api.search(
+                            expression: advanceJSON, page: page, pageSize: pageSize,
+                            order: order, sort: sort,
+                            subtitle: sub, withPlaylistStatus: playlistStatus,
+                            seed: seedValue, isAdvance: true)
+                    } catch AsmrAPIError.httpStatus(let code, _) where code == 400 || code == 404 || code == 405 || code == 500 {
+                        resp = try await api.search(
+                            expression: expr, page: page, pageSize: pageSize,
+                            order: order, sort: sort,
+                            subtitle: sub, withPlaylistStatus: playlistStatus,
+                            seed: seedValue)
+                    }
+                } else {
+                    resp = try await api.search(
+                        expression: expr, page: page, pageSize: pageSize,
+                        order: order, sort: sort,
+                        subtitle: sub, withPlaylistStatus: playlistStatus,
+                        seed: seedValue)
+                }
+            } else if SearchExpression.needsPost(expression: expr) {
                 resp = try await api.searchPost(
                     expression: expr, page: page, pageSize: pageSize,
-                    subtitle: sub, withPlaylistStatus: playlistStatus)
+                    order: order, sort: sort,
+                    subtitle: sub, withPlaylistStatus: playlistStatus,
+                    seed: seedValue)
             } else {
                 resp = try await api.search(
                     expression: expr, page: page, pageSize: pageSize,
-                    subtitle: sub, withPlaylistStatus: playlistStatus)
+                    order: order, sort: sort,
+                    subtitle: sub, withPlaylistStatus: playlistStatus,
+                    seed: seedValue)
             }
             guard gen == requestGeneration else { return }
             results = resp.works
@@ -406,6 +553,75 @@ final class SearchViewModel {
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "RJ$1")
     }
 
+    private struct KikoeruAdvanceCondition: Encodable {
+        enum DataValue: Encodable {
+            case int(Int)
+            case string(String)
+
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.singleValueContainer()
+                switch self {
+                case .int(let value): try c.encode(value)
+                case .string(let text): try c.encode(text)
+                }
+            }
+        }
+
+        let t: Int
+        let d: DataValue
+    }
+
+    /// 将标签/声优/社团表达式映射为自建 Kikoeru 支持的 `isAdvance=1` 条件 JSON。
+    nonisolated static func selfHostedAdvanceSearchJSON(
+        tokens: [SearchToken],
+        tags: [SearchEntity],
+        vas: [SearchEntity],
+        circles: [SearchEntity]
+    ) -> String? {
+        var hasStructured = false
+        var conditions: [KikoeruAdvanceCondition] = []
+        func matchedID(in entities: [SearchEntity], rawValue: String) -> String? {
+            let needle = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !needle.isEmpty else { return nil }
+            return entities.first { entity in
+                entity.allNames.contains { $0.lowercased() == needle }
+            }?.id
+        }
+
+        for token in tokens {
+            switch token {
+            case .plainText(let text):
+                let trimmed = normalizePaddedRJTerms(in: text).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                conditions.append(KikoeruAdvanceCondition(t: 1, d: .string(trimmed)))
+            case .excludeText:
+                return nil
+            case .structured(let ns, let value, let negated):
+                guard !negated else { return nil }
+                switch ns {
+                case .tag, .tagw:
+                    guard let idStr = matchedID(in: tags, rawValue: value), let intID = Int(idStr) else { return nil }
+                    hasStructured = true
+                    conditions.append(KikoeruAdvanceCondition(t: 3, d: .int(intID)))
+                case .va:
+                    guard let idStr = matchedID(in: vas, rawValue: value), !idStr.isEmpty else { return nil }
+                    hasStructured = true
+                    conditions.append(KikoeruAdvanceCondition(t: 2, d: .string(idStr)))
+                case .circle:
+                    guard let idStr = matchedID(in: circles, rawValue: value), let intID = Int(idStr) else { return nil }
+                    hasStructured = true
+                    conditions.append(KikoeruAdvanceCondition(t: 4, d: .int(intID)))
+                default:
+                    return nil
+                }
+            }
+        }
+        guard hasStructured, !conditions.isEmpty,
+              let data = try? JSONEncoder().encode(conditions),
+              let json = String(data: data, encoding: .utf8) else { return nil }
+        return json
+    }
+
     private func cacheCovers(for works: [Work]) {
         for work in works {
             if coverURLs[work.id] == nil {
@@ -438,53 +654,102 @@ struct SearchSuggestion: Identifiable, Equatable {
 
 // MARK: - 搜索历史持久化
 
-/// 持久化有容量上限的搜索历史。
+/// 持久化有容量上限的搜索历史（主站共享通用历史，自建服务器按 server scope 隔离）。
 final class SearchHistoryStore {
     static let shared = SearchHistoryStore()
     static let capacity = 20
     private static let key = "neiro.search.history.v1"
 
     private(set) var entries: [String]
+    private(set) var currentScopeKey: String?
 
     private init() {
-        self.entries = Self.load()
+        self.currentScopeKey = nil
+        self.entries = Self.load(forKey: Self.key, defaults: .standard)
+    }
+
+    static func storageKey(forScope scopeKey: String?) -> String {
+        let trimmed = scopeKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.hasPrefix("selfhosted_") {
+            return "\(key).\(trimmed)"
+        }
+        return key
+    }
+
+    private var activeStorageKey: String {
+        Self.storageKey(forScope: currentScopeKey)
+    }
+
+    /// 切换当前账户/服务器作用域，并从对应存储键重新载入搜索历史。
+    func switchScope(_ scopeKey: String?, defaults: UserDefaults = .standard) {
+        let trimmed = scopeKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        currentScopeKey = (trimmed?.isEmpty == false) ? trimmed : nil
+        entries = Self.load(forKey: activeStorageKey, defaults: defaults)
+    }
+
+    /// 读取指定作用域的搜索历史快照（供数据备份导出）。
+    func entries(forScope scopeKey: String?, defaults: UserDefaults = .standard) -> [String] {
+        Self.load(forKey: Self.storageKey(forScope: scopeKey), defaults: defaults)
+    }
+
+    /// 替换指定作用域的搜索历史并落盘（供数据备份恢复）。
+    func replaceEntries(_ list: [String], forScope scopeKey: String?, defaults: UserDefaults = .standard) {
+        var normalized: [String] = []
+        var seen = Set<String>()
+        for raw in list {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !seen.contains(trimmed) else { continue }
+            seen.insert(trimmed)
+            normalized.append(trimmed)
+            if normalized.count >= Self.capacity { break }
+        }
+        let targetKey = Self.storageKey(forScope: scopeKey)
+        Self.write(normalized, forKey: targetKey, defaults: defaults)
+        if targetKey == activeStorageKey {
+            entries = normalized
+        }
     }
 
     /// 将非空查询置顶，并删除重复项，保持历史记录不超过容量上限。
-    func push(_ query: String) {
+    func push(_ query: String, defaults: UserDefaults = .standard) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty,
+              InteractionPreferences.recordsSearchHistory(defaults: defaults) else { return }
         var next = entries.filter { $0 != trimmed }
         next.insert(trimmed, at: 0)
         if next.count > Self.capacity { next = Array(next.prefix(Self.capacity)) }
         entries = next
-        save()
+        save(defaults: .standard)
     }
 
-    func remove(_ query: String) {
+    func remove(_ query: String, defaults: UserDefaults = .standard) {
         let next = entries.filter { $0 != query }
         guard next.count != entries.count else { return }
         entries = next
-        save()
+        save(defaults: defaults)
     }
 
-    func clear() {
+    func clear(defaults: UserDefaults = .standard) {
         guard !entries.isEmpty else { return }
         entries = []
-        save()
+        save(defaults: defaults)
     }
 
-    private static func load() -> [String] {
-        guard let raw = UserDefaults.standard.string(forKey: key),
+    private static func load(forKey storageKey: String, defaults: UserDefaults) -> [String] {
+        guard let raw = defaults.string(forKey: storageKey),
               let data = raw.data(using: .utf8),
               let decoded = try? JSONDecoder().decode([String].self, from: data)
         else { return [] }
-        return decoded
+        return Array(decoded.prefix(capacity))
     }
 
-    private func save() {
-        let data = (try? JSONEncoder().encode(entries)) ?? Data()
-        UserDefaults.standard.set(String(data: data, encoding: .utf8) ?? "[]", forKey: Self.key)
+    private func save(defaults: UserDefaults) {
+        Self.write(entries, forKey: activeStorageKey, defaults: defaults)
+    }
+
+    private static func write(_ list: [String], forKey storageKey: String, defaults: UserDefaults) {
+        let data = (try? JSONEncoder().encode(list)) ?? Data()
+        defaults.set(String(data: data, encoding: .utf8) ?? "[]", forKey: storageKey)
     }
 }
 

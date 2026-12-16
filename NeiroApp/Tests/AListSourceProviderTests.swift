@@ -213,7 +213,7 @@ final class AListSourceProviderTests: XCTestCase {
 
         await vm.loadInitialContent()
         XCTAssertTrue(vm.showsDirectoryBreadcrumb)
-        XCTAssertEqual(vm.directoryRootLabel, "ASMRMOON")
+        XCTAssertEqual(vm.directoryRootLabel, "ASMRMOON.COM")
         XCTAssertEqual(vm.works.map(\.title), ["中文音声"])
 
         await vm.openDirectoryInline("中文音声/7 鳐鱼")
@@ -327,6 +327,7 @@ final class AListSourceProviderTests: XCTestCase {
         XCTAssertNotNil(vm.audioTracks.first?.pendingSourceTrackRef)
         XCTAssertEqual(fixture.server.requests.map(\.endpoint), ["/api/fs/list"],
                        "详情首屏只读取目录，附件和音轨均不预解析媒体")
+        await vm.cancelAndAwaitBackgroundTasks()
     }
 
     func testAttachmentOnlyAndEmptyDirectoriesKeepDistinctSuccessfulStates() async throws {
@@ -870,6 +871,294 @@ final class AListSourceProviderTests: XCTestCase {
         XCTAssertTrue(page.items.allSatisfy { $0.externalMetadata?.publishedDate == nil })
     }
 
+    func testAsmrGayDeclaresMirrorDomainListWithPrimaryFirst() {
+        let hosts = AListInstanceProfile.asmrGay.candidateBaseURLs.compactMap(\.host)
+        XCTAssertEqual(hosts, [
+            "www.asmrgay.com",
+            "asmr.gay",
+            "www.asmr.pw",
+            "www.asmr.date",
+            "www.asmrgay.net"
+        ])
+        XCTAssertEqual(AListInstanceProfile.asmrMoon.candidateBaseURLs.compactMap(\.host), ["asmrmoon.com"])
+    }
+
+    func testAsmrGayRotatesPastFailingMirrorsAndSticksToWorkingMirror() async throws {
+        let fixture = AListFixture(
+            directories: [
+                "/": [AListFixtureEntry("同人音声", isDirectory: true)],
+                "/同人音声": [AListFixtureEntry("01.mp3", type: 3)],
+                "/同人音声/next": [AListFixtureEntry("02.mp3", type: 3)]
+            ],
+            profile: .asmrGay,
+            searchEntries: [AListFixtureEntry("01.mp3", parent: "/同人音声/", type: 3)],
+            media: ["/同人音声/01.mp3": AListFixtureMedia()]
+        )
+        defer { fixture.close() }
+        fixture.server.setHostError("www.asmrgay.com", code: .timedOut)
+        fixture.server.setHostResponse(
+            "asmr.gay",
+            response: AListFixtureResponse(
+                data: Data("<html>502 Bad Gateway</html>".utf8),
+                statusCode: 502,
+                contentType: "text/html"
+            )
+        )
+
+        let rootPage = try await fixture.provider.browse(page: 1, pageSize: 60)
+        XCTAssertEqual(rootPage.items.first?.title, "同人音声")
+        XCTAssertEqual(rootPage.items.first?.sourceMount?.sourcePageURL?.host, "www.asmr.pw")
+        XCTAssertEqual(
+            fixture.server.requests.compactMap(\.host),
+            ["www.asmrgay.com", "asmr.gay", "www.asmr.pw"]
+        )
+
+        // 已连通镜像需保持粘性，后续详情、文件树与直链解析不再重复试探失效域名。
+        let ref = SourceWorkRef(descriptor: fixture.provider.descriptor, rawWorkKey: "同人音声")
+        let tracks = try await fixture.provider.fetchTracks(ref: ref)
+        let trackKey = try XCTUnwrap(tracks.first?.sourceTrackMount?.rawTrackKey)
+        let media = try await fixture.provider.resolveMedia(track: SourceTrackRef(work: ref, rawTrackKey: trackKey))
+        XCTAssertEqual(media.url.absoluteString, AListFixtureServer.mediaURL)
+        XCTAssertEqual(
+            fixture.server.requests.suffix(2).compactMap(\.host),
+            ["www.asmr.pw", "www.asmr.pw"]
+        )
+
+        // 当前镜像后续遭拦截或返回 HTML 错误页时，自动轮换至下一个可用镜像并重新锁定。
+        fixture.server.setHostResponse(
+            "www.asmr.pw",
+            response: AListFixtureResponse(
+                data: Data("<html>403 Forbidden</html>".utf8),
+                statusCode: 403,
+                contentType: "text/html"
+            )
+        )
+        let searchPage = try await fixture.provider.search(keyword: "01", page: 1, pageSize: 20)
+        XCTAssertEqual(searchPage.items.first?.sourceMount?.sourcePageURL?.host, "www.asmr.date")
+        XCTAssertEqual(
+            fixture.server.requests.suffix(2).compactMap(\.host),
+            ["www.asmr.pw", "www.asmr.date"]
+        )
+
+        let postSwitchRef = SourceWorkRef(descriptor: fixture.provider.descriptor, rawWorkKey: "同人音声/next")
+        let work = try await fixture.provider.fetchWork(ref: postSwitchRef)
+        XCTAssertEqual(work.sourceMount?.sourcePageURL?.host, "www.asmr.date")
+        XCTAssertEqual(fixture.server.requests.last?.host, "www.asmr.date")
+    }
+
+    func testAsmrGayDoesNotRotateMirrorsOnBusinessRestrictionOrRemoteError() async throws {
+        let restrictionJSON = #"{"code":403,"message":"forbidden","data":{"reason":"permission"}}"#
+        let fixture = AListFixture(
+            directories: [:],
+            profile: .asmrGay,
+            rawResponses: [
+                "/restricted": AListFixtureResponse(data: Data(restrictionJSON.utf8), statusCode: 403)
+            ]
+        )
+        defer { fixture.close() }
+
+        let expectedPage = try XCTUnwrap(URL(string: "https://www.asmrgay.com/restricted"))
+        await assertFailure(.accessRestricted(requirement: .permission, sourcePageURL: expectedPage)) {
+            _ = try await fixture.provider.browse(inDirectory: "restricted", page: 1, pageSize: 60)
+        }
+        XCTAssertEqual(fixture.server.requests.compactMap(\.host), ["www.asmrgay.com"])
+    }
+
+    func testDisplayTitleStripsM3U8AndVideoPlayabilitySeparatesUnsupportedContainers() throws {
+        let m3u8Node = try TrackNode(type: .video, title: "[日南][2024-02-05]深夜配信.m3u8", hash: "work/a.m3u8")
+        XCTAssertEqual(TrackNodeFileStyle.displayTitle(for: m3u8Node), "[日南][2024-02-05]深夜配信")
+        XCTAssertEqual(TrackTitleFormatter.displayTitle(from: "[日南]音频.m3u8"), "[日南]音频")
+        XCTAssertTrue(m3u8Node.isNativelyPlayableVideoFile)
+
+        for unsupported in ["mkv", "avi", "webm"] {
+            let video = try TrackNode(type: .video, title: "clip.\(unsupported)", hash: "work/clip.\(unsupported)")
+            XCTAssertTrue(video.isVideoFile)
+            XCTAssertFalse(video.isNativelyPlayableVideoFile)
+        }
+        let mp4Node = try TrackNode(type: .video, title: "clip.mp4", hash: "work/clip.mp4")
+        XCTAssertTrue(mp4Node.isNativelyPlayableVideoFile)
+    }
+
+    func testExternalAudioDurationParserAndAListEnrichTracksProbeAndCacheDurations() async throws {
+        // 构造真实 M4A (ftyp + mdat + moov/mvhd)、FLAC、WAV 与 M3U8 测试字节。
+        let m3u8Bytes = Data("#EXTM3U\n#EXTINF:12.5,\nseg1.ts\n#EXTINF:20.0,\nseg2.ts\n#EXT-X-ENDLIST\n".utf8)
+        let flacBytes = Self.makeFLACHeader(sampleRate: 48_000, totalSamples: 48_000 * 95)
+        let wavBytes = Self.makeWAVHeader(byteRate: 176_400, dataBytes: 176_400 * 42)
+        let m4aBytes = Self.makeM4ABytes(timescale: 1_000, durationTicks: 75_000, mdatPayloadLength: 64)
+
+        XCTAssertEqual(ExternalAudioDurationParser.parseFLACDuration(from: flacBytes) ?? 0, 95, accuracy: 0.01)
+        XCTAssertEqual(ExternalAudioDurationParser.parseWAVDuration(from: wavBytes, totalFileBytes: wavBytes.count) ?? 0, 42, accuracy: 0.01)
+
+        let fixture = AListFixture(
+            directories: [
+                "/合集": [
+                    AListFixtureEntry("video.m3u8", type: 2),
+                    AListFixtureEntry("lossless.flac", type: 3),
+                    AListFixtureEntry("track.wav", type: 3, size: wavBytes.count + 176_400 * 42),
+                    AListFixtureEntry("voice.m4a", type: 3),
+                    AListFixtureEntry("cover.jpg", type: 5)
+                ]
+            ],
+            profile: .asmrGay,
+            media: [
+                "/合集/video.m3u8": AListFixtureMedia("https://media.example.test/video.m3u8", type: 2),
+                "/合集/lossless.flac": AListFixtureMedia("https://media.example.test/lossless.flac", type: 3),
+                "/合集/track.wav": AListFixtureMedia("https://media.example.test/track.wav", type: 3),
+                "/合集/voice.m4a": AListFixtureMedia("https://media.example.test/voice.m4a", type: 3)
+            ],
+            mediaPayloads: [
+                "https://media.example.test/video.m3u8": m3u8Bytes,
+                "https://media.example.test/lossless.flac": flacBytes,
+                "https://media.example.test/track.wav": wavBytes,
+                "https://media.example.test/voice.m4a": m4aBytes
+            ]
+        )
+        defer { fixture.close() }
+
+        let ref = SourceWorkRef(descriptor: fixture.provider.descriptor, rawWorkKey: "合集")
+        let initial = try await fixture.provider.fetchTracks(ref: ref)
+        XCTAssertTrue(initial.allSatisfy { $0.duration == nil })
+
+        let enriched = await fixture.provider.enrichTracks(initial, ref: ref)
+        let byTitle = Dictionary(uniqueKeysWithValues: enriched.map { ($0.title, $0) })
+        XCTAssertEqual(byTitle["video.m3u8"]?.duration ?? 0, 32.5, accuracy: 0.01)
+        XCTAssertEqual(byTitle["lossless.flac"]?.duration ?? 0, 95.0, accuracy: 0.01)
+        XCTAssertEqual(byTitle["track.wav"]?.duration ?? 0, 42.0, accuracy: 0.01)
+        XCTAssertEqual(byTitle["voice.m4a"]?.duration ?? 0, 75.0, accuracy: 0.01)
+        XCTAssertNil(byTitle["cover.jpg"]?.duration)
+
+        // 二次请求全部命中本地缓存，不再重复发起 api/fs/get 或媒体探测请求。
+        let beforeSecondCount = fixture.server.requests.count
+        let cachedPass = await fixture.provider.enrichTracks(initial, ref: ref)
+        XCTAssertEqual(fixture.server.requests.count, beforeSecondCount)
+        XCTAssertEqual(cachedPass.first { $0.title == "voice.m4a" }?.duration ?? 0, 75.0, accuracy: 0.01)
+    }
+
+    func testDirectoryPaginationSlicesLargeFileListKeepsFullQueueAndHidesResultCount() async throws {
+        let entries = (1...45).map { AListFixtureEntry(String(format: "%02d_track.m4a", $0), type: 3) }
+        let fixture = AListFixture(
+            directories: [
+                "/": [AListFixtureEntry("作者合集", isDirectory: true)],
+                "/作者合集": entries
+            ],
+            profile: .asmrGay
+        )
+        defer { fixture.close() }
+        let suiteName = "AListSourceProviderTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = ExternalSourcesSettings(defaults: defaults)
+        settings.setEnabled(true)
+        settings.setSelectedProviderID(fixture.provider.descriptor.identityKey)
+        let registry = ExternalSourceRegistry(settings: settings)
+        registry.register(fixture.provider)
+        let vm = ExternalSourcesViewModel(registry: registry, settings: settings)
+
+        await vm.loadInitialContent()
+        XCTAssertFalse(vm.showsResultCountLabel, "网盘目录浏览不展示部数统计")
+
+        await vm.openDirectoryInline("作者合集")
+        for _ in 0..<120 where vm.isLoadingDirectoryNodes || vm.inlineDirectoryFiles.isEmpty {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertFalse(vm.showsResultCountLabel, "仅含文件的目录不能显示 0 部")
+        XCTAssertEqual(vm.effectivePaginationTotalCount(hidingSubtitles: false), 45)
+        XCTAssertEqual(vm.effectiveTotalPages(hidingSubtitles: false), 3)
+        XCTAssertTrue(vm.effectiveAllowsPageSizeSelection())
+
+        let page1Files = vm.directoryFilesForCurrentPage(hidingSubtitles: false)
+        XCTAssertEqual(page1Files.count, 20)
+        XCTAssertEqual(page1Files.first?.title, "01_track.m4a")
+        XCTAssertEqual(page1Files.last?.title, "20_track.m4a")
+
+        // 第 1 页点击末轨起播时，队列必须仍包含整目录全部 45 首以保证跨页连播。
+        let lastOnPage1 = try XCTUnwrap(page1Files.last)
+        let queue = try XCTUnwrap(vm.inlinePlaybackQueue(for: lastOnPage1))
+        XCTAssertEqual(queue.tracks.count, 45)
+        XCTAssertEqual(queue.startIndex, 19)
+
+        await vm.load(page: 3)
+        let page3Files = vm.directoryFilesForCurrentPage(hidingSubtitles: false)
+        XCTAssertEqual(page3Files.count, 5)
+        XCTAssertEqual(page3Files.first?.title, "41_track.m4a")
+
+        // 网盘关键词搜索结果恢复显示「部数」统计。
+        await vm.submit(keyword: "01")
+        XCTAssertTrue(vm.showsResultCountLabel)
+    }
+
+    func testExternalAudioDurationParserHandlesExtended64BitBoxOverflowAndEdgeHeaders() {
+        // 先放一个 16 字节的 free 原子使 cursor > 0，再放 64 位扩展长度为 Int.max 的原子，验证溢出保护不崩溃。
+        var payload = Data([
+            0x00, 0x00, 0x00, 0x10, 0x66, 0x72, 0x65, 0x65,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ])
+        let maxInt64 = UInt64(Int.max)
+        let hi = UInt32((maxInt64 >> 32) & 0xFFFF_FFFF)
+        let lo = UInt32(maxInt64 & 0xFFFF_FFFF)
+        payload.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x73, 0x6B, 0x69, 0x70])
+        payload.append(contentsOf: [
+            UInt8((hi >> 24) & 0xFF), UInt8((hi >> 16) & 0xFF), UInt8((hi >> 8) & 0xFF), UInt8(hi & 0xFF),
+            UInt8((lo >> 24) & 0xFF), UInt8((lo >> 16) & 0xFF), UInt8((lo >> 8) & 0xFF), UInt8(lo & 0xFF)
+        ])
+        XCTAssertNil(ExternalAudioDurationParser.parseMVHDDuration(fromMoovPayload: payload))
+    }
+
+    private static func makeFLACHeader(sampleRate: UInt32, totalSamples: UInt64) -> Data {
+        var bytes = [UInt8](repeating: 0, count: 42)
+        bytes[0] = 0x66; bytes[1] = 0x4C; bytes[2] = 0x61; bytes[3] = 0x43 // fLaC
+        bytes[4] = 0x80 // last metadata block + STREAMINFO(0)
+        bytes[7] = 34   // length = 34
+        bytes[18] = UInt8((sampleRate >> 12) & 0xFF)
+        bytes[19] = UInt8((sampleRate >> 4) & 0xFF)
+        bytes[20] = UInt8((sampleRate & 0x0F) << 4)
+        bytes[21] = UInt8((totalSamples >> 32) & 0x0F)
+        bytes[22] = UInt8((totalSamples >> 24) & 0xFF)
+        bytes[23] = UInt8((totalSamples >> 16) & 0xFF)
+        bytes[24] = UInt8((totalSamples >> 8) & 0xFF)
+        bytes[25] = UInt8(totalSamples & 0xFF)
+        return Data(bytes)
+    }
+
+    private static func makeWAVHeader(byteRate: UInt32, dataBytes: UInt32) -> Data {
+        var data = Data()
+        func appendBE(_ s: String) { data.append(contentsOf: s.utf8) }
+        func appendLE32(_ v: UInt32) {
+            data.append(contentsOf: [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)])
+        }
+        appendBE("RIFF"); appendLE32(36 + dataBytes); appendBE("WAVE")
+        appendBE("fmt "); appendLE32(16)
+        data.append(contentsOf: [1, 0, 2, 0]) // PCM, stereo
+        appendLE32(44_100)
+        appendLE32(byteRate)
+        data.append(contentsOf: [4, 0, 16, 0])
+        appendBE("data"); appendLE32(dataBytes)
+        return data
+    }
+
+    private static func makeM4ABytes(timescale: UInt32, durationTicks: UInt32, mdatPayloadLength: Int) -> Data {
+        func box(_ type: String, payload: Data) -> Data {
+            var out = Data()
+            let total = UInt32(8 + payload.count)
+            out.append(contentsOf: [UInt8((total >> 24) & 0xFF), UInt8((total >> 16) & 0xFF), UInt8((total >> 8) & 0xFF), UInt8(total & 0xFF)])
+            out.append(contentsOf: type.utf8)
+            out.append(payload)
+            return out
+        }
+        func be32(_ v: UInt32) -> [UInt8] {
+            [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        }
+        let ftyp = box("ftyp", payload: Data("M4A \0\0\0\0".utf8))
+        let mdat = box("mdat", payload: Data(repeating: 0, count: mdatPayloadLength))
+        var mvhdPayload = Data([0, 0, 0, 0]) // version 0 + flags
+        mvhdPayload.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 0]) // ctime, mtime
+        mvhdPayload.append(contentsOf: be32(timescale))
+        mvhdPayload.append(contentsOf: be32(durationTicks))
+        let mvhd = box("mvhd", payload: mvhdPayload)
+        let moov = box("moov", payload: mvhd)
+        return ftyp + mdat + moov
+    }
+
     private func assertFailure(_ expected: ExternalSourceError,
                                file: StaticString = #filePath, line: UInt = #line,
                                operation: () async throws -> Void) async {
@@ -888,18 +1177,20 @@ private struct AListFixtureEntry: Sendable {
     let parent: String?
     let type: Int
     let modified: String?
+    let size: Int
 
-    init(_ name: String, isDirectory: Bool = false, parent: String? = nil, type: Int = 0, modified: String? = nil) {
+    init(_ name: String, isDirectory: Bool = false, parent: String? = nil, type: Int = 0, modified: String? = nil, size: Int = 123) {
         self.name = name
         self.isDirectory = isDirectory
         self.parent = parent
         self.type = isDirectory ? 1 : type
         self.modified = modified
+        self.size = size
     }
 
     var json: [String: Any] {
         var value: [String: Any] = ["name": name, "is_dir": isDirectory,
-                                    "type": type, "size": 123]
+                                    "type": type, "size": size]
         if let parent { value["parent"] = parent }
         if let modified { value["modified"] = modified }
         return value
@@ -926,6 +1217,7 @@ private struct AListFixtureResponse: Sendable {
     let data: Data
     var statusCode: Int = 200
     var contentType: String = "application/json"
+    var extraHeaders: [String: String] = [:]
 }
 
 private struct AListFixture {
@@ -937,10 +1229,12 @@ private struct AListFixture {
     init(directories: [String: [AListFixtureEntry]], profile: AListInstanceProfile = .asmrMoon,
          searchEntries: [AListFixtureEntry] = [], failOnceOnPage: Int? = nil,
          repeatsFirstPage: Bool = false, media: [String: AListFixtureMedia] = [:],
-         rawResponses: [String: AListFixtureResponse] = [:], networkError: URLError.Code? = nil) {
+         rawResponses: [String: AListFixtureResponse] = [:], networkError: URLError.Code? = nil,
+         mediaPayloads: [String: Data] = [:]) {
         let server = AListFixtureServer(directories: directories, searchEntries: searchEntries,
                                        failOnceOnPage: failOnceOnPage, repeatsFirstPage: repeatsFirstPage,
-                                       media: media, rawResponses: rawResponses, networkError: networkError)
+                                       media: media, rawResponses: rawResponses, networkError: networkError,
+                                       mediaPayloads: mediaPayloads)
         self.server = server
         token = UUID().uuidString
         AListFixtureURLProtocol.fixtures.set(server, for: token)
@@ -981,18 +1275,23 @@ private final class AListFixtureServer: @unchecked Sendable {
     private let repeatsFirstPage: Bool
     private let media: [Data: AListFixtureMedia]
     private let rawResponses: [Data: AListFixtureResponse]
+    private let mediaPayloads: [String: Data]
     private let networkError: URLError.Code?
+    private var hostNetworkErrors: [String: URLError.Code] = [:]
+    private var hostResponses: [String: AListFixtureResponse] = [:]
     private var requestLog: [Request] = []
 
     init(directories: [String: [AListFixtureEntry]], searchEntries: [AListFixtureEntry],
          failOnceOnPage: Int?, repeatsFirstPage: Bool, media: [String: AListFixtureMedia],
-         rawResponses: [String: AListFixtureResponse], networkError: URLError.Code?) {
+         rawResponses: [String: AListFixtureResponse], networkError: URLError.Code?,
+         mediaPayloads: [String: Data] = [:]) {
         self.directories = Dictionary(uniqueKeysWithValues: directories.map { (Data($0.key.utf8), $0.value) })
         self.searchEntries = searchEntries
         self.failOnceOnPage = failOnceOnPage
         self.repeatsFirstPage = repeatsFirstPage
         self.media = Dictionary(uniqueKeysWithValues: media.map { (Data($0.key.utf8), $0.value) })
         self.rawResponses = Dictionary(uniqueKeysWithValues: rawResponses.map { (Data($0.key.utf8), $0.value) })
+        self.mediaPayloads = mediaPayloads
         self.networkError = networkError
     }
 
@@ -1008,9 +1307,55 @@ private final class AListFixtureServer: @unchecked Sendable {
         directories[Data(path.utf8)] = entries
     }
 
+    func setHostError(_ host: String, code: URLError.Code?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = host.lowercased()
+        hostNetworkErrors[key] = code
+        if code != nil { hostResponses.removeValue(forKey: key) }
+    }
+
+    func setHostResponse(_ host: String, response: AListFixtureResponse?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = host.lowercased()
+        hostResponses[key] = response
+        if response != nil { hostNetworkErrors.removeValue(forKey: key) }
+    }
+
     func response(to request: URLRequest) throws -> AListFixtureResponse {
-        let body = try Self.body(of: request)
         guard let url = request.url else { throw URLError(.badURL) }
+        if request.httpMethod == "GET" {
+            lock.lock()
+            requestLog.append(Request(endpoint: url.path, host: url.host, path: nil,
+                                      page: nil, pageSize: nil, method: request.httpMethod,
+                                      authorization: request.value(forHTTPHeaderField: "Authorization"),
+                                      cookie: request.value(forHTTPHeaderField: "Cookie"),
+                                      referer: request.value(forHTTPHeaderField: "Referer"),
+                                      userAgent: request.value(forHTTPHeaderField: "User-Agent"),
+                                      password: nil))
+            lock.unlock()
+            guard let fullData = mediaPayloads[url.absoluteString] else { throw URLError(.unsupportedURL) }
+            if let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+               rangeHeader.hasPrefix("bytes=") {
+                let bounds = rangeHeader.dropFirst("bytes=".count).split(separator: "-", omittingEmptySubsequences: false)
+                if bounds.count == 2,
+                   let start = Int(bounds[0]), start >= 0, start < fullData.count {
+                    let end = bounds[1].isEmpty ? (fullData.count - 1) : min(fullData.count - 1, Int(bounds[1]) ?? (fullData.count - 1))
+                    if end >= start {
+                        let slice = fullData[start...end]
+                        return AListFixtureResponse(
+                            data: Data(slice),
+                            statusCode: 206,
+                            contentType: "application/octet-stream",
+                            extraHeaders: ["Content-Range": "bytes \(start)-\(end)/\(fullData.count)"]
+                        )
+                    }
+                }
+            }
+            return AListFixtureResponse(data: fullData, statusCode: 200, contentType: "application/octet-stream")
+        }
+        let body = try Self.body(of: request)
         let path = body["path"] as? String
         let page = body["page"] as? Int
         let pageSize = body["per_page"] as? Int
@@ -1024,6 +1369,10 @@ private final class AListFixtureServer: @unchecked Sendable {
                                   userAgent: request.value(forHTTPHeaderField: "User-Agent"),
                                   password: body["password"] as? String))
         if let networkError { throw URLError(networkError) }
+        if let hostKey = url.host?.lowercased() {
+            if let hostError = hostNetworkErrors[hostKey] { throw URLError(hostError) }
+            if let hostResponse = hostResponses[hostKey] { return hostResponse }
+        }
         if let response = rawResponses[Data((path ?? url.path).utf8)] { return response }
         let payload: [String: Any]
         switch url.path {
@@ -1107,8 +1456,10 @@ private final class AListFixtureURLProtocol: URLProtocol, @unchecked Sendable {
                 throw URLError(.resourceUnavailable)
             }
             let result = try fixture.response(to: request)
+            var headers = ["Content-Type": result.contentType]
+            for (k, v) in result.extraHeaders { headers[k] = v }
             guard let response = HTTPURLResponse(url: url, statusCode: result.statusCode, httpVersion: nil,
-                                                 headerFields: ["Content-Type": result.contentType]) else {
+                                                 headerFields: headers) else {
                 throw URLError(.badServerResponse)
             }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

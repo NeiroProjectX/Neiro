@@ -147,7 +147,7 @@ struct ListeningStatisticsView: View {
         let coverURL: URL?
         if let artwork = featured.artwork, !artwork.isEmpty {
             coverURL = URL(string: artwork)
-        } else if let workID = featured.workID, let api {
+        } else if let workID = featured.workID, workID > 0, let api {
             coverURL = api.coverURL(workId: workID, type: "240x240")
         } else {
             coverURL = nil
@@ -268,7 +268,7 @@ struct ListeningStatisticsView: View {
         ListeningSessionMerge.mergeAdjacent(loader.dayRecords, gapTolerance: .infinity) { record in
             if !record.artworkURL.isEmpty {
                 return URL(string: record.artworkURL)
-            } else if let api {
+            } else if record.workID > 0, let api {
                 return api.coverURL(workId: record.workID, type: "240x240")
             } else {
                 return nil
@@ -289,17 +289,19 @@ struct ListeningStatisticsView: View {
 
     private var statisticsContent: some View {
         ScrollView {
-            VStack(spacing: 30) {
-                Color.clear.frame(height: (TransparentHeaderStyle.secondary.slotHeight
-                                           + TransparentHeaderStyle.secondary.contentHeight) / 2)
-                summarySection
-                tasteRadarSection
-                heatmapSection
-                selectedDayHeader
-                if fetchStatus == .content || fetchStatus == .idle || fetchStatus == .loading {
-                    timelineSection
+            VStack(spacing: 0) {
+                // 预留至顶栏渐隐底幕末端之后，既避免顶部留白过大，也防止日/周/月/年选择器被半透明遮罩压暗。
+                Color.clear.frame(height: TransparentHeaderStyle.secondary.visualHeight + 8)
+                VStack(spacing: 30) {
+                    summarySection
+                    tasteRadarSection
+                    heatmapSection
+                    selectedDayHeader
+                    if fetchStatus == .content || fetchStatus == .idle || fetchStatus == .loading {
+                        timelineSection
+                    }
+                    dataManagementSection
                 }
-                dataManagementSection
             }
             .miniPlayerContentPadding()
         }
@@ -341,7 +343,9 @@ struct ListeningStatisticsView: View {
                 PlaybackHistoryWorkDestination(workID: workID, snapshot: selectedWorkSnapshot)
             }
             .navigationDestination(isPresented: $showTasteRadarView) {
-                TasteRadarView(initialSessions: loader.yearRecords, initialMetadata: cachedMetadata)
+                TasteRadarView(initialSessions: loader.yearRecords,
+                               initialMetadata: cachedMetadata,
+                               targetYear: requestedYear)
             }
     }
 
@@ -529,9 +533,10 @@ struct ListeningStatisticsView: View {
 
     // MARK: - 癖好雷达入口卡 & 开放背景收听作息
 
-    /// 与 `tasteRadarSection` 同源的画像元数据快照，供雷达子页导航时透传。
+    /// 与 `tasteRadarSection` 同源的画像元数据快照，供雷达子页导航时透传；排除未达统计门槛的已删/试听残留。
     private var cachedMetadata: [WorkTasteMetadata] {
-        WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: Set(loader.yearRecords.map(\.workID)))
+        let projectedWorkIDs = Set(ListeningStatistics.projected(loader.yearRecords).map(\.workID))
+        return WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: projectedWorkIDs)
     }
 
     /// 摘要计算输入键：仅在会话集合、时长、参考日或元数据修订变化时触发重建。
@@ -557,15 +562,18 @@ struct ListeningStatisticsView: View {
 
     @ViewBuilder
     private var tasteRadarSection: some View {
-        if fetchStatus == .idle || fetchStatus == .loading
-            || (!loader.yearRecords.isEmpty && cachedTasteDigest == nil) {
+        let isRadarLoading = fetchStatus == .idle || fetchStatus == .loading
+            || (!loader.yearRecords.isEmpty && cachedTasteDigest == nil)
+        NeiroSkeletonCrossfade(isLoading: isRadarLoading) {
             TasteDigestCardsSkeleton()
-        } else if !loader.yearRecords.isEmpty, let digest = cachedTasteDigest {
-            VStack(alignment: .leading, spacing: 30) {
-                tasteRadarCard(digest: digest)
-                listeningRhythmSection(report: digest.lateNight)
+        } content: {
+            if !loader.yearRecords.isEmpty, let digest = cachedTasteDigest {
+                VStack(alignment: .leading, spacing: 30) {
+                    tasteRadarCard(digest: digest)
+                    listeningRhythmSection(report: digest.lateNight)
+                }
+                .padding(.horizontal, 20)
             }
-            .padding(.horizontal, 20)
         }
     }
 
@@ -805,44 +813,48 @@ struct ListeningStatisticsView: View {
     /// 空年份仍显示日历并保留日期选择，区分没有记录与加载失败。
     @ViewBuilder
     private var heatmapSection: some View {
-        switch fetchStatus {
-        case .idle, .loading:
+        NeiroSkeletonCrossfade(isLoading: fetchStatus == .idle || fetchStatus == .loading) {
             heatmapLoading
-        case .error(let msg):
-            heatmapError(msg)
-        case .empty, .content:
-            VStack(spacing: 8) {
-                AnnualListeningHeatmap(
-                    year: requestedYear ?? calendar.component(.year, from: effectiveReferenceDate),
-                    secondsByDay: secondsByDay,
-                    calendar: displayCalendar,
-                    referenceDate: effectiveReferenceDate,
-                    reloadToken: reloadToken,
-                    availableYears: storeYears,
-                    onSelectYear: { year in onSelectYear(year) },
-                    selectedDay: Binding(
-                        get: { selectedDayDate },
-                        set: { newDate in
-                            if let newDate {
-                                selectDay(statisticalDayString(from: newDate))
-                                selectedDayDate = newDate
-                            } else {
-                                selectedDayDate = nil
-                                loader.selectDay(nil)
+        } content: {
+            switch fetchStatus {
+            case .idle, .loading:
+                EmptyView()
+            case .error(let msg):
+                heatmapError(msg)
+            case .empty, .content:
+                VStack(spacing: 8) {
+                    AnnualListeningHeatmap(
+                        year: requestedYear ?? calendar.component(.year, from: effectiveReferenceDate),
+                        secondsByDay: secondsByDay,
+                        calendar: displayCalendar,
+                        referenceDate: effectiveReferenceDate,
+                        reloadToken: reloadToken,
+                        availableYears: storeYears,
+                        onSelectYear: { year in onSelectYear(year) },
+                        selectedDay: Binding(
+                            get: { selectedDayDate },
+                            set: { newDate in
+                                if let newDate {
+                                    selectDay(statisticalDayString(from: newDate))
+                                    selectedDayDate = newDate
+                                } else {
+                                    selectedDayDate = nil
+                                    loader.selectDay(nil)
+                                }
                             }
-                        }
+                        )
                     )
-                )
-                if fetchStatus == .empty {
-                    // `map` 会合成新的 String；用格式键拼接才会查语言表。
-                    Text(selectedDayTitle.map {
-                        String(format: NeiroLocalization.string("%@ 没有收听记录"), $0)
-                    } ?? NeiroLocalization.string("这一年没有收听记录"))
-                        .font(.caption)
-                        .foregroundStyle(NeiroTheme.textTertiary)
+                    if fetchStatus == .empty {
+                        // `map` 会合成新的 String；用格式键拼接才会查语言表。
+                        Text(selectedDayTitle.map {
+                            String(format: NeiroLocalization.string("%@ 没有收听记录"), $0)
+                        } ?? NeiroLocalization.string("这一年没有收听记录"))
+                            .font(.caption)
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                    }
                 }
+                .padding(.horizontal, 20)
             }
-            .padding(.horizontal, 20)
         }
     }
 
@@ -870,39 +882,41 @@ struct ListeningStatisticsView: View {
 
     @ViewBuilder
     private var timelineSection: some View {
-        if fetchStatus == .idle || fetchStatus == .loading {
+        NeiroSkeletonCrossfade(isLoading: fetchStatus == .idle || fetchStatus == .loading) {
             ListeningTimelineSkeleton(count: 3, horizontalPadding: 20)
-        } else if loader.dayRecords.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "music.note")
-                    .font(.system(size: 28))
-                    .foregroundStyle(NeiroTheme.textTertiary)
-                Text(selectedDayDate == nil
-                     ? NeiroLocalization.string("选择上方热力图某一天查看记录")
-                     : NeiroLocalization.string("这一天没有收听记录"))
-                    .font(.caption)
-                    .foregroundStyle(NeiroTheme.textTertiary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 24)
-        } else {
-            ListeningTimeline(
-                sessions: timelineSessions,
-                calendar: displayCalendar,
-                onTap: { session in
-                    selectedWorkSnapshot = PlaybackWorkSnapshot(
-                        workID: session.workID,
-                        title: session.workTitle,
-                        circle: session.circleName.isEmpty ? nil : session.circleName,
-                        artworkURL: session.coverURL)
-                    selectedWorkID = session.workID
-                },
-                onDelete: { sessionIDs in
-                    beginDeleteConfirmation(sessionIDs)
+        } content: {
+            if loader.dayRecords.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 28))
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                    Text(selectedDayDate == nil
+                         ? NeiroLocalization.string("选择上方热力图某一天查看记录")
+                         : NeiroLocalization.string("这一天没有收听记录"))
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.textTertiary)
                 }
-            )
-            .disabled(isDeleting || isClearing)
-            .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else {
+                ListeningTimeline(
+                    sessions: timelineSessions,
+                    calendar: displayCalendar,
+                    onTap: { session in
+                        selectedWorkSnapshot = PlaybackWorkSnapshot(
+                            workID: session.workID,
+                            title: session.workTitle,
+                            circle: session.circleName.isEmpty ? nil : session.circleName,
+                            artworkURL: session.coverURL)
+                        selectedWorkID = session.workID
+                    },
+                    onDelete: { sessionIDs in
+                        beginDeleteConfirmation(sessionIDs)
+                    }
+                )
+                .disabled(isDeleting || isClearing)
+                .padding(.horizontal, 20)
+            }
         }
     }
 
@@ -1106,7 +1120,7 @@ struct ListeningStatisticsView: View {
         let store = self.store
         backfillCoordinator = MetadataBackfillCoordinator(
             fetchWork: { workID in
-                guard let api else { return nil }
+                guard workID > 0, let api else { return nil }
                 let work: Work? = try? await api.getWork(id: workID)
                 guard let work else { return nil }
                 WorkMetadataSnapshotStore.shared.record(mainSiteWork: work)

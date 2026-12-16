@@ -42,8 +42,10 @@ struct BlindBoxFloatingCard: View {
     private let player = AudioPlayerService.shared
 
     private static let previewSeconds = 45
-    private static let candidateProbeLimit = 8
-    private static let candidateRoundLimit = 2
+    private static let candidateProbeLimit = 12
+    private static let candidateRoundLimit = 5
+    /// 具备可用收听画像时，随心漫游仅保留契合度不低于 75% 的候选作品。
+    static let strictMinimumMatchPercent = 75
 
     var body: some View {
         ZStack {
@@ -425,12 +427,23 @@ struct BlindBoxFloatingCard: View {
         isBuffering = true
 
         do {
-            let recentSessions = (await store?.fetchRecentSessions(limit: 100)) ?? []
+            let recentSessions = (await store?.fetchRecentSessions(limit: 1000)) ?? []
             let weights = TasteProfileScore.weightedSecondsByWork(sessions: recentSessions, referenceDate: Date())
             let activeDays = TasteProfileScore.activeDaysByWork(sessions: recentSessions)
             let metadata = WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: weights.keys)
             let circleScores = TasteProfileScore.circleScores(weightedSeconds: weights, metadata: metadata, activeDaysByWork: activeDays)
-            let profileContext = ProbeProfileContext(metadata: metadata, weights: weights, activeDays: activeDays, circleScores: circleScores)
+            let profileTags = TasteProfileScore.tagScores(
+                weightedSeconds: weights,
+                metadata: metadata,
+                activeDaysByWork: activeDays
+            )
+            let profileContext = ProbeProfileContext(
+                metadata: metadata,
+                weights: weights,
+                activeDays: activeDays,
+                circleScores: circleScores,
+                hasMatchableProfile: !weights.isEmpty && !profileTags.isEmpty
+            )
 
             seedLoop: for _ in 0..<Self.candidateRoundLimit {
                 let seed = Int.random(in: 1...999999)
@@ -472,7 +485,7 @@ struct BlindBoxFloatingCard: View {
         let weights: [Int: Double]
         let activeDays: [Int: Int]
         let circleScores: [TasteEntityScore]
-        var hasProfile: Bool { !weights.isEmpty }
+        let hasMatchableProfile: Bool
     }
 
     /// 推荐条目是否缺少屏蔽复核所需的字段（标签与声优都空才算缺）。
@@ -502,24 +515,60 @@ struct BlindBoxFloatingCard: View {
         let matchScore: TasteMatchScore
     }
 
-    private static func probeConcurrently(batch: [Work], api: AsmrAPI, profile: ProbeProfileContext) async -> BlindBoxProbeHit? {
-        await withTaskGroup(of: BlindBoxProbeHit?.self) { group in
-            for candidate in batch {
-                group.addTask { @MainActor in
-                    await Self.probe(candidate: candidate, api: api, profile: profile)
-                }
-            }
-            for await result in group {
-                if let result {
-                    group.cancelAll()
-                    return result
-                }
-            }
-            return nil
-        }
+    static func qualifiesForBlindBox(
+        _ match: TasteMatchScore,
+        hasMatchableProfile: Bool,
+        minimumPercent: Int = strictMinimumMatchPercent
+    ) -> Bool {
+        guard hasMatchableProfile else { return true }
+        return match.percent >= minimumPercent
     }
 
-    private static func probe(candidate: Work, api: AsmrAPI, profile: ProbeProfileContext) async -> BlindBoxProbeHit? {
+    static func rankAndFilterCandidates(
+        _ scored: [(work: Work, match: TasteMatchScore)],
+        hasMatchableProfile: Bool,
+        minimumPercent: Int = strictMinimumMatchPercent
+    ) -> [(work: Work, match: TasteMatchScore)] {
+        scored
+            .filter { qualifiesForBlindBox($0.match, hasMatchableProfile: hasMatchableProfile, minimumPercent: minimumPercent) }
+            .sorted { lhs, rhs in
+                lhs.match.percent > rhs.match.percent
+            }
+    }
+
+    private static func probeConcurrently(batch: [Work], api: AsmrAPI, profile: ProbeProfileContext) async -> BlindBoxProbeHit? {
+        let scored = await withTaskGroup(of: (work: Work, match: TasteMatchScore)?.self) { group in
+            for candidate in batch {
+                group.addTask { @MainActor in
+                    await Self.evaluateCandidate(candidate, api: api, profile: profile)
+                }
+            }
+            var collected: [(work: Work, match: TasteMatchScore)] = []
+            for await item in group {
+                if let item {
+                    collected.append(item)
+                }
+            }
+            return collected
+        }
+        guard !Task.isCancelled else { return nil }
+
+        // 先筛选并按契合度降序排列，仅对达标作品按高分到低分依次探测可播音轨。
+        let ranked = rankAndFilterCandidates(scored, hasMatchableProfile: profile.hasMatchableProfile)
+        for item in ranked {
+            guard !Task.isCancelled else { return nil }
+            if let hit = await Self.resolvePlayableHit(work: item.work, match: item.match, api: api) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    private static func evaluateCandidate(
+        _ candidate: Work,
+        api: AsmrAPI,
+        profile: ProbeProfileContext
+    ) async -> (work: Work, match: TasteMatchScore)? {
         guard !Task.isCancelled else { return nil }
 
         var fullWork = candidate
@@ -531,7 +580,7 @@ struct BlindBoxFloatingCard: View {
         // 推荐条目可能缺少完整元数据，此处用详情复核屏蔽词、屏蔽标签、社团与声优。
         if BlocklistStore.shared.isBlocked(fullWork) { return nil }
 
-        // 契合度与收听记录画像联动
+        // 契合度与收听记录画像联动（与详情页共用同一套样本与权重口径）。
         let match = TasteProfileScore.matchScore(
             for: fullWork,
             metadata: profile.metadata,
@@ -539,12 +588,14 @@ struct BlindBoxFloatingCard: View {
             activeDaysByWork: profile.activeDays,
             circleScores: profile.circleScores
         )
-        // 用户具备收听画像时软过滤相斥低分作品（中立探索基线 ≥ 48%）；冷启动自动放行
-        if profile.hasProfile && match.percent > 0 && match.percent < 48 {
+        guard qualifiesForBlindBox(match, hasMatchableProfile: profile.hasMatchableProfile) else {
             return nil
         }
+        return (fullWork, match)
+    }
 
-        guard let nodes = await cachedTracks(id: fullWork.id, api: api) else { return nil }
+    private static func resolvePlayableHit(work: Work, match: TasteMatchScore, api: AsmrAPI) async -> BlindBoxProbeHit? {
+        guard let nodes = await cachedTracks(id: work.id, api: api) else { return nil }
         guard !Task.isCancelled else { return nil }
 
         let audioNodes = nodes.flatMap { $0.flattenAudio() }
@@ -558,7 +609,7 @@ struct BlindBoxFloatingCard: View {
             .appendingPathComponent("api/media/stream")
             .appendingPathComponent(String(parts[0]))
             .appendingPathComponent(String(parts[1]))
-        return BlindBoxProbeHit(work: fullWork, track: trackNode, streamURL: streamURL, matchScore: match)
+        return BlindBoxProbeHit(work: work, track: trackNode, streamURL: streamURL, matchScore: match)
     }
 
     private nonisolated static func selectBestPreviewTrack(from nodes: [TrackNode]) -> TrackNode? {

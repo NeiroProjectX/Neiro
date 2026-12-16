@@ -214,6 +214,7 @@ final class HentaiAsmrSourceProvider: ExternalSourceProvider {
     /// WordPress REST 的单页上限。
     private static let maximumPageSize = 100
     private static let headerSliceBytes = 32_768
+    private static let maximumEmbeddedChapterTagBytes = 262_144
     private static let workKeyPrefix = "post:"
     private static let trackKeySeparator = "/track:"
 
@@ -476,17 +477,35 @@ final class HentaiAsmrSourceProvider: ExternalSourceProvider {
         return await enrichSingleWork(work)
     }
 
+    func enrichCatalogBatchMetrics(_ works: [Work]) async -> [Work] {
+        let rjs = catalogRJs(in: works)
+        guard !rjs.isEmpty else { return works }
+        var ajaxMap: [String: ExternalDLsiteProduct] = [:]
+        for start in stride(from: 0, to: rjs.count, by: 100) {
+            let chunk = Array(rjs[start..<min(start + 100, rjs.count)])
+            if let fetched = try? await dlsiteClient.products(for: chunk) {
+                for (k, v) in fetched { ajaxMap[k] = v }
+            }
+        }
+        guard !ajaxMap.isEmpty else { return works }
+        return works.map { work in
+            guard let rj = work.sourceMount?.catalogRJ, let ajax = ajaxMap[rj] else { return work }
+            return mergeDLsiteMetadata(
+                into: work,
+                ajax: ajax,
+                rich: nil,
+                deferEnrichmentCompletion: false,
+                marksCatalogEnriched: false
+            )
+        }
+    }
+
     func enrichWorks(_ works: [Work]) async -> [Work] {
-        let rjs = Array(Set(works.compactMap { work -> String? in
-            guard let rj = work.sourceMount?.catalogRJ,
-                  ExternalRJPattern.normalized(rj) == rj,
-                  Int(rj.dropFirst(2)) != nil else { return nil }
-            return rj
-        })).sorted()
+        let rjs = catalogRJs(in: works)
         guard !rjs.isEmpty else { return works }
 
         let ajaxMap = (try? await dlsiteClient.products(for: Array(rjs.prefix(100)))) ?? [:]
-        let richMap = await fetchRichProducts(for: rjs)
+        let richMap = await fetchRichProducts(for: rjs, allowHTMLFallback: false)
         let isCooldownActive = await dlsiteClient.isCooldownActive
         return works.map { work in
             guard let rj = work.sourceMount?.catalogRJ else { return work }
@@ -494,9 +513,18 @@ final class HentaiAsmrSourceProvider: ExternalSourceProvider {
                 into: work,
                 ajax: ajaxMap[rj],
                 rich: richMap[rj],
-                deferEnrichmentCompletion: richMap[rj] == nil && isCooldownActive
+                deferEnrichmentCompletion: (richMap[rj] == nil || (ajaxMap[rj] == nil && richMap[rj]?.needsMetricsSupplement == true)) && isCooldownActive
             )
         }
+    }
+
+    private func catalogRJs(in works: [Work]) -> [String] {
+        Array(Set(works.compactMap { work -> String? in
+            guard let rj = work.sourceMount?.catalogRJ,
+                  ExternalRJPattern.normalized(rj) == rj,
+                  Int(rj.dropFirst(2)) != nil else { return nil }
+            return rj
+        })).sorted()
     }
 
     private func enrichSingleWork(_ work: Work) async -> Work {
@@ -512,13 +540,13 @@ final class HentaiAsmrSourceProvider: ExternalSourceProvider {
         return mergeDLsiteMetadata(into: work, ajax: ajax, rich: rich)
     }
 
-    private func fetchRichProducts(for rjs: [String]) async -> [String: ExternalDLsiteRichProduct] {
+    private func fetchRichProducts(for rjs: [String], allowHTMLFallback: Bool = false) async -> [String: ExternalDLsiteRichProduct] {
         await withTaskGroup(of: (String, ExternalDLsiteRichProduct?).self) { group in
             var iterator = rjs.makeIterator()
             for _ in 0..<3 {
                 if let rj = iterator.next() {
                     group.addTask { [dlsiteClient] in
-                        let rich = try? await dlsiteClient.richProduct(for: rj)
+                        let rich = try? await dlsiteClient.richProduct(for: rj, allowHTMLFallback: allowHTMLFallback)
                         return (rj, rich)
                     }
                 }
@@ -528,7 +556,7 @@ final class HentaiAsmrSourceProvider: ExternalSourceProvider {
                 if let rich { result[rj] = rich }
                 if let next = iterator.next() {
                     group.addTask { [dlsiteClient] in
-                        let rich = try? await dlsiteClient.richProduct(for: next)
+                        let rich = try? await dlsiteClient.richProduct(for: next, allowHTMLFallback: allowHTMLFallback)
                         return (next, rich)
                     }
                 }
@@ -540,21 +568,29 @@ final class HentaiAsmrSourceProvider: ExternalSourceProvider {
     private func mergeDLsiteMetadata(into work: Work,
                                      ajax: ExternalDLsiteProduct?,
                                      rich: ExternalDLsiteRichProduct?,
-                                     deferEnrichmentCompletion: Bool = false) -> Work {
+                                     deferEnrichmentCompletion: Bool = false,
+                                     marksCatalogEnriched: Bool = true) -> Work {
         let existing = work.externalMetadata
         let resolvedTitle = rich?.normalizedTitle ?? ajax?.name ?? work.title
         let localizedGenres = (rich?.genreNames.isEmpty == false) ? (rich?.genreNames ?? []) : (existing?.genres ?? [])
-        let hasEnrichment = deferEnrichmentCompletion
-            ? (rich != nil || existing?.hasCatalogEnrichment == true)
-            : (ajax != nil || rich != nil || existing?.hasCatalogEnrichment == true)
+        let hasEnrichment: Bool
+        if !marksCatalogEnriched {
+            hasEnrichment = existing?.hasCatalogEnrichment == true
+        } else if deferEnrichmentCompletion {
+            hasEnrichment = (rich != nil && (ajax != nil || rich?.needsMetricsSupplement != true))
+                || existing?.hasCatalogEnrichment == true
+        } else {
+            hasEnrichment = ajax != nil || rich != nil || existing?.hasCatalogEnrichment == true
+        }
         let merged = ExternalWorkMetadata(
             price: ajax?.price ?? rich?.price ?? existing?.price,
             officialPrice: ajax?.officialPrice ?? rich?.officialPrice ?? existing?.officialPrice,
             isOnSale: ajax?.isSale ?? rich?.isSale ?? existing?.isOnSale ?? false,
             discountRate: ajax?.discountRate ?? rich?.discountRate ?? existing?.discountRate,
-            rating: ajax?.rateAverage2dp ?? ajax?.rateAverage ?? existing?.rating,
-            ratingCount: ajax?.rateCount ?? existing?.ratingCount,
-            salesCount: ajax?.dlCount ?? existing?.salesCount,
+            rating: ajax?.rateAverage2dp ?? ajax?.rateAverage ?? rich?.rateAverage2dp ?? rich?.rateAverage ?? existing?.rating,
+            ratingCount: ajax?.rateCount ?? rich?.rateCount ?? existing?.ratingCount,
+            reviewCount: ajax?.reviewCount ?? rich?.reviewCount ?? existing?.reviewCount,
+            salesCount: ajax?.dlCount ?? rich?.dlCount ?? existing?.salesCount,
             releaseDate: ajax?.registDate ?? rich?.registDate ?? existing?.releaseDate,
             publishedDate: existing?.publishedDate,
             updatedDate: existing?.updatedDate,
@@ -627,64 +663,109 @@ final class HentaiAsmrSourceProvider: ExternalSourceProvider {
 
     func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode] {
         guard !tracks.isEmpty else { return tracks }
-        return await withTaskGroup(of: (Int, TrackNode).self) { group in
+        let singleTrack = tracks.count == 1
+        let postID = Self.postID(from: ref.rawWorkKey)
+        return await withTaskGroup(of: (Int, TrackNode, [ExternalAudioChapter]).self) { group in
             var indexed = Array(tracks.enumerated()).makeIterator()
             for _ in 0..<4 {
                 if let pair = indexed.next() {
-                    group.addTask { await (pair.offset, self.probeTrackMetrics(for: pair.element)) }
+                    group.addTask {
+                        let (node, chapters) = await self.probeTrackMetrics(
+                            for: pair.element,
+                            extractEmbeddedChapters: singleTrack
+                        )
+                        return (pair.offset, node, chapters)
+                    }
                 }
             }
             var updated = tracks
-            for await (offset, node) in group {
+            var foundChapters: [ExternalAudioChapter] = []
+            for await (offset, node, chapters) in group {
                 updated[offset] = node
-                if let next = indexed.next() {
-                    group.addTask { await (next.offset, self.probeTrackMetrics(for: next.element)) }
+                if foundChapters.isEmpty, !chapters.isEmpty {
+                    foundChapters = chapters
                 }
+                if let next = indexed.next() {
+                    group.addTask {
+                        let (node, chapters) = await self.probeTrackMetrics(
+                            for: next.element,
+                            extractEmbeddedChapters: singleTrack
+                        )
+                        return (next.offset, node, chapters)
+                    }
+                }
+            }
+            if let postID, !foundChapters.isEmpty {
+                await trackCache.storeEmbeddedChapters(foundChapters, for: postID)
             }
             return updated
         }
     }
 
-    private func probeTrackMetrics(for node: TrackNode) async -> TrackNode {
+    func embeddedAudioChapters(for ref: SourceWorkRef) async -> [ExternalAudioChapter] {
+        guard let postID = Self.postID(from: ref.rawWorkKey) else { return [] }
+        return await trackCache.embeddedChapters(for: postID) ?? []
+    }
+
+    private func probeTrackMetrics(for node: TrackNode,
+                                   extractEmbeddedChapters: Bool) async -> (TrackNode, [ExternalAudioChapter]) {
         guard node.isAudio,
               let rawURL = node.mediaStreamUrl,
               let url = URL(string: rawURL),
-              (node.size == nil || node.duration == nil) else {
-            return node
+              (node.size == nil || node.duration == nil || extractEmbeddedChapters) else {
+            return (node, [])
         }
         var size = node.size
         var duration = node.duration
-        if duration == nil {
+        var embeddedChapters: [ExternalAudioChapter] = []
+        if duration == nil || extractEmbeddedChapters {
             if let sliced = await fetchRangeBytes(at: url, lower: 0, upper: Self.headerSliceBytes - 1),
                !sliced.data.isEmpty {
                 size = size ?? sliced.totalBytes
                 if size == nil {
                     size = await fetchContentLength(at: url)
                 }
-                if let direct = MP3HeaderDurationParser.estimateDuration(
-                    from: sliced.data,
-                    sliceOffset: 0,
-                    totalFileBytes: size
-                ) {
-                    duration = direct
-                } else if let id3End = MP3HeaderDurationParser.id3v2TagEndOffset(in: sliced.data),
-                          id3End >= sliced.data.count,
-                          id3End < 2_000_000,
-                          let afterID3 = await fetchRangeBytes(at: url, lower: id3End, upper: id3End + 16_383) {
-                    size = size ?? afterID3.totalBytes
-                    duration = MP3HeaderDurationParser.estimateDuration(
-                        from: afterID3.data,
-                        sliceOffset: id3End,
+                let id3End = MP3HeaderDurationParser.id3v2TagEndOffset(in: sliced.data)
+                if extractEmbeddedChapters, let id3End {
+                    var fullTagData = sliced.data
+                    if id3End > sliced.data.count,
+                       id3End <= Self.maximumEmbeddedChapterTagBytes,
+                       let tagTail = await fetchRangeBytes(at: url, lower: sliced.data.count, upper: id3End - 1) {
+                        fullTagData.append(tagTail.data)
+                    }
+                    if fullTagData.count >= id3End {
+                        let rawKey = node.sourceTrackMount?.rawTrackKey ?? node.hash
+                        embeddedChapters = MP3HeaderDurationParser.parseID3Chapters(from: fullTagData).map {
+                            ExternalAudioChapter(title: $0.title, startTime: $0.startTime, rawTrackKey: rawKey)
+                        }
+                    }
+                }
+                if duration == nil {
+                    if let direct = MP3HeaderDurationParser.estimateDuration(
+                        from: sliced.data,
+                        sliceOffset: 0,
                         totalFileBytes: size
-                    )
+                    ) {
+                        duration = direct
+                    } else if let id3End,
+                              id3End >= sliced.data.count,
+                              id3End < 2_000_000,
+                              let afterID3 = await fetchRangeBytes(at: url, lower: id3End, upper: id3End + 16_383) {
+                        size = size ?? afterID3.totalBytes
+                        duration = MP3HeaderDurationParser.estimateDuration(
+                            from: afterID3.data,
+                            sliceOffset: id3End,
+                            totalFileBytes: size
+                        )
+                    }
                 }
             }
         }
         if size == nil {
             size = await fetchContentLength(at: url)
         }
-        if size == node.size && duration == node.duration { return node }
-        return (try? TrackNode(
+        if size == node.size && duration == node.duration { return (node, embeddedChapters) }
+        let updatedNode = (try? TrackNode(
             type: node.type,
             title: node.title,
             hash: node.hash,
@@ -698,6 +779,7 @@ final class HentaiAsmrSourceProvider: ExternalSourceProvider {
             sourceTrackMount: node.sourceTrackMount,
             sourceModifiedAt: node.sourceModifiedAt
         )) ?? node
+        return (updatedNode, embeddedChapters)
     }
 
     /// 为 CDN 音轨探测统一补齐源站 `Referer`，避免仅传 Cookie 仍被防盗链拒绝或剥离长度头。
@@ -1333,9 +1415,12 @@ private struct HentaiAsmrTrackCandidate: Sendable, Equatable {
 private actor HentaiAsmrTrackCache {
     private static let capacity = 50
     private var storage: [Int: [HentaiAsmrTrackCandidate]] = [:]
+    private var embeddedChaptersStorage: [Int: [ExternalAudioChapter]] = [:]
     private var insertionOrder: [Int] = []
 
     func candidates(for postID: Int) -> [HentaiAsmrTrackCandidate]? { storage[postID] }
+
+    func embeddedChapters(for postID: Int) -> [ExternalAudioChapter]? { embeddedChaptersStorage[postID] }
 
     func store(_ candidates: [HentaiAsmrTrackCandidate], for postID: Int) {
         if storage.updateValue(candidates, forKey: postID) == nil {
@@ -1343,12 +1428,26 @@ private actor HentaiAsmrTrackCache {
             while insertionOrder.count > Self.capacity {
                 let oldest = insertionOrder.removeFirst()
                 storage[oldest] = nil
+                embeddedChaptersStorage[oldest] = nil
             }
         }
     }
 
+    func storeEmbeddedChapters(_ chapters: [ExternalAudioChapter], for postID: Int) {
+        if embeddedChaptersStorage[postID] == nil, storage[postID] == nil {
+            insertionOrder.append(postID)
+            while insertionOrder.count > Self.capacity {
+                let oldest = insertionOrder.removeFirst()
+                storage[oldest] = nil
+                embeddedChaptersStorage[oldest] = nil
+            }
+        }
+        embeddedChaptersStorage[postID] = chapters
+    }
+
     func invalidateAll() {
         storage.removeAll()
+        embeddedChaptersStorage.removeAll()
         insertionOrder.removeAll()
     }
 }

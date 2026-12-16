@@ -233,15 +233,15 @@ struct RuntimeLogView: View {
 
     @ViewBuilder
     private func logsViewportCard(filtered: [NeiroLogEntry]) -> some View {
-        Group {
-            if logCenter.isLoading {
-                logViewportSurface {
-                    ScrollView {
-                        RuntimeLogSkeleton()
-                    }
-                    .scrollIndicators(.hidden)
+        NeiroSkeletonCrossfade(isLoading: logCenter.isLoading) {
+            logViewportSurface {
+                ScrollView {
+                    RuntimeLogSkeleton()
                 }
-            } else if logCenter.entries.isEmpty {
+                .scrollIndicators(.hidden)
+            }
+        } content: {
+            if logCenter.entries.isEmpty {
                 emptyStateCard(
                     icon: "doc.plaintext",
                     title: "暂无运行日志",

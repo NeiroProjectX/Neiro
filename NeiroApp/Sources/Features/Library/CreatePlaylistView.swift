@@ -32,7 +32,7 @@ struct CreatePlaylistView: View {
     private var accountError: String? {
         guard let presentationContext else { return nil }
         guard let accountKey = presentationContext.accountKey,
-              let currentAccountKey = auth.authenticatedSessionKey else {
+              let currentAccountKey = auth.effectiveCloudSessionKey else {
             return "登录已失效，请重新登录后打开新建播放列表。"
         }
         guard currentAccountKey == accountKey else {
@@ -93,7 +93,7 @@ struct CreatePlaylistView: View {
         )
         .onAppear {
             if presentationContext == nil {
-                presentationContext = PresentationContext(accountKey: auth.authenticatedSessionKey,
+                presentationContext = PresentationContext(accountKey: auth.effectiveCloudSessionKey,
                                                           panelID: floatingPanel.currentPresentationID)
             }
             isVisible = true
@@ -123,33 +123,35 @@ struct CreatePlaylistView: View {
                     .onChange(of: name) { _, _ in errorMessage = nil }
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("隐私")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(NeiroTheme.textSecondary)
-                HStack(spacing: 8) {
-                    ForEach(Array([LocalizedStringKey("私享"), "不公开", "公开"].enumerated()), id: \.offset) { value, title in
-                        let isSelected = privacy == value
-                        Button { privacy = value } label: {
-                            Text(title)
-                                .font(.subheadline.weight(isSelected ? .bold : .semibold))
-                                .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .frame(minHeight: 38)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
-                                )
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 0.8)
-                                }
+            if !auth.isSelfHostedCloudSession {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("隐私")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                    HStack(spacing: 8) {
+                        ForEach(Array([LocalizedStringKey("私享"), "不公开", "公开"].enumerated()), id: \.offset) { value, title in
+                            let isSelected = privacy == value
+                            Button { privacy = value } label: {
+                                Text(title)
+                                    .font(.subheadline.weight(isSelected ? .bold : .semibold))
+                                    .foregroundStyle(isSelected ? Color.white : NeiroTheme.textPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(minHeight: 38)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.surface)
+                                    )
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline, lineWidth: 0.8)
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
+                    .accessibilityLabel("隐私")
                 }
-                .accessibilityLabel("隐私")
             }
 
             VStack(alignment: .leading, spacing: 8) {

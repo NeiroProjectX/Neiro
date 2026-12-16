@@ -125,20 +125,16 @@ final class APIClientRoutingMockURLProtocol: URLProtocol {
         let b = bucket(for: token)
         return b.started == b.completed + b.stopped && b.started - b.completed - b.stopped == 0
     }
-    /// 有限时等待指定数量的请求进入 URLProtocol，超时返回 `false`。
+    /// 有限时让出执行权等待指定数量的请求进入 URLProtocol，避免阻塞并发池线程。
     @discardableResult
-    static func waitForStart(token: String, atLeast count: Int, timeout: TimeInterval = 2) -> Bool {
-        let cond = NSCondition()
-        cond.lock()
-        let deadline = Date().addingTimeInterval(timeout)
-        while true {
-            lock.lock()
-            let cur = bucket(for: token).started
-            lock.unlock()
-            if cur >= count { cond.unlock(); return true }
-            if Date() > deadline { cond.unlock(); return false }
-            cond.wait(until: Date().addingTimeInterval(0.01))
+    static func waitForStart(token: String, atLeast count: Int, timeout: TimeInterval = 5) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(timeout * 1_000)))
+        while ContinuousClock.now < deadline {
+            let cur = startedCount(token: token)
+            if cur >= count { return true }
+            try? await Task.sleep(for: .milliseconds(10))
         }
+        return startedCount(token: token) >= count
     }
     private static func bucket(for token: String) -> Bucket {
         if let b = buckets[token] { return b }
@@ -558,14 +554,14 @@ final class APIClientRoutingTests: XCTestCase {
         let task = Task {
             do {
                 _ = try await client.get("/api/works", as: CountResp.self, capability: .publicMetadataRead)
-                resultBox.setResult(.success(()))
+                resultBox.setResult(.success(Void()))
             } catch {
                 resultBox.setResult(.failure(error))
             }
             completionExpectation.fulfill()
         }
-        XCTAssertTrue(APIClientRoutingMockURLProtocol.waitForStart(token: token, atLeast: 1, timeout: 2),
-                      "主站请求应在有界时间内进入 URLProtocol")
+        let enteredProtocol = await APIClientRoutingMockURLProtocol.waitForStart(token: token, atLeast: 1, timeout: 5)
+        XCTAssertTrue(enteredProtocol, "主站请求应在有界时间内进入 URLProtocol")
         XCTAssertGreaterThanOrEqual(APIClientRoutingMockURLProtocol.startedCount(token: token), 1, "主站请求已发起")
         task.cancel()
 

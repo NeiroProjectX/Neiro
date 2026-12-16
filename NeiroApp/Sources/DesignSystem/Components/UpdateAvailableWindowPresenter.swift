@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 直接挂载于独立顶层窗口的版本更新弹窗，捕获当前窗口高斯模糊背景以在首页或设置表单内就地呈现。
+/// 直接挂载于独立顶层窗口的版本更新弹窗，使用轻量系统材质遮罩与合成层动画实现无卡顿呈现。
 @MainActor
 final class UpdateAvailableWindowPresenter {
     static let shared = UpdateAvailableWindowPresenter()
@@ -12,6 +12,7 @@ final class UpdateAvailableWindowPresenter {
     func present(
         release: NeiroReleaseInfo,
         currentVersionDisplay: String,
+        onRemindLater: @escaping () -> Void = {},
         onOpenRelease: @escaping (URL) -> Void,
         onSkipVersion: @escaping (String) -> Void
     ) {
@@ -20,11 +21,6 @@ final class UpdateAvailableWindowPresenter {
         let activeID = presentationID
 
         guard let scene = Self.foregroundWindowScene() else { return }
-        let sourceWindow = Self.foregroundKeyWindow(in: scene)
-        let blurredBackdrop = UIAccessibility.isReduceTransparencyEnabled
-            ? nil
-            : sourceWindow.flatMap { try? WorkMenuPageBackdrop.captureBlurredSnapshot(window: $0) }
-        let initialBackdropSize = sourceWindow?.bounds.size ?? .zero
 
         let window = UIWindow(windowScene: scene)
         window.windowLevel = .alert + 1
@@ -34,11 +30,9 @@ final class UpdateAvailableWindowPresenter {
         let root = UpdateModalHostView(
             release: release,
             currentVersionDisplay: currentVersionDisplay,
-            initialBlurredBackdrop: blurredBackdrop,
-            initialBackdropSize: initialBackdropSize,
             onDismiss: { [weak self] in
                 guard let self, self.presentationID == activeID else { return }
-                self.dismiss(matching: activeID)
+                self.dismissWithFade(matching: activeID, completion: onRemindLater)
             },
             onOpenRelease: { [weak self] url in
                 guard let self, self.presentationID == activeID else { return }
@@ -47,8 +41,9 @@ final class UpdateAvailableWindowPresenter {
             },
             onSkipVersion: { [weak self] tag in
                 guard let self, self.presentationID == activeID else { return }
-                self.dismiss(matching: activeID)
-                onSkipVersion(tag)
+                self.dismissWithFade(matching: activeID) {
+                    onSkipVersion(tag)
+                }
             },
             onAppearanceChange: { [weak window] mode in
                 window?.overrideUserInterfaceStyle = Self.interfaceStyle(for: mode)
@@ -72,6 +67,22 @@ final class UpdateAvailableWindowPresenter {
         tearDownWindow()
     }
 
+    private func dismissWithFade(matching id: UInt64, completion: @escaping () -> Void) {
+        guard presentationID == id else { return }
+        guard let window = overlayWindow, !UIAccessibility.isReduceMotionEnabled else {
+            tearDownWindow()
+            completion()
+            return
+        }
+        UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseIn, .allowUserInteraction]) {
+            window.alpha = 0
+        } completion: { [weak self] _ in
+            guard let self, self.presentationID == id else { return }
+            self.tearDownWindow()
+            completion()
+        }
+    }
+
     private func tearDownWindow() {
         overlayWindow?.isHidden = true
         overlayWindow?.rootViewController = nil
@@ -81,10 +92,6 @@ final class UpdateAvailableWindowPresenter {
     private static func foregroundWindowScene() -> UIWindowScene? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-    }
-
-    private static func foregroundKeyWindow(in scene: UIWindowScene) -> UIWindow? {
-        scene.windows.first { $0.isKeyWindow && !$0.isHidden } ?? scene.windows.first { !$0.isHidden }
     }
 
     private static func interfaceStyle(for mode: AppColorMode) -> UIUserInterfaceStyle {
@@ -99,23 +106,28 @@ final class UpdateAvailableWindowPresenter {
 private struct UpdateModalHostView: View {
     let release: NeiroReleaseInfo
     let currentVersionDisplay: String
-    let initialBlurredBackdrop: UIImage?
-    let initialBackdropSize: CGSize
     let onDismiss: () -> Void
     let onOpenRelease: (URL) -> Void
     let onSkipVersion: (String) -> Void
     let onAppearanceChange: (AppColorMode) -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var appearance = AppearanceSettings.shared
     @State private var language = LanguagePreference.shared
     @State private var fallbackCoordinator = FloatingPanelCoordinator()
     @State private var isVisible = false
-    @State private var activeBlurredBackdrop: UIImage?
+    @State private var isDismissing = false
 
     private var noteSections: [NeiroReleaseNotesFormatter.Section] {
         NeiroReleaseNotesFormatter.parseSections(from: release.releaseNotesMarkdown)
+    }
+
+    private func triggerDismiss(_ action: @escaping () -> Void) {
+        guard !isDismissing else { return }
+        isDismissing = true
+        action()
     }
 
     var body: some View {
@@ -127,16 +139,20 @@ private struct UpdateModalHostView: View {
                     .ignoresSafeArea()
                     .opacity(isVisible ? 1 : 0)
                     .contentShape(Rectangle())
-                    .onTapGesture { onDismiss() }
+                    .onTapGesture { triggerDismiss(onDismiss) }
                     .accessibilityHidden(true)
 
                 UpdateAlertCard(
                     tagName: release.tagName,
                     currentVersionDisplay: currentVersionDisplay,
                     sections: noteSections,
-                    onLater: onDismiss,
-                    onOpenRelease: { onOpenRelease(release.pageURL) },
-                    onSkip: { onSkipVersion(release.tagName) }
+                    onLater: { triggerDismiss(onDismiss) },
+                    onOpenRelease: {
+                        triggerDismiss { onOpenRelease(release.pageURL) }
+                    },
+                    onSkip: {
+                        triggerDismiss { onSkipVersion(release.tagName) }
+                    }
                 )
                 .background {
                     // 吸收卡片留白区域点击，避免穿透至外部背景误触发关闭。
@@ -151,7 +167,7 @@ private struct UpdateModalHostView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             .accessibilityElement(children: .contain)
             .accessibilityAddTraits(.isModal)
-            .accessibilityAction(.escape) { onDismiss() }
+            .accessibilityAction(.escape) { triggerDismiss(onDismiss) }
             .environment(\.panelAvailableWidth, geo.size.width)
             .environment(\.panelVisibleHeight, geo.size.height)
             .environment(fallbackCoordinator)
@@ -159,46 +175,36 @@ private struct UpdateModalHostView: View {
             .environment(language)
             .environment(\.locale, language.resolvedLocale)
             .modifier(AppAppearanceModifier(appearance: appearance))
-            .onChange(of: geo.size) { _, newSize in
-                if initialBackdropSize != .zero, newSize != initialBackdropSize {
-                    activeBlurredBackdrop = nil
+        }
+        .onAppear {
+            if reduceMotion {
+                isVisible = true
+            } else {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    isVisible = true
                 }
             }
         }
-        .onAppear {
-            activeBlurredBackdrop = reduceTransparency ? nil : initialBlurredBackdrop
-            withAnimation(.easeOut(duration: 0.18)) {
-                isVisible = true
-            }
-        }
         .onChange(of: appearance.mode) { _, next in
-            activeBlurredBackdrop = nil
             onAppearanceChange(next)
-        }
-        .onChange(of: colorScheme) { _, _ in
-            activeBlurredBackdrop = nil
-        }
-        .onChange(of: reduceTransparency) { _, reduced in
-            if reduced { activeBlurredBackdrop = nil }
         }
     }
 
     @ViewBuilder
     private var backdropView: some View {
-        if !reduceTransparency, let activeBlurredBackdrop {
-            Image(uiImage: activeBlurredBackdrop)
-                .resizable()
-                .scaledToFill()
-        } else if reduceTransparency {
-            Color.black.opacity(colorScheme == .dark ? 0.52 : 0.32)
+        if reduceTransparency {
+            Color.black.opacity(colorScheme == .dark ? 0.56 : 0.34)
         } else {
             Rectangle()
                 .fill(.ultraThinMaterial)
+                .overlay(Color.black.opacity(colorScheme == .dark ? 0.24 : 0.10))
         }
     }
 }
 
 private struct UpdateAlertCard: View {
+    private static let altStoreSourceURL = "https://github.com/NeiroProjectX/Neiro/releases/latest/download/altstore-source.json"
+
     let tagName: String
     let currentVersionDisplay: String
     let sections: [NeiroReleaseNotesFormatter.Section]
@@ -238,34 +244,14 @@ private struct UpdateAlertCard: View {
                 .padding(.bottom, 12)
 
             if !sections.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(sections) { section in
-                            VStack(alignment: .leading, spacing: 4) {
-                                if let title = section.title, !title.isEmpty {
-                                    Text(verbatim: title)
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(NeiroTheme.textPrimary)
-                                }
-                                ForEach(section.items.indices, id: \.self) { index in
-                                    HStack(alignment: .top, spacing: 6) {
-                                        Text(verbatim: "•")
-                                            .font(.caption)
-                                            .foregroundStyle(NeiroTheme.textTertiary)
-                                        Text(verbatim: section.items[index])
-                                            .font(.caption)
-                                            .foregroundStyle(NeiroTheme.textSecondary)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                ViewThatFits(in: .vertical) {
+                    releaseNotesList
+                    ScrollView {
+                        releaseNotesList
                     }
-                    .padding(12)
+                    .scrollIndicators(.hidden)
                 }
-                .scrollIndicators(.hidden)
-                .frame(maxHeight: 168)
+                .frame(maxHeight: 184)
                 .background(
                     FloatingPanelTheme.fieldFill,
                     in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
@@ -274,8 +260,28 @@ private struct UpdateAlertCard: View {
                     RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
                         .strokeBorder(NeiroTheme.hairline, lineWidth: 0.5)
                 }
-                .padding(.bottom, 14)
+                .padding(.bottom, 8)
             }
+
+            HStack(spacing: 8) {
+                Text("自签软件源")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                Spacer(minLength: 8)
+                Button {
+                    ClipboardFeedback.copy(Self.altStoreSourceURL, message: "已复制软件源")
+                } label: {
+                    Text("复制源")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.accentText)
+                        .frame(minHeight: 36)
+                        .padding(.horizontal, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 2)
+            .padding(.bottom, 8)
 
             HStack(spacing: 10) {
                 Button {
@@ -310,12 +316,86 @@ private struct UpdateAlertCard: View {
             }
             .buttonStyle(.plain)
             .padding(.top, 4)
+
+            HStack(spacing: 10) {
+                Rectangle()
+                    .fill(LinearGradient(colors: [.clear, NeiroTheme.accentText.opacity(0.48)],
+                                         startPoint: .leading, endPoint: .trailing))
+                    .frame(height: 0.6)
+                UpdateFourPointStar()
+                    .fill(NeiroTheme.accentText.opacity(0.82))
+                    .frame(width: 10, height: 10)
+                Rectangle()
+                    .fill(LinearGradient(colors: [NeiroTheme.accentText.opacity(0.48), .clear],
+                                         startPoint: .leading, endPoint: .trailing))
+                    .frame(height: 0.6)
+            }
+            .padding(.top, 5)
+            .padding(.bottom, 8)
+            .accessibilityHidden(true)
+
+            Text(verbatim: "Copyright © 2026 Aizawa")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(NeiroTheme.textTertiary.opacity(0.78))
+                .multilineTextAlignment(.center)
         }
         .padding(.horizontal, 18)
         .padding(.top, 18)
-        .padding(.bottom, 12)
+        .padding(.bottom, 14)
         .frame(width: cardWidth)
         .neiroPanelSurface(cornerRadius: NativePanelMetrics.cardCornerRadius)
         .accessibilityElement(children: .contain)
+    }
+
+    private var releaseNotesList: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(sections) { section in
+                VStack(alignment: .leading, spacing: 4) {
+                    if let title = section.title, !title.isEmpty {
+                        Text(verbatim: title)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(section.items.indices, id: \.self) { index in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(verbatim: "•")
+                                .font(.caption)
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                            Self.formattedNoteText(section.items[index])
+                                .font(.caption)
+                                .foregroundStyle(NeiroTheme.textSecondary)
+                                .tint(NeiroTheme.accentText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(12)
+    }
+
+    private static func formattedNoteText(_ raw: String) -> Text {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let attributed = try? AttributedString(markdown: raw, options: options) {
+            return Text(attributed)
+        }
+        return Text(verbatim: raw)
+    }
+}
+
+private struct UpdateFourPointStar: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: 12, y: 1))
+        path.addCurve(to: CGPoint(x: 23, y: 12), control1: CGPoint(x: 13.25, y: 8.3), control2: CGPoint(x: 15.7, y: 10.75))
+        path.addCurve(to: CGPoint(x: 12, y: 23), control1: CGPoint(x: 15.7, y: 13.25), control2: CGPoint(x: 13.25, y: 15.7))
+        path.addCurve(to: CGPoint(x: 1, y: 12), control1: CGPoint(x: 10.75, y: 15.7), control2: CGPoint(x: 8.3, y: 13.25))
+        path.addCurve(to: CGPoint(x: 12, y: 1), control1: CGPoint(x: 8.3, y: 10.75), control2: CGPoint(x: 10.75, y: 8.3))
+        path.closeSubpath()
+        return path.applying(CGAffineTransform(scaleX: rect.width / 24, y: rect.height / 24))
     }
 }

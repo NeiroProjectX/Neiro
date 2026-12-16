@@ -889,6 +889,15 @@ final class StorageAccountingService: StorageAccounting {
         return total
     }
 
+    /// 本地导入音频库目录的实际字节数（独立于试听缓存，不计入可自动清理范围）。
+    nonisolated static func measureLocalAudioLibraryBytes() -> Int64 {
+        guard let root = LocalAudioLibraryStore.defaultRootDirectory(),
+              FileManager.default.fileExists(atPath: root.path) else {
+            return 0
+        }
+        return (try? recursiveDirectoryBytes(at: root, skipsHiddenFiles: false)) ?? 0
+    }
+
     /// 作品画像元数据快照目录的实际字节数（含多账号隔离目录与历史旧路径）。
     nonisolated static func measureWorkMetadataBytes() -> Int64 {
         var total = measureLocalUserFileBytes(at: WorkMetadataSnapshotStore.defaultDirectory())

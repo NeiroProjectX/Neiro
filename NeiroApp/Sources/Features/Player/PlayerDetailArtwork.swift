@@ -15,6 +15,16 @@ enum ExternalFallbackArtwork {
     static func image(for mount: SourceMountIdentity?) -> UIImage? {
         UIImage(named: assetName(for: mount)) ?? UIImage(named: "NeiroLogo")
     }
+
+    static func image(for work: Work) -> UIImage? {
+        if let mount = work.sourceMount {
+            return image(for: mount)
+        }
+        if work.isLocalImported {
+            return UIImage(named: "NeiroLogo")
+        }
+        return nil
+    }
 }
 
 /// 详情与播放器共用裁剪策略，避免外源封面在两个界面中留白不同。
@@ -22,14 +32,21 @@ struct WorkArtworkImage: View {
     let url: URL?
     let isExternal: Bool
     var fallbackSourceMount: SourceMountIdentity? = nil
+    var fallbackImage: UIImage? = nil
+    var targetPointSize: CGSize? = nil
     var initialImage: RemoteImageSeed? = nil
     var onLoadedImage: (@MainActor (URL, UIImage) -> Void)? = nil
+
+    private var resolvedFallbackImage: UIImage? {
+        if let fallbackImage { return fallbackImage }
+        return isExternal ? ExternalFallbackArtwork.image(for: fallbackSourceMount) : nil
+    }
 
     var body: some View {
         if url == nil {
             GeometryReader { geo in
                 ZStack {
-                    if let logo = ExternalFallbackArtwork.image(for: fallbackSourceMount) {
+                    if let logo = resolvedFallbackImage ?? ExternalFallbackArtwork.image(for: fallbackSourceMount) {
                         Image(uiImage: logo)
                             .resizable()
                             .interpolation(.high)
@@ -56,9 +73,11 @@ struct WorkArtworkImage: View {
             }
             .clipped()
         } else {
-            RemoteImage(url: url, contentMode: isExternal ? .fill : .fit,
+            RemoteImage(url: url, contentMode: .fill,
+                        targetPointSize: targetPointSize,
                         initialImage: initialImage,
-                        fallbackImage: isExternal ? ExternalFallbackArtwork.image(for: fallbackSourceMount) : nil,
+                        fallbackImage: resolvedFallbackImage,
+                        adaptiveBackdropForExtremeAspect: true,
                         onLoadedImage: onLoadedImage)
         }
     }
@@ -138,6 +157,7 @@ struct PlayerDetailArtworkHost<Content: View>: UIViewControllerRepresentable {
     let workID: Int?
     let url: URL?
     let cornerRadius: CGFloat
+    var renderIdentity: String = ""
     let backgroundColor: UIColor
     @ViewBuilder let content: Content
 
@@ -149,14 +169,28 @@ struct PlayerDetailArtworkHost<Content: View>: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: UIHostingController<AnyView>, context: Context) {
-        controller.overrideUserInterfaceStyle = context.environment.colorScheme == .dark ? .dark : .light
+        let isDark = context.environment.colorScheme == .dark
+        controller.overrideUserInterfaceStyle = isDark ? .dark : .light
         controller.view.backgroundColor = backgroundColor
         controller.view.layer.cornerRadius = cornerRadius
         controller.view.layer.cornerCurve = .continuous
         controller.view.clipsToBounds = true
         endpoint.attach(controller.view, workID: workID, url: url, cornerRadius: cornerRadius)
         context.coordinator.endpoint = endpoint
-        controller.rootView = AnyView(content.environment(\.self, context.environment))
+        // 仅封面身份、外观或来源上下文变化时更新宿主 rootView，避免播放进度刷新与展开动画帧反复重建封面子树导致闪烁。
+        let key = Coordinator.RenderKey(
+            workID: workID,
+            url: url,
+            isDark: isDark,
+            sourceContext: context.environment.sourceRequestContext,
+            cornerRadius: cornerRadius,
+            renderIdentity: renderIdentity,
+            viewportSize: controller.view.bounds.size
+        )
+        if context.coordinator.lastRenderKey != key {
+            context.coordinator.lastRenderKey = key
+            controller.rootView = AnyView(content.environment(\.self, context.environment))
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: UIHostingController<AnyView>,
@@ -174,7 +208,18 @@ struct PlayerDetailArtworkHost<Content: View>: UIViewControllerRepresentable {
 
     @MainActor
     final class Coordinator {
+        struct RenderKey: Equatable {
+            let workID: Int?
+            let url: URL?
+            let isDark: Bool
+            let sourceContext: SourceRequestContext
+            let cornerRadius: CGFloat
+            let renderIdentity: String
+            let viewportSize: CGSize
+        }
+
         var endpoint: PlayerDetailArtworkEndpoint
+        var lastRenderKey: RenderKey?
         init(endpoint: PlayerDetailArtworkEndpoint) { self.endpoint = endpoint }
     }
 }

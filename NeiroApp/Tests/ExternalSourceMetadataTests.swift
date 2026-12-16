@@ -6,6 +6,15 @@ import XCTest
 /// 因此用固定响应锁住解码与展示所依赖的形状。
 @MainActor
 final class ExternalSourceMetadataTests: XCTestCase {
+    private var temporarySuites: [String] = []
+
+    override func tearDown() async throws {
+        for suite in temporarySuites {
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        temporarySuites.removeAll()
+        try await super.tearDown()
+    }
 
     // MARK: - 站点标签
 
@@ -132,7 +141,9 @@ final class ExternalSourceMetadataTests: XCTestCase {
 
     private func makeDetailViewModel(provider: StubTreeProvider) async throws -> (WorkDetailViewModel, String) {
         let descriptor = provider.descriptor
-        let settings = ExternalSourcesSettings(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let suite = "ExternalMetadataTreeTests-\(UUID().uuidString)"
+        temporarySuites.append(suite)
+        let settings = ExternalSourcesSettings(defaults: UserDefaults(suiteName: suite)!)
         settings.setEnabled(true)
         let registry = ExternalSourceRegistry(settings: settings)
         registry.register(provider)
@@ -242,5 +253,301 @@ private struct StubTreeProvider: ExternalSourceProvider {
                     coverURL: nil,
                     displayTitle: nil,
                     sourceBadge: descriptor.badgeName))
+    }
+}
+
+// MARK: - 富详情外部来源同步骨架与超时回退
+
+@MainActor
+extension ExternalSourceMetadataTests {
+    func testRichExternalDetailSynchronizesMetadataTracksAndEnrichmentBeforeClearingLoading() async throws {
+        let descriptor = ExternalSourceDescriptor(
+            providerID: ExternalSourceID.jasmrProvider,
+            instanceID: ExternalSourceID.jasmrInstance,
+            displayName: "JASMR",
+            badgeName: "JASMR",
+            baseURL: URL(string: "https://www.jasmr.net")!,
+            capabilities: .readOnlyExternal
+        )
+        let provider = ControlledRichExternalProvider(
+            descriptor: descriptor,
+            rawWorkKey: "rj01150353",
+            fetchedPrice: 660,
+            enrichedSize: 12_345,
+            enrichedDuration: 321
+        )
+        let (vm, loadTask) = try makeSynchronizedRichVM(
+            provider: provider,
+            rawWorkKey: "rj01150353",
+            timeoutNanoseconds: 2_000_000_000
+        )
+
+        await provider.tracksFinished.wait()
+        await provider.workEntered.wait()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(vm.isLoading, "富详情外部来源在元数据返回前应继续保持骨架状态")
+
+        provider.workRelease.open()
+        await provider.enrichEntered.wait()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(vm.isLoading, "富详情外部来源在音轨时长与大小预算内补全完成前应等待再放行")
+
+        provider.enrichRelease.open()
+        await loadTask.value
+
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNil(vm.error)
+        XCTAssertEqual(vm.work?.externalMetadata?.price, 660)
+        XCTAssertEqual(vm.tracks.first?.size, 12_345)
+        XCTAssertEqual(vm.tracks.first?.duration, 321)
+        XCTAssertEqual(vm.work?.externalMetadata?.totalDurationSeconds, 321)
+    }
+
+    func testRichExternalDetailEnrichmentTimeoutUnblocksFirstScreenThenAppliesLateEnrichment() async throws {
+        let descriptor = ExternalSourceDescriptor(
+            providerID: ExternalSourceID.hentaiAsmrProvider,
+            instanceID: ExternalSourceID.hentaiAsmrInstance,
+            displayName: "HentaiASMR",
+            badgeName: "HentaiASMR",
+            baseURL: URL(string: "https://hentaiasmr.moe")!,
+            capabilities: .readOnlyExternal
+        )
+        let provider = ControlledRichExternalProvider(
+            descriptor: descriptor,
+            rawWorkKey: "post:42",
+            fetchedPrice: 1155,
+            enrichedSize: 54_321,
+            enrichedDuration: 180
+        )
+        provider.workRelease.open()
+        let (vm, loadTask) = try makeSynchronizedRichVM(
+            provider: provider,
+            rawWorkKey: "post:42",
+            timeoutNanoseconds: 40_000_000
+        )
+
+        await provider.enrichEntered.wait()
+        await loadTask.value
+
+        XCTAssertFalse(vm.isLoading, "超过同步补全预算后应先放行首屏")
+        XCTAssertNil(vm.error)
+        XCTAssertEqual(vm.work?.externalMetadata?.price, 1155)
+        XCTAssertNil(vm.tracks.first?.duration)
+
+        provider.enrichRelease.open()
+        for _ in 0..<50 where vm.tracks.first?.duration == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(vm.tracks.first?.size, 54_321)
+        XCTAssertEqual(vm.tracks.first?.duration, 180)
+        XCTAssertEqual(vm.work?.externalMetadata?.totalDurationSeconds, 180)
+    }
+
+    func testEstimatedTitleLineCountAdaptsOneTwoAndThreeLines() {
+        XCTAssertEqual(RichExternalMetadataSkeleton.estimatedTitleLineCount(for: "   "), 2)
+        XCTAssertEqual(RichExternalMetadataSkeleton.estimatedTitleLineCount(for: "耳舐め特化作品"), 1)
+        XCTAssertEqual(
+            RichExternalMetadataSkeleton.estimatedTitleLineCount(for: "Short English Audio Track"),
+            1
+        )
+        XCTAssertEqual(
+            RichExternalMetadataSkeleton.estimatedTitleLineCount(for: "添い寝で勃起するとかサイテー♪【ソフトマゾ向け】"),
+            2
+        )
+        XCTAssertEqual(
+            RichExternalMetadataSkeleton.estimatedTitleLineCount(
+                for: "【実演・バイノーラル収録】静かな夜に二人きりで囁かれながら過ごすとろける癒やし時間たっぷり収録版"
+            ),
+            3
+        )
+    }
+
+    private func makeSynchronizedRichVM(
+        provider: ControlledRichExternalProvider,
+        rawWorkKey: String,
+        timeoutNanoseconds: UInt64
+    ) throws -> (WorkDetailViewModel, Task<Void, Never>) {
+        let suite = "ExternalMetadataRichTests-\(UUID().uuidString)"
+        temporarySuites.append(suite)
+        let settings = ExternalSourcesSettings(defaults: UserDefaults(suiteName: suite)!)
+        settings.setEnabled(true)
+        let registry = ExternalSourceRegistry(settings: settings)
+        registry.register(provider)
+
+        let mount = SourceMountIdentity(
+            providerID: provider.descriptor.providerID,
+            instanceID: provider.descriptor.instanceID,
+            rawWorkKey: rawWorkKey,
+            catalogRJ: "RJ01150353",
+            sourcePageURL: provider.descriptor.baseURL,
+            coverURL: nil,
+            displayTitle: "同步测试作品",
+            sourceBadge: provider.descriptor.badgeName
+        )
+        let initialWork = try Work(
+            id: 0,
+            title: "同步测试作品",
+            sourceId: "RJ01150353",
+            sourceType: nil,
+            sourceUrl: nil,
+            duration: nil,
+            otherLanguageEditions: nil,
+            sourceMount: mount
+        )
+        let vm = WorkDetailViewModel(
+            work: initialWork,
+            api: AsmrAPI(),
+            externalSources: registry,
+            richEnrichmentTimeoutNanoseconds: timeoutNanoseconds
+        )
+        let task = Task { @MainActor in
+            await vm.load()
+        }
+        return (vm, task)
+    }
+}
+
+private final class RichTestGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        let isOpened = lock.withLock { opened }
+        guard !isOpened else { return }
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if opened {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+                lock.unlock()
+            }
+        }
+    }
+
+    func open() {
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            opened = true
+            let list = waiters
+            waiters.removeAll()
+            return list
+        }
+        pending.forEach { $0.resume() }
+    }
+}
+
+private final class ControlledRichExternalProvider: ExternalSourceProvider, @unchecked Sendable {
+    let descriptor: ExternalSourceDescriptor
+    let rawWorkKey: String
+    let fetchedPrice: Int
+    let enrichedSize: Int
+    let enrichedDuration: Double
+
+    let tracksFinished = RichTestGate()
+    let workEntered = RichTestGate()
+    let workRelease = RichTestGate()
+    let enrichEntered = RichTestGate()
+    let enrichRelease = RichTestGate()
+
+    init(descriptor: ExternalSourceDescriptor,
+         rawWorkKey: String,
+         fetchedPrice: Int,
+         enrichedSize: Int,
+         enrichedDuration: Double) {
+        self.descriptor = descriptor
+        self.rawWorkKey = rawWorkKey
+        self.fetchedPrice = fetchedPrice
+        self.enrichedSize = enrichedSize
+        self.enrichedDuration = enrichedDuration
+    }
+
+    func search(keyword: String, page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
+        ExternalSourcePage(items: [], page: page, pageSize: pageSize, totalCount: 0)
+    }
+
+    func browse(page: Int, pageSize: Int) async throws -> ExternalSourcePage<Work> {
+        ExternalSourcePage(items: [], page: page, pageSize: pageSize, totalCount: 0)
+    }
+
+    func fetchWork(ref: SourceWorkRef) async throws -> Work {
+        workEntered.open()
+        await workRelease.wait()
+        var work = try Work(
+            id: 0,
+            title: "完整标题",
+            sourceId: "RJ01150353",
+            sourceType: nil,
+            sourceUrl: nil,
+            duration: nil,
+            otherLanguageEditions: nil,
+            circleName: "テスト社団",
+            sourceMount: SourceMountIdentity(
+                providerID: descriptor.providerID,
+                instanceID: descriptor.instanceID,
+                rawWorkKey: rawWorkKey,
+                catalogRJ: "RJ01150353",
+                sourcePageURL: descriptor.baseURL,
+                coverURL: nil,
+                displayTitle: "完整标题",
+                sourceBadge: descriptor.badgeName
+            )
+        )
+        work.externalMetadata = ExternalWorkMetadata(
+            price: fetchedPrice,
+            rating: 4.8,
+            ratingCount: 120,
+            salesCount: 300,
+            genres: ["耳舐め"]
+        )
+        return work
+    }
+
+    func fetchTracks(ref: SourceWorkRef) async throws -> [TrackNode] {
+        defer { tracksFinished.open() }
+        return [
+            try TrackNode(
+                type: .audio,
+                title: "主音轨",
+                hash: "rich-t1",
+                mediaStreamUrl: "https://media.invalid/main.mp3",
+                size: nil,
+                duration: nil,
+                sourceTrackMount: SourceTrackMount(rawTrackKey: "rich-t1"),
+                formatHint: "MP3"
+            )
+        ]
+    }
+
+    func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode] {
+        enrichEntered.open()
+        await enrichRelease.wait()
+        return tracks.compactMap { node in
+            try? TrackNode(
+                type: node.type,
+                title: node.title,
+                hash: node.hash,
+                mediaStreamUrl: node.mediaStreamUrl,
+                size: enrichedSize,
+                duration: enrichedDuration,
+                children: node.children,
+                sourceTrackMount: node.sourceTrackMount,
+                formatHint: node.formatHint
+            )
+        }
+    }
+
+    func resolveMedia(track: SourceTrackRef) async throws -> ResolvedExternalMedia {
+        ResolvedExternalMedia(
+            url: URL(string: "https://media.invalid/main.mp3")!,
+            headers: [:],
+            userAgent: ExternalSourceRequestFactory.userAgent,
+            kind: .progressiveAudio,
+            supportsByteRangeCache: false,
+            supportsAudioEffects: false,
+            expiresAt: nil
+        )
     }
 }

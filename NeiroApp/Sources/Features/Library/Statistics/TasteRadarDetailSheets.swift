@@ -1,5 +1,34 @@
 import SwiftUI
 
+// MARK: - 雷达子弹窗作品筛选辅助
+
+/// 统一限定仅收听权重仍有效的作品进入各排行榜详情弹窗，避免已删记录或未达门槛作品因元数据缓存残留露出。
+enum TasteRadarDetailSheetsFilter {
+    static func qualifiedWorks(
+        in metadata: [WorkTasteMetadata],
+        weightedSeconds: [Int: Double],
+        matching predicate: (WorkTasteMetadata) -> Bool
+    ) -> [WorkTasteMetadata] {
+        metadata.filter { record in
+            guard (weightedSeconds[record.workID] ?? 0) > 0 else { return false }
+            return predicate(record)
+        }
+        .sorted { lhs, rhs in
+            (weightedSeconds[lhs.workID] ?? 0) > (weightedSeconds[rhs.workID] ?? 0)
+        }
+    }
+
+    static func earliestListenDate(
+        in sessions: [ListeningSessionRecord],
+        workIDs: Set<Int>
+    ) -> Date? {
+        sessions
+            .filter { workIDs.contains($0.workID) && ListeningStatistics.includeInProjection($0) }
+            .map(\.startedAt)
+            .min()
+    }
+}
+
 // MARK: - 标签作品列表弹窗
 
 struct TagWorksSheet: View {
@@ -11,11 +40,8 @@ struct TagWorksSheet: View {
     @State private var selectedWorkID: Int? = nil
 
     private var matchedWorks: [WorkTasteMetadata] {
-        metadata.filter { record in
+        TasteRadarDetailSheetsFilter.qualifiedWorks(in: metadata, weightedSeconds: weightedSeconds) { record in
             record.tags.contains { $0.id == tag.id || $0.name == tag.name }
-        }
-        .sorted { lhs, rhs in
-            (weightedSeconds[lhs.workID] ?? 0) > (weightedSeconds[rhs.workID] ?? 0)
         }
     }
 
@@ -54,7 +80,7 @@ struct TagWorksSheet: View {
                                         work: work,
                                         subtitle: work.circleName,
                                         durationSeconds: weightedSeconds[work.workID] ?? 0,
-                                        coverURL: api?.coverURL(workId: work.workID, type: "240x240")
+                                        coverURL: TasteRadarWorkArtworkResolver.coverURL(workID: work.workID, type: "240x240", api: api)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -79,7 +105,7 @@ struct TagWorksSheet: View {
                         workID: $0.workID,
                         title: $0.title,
                         circle: $0.circleName.isEmpty ? nil : $0.circleName,
-                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                        artworkURL: TasteRadarWorkArtworkResolver.coverURL(workID: $0.workID, type: "main", api: api)
                     )
                 }
             )
@@ -100,18 +126,16 @@ struct VaWorksSheet: View {
     @State private var selectedWorkID: Int? = nil
 
     private var matchedWorks: [WorkTasteMetadata] {
-        metadata.filter { record in
+        TasteRadarDetailSheetsFilter.qualifiedWorks(in: metadata, weightedSeconds: weightedSeconds) { record in
             record.vas.contains { $0.id == va.id || $0.name == va.name }
-        }
-        .sorted { lhs, rhs in
-            (weightedSeconds[lhs.workID] ?? 0) > (weightedSeconds[rhs.workID] ?? 0)
         }
     }
 
     private var firstListenDateText: String {
         let matchedWorkIDs = Set(matchedWorks.map(\.workID))
-        let vaSessions = sessions.filter { matchedWorkIDs.contains($0.workID) }
-        return TasteRadarDurationFormatter.firstListenDate(vaSessions.map(\.startedAt).min())
+        return TasteRadarDurationFormatter.firstListenDate(
+            TasteRadarDetailSheetsFilter.earliestListenDate(in: sessions, workIDs: matchedWorkIDs)
+        )
     }
 
     private var topCircles: [String] {
@@ -162,7 +186,7 @@ struct VaWorksSheet: View {
                         workID: $0.workID,
                         title: $0.title,
                         circle: $0.circleName.isEmpty ? nil : $0.circleName,
-                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                        artworkURL: TasteRadarWorkArtworkResolver.coverURL(workID: $0.workID, type: "main", api: api)
                     )
                 }
             )
@@ -258,7 +282,7 @@ struct VaWorksSheet: View {
                                 work: work,
                                 subtitle: work.circleName,
                                 durationSeconds: weightedSeconds[work.workID] ?? 0,
-                                coverURL: api?.coverURL(workId: work.workID, type: "240x240")
+                                coverURL: TasteRadarWorkArtworkResolver.coverURL(workID: work.workID, type: "240x240", api: api)
                             )
                         }
                         .buttonStyle(.plain)
@@ -281,19 +305,17 @@ struct CircleWorksSheet: View {
     @State private var selectedWorkID: Int? = nil
 
     private var matchedWorks: [WorkTasteMetadata] {
-        metadata.filter { record in
+        TasteRadarDetailSheetsFilter.qualifiedWorks(in: metadata, weightedSeconds: weightedSeconds) { record in
             let idString = record.circleID.map(String.init) ?? record.circleName
             return idString == circle.id || (!record.circleName.isEmpty && record.circleName == circle.name)
-        }
-        .sorted { lhs, rhs in
-            (weightedSeconds[lhs.workID] ?? 0) > (weightedSeconds[rhs.workID] ?? 0)
         }
     }
 
     private var firstListenDateText: String {
         let matchedWorkIDs = Set(matchedWorks.map(\.workID))
-        let circleSessions = sessions.filter { matchedWorkIDs.contains($0.workID) }
-        return TasteRadarDurationFormatter.firstListenDate(circleSessions.map(\.startedAt).min())
+        return TasteRadarDurationFormatter.firstListenDate(
+            TasteRadarDetailSheetsFilter.earliestListenDate(in: sessions, workIDs: matchedWorkIDs)
+        )
     }
 
     private var topVas: [String] {
@@ -346,7 +368,7 @@ struct CircleWorksSheet: View {
                         workID: $0.workID,
                         title: $0.title,
                         circle: $0.circleName.isEmpty ? nil : $0.circleName,
-                        artworkURL: api?.coverURL(workId: $0.workID, type: "main")
+                        artworkURL: TasteRadarWorkArtworkResolver.coverURL(workID: $0.workID, type: "main", api: api)
                     )
                 }
             )
@@ -444,7 +466,7 @@ struct CircleWorksSheet: View {
                                 work: work,
                                 subtitle: vaText,
                                 durationSeconds: weightedSeconds[work.workID] ?? 0,
-                                coverURL: api?.coverURL(workId: work.workID, type: "240x240")
+                                coverURL: TasteRadarWorkArtworkResolver.coverURL(workID: work.workID, type: "240x240", api: api)
                             )
                         }
                         .buttonStyle(.plain)
@@ -460,6 +482,8 @@ struct CircleWorksSheet: View {
 private enum TasteRadarDurationFormatter {
     private static let firstListenFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy.MM.dd"
         return formatter
     }()
@@ -525,6 +549,14 @@ private struct TasteRadarWorksSectionHeader: View {
                 .foregroundStyle(NeiroTheme.textSecondary)
             Spacer()
         }
+    }
+}
+
+private enum TasteRadarWorkArtworkResolver {
+    @MainActor
+    static func coverURL(workID: Int, type: String, api: AsmrAPI?) -> URL? {
+        guard workID > 0 else { return nil }
+        return api?.coverURL(workId: workID, type: type)
     }
 }
 

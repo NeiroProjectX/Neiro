@@ -61,9 +61,13 @@ final class AsmrHentaiSourceProviderTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "f/s")
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
         XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+        let richRequestsBeforeRepeat = fixture.catalogRequests.filter { $0.url?.path == "/maniax/api/=/product.json" }.count
+        XCTAssertGreaterThanOrEqual(richRequestsBeforeRepeat, 5)
         _ = try await provider.browse(page: 2, pageSize: 20)
         XCTAssertEqual(fixture.ajaxRequests.count, 1)
-        XCTAssertEqual(fixture.catalogRequests.filter { $0.url?.path == "/maniax/api/=/product.json" }.count, 5, "重复浏览复用 product.json 缓存")
+        XCTAssertEqual(fixture.catalogRequests.filter { $0.url?.path == "/maniax/api/=/product.json" }.count,
+                       richRequestsBeforeRepeat,
+                       "重复浏览复用 product.json 缓存")
         XCTAssertEqual(fixture.sourceRequests.count, 7, "重复浏览复用源页、详情与商品资料缓存")
     }
 
@@ -489,6 +493,193 @@ final class AsmrHentaiSourceProviderTests: XCTestCase {
         XCTAssertEqual(work.externalMetadata?.totalDurationSeconds, 178)
     }
 
+    func testDLsiteSupplementalFallbackCompletesMissingVoiceActorsAndMetrics() async throws {
+        let html = """
+        <html>
+        <head><meta property="og:title" content="作品タイトル [のりしおスタジオ] | DLsite" /></head>
+        <body>
+        <span class="maker_name"><a href="#">のりしおスタジオ</a></span>
+        <meta itemprop="ratingValue" content="4.44" />
+        <meta itemprop="ratingCount" content="9" />
+        <meta itemprop="price" content="1078" />
+        <dl><dt>販売数</dt><dd>822</dd><dt>レビュー数</dt><dd>1</dd></dl>
+        <table id="work_outline">
+        <tr><th><span>声優</span></th><td>御子柴泉 / 声優B</td></tr>
+        <tr><th>年齢指定</th><td><span>18禁</span></td></tr>
+        <tr><th>ジャンル</th><td><div class="main_genre"><a href="#">純愛</a><a href="#">学校/学園</a></div></td></tr>
+        </table>
+        </body>
+        </html>
+        """
+        let (_, fixture, session) = makeProvider(responses: [
+            "/maniax/api/=/product.json": .json("""
+            [{"workno":"RJ245055","work_name":"作品タイトル","maker_name":"のりしおスタジオ",
+              "price":1078,"age_category_string":"adult","genres":[{"name":"純愛"}]}]
+            """),
+            "/maniax/work/=/product_id/RJ245055.html": .init(
+                status: 200,
+                headers: ["Content-Type": "text/html; charset=utf-8"],
+                body: Data(html.utf8)
+            ),
+            "/maniax/product/info/ajax": .json("""
+            {"RJ245055":{"work_name":"作品タイトル","price":1078,"dl_count":"822","rate_average_2dp":4.44,"rate_count":9,"review_count":1}}
+            """)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let policy = ExternalDLsiteMetadataClient.RateLimitPolicy(
+            maximumConcurrentRequests: 4,
+            minimumRequestIntervalNanoseconds: 0,
+            failureCooldownSeconds: 0,
+            enablesSupplementalFieldFallback: true,
+            incompleteCacheTTLSeconds: 180
+        )
+        let client = ExternalDLsiteMetadataClient(session: session, policy: policy)
+        let rich = try await client.richProduct(for: "RJ245055", locale: "zh_CN")
+        XCTAssertEqual(rich?.voiceActorNames, ["御子柴泉", "声優B"])
+        XCTAssertEqual(rich?.dlCount, 822)
+        XCTAssertEqual(rich?.reviewCount, 1)
+        XCTAssertEqual(rich?.rateCount, 9)
+        XCTAssertEqual(rich?.rateAverage2dp, 4.44)
+
+        let products = try await client.products(for: ["RJ245055"])
+        XCTAssertEqual(products["RJ245055"]?.dlCount, 822)
+        XCTAssertEqual(products["RJ245055"]?.reviewCount, 1)
+    }
+
+    func testDLsiteInvalidateCacheRemovesDiskSnapshotAndAllowsFreshReload() async throws {
+        let cacheURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("neiro_dlsite_invalidate_test_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: cacheURL) }
+
+        let (_, fixture1, session1) = makeProvider(responses: [
+            "/maniax/product/info/ajax": .json(#"{"RJ236312":{"work_name":"旧标题","price":550,"dl_count":10,"review_count":1}}"#),
+            "/maniax/api/=/product.json": .json(#"[{"workno":"RJ236312","work_name":"旧标题","maker_name":"社团","price":550,"age_category_string":"adult","creaters":{"voice_by":[{"name":"声优A"}]},"genres":[{"name":"治愈"}],"dl_count":10,"rate_average_2dp":4.5,"rate_count":2,"review_count":1}]"#)
+        ])
+        defer { session1.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture1) }
+
+        let client1 = ExternalDLsiteMetadataClient(session: session1, policy: .isolatedTest, diskCacheURL: cacheURL)
+        _ = try await client1.products(for: ["RJ236312"])
+        _ = try await client1.richProduct(for: "RJ236312", locale: "zh_CN")
+        for _ in 0..<60 where !FileManager.default.fileExists(atPath: cacheURL.path) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+
+        await client1.invalidateCache()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path))
+
+        fixture1.set(.json(#"{"RJ236312":{"work_name":"新标题","price":440,"dl_count":99,"review_count":5}}"#), path: "/maniax/product/info/ajax")
+        let refreshed = try await client1.products(for: ["RJ236312"])
+        XCTAssertEqual(refreshed["RJ236312"]?.dlCount, 99)
+        XCTAssertEqual(refreshed["RJ236312"]?.reviewCount, 5)
+    }
+
+    func testDLsiteProductsFallBackToTouchOn403AndSkipSingleMalformedItem() async throws {
+        let (_, fixture, session) = makeProvider(responses: [
+            "/maniax/product/info/ajax": .init(status: 403, headers: [:], body: Data()),
+            "/maniax-touch/product/info/ajax": .json("""
+            {
+              "RJ245055": {"work_name":"正常作品","price":1078,"dl_count":822,"rate_average_2dp":4.44,"rate_count":9,"review_count":1},
+              "RJ999999": {"work_name":"异常评分作品","price":550,"rate_average_2dp":9.9}
+            }
+            """)
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+        let policy = ExternalDLsiteMetadataClient.RateLimitPolicy(
+            maximumConcurrentRequests: 4,
+            minimumRequestIntervalNanoseconds: 0,
+            failureCooldownSeconds: 0,
+            enablesSupplementalFieldFallback: true,
+            incompleteCacheTTLSeconds: 180
+        )
+        let client = ExternalDLsiteMetadataClient(session: session, policy: policy)
+        let products = try await client.products(for: ["RJ245055", "RJ999999"])
+        XCTAssertEqual(products["RJ245055"]?.dlCount, 822)
+        XCTAssertEqual(products["RJ245055"]?.reviewCount, 1)
+        XCTAssertNil(products["RJ999999"])
+    }
+
+    func testDLsiteProductDocumentIdentityRejectsGeoRedirectsAndAllowsTranslations() {
+        let validURL = URL(string: "https://www.dlsite.com/maniax/work/=/product_id/RJ245055.html/")
+        let geoHomeURL = URL(string: "https://www.dlsite.com/home/")
+        let wrongRJHTML = """
+        <html><head><link rel="canonical" href="https://www.dlsite.com/maniax/work/=/product_id/RJ999999.html/" /></head></html>
+        """
+        let translationURL = URL(string: "https://www.dlsite.com/maniax/work/=/product_id/RJ123456.html/?translation=RJ245055")
+        let translationHTML = """
+        <html><head><meta property="og:url" content="https://www.dlsite.com/maniax/work/=/product_id/RJ123456.html/?translation=RJ245055" /></head></html>
+        """
+
+        XCTAssertFalse(
+            ExternalDLsiteMetadataClient.matchesRequestedProductDocument(
+                key: "RJ245055",
+                responseURL: geoHomeURL,
+                html: "<html><head><meta property=\"og:title\" content=\"DLsite\" /></head></html>"
+            )
+        )
+        XCTAssertFalse(
+            ExternalDLsiteMetadataClient.matchesRequestedProductDocument(
+                key: "RJ245055",
+                responseURL: validURL,
+                html: wrongRJHTML
+            )
+        )
+        XCTAssertTrue(
+            ExternalDLsiteMetadataClient.matchesRequestedProductDocument(
+                key: "RJ245055",
+                responseURL: translationURL,
+                html: translationHTML
+            )
+        )
+    }
+
+    func testDLsiteListModeSkipsHTMLAndDetailModeUpgradesSameIncompleteEntry() async throws {
+        let html = """
+        <html>
+        <head><meta property="og:title" content="升级标题 [升级社团] | DLsite" /></head>
+        <body>
+        <span class="maker_name"><a href="#">升级社团</a></span>
+        <table id="work_outline">
+        <tr><th>声優</th><td>御子柴泉</td></tr>
+        <tr><th>ジャンル</th><td><div class="main_genre"><a href="#">純愛</a></div></td></tr>
+        </table>
+        </body>
+        </html>
+        """
+        let (_, fixture, session) = makeProvider(responses: [
+            "/maniax/api/=/product.json": .json("""
+            [{"workno":"RJ245055","work_name":"列表基础标题","maker_name":"列表社团",
+              "price":1078,"age_category_string":"adult","genres":[{"name":"純愛"}]}]
+            """),
+            "/maniax/work/=/product_id/RJ245055.html": .init(
+                status: 200,
+                headers: ["Content-Type": "text/html; charset=utf-8"],
+                body: Data(html.utf8)
+            )
+        ])
+        defer { session.invalidateAndCancel(); AsmrHentaiFixtureProtocol.remove(fixture) }
+
+        let policy = ExternalDLsiteMetadataClient.RateLimitPolicy(
+            maximumConcurrentRequests: 4,
+            minimumRequestIntervalNanoseconds: 0,
+            failureCooldownSeconds: 0,
+            enablesSupplementalFieldFallback: true,
+            incompleteCacheTTLSeconds: 180
+        )
+        let client = ExternalDLsiteMetadataClient(session: session, policy: policy)
+
+        let listResult = try await client.richProduct(for: "RJ245055", locale: "zh_CN", allowHTMLFallback: false)
+        XCTAssertEqual(listResult?.normalizedTitle, "列表基础标题")
+        XCTAssertEqual(listResult?.voiceActorNames, [])
+        let htmlHitsDuringList = fixture.catalogRequests.filter { $0.url?.path.contains(".html") == true }.count
+        XCTAssertEqual(htmlHitsDuringList, 0, "列表批量补全不应发出完整网页请求")
+
+        let detailResult = try await client.richProduct(for: "RJ245055", locale: "zh_CN", allowHTMLFallback: true)
+        XCTAssertEqual(detailResult?.voiceActorNames, ["御子柴泉"], "详情页打开时应立刻绕过未带网页兜底的不完整缓存并用 HTML 补齐")
+        let htmlHitsAfterDetail = fixture.catalogRequests.filter { $0.url?.path.contains(".html") == true }.count
+        XCTAssertGreaterThan(htmlHitsAfterDetail, 0)
+    }
+
     func testEnrichTracksPopulatesByteSizesFromRangeAndInfersOpusExtension() async throws {
         let (provider, fixture, session) = makeProvider(responses: [
             "/Core/Info": .encoded(Self.infoJSON),
@@ -651,7 +842,7 @@ private final class AsmrHentaiFixture: @unchecked Sendable {
 
 private final class AsmrHentaiFixtureProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var fixtures: [String: AsmrHentaiFixture] = [:]
+    nonisolated(unsafe) private static var fixtures: [String: AsmrHentaiFixture] = [:]
     static func register(_ fixture: AsmrHentaiFixture) {
         lock.lock(); defer { lock.unlock() }
         fixtures[fixture.identifier] = fixture

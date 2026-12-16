@@ -40,6 +40,8 @@ struct ABLoopTimelineView: View {
     let onEditingChange: (Bool) -> Void
     /// 端点拖动松手回调，供服务在 B 已被拖到当前位置后方时做越界校准。
     let onEndpointDragEnded: () -> Void
+    /// 拖动期间实时预览进度（0...1）；结束或取消时回传 nil，供时间标签同步刷新。
+    let onPreviewProgress: ((Double?) -> Void)?
 
 
     init(
@@ -58,7 +60,8 @@ struct ABLoopTimelineView: View {
         playedPalette: ArtworkPlayedPalette = .empty,
         gestureResetID: Int = 0,
         pendingEndpointRatio: Double? = nil,
-        onEndpointDragEnded: @escaping () -> Void = {}
+        onEndpointDragEnded: @escaping () -> Void = {},
+        onPreviewProgress: ((Double?) -> Void)? = nil
     ) {
         self.progress = progress
         self.bufferedProgress = bufferedProgress
@@ -76,20 +79,30 @@ struct ABLoopTimelineView: View {
         self.onDragEndpoint = onDragEndpoint
         self.onEditingChange = onEditingChange
         self.onEndpointDragEnded = onEndpointDragEnded
+        self.onPreviewProgress = onPreviewProgress
     }
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var dragRatio: Double?
     @State private var draggingEndpoint: SliceLoopEndpoint?
     @State private var scrubbingTrack: Bool = false
+    @State private var scrubSession = TimelineScrubSession()
 
     // MARK: - 布局常量
-    private let trackHeight: CGFloat = 4
-    private let thumbSize: CGFloat = 12
+    private let idleTrackHeight: CGFloat = 5
+    private let emphasizedTrackHeight: CGFloat = 8.5
     /// A-B 循环区间高亮层高度。
-    private let loopHighlightHeight: CGFloat = 10
+    private let loopHighlightHeight: CGFloat = 11
     /// 端点标记指示条宽度。
     private let endpointHandleWidth: CGFloat = 3
+
+    private var isTrackEmphasized: Bool {
+        scrubbingTrack || draggingEndpoint != nil || sliceRatio != nil
+    }
+
+    private var targetTrackHeight: CGFloat {
+        isTrackEmphasized ? emphasizedTrackHeight : idleTrackHeight
+    }
 
     /// 缓冲层颜色，采用独立中性灰以清晰区分已播放段。
     private var bufferColor: Color { NeiroTheme.bufferNeutral }
@@ -99,9 +112,6 @@ struct ABLoopTimelineView: View {
         let stops = ArtworkColorExtractor.shared.playedGradientStops(playedPalette)
         return stops.isEmpty ? nil : Gradient(stops: stops)
     }
-    /// 播放圆点描边：两种外观都借用会自适应的背景色。圆点本身在浅色底上是白色，
-    /// 描边让它在同样偏浅的中性灰缓冲段上也留得住轮廓。
-    private var thumbBorderColor: Color { NeiroTheme.background }
     private let endpointHitTotalWidth: CGFloat = 40
     private let interactionHeight: CGFloat = 36
     private let trackVisualHeight: CGFloat = 22
@@ -126,7 +136,6 @@ struct ABLoopTimelineView: View {
                 timelineCanvas(width: w)
                 pendingEndpointTick(width: w)
                 endpointHandles(width: w)
-                playheadThumb(width: w)
             }
             .frame(width: w, height: interactionHeight)
             .contentShape(Rectangle())
@@ -166,6 +175,8 @@ struct ABLoopTimelineView: View {
         draggingEndpoint = nil
         scrubbingTrack = false
         dragRatio = nil
+        scrubSession.reset()
+        onPreviewProgress?(nil)
         if wasDraggingEndpoint {
             onEndpointDragEnded()
         }
@@ -175,74 +186,22 @@ struct ABLoopTimelineView: View {
 
     @ViewBuilder
     private func timelineCanvas(width: CGFloat) -> some View {
-        Canvas { ctx, size in
-            let midY = size.height / 2
-            let trackWidth = max(0, width)
-            let gradient = playedGradient
-            // 三层底：底轨 → 缓冲 → 已播放。有 A-B 区间时再叠区间胶囊。
-            drawProgressBase(ctx: ctx, trackWidth: trackWidth, midY: midY, gradient: gradient)
-
-            guard let slice = sliceRatio else { return }
-            let start = min(max(slice.start, 0), 1)
-            let end = min(max(slice.end, start), 1)
-            let startPx = CGFloat(start) * trackWidth
-            let endPx = CGFloat(end) * trackWidth
-
-            // 区间高亮：在轨道上叠加半透明圆角胶囊。
-            let highlightRect = CGRect(x: startPx, y: midY - loopHighlightHeight / 2,
-                                       width: max(0, endPx - startPx),
-                                       height: loopHighlightHeight)
-            if highlightRect.width > 0 {
-                let capsule = Path(roundedRect: highlightRect,
-                                   cornerRadius: loopHighlightHeight / 2)
-                ctx.fill(capsule, with: .color(accentColor.opacity(colorScheme == .dark ? 0.28 : 0.22)))
-                ctx.stroke(capsule, with: .color(accentColor.opacity(colorScheme == .dark ? 0.72 : 0.5)), lineWidth: 1)
-            }
-        }
+        TimelineAnimatableCanvas(
+            trackWidth: max(0, width),
+            trackHeight: targetTrackHeight,
+            loopHighlightHeight: loopHighlightHeight,
+            currentProgress: currentProgress,
+            bufferedProgress: bufferedProgress,
+            sliceRatio: sliceRatio,
+            accentColor: accentColor,
+            trackColor: trackColor,
+            bufferColor: bufferColor,
+            playedGradient: playedGradient,
+            isDark: colorScheme == .dark
+        )
         .frame(height: trackVisualHeight)
+        .animation(.easeOut(duration: 0.16), value: isTrackEmphasized)
         .accessibilityHidden(true)
-    }
-
-    /// 底轨 → 缓冲层 → 已播放，三层叠加；缓冲不会落后于已播放位置。
-    /// 已播放层优先用封面花色渐变，`gradient` 为空（无封面/取色失败）时退回 `trackColor` 单色。
-    private func drawProgressBase(ctx: GraphicsContext, trackWidth: CGFloat, midY: CGFloat,
-                                  gradient: Gradient?) {
-        let progressPx = min(max(currentProgress, 0), 1) * trackWidth
-        let bufferedPx = max(progressPx, min(max(bufferedProgress, 0), 1) * trackWidth)
-        drawTrackSegment(ctx: ctx, x: 0, width: trackWidth, midY: midY,
-                         color: trackColor.opacity(colorScheme == .dark ? 0.24 : 0.45))
-        if bufferedPx > 0 {
-            drawTrackSegment(ctx: ctx, x: 0, width: bufferedPx, midY: midY, color: bufferColor)
-        }
-        if progressPx > 0 {
-            drawPlayedSegment(ctx: ctx, width: progressPx, midY: midY, gradient: gradient)
-        }
-    }
-
-    /// 已播放段：花色可用时铺多色渐变，否则退回单色。
-    ///
-    /// 渐变终点就是播放头：Canvas 的线性渐变按起止点铺色，所以色带宽度始终等于已播放长度、
-    /// 不会溢出到未播放段；拖动时色带随播放头伸缩，颜色本身不重新取样。
-    private func drawPlayedSegment(ctx: GraphicsContext, width: CGFloat, midY: CGFloat,
-                                   gradient: Gradient?) {
-        guard width > 0 else { return }
-        let rect = CGRect(x: 0, y: midY - trackHeight / 2, width: width, height: trackHeight)
-        let capsule = Path(roundedRect: rect, cornerRadius: trackHeight / 2)
-        if let gradient {
-            ctx.fill(capsule, with: .linearGradient(gradient, startPoint: .zero,
-                                                    endPoint: CGPoint(x: width, y: 0)))
-        } else {
-            ctx.fill(capsule, with: .color(trackColor))
-        }
-    }
-
-    private func drawTrackSegment(ctx: GraphicsContext, x: CGFloat, width: CGFloat,
-                                  midY: CGFloat, color: Color) {
-        guard width > 0 else { return }
-        let rect = CGRect(x: x, y: midY - trackHeight / 2,
-                          width: width, height: trackHeight)
-        ctx.fill(Path(roundedRect: rect, cornerRadius: trackHeight / 2),
-                 with: .color(color))
     }
 
     // MARK: - 端点标记
@@ -315,44 +274,37 @@ struct ABLoopTimelineView: View {
         return String(format: "%.1f 秒，可使用增减动作调整", min(max(0, ratio), 1) * duration)
     }
 
-    // MARK: - 播放圆点
-
-    @ViewBuilder
-    private func playheadThumb(width: CGFloat) -> some View {
-        // A-B 循环生效期间隐藏播放点，只留宽胶囊区间；取消循环后自动恢复并继续播放。
-        if sliceRatio == nil {
-            let fillWidth = max(0, CGFloat(currentProgress) * width)
-            Circle()
-                .fill(trackColor)
-                // 浅色媒体底上 trackColor 自身接近白色，缓冲段又偏浅，描边用来保住轮廓；
-                // 只加外圈，位置、命中与拖动逻辑不变。
-                .overlay(Circle().strokeBorder(thumbBorderColor, lineWidth: 1))
-                .frame(width: thumbSize, height: thumbSize)
-                .offset(x: max(0, fillWidth - thumbSize / 2))
-                .accessibilityHidden(true)
-        }
-    }
-
     // MARK: - 手势处理
 
     private let tapTolerance: CGFloat = 4
     /// 纵向位移占优即视为页面级收起手势，时间轴不消费该手势。
     private let verticalDismissTolerance: CGFloat = 12
-    /// 白色播放头有限命中半径；与端点热区重叠时播放头优先。
-    private let playheadHitRadius: CGFloat = 16
+
+    private var activeScrubRange: ClosedRange<Double> {
+        guard let sliceRatio else { return 0...1 }
+        return sliceRatio.start...max(sliceRatio.start, sliceRatio.end)
+    }
 
     /// 循环激活时优先命中起止端点，其余状态下进入轨道位置拖动或点选。
-    /// 选择模式仅在手势结束时识别点选，不启动拖动预览。
+    /// 已进入拖动后再垂直拉离轨道时切换精细速率档位（0.5x / 0.25x），不再触发页面收起取消。
     private func handleDragChanged(_ value: DragGesture.Value, width: CGFloat) {
-        if draggingEndpoint != nil {
-            let r = ratio(at: value.location.x, width: width)
-            onDragEndpoint(draggingEndpoint!, r)
+        if let endpoint = draggingEndpoint {
+            let result = scrubSession.update(location: value.location, width: width)
+            if result.precisionChanged {
+                TimelineScrubHaptics.notifyPrecisionChanged()
+            }
+            onDragEndpoint(endpoint, result.ratio)
             return
         }
         guard uiState == .idle || uiState == .looping else { return }
         // 已进入普通 scrubbing 后保持该手势身份，不能被后续端点命中重新抢占。
         if scrubbingTrack {
-            dragRatio = ratio(at: value.location.x, width: width)
+            let result = scrubSession.update(location: value.location, width: width, range: activeScrubRange)
+            if result.precisionChanged {
+                TimelineScrubHaptics.notifyPrecisionChanged()
+            }
+            dragRatio = result.ratio
+            onPreviewProgress?(result.ratio)
             return
         }
         // 循环激活状态下优先判定端点命中。
@@ -366,24 +318,32 @@ struct ABLoopTimelineView: View {
                 endPx: endPx,
                 hitHalfWidth: half) {
                 draggingEndpoint = hit
+                TimelineScrubHaptics.prepare()
+                let initial = hit == .start ? slice.start : slice.end
+                scrubSession.begin(at: CGPoint(x: value.location.x, y: value.startLocation.y), initialRatio: initial)
                 onEditingChange(true)
-                let r = ratio(at: value.location.x, width: width)
-                onDragEndpoint(hit, r)
+                onDragEndpoint(hit, initial)
                 return
             }
         }
         let translation = abs(value.translation.width)
         let verticalTranslation = abs(value.translation.height)
-        // 纵向占优即判定为页面级手势：不进入 scrubbing，避免锁住全屏下滑收起。
+        // 尚未进入 scrubbing 前纵向占优即判定为页面级手势：不消费，避免锁住全屏下滑收起。
         if verticalTranslation > verticalDismissTolerance, verticalTranslation > translation {
             return
         }
         if translation >= tapTolerance, !scrubbingTrack {
             scrubbingTrack = true
+            TimelineScrubHaptics.prepare()
+            let initial = ratio(at: value.location.x, width: width)
+            scrubSession.begin(
+                at: CGPoint(x: value.location.x, y: value.startLocation.y),
+                initialRatio: initial,
+                range: activeScrubRange
+            )
+            dragRatio = scrubSession.ratio
+            onPreviewProgress?(scrubSession.ratio)
             onEditingChange(true)
-        }
-        if scrubbingTrack {
-            dragRatio = ratio(at: value.location.x, width: width)
         }
     }
 
@@ -394,27 +354,28 @@ struct ABLoopTimelineView: View {
         // 端点拖动结束：先结束 scrubbing，再触发越界校准（B 可能已在当前 position 后方）。
         if draggingEndpoint != nil {
             draggingEndpoint = nil
+            scrubSession.reset()
             onEditingChange(false)
             onEndpointDragEnded()
             return
         }
-        // 纵向位移占优：这是全屏收起等页面手势，时间轴不参与，避免被判为轻点而误跳播。
-        if verticalTranslation > verticalDismissTolerance, verticalTranslation > translation {
-            if scrubbingTrack {
-                dragRatio = nil
-                scrubbingTrack = false
-                onEditingChange(false)
-            }
+        // 进度条本体拖动松手 seek：已激活拖拽时纵滑微调同样在松手时提交，避免垂直进精细档后松手误取消。
+        if scrubbingTrack {
+            let result = scrubSession.update(location: value.location, width: totalWidth, range: activeScrubRange)
+            dragRatio = nil
+            scrubbingTrack = false
+            scrubSession.reset()
+            onPreviewProgress?(nil)
+            onEditingChange(false)
+            onSeek(result.ratio)
             return
         }
-        // 小位移 → Tap 优先（无论 scrubbingTrack 是否曾被 onChanged 误置）。
-        // 避免手指抖动 >tapTolerance 后回弹被误判为拖动 seek。
+        // 纵向位移占优：这是全屏收起等页面手势，时间轴不参与，避免被判为轻点而误跳播。
+        if verticalTranslation > verticalDismissTolerance, verticalTranslation > translation {
+            return
+        }
+        // 小位移 → Tap 优先。
         if translation < tapTolerance {
-            if scrubbingTrack {
-                dragRatio = nil
-                scrubbingTrack = false
-                onEditingChange(false)
-            }
             if uiState == .selectingFirst || uiState == .selectingSecond {
                 let r = ratio(at: value.location.x, width: totalWidth)
                 onTapSelect(r)
@@ -423,18 +384,6 @@ struct ABLoopTimelineView: View {
                 onSeek(p)
             }
             return
-        }
-        if uiState == .selectingFirst || uiState == .selectingSecond {
-            return
-        }
-        // 进度条本体拖动松手 seek：先提交 scrubbing=false，再执行 seek commit，
-        // 让服务用已更新 position 做唯一一次事件驱动校准。
-        if scrubbingTrack {
-            let p = ratio(at: value.location.x, width: totalWidth)
-            dragRatio = nil
-            scrubbingTrack = false
-            onEditingChange(false)
-            onSeek(p)
         }
     }
 
@@ -457,5 +406,69 @@ struct ABLoopTimelineView: View {
         guard duration > 0 else { return "时长未知" }
         let pos = currentProgress * duration
         return String(format: "当前位置 %.1f 秒，总时长 %.1f 秒", pos, duration)
+    }
+}
+
+/// 使流线进度条在按下拖动与 A-B 循环切换时按帧插值加粗/收窄。
+private struct TimelineAnimatableCanvas: View, Animatable {
+    let trackWidth: CGFloat
+    var trackHeight: CGFloat
+    let loopHighlightHeight: CGFloat
+    let currentProgress: Double
+    let bufferedProgress: Double
+    let sliceRatio: (start: Double, end: Double)?
+    let accentColor: Color
+    let trackColor: Color
+    let bufferColor: Color
+    let playedGradient: Gradient?
+    let isDark: Bool
+
+    var animatableData: CGFloat {
+        get { trackHeight }
+        set { trackHeight = newValue }
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let midY = size.height / 2
+            let progressPx = min(max(currentProgress, 0), 1) * trackWidth
+            let bufferedPx = max(progressPx, min(max(bufferedProgress, 0), 1) * trackWidth)
+
+            drawSegment(ctx: ctx, x: 0, width: trackWidth, midY: midY,
+                        color: trackColor.opacity(isDark ? 0.24 : 0.45))
+            if bufferedPx > 0 {
+                drawSegment(ctx: ctx, x: 0, width: bufferedPx, midY: midY, color: bufferColor)
+            }
+            if progressPx > 0 {
+                let rect = CGRect(x: 0, y: midY - trackHeight / 2, width: progressPx, height: trackHeight)
+                let path = Path(roundedRect: rect, cornerRadius: trackHeight / 2)
+                if let playedGradient {
+                    ctx.fill(path, with: .linearGradient(playedGradient, startPoint: .zero,
+                                                         endPoint: CGPoint(x: progressPx, y: 0)))
+                } else {
+                    ctx.fill(path, with: .color(trackColor))
+                }
+            }
+
+            guard let slice = sliceRatio else { return }
+            let start = min(max(slice.start, 0), 1)
+            let end = min(max(slice.end, start), 1)
+            let startPx = CGFloat(start) * trackWidth
+            let endPx = CGFloat(end) * trackWidth
+            let highlightRect = CGRect(x: startPx, y: midY - loopHighlightHeight / 2,
+                                       width: max(0, endPx - startPx),
+                                       height: loopHighlightHeight)
+            if highlightRect.width > 0 {
+                let capsule = Path(roundedRect: highlightRect, cornerRadius: loopHighlightHeight / 2)
+                ctx.fill(capsule, with: .color(accentColor.opacity(isDark ? 0.28 : 0.22)))
+                ctx.stroke(capsule, with: .color(accentColor.opacity(isDark ? 0.72 : 0.5)), lineWidth: 1)
+            }
+        }
+    }
+
+    private func drawSegment(ctx: GraphicsContext, x: CGFloat, width: CGFloat, midY: CGFloat, color: Color) {
+        guard width > 0 else { return }
+        let rect = CGRect(x: x, y: midY - trackHeight / 2, width: width, height: trackHeight)
+        ctx.fill(Path(roundedRect: rect, cornerRadius: trackHeight / 2), with: .color(color))
     }
 }

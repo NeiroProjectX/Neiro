@@ -90,16 +90,35 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
         return work
     }
 
+    func enrichCatalogBatchMetrics(_ works: [Work]) async -> [Work] {
+        let rjs = catalogRJs(in: works)
+        guard !rjs.isEmpty else { return works }
+        var ajaxMap: [String: ExternalDLsiteProduct] = [:]
+        for start in stride(from: 0, to: rjs.count, by: 100) {
+            let chunk = Array(rjs[start..<min(start + 100, rjs.count)])
+            if let fetched = try? await catalog.products(for: chunk) {
+                for (k, v) in fetched { ajaxMap[k] = v }
+            }
+        }
+        guard !ajaxMap.isEmpty else { return works }
+        return works.map { work in
+            guard let rj = work.sourceMount?.catalogRJ, let ajax = ajaxMap[rj] else { return work }
+            return mergeDLsiteMetadata(
+                into: work,
+                ajax: ajax,
+                rich: nil,
+                durationSeconds: nil,
+                deferEnrichmentCompletion: false,
+                marksCatalogEnriched: false
+            )
+        }
+    }
+
     func enrichWorks(_ works: [Work]) async -> [Work] {
-        let rjs = Array(Set(works.compactMap { work -> String? in
-            guard let rj = work.sourceMount?.catalogRJ,
-                  ExternalRJPattern.normalized(rj) == rj,
-                  Int(rj.dropFirst(2)) != nil else { return nil }
-            return rj
-        })).sorted()
+        let rjs = catalogRJs(in: works)
         guard !rjs.isEmpty else { return works }
         let ajaxMap = (try? await catalog.products(for: Array(rjs.prefix(100)))) ?? [:]
-        let richMap = await fetchRichProducts(for: rjs)
+        let richMap = await fetchRichProducts(for: rjs, allowHTMLFallback: false)
         let isCooldownActive = await catalog.isCooldownActive
         return works.map { work in
             guard let rj = work.sourceMount?.catalogRJ else { return work }
@@ -108,9 +127,18 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
                 ajax: ajaxMap[rj],
                 rich: richMap[rj],
                 durationSeconds: nil,
-                deferEnrichmentCompletion: richMap[rj] == nil && isCooldownActive
+                deferEnrichmentCompletion: (richMap[rj] == nil || (ajaxMap[rj] == nil && richMap[rj]?.needsMetricsSupplement == true)) && isCooldownActive
             )
         }
+    }
+
+    private func catalogRJs(in works: [Work]) -> [String] {
+        Array(Set(works.compactMap { work -> String? in
+            guard let rj = work.sourceMount?.catalogRJ,
+                  ExternalRJPattern.normalized(rj) == rj,
+                  Int(rj.dropFirst(2)) != nil else { return nil }
+            return rj
+        })).sorted()
     }
 
     func fetchTracks(ref: SourceWorkRef) async throws -> [TrackNode] {
@@ -216,19 +244,19 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
         return work
     }
 
-    private func fetchRichProducts(for rjs: [String]) async -> [String: ExternalDLsiteRichProduct] {
+    private func fetchRichProducts(for rjs: [String], allowHTMLFallback: Bool = false) async -> [String: ExternalDLsiteRichProduct] {
         await withTaskGroup(of: (String, ExternalDLsiteRichProduct?).self) { group in
             var iterator = rjs.makeIterator()
             for _ in 0..<3 {
                 if let rj = iterator.next() {
-                    group.addTask { [catalog] in (rj, try? await catalog.richProduct(for: rj)) }
+                    group.addTask { [catalog] in (rj, try? await catalog.richProduct(for: rj, allowHTMLFallback: allowHTMLFallback)) }
                 }
             }
             var result: [String: ExternalDLsiteRichProduct] = [:]
             for await (rj, rich) in group {
                 if let rich { result[rj] = rich }
                 if let next = iterator.next() {
-                    group.addTask { [catalog] in (next, try? await catalog.richProduct(for: next)) }
+                    group.addTask { [catalog] in (next, try? await catalog.richProduct(for: next, allowHTMLFallback: allowHTMLFallback)) }
                 }
             }
             return result
@@ -239,7 +267,8 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
                                      ajax: ExternalDLsiteProduct?,
                                      rich: ExternalDLsiteRichProduct?,
                                      durationSeconds: Int?,
-                                     deferEnrichmentCompletion: Bool = false) -> Work {
+                                     deferEnrichmentCompletion: Bool = false,
+                                     marksCatalogEnriched: Bool = true) -> Work {
         let existing = work.externalMetadata
         let resolvedTitle = rich?.normalizedTitle ?? ajax?.name ?? work.title
         let circleNames = existing?.creators.filter { $0.taxonomy == .circle }.map(\.name) ?? []
@@ -254,9 +283,10 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
             officialPrice: ajax?.officialPrice ?? rich?.officialPrice ?? existing?.officialPrice,
             isOnSale: ajax?.isSale ?? rich?.isSale ?? existing?.isOnSale ?? false,
             discountRate: ajax?.discountRate ?? rich?.discountRate ?? existing?.discountRate,
-            rating: ajax?.rateAverage2dp ?? ajax?.rateAverage ?? existing?.rating,
-            ratingCount: ajax?.rateCount ?? existing?.ratingCount,
-            salesCount: ajax?.dlCount ?? existing?.salesCount,
+            rating: ajax?.rateAverage2dp ?? ajax?.rateAverage ?? rich?.rateAverage2dp ?? rich?.rateAverage ?? existing?.rating,
+            ratingCount: ajax?.rateCount ?? rich?.rateCount ?? existing?.ratingCount,
+            reviewCount: ajax?.reviewCount ?? rich?.reviewCount ?? existing?.reviewCount,
+            salesCount: ajax?.dlCount ?? rich?.dlCount ?? existing?.salesCount,
             releaseDate: ajax?.registDate ?? rich?.registDate ?? existing?.releaseDate,
             publishedDate: existing?.publishedDate,
             updatedDate: existing?.updatedDate,
@@ -269,9 +299,11 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
             voiceActors: resolvedVAs,
             ageRating: resolvedAge,
             totalDurationSeconds: durationSeconds ?? existing?.totalDurationSeconds,
-            hasCatalogEnrichment: deferEnrichmentCompletion
-                ? (rich != nil || existing?.hasCatalogEnrichment == true)
-                : (ajax != nil || rich != nil || existing?.hasCatalogEnrichment == true)
+            hasCatalogEnrichment: !marksCatalogEnriched
+                ? (existing?.hasCatalogEnrichment == true)
+                : (deferEnrichmentCompletion
+                    ? ((rich != nil && (ajax != nil || rich?.needsMetricsSupplement != true)) || existing?.hasCatalogEnrichment == true)
+                    : (ajax != nil || rich != nil || existing?.hasCatalogEnrichment == true))
         )
         let mount = work.sourceMount.map {
             SourceMountIdentity(

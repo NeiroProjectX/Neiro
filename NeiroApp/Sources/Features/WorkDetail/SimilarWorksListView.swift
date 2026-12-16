@@ -12,6 +12,16 @@ struct SimilarWorksListView: View {
     @Environment(AuthSession.self) private var auth
     @Environment(UserLibraryService.self) private var library
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+    @AppStorage(InteractionPreferencesKeys.cardTagDensity) private var storedDensityRaw = CardDensity.detail.rawValue
+
+    private var effectiveLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
+
+    private var effectiveDensity: CardDensity {
+        CardDensity(rawValue: storedDensityRaw) ?? .detail
+    }
 
     @State private var page: Int = 1
     @State private var pageSize: Int = 20
@@ -90,30 +100,35 @@ struct SimilarWorksListView: View {
     @ViewBuilder
     private var contentView: some View {
         let s = st
-        switch s.state {
-        case .idle, .loading:
+        let isSkeleton = s.state == .idle || s.state == .loading
+        NeiroSkeletonCrossfade(isLoading: isSkeleton) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 260, alignment: .top)
-        case .error(let msg):
-            if s.works.isEmpty {
-                EmptyStateView(
-                    title: "相似作品加载失败",
-                    systemImage: "wifi.exclamationmark",
-                    message: LocalizedStringKey(msg),
-                    actionTitle: "重试",
-                    action: { Task { await similarWorks.loadFirst(workID: workID, excludeWorkID: excludeWorkID) } }
-                )
-                .frame(minHeight: 260)
-            } else {
-                worksContent(works: s.works, coverURLs: s.coverURLs, errorBanner: msg)
-            }
-        case .loaded:
-            if s.works.isEmpty {
-                EmptyStateView(title: "暂无相似作品", systemImage: "sparkles")
+        } content: {
+            switch s.state {
+            case .idle, .loading:
+                EmptyView()
+            case .error(let msg):
+                if s.works.isEmpty {
+                    EmptyStateView(
+                        title: "相似作品加载失败",
+                        systemImage: "wifi.exclamationmark",
+                        message: LocalizedStringKey(msg),
+                        actionTitle: "重试",
+                        action: { Task { await similarWorks.loadFirst(workID: workID, excludeWorkID: excludeWorkID) } }
+                    )
                     .frame(minHeight: 260)
-            } else {
-                worksContent(works: s.works, coverURLs: s.coverURLs, errorBanner: nil)
+                } else {
+                    worksContent(works: s.works, coverURLs: s.coverURLs, errorBanner: msg)
+                }
+            case .loaded:
+                if s.works.isEmpty {
+                    EmptyStateView(title: "暂无相似作品", systemImage: "sparkles")
+                        .frame(minHeight: 260)
+                } else {
+                    worksContent(works: s.works, coverURLs: s.coverURLs, errorBanner: nil)
+                }
             }
         }
     }
@@ -130,31 +145,45 @@ struct SimilarWorksListView: View {
             if let banner = errorBanner {
                 errorBannerView(banner)
             }
-            // 网格项必须显式顶部对齐，单元格自身的 frame 对齐不能保证同一行封面对齐。
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 12, alignment: .top),
-                    GridItem(.flexible(), spacing: 12, alignment: .top)
-                ],
-                spacing: 12
-            ) {
-                ForEach(visibleWorks) { work in
-                    WorkCard(
-                        work: work,
-                        coverURL: coverURLs[work.id],
-                        density: .detail,
-                        onTap: { selectedWork = work },
-                        onContextAction: contextRouter.handle,
-                        favouriteLabel: favouriteLabel,
-                        appliesBlocklistBadge: true
-                    )
-                    .frame(maxWidth: .infinity)
-                    .gridCellAnchor(.top)
+            if effectiveLayoutMode == .list {
+                LazyVStack(spacing: 16) {
+                    ForEach(visibleWorks) { work in
+                        similarWorkCard(work, coverURL: coverURLs[work.id], layoutMode: .list)
+                    }
                 }
+                .padding(.horizontal, 14)
+            } else {
+                // 网格项必须显式顶部对齐，单元格自身的 frame 对齐不能保证同一行封面对齐。
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 12, alignment: .top),
+                        GridItem(.flexible(), spacing: 12, alignment: .top)
+                    ],
+                    spacing: 12
+                ) {
+                    ForEach(visibleWorks) { work in
+                        similarWorkCard(work, coverURL: coverURLs[work.id], layoutMode: .grid)
+                            .gridCellAnchor(.top)
+                    }
+                }
+                .padding(.horizontal, 14)
             }
-            .padding(.horizontal, 14)
 
         }
+    }
+
+    private func similarWorkCard(_ work: Work, coverURL: URL?, layoutMode: WorkCardLayoutMode) -> some View {
+        WorkCard(
+            work: work,
+            coverURL: coverURL,
+            density: effectiveDensity,
+            layoutMode: layoutMode,
+            onTap: { selectedWork = work },
+            onContextAction: contextRouter.handle,
+            favouriteLabel: favouriteLabel,
+            appliesBlocklistBadge: true
+        )
+        .frame(maxWidth: .infinity)
     }
 
     private var paginationFooter: some View {

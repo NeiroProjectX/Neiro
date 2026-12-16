@@ -7,6 +7,20 @@ struct EndpointSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(APIClient.pureOfflineModeKey) private var isPureOfflineMode = false
     @State private var networkRoute = NetworkRouteManager.shared
+    @State private var selfHostedStore = SelfHostedServerStore.shared
+    @State private var editorTarget: SelfHostedEditorTarget?
+
+    private enum SelfHostedEditorTarget: Identifiable {
+        case add
+        case edit(SelfHostedServerProfile)
+
+        var id: String {
+            switch self {
+            case .add: return "add"
+            case .edit(let server): return server.id.uuidString
+            }
+        }
+    }
 
     var body: some View {
         @Bindable var route = networkRoute
@@ -18,6 +32,10 @@ struct EndpointSettingsView: View {
                 Color.clear.frame(height: 16)
                 proxyModeSection
                 Color.clear.frame(height: 16)
+                selfHostedPanel
+                    .opacity(isPureOfflineMode ? 0.45 : 1.0)
+                    .disabled(isPureOfflineMode)
+                Color.clear.frame(height: 16)
                 endpointPanel
                     .opacity(isPureOfflineMode ? 0.45 : 1.0)
                     .disabled(isPureOfflineMode)
@@ -26,7 +44,6 @@ struct EndpointSettingsView: View {
                     .opacity(isPureOfflineMode ? 0.45 : 1.0)
                     .disabled(isPureOfflineMode)
                 Color.clear.frame(height: 16)
-                retestButton
             }
             .miniPlayerContentPadding()
         }
@@ -35,15 +52,38 @@ struct EndpointSettingsView: View {
         .neiroSoftTopOverscroll()
         .transparentHeader(.secondary, NeiroLocalization.string("网络代理")) { dismiss() }
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
-        .onAppear {
-            if !isPureOfflineMode {
-                store.startMeasurement()
-                networkRoute.startExternalMeasurement()
+        .sheet(item: $editorTarget) { target in
+            switch target {
+            case .add:
+                SelfHostedServerEditorSheet()
+            case .edit(let server):
+                SelfHostedServerEditorSheet(existingServer: server)
             }
+        }
+        .onAppear {
+            triggerActiveRouteMeasurementIfNeeded()
         }
         .onDisappear {
             store.cancelMeasurement()
             networkRoute.cancelExternalMeasurement()
+            selfHostedStore.cancelMeasurement()
+        }
+        .onChange(of: networkRoute.proxyMode) { _, _ in
+            networkRoute.clearExternalLatencies()
+        }
+    }
+
+    /// 仅按需探测当前激活数据源，避免打开代理页时向全部外部站点盲目并发请求。
+    private func triggerActiveRouteMeasurementIfNeeded() {
+        guard !isPureOfflineMode else { return }
+        if selfHostedStore.isEnabled && selfHostedStore.isSelfHostedActive {
+            if selfHostedStore.snapshots.isEmpty {
+                selfHostedStore.startMeasurement()
+            }
+        } else if store.snapshots.isEmpty {
+            store.startMeasurement()
+        } else {
+            store.startRoutingMeasurementIfNeeded()
         }
     }
 
@@ -51,10 +91,7 @@ struct EndpointSettingsView: View {
 
     private var offlineModeSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(NeiroLocalization.string("离线模式"))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .padding(.horizontal, 4)
+            NeiroSectionHeader(verbatim: NeiroLocalization.string("离线模式"))
 
             HStack(spacing: 12) {
                 Image(systemName: "airplane")
@@ -98,9 +135,9 @@ struct EndpointSettingsView: View {
                         if newValue {
                             store.cancelMeasurement()
                             networkRoute.cancelExternalMeasurement()
+                            selfHostedStore.cancelMeasurement()
                         } else {
-                            store.startMeasurement()
-                            networkRoute.startExternalMeasurement()
+                            triggerActiveRouteMeasurementIfNeeded()
                         }
                     }
             }
@@ -116,10 +153,7 @@ struct EndpointSettingsView: View {
     private var proxyModeSection: some View {
         @Bindable var route = networkRoute
         return VStack(alignment: .leading, spacing: 10) {
-            Text(NeiroLocalization.string("网络代理"))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .padding(.horizontal, 4)
+            NeiroSectionHeader(verbatim: NeiroLocalization.string("网络代理"))
 
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
@@ -268,11 +302,20 @@ struct EndpointSettingsView: View {
     }
 
     private var endpointPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(NeiroLocalization.string("主站镜像"))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .padding(.horizontal, 4)
+        let isMeasuring = store.state == .measuring
+        return VStack(alignment: .leading, spacing: 10) {
+            NeiroSectionHeader(verbatim: NeiroLocalization.string("主站镜像")) {
+                Button {
+                    store.startMeasurement()
+                } label: {
+                    Text(NeiroLocalization.string(isMeasuring ? "测速中…" : "测速"))
+                }
+                .buttonStyle(NeiroCompactTextActionStyle(
+                    tint: isMeasuring ? NeiroTheme.textTertiary : NeiroTheme.accentText
+                ))
+                .disabled(isMeasuring || isPureOfflineMode)
+                .accessibilityLabel(NeiroLocalization.string("测速"))
+            }
             VStack(spacing: 0) {
                 autoRow
                 Divider().padding(.leading, 44)
@@ -291,75 +334,93 @@ struct EndpointSettingsView: View {
     // MARK: - 外部音源
 
     private var externalSourcesPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(NeiroLocalization.string("外部音源"))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(NeiroTheme.textSecondary)
-                .padding(.horizontal, 4)
+        let isMeasuringAll = networkRoute.isMeasuringExternal
+        return VStack(alignment: .leading, spacing: 10) {
+            NeiroSectionHeader(verbatim: NeiroLocalization.string("外部音源")) {
+                Button {
+                    networkRoute.startExternalMeasurement()
+                } label: {
+                    Text(NeiroLocalization.string(isMeasuringAll ? "测速中…" : "测速"))
+                }
+                .buttonStyle(NeiroCompactTextActionStyle(
+                    tint: isMeasuringAll ? NeiroTheme.textTertiary : NeiroTheme.accentText
+                ))
+                .disabled(isMeasuringAll || isPureOfflineMode)
+                .accessibilityLabel(NeiroLocalization.string("测速"))
+            }
 
             VStack(spacing: 0) {
                 ForEach(Array(ExternalSourcePingItem.allSites.enumerated()), id: \.element.id) { idx, site in
-                    HStack(alignment: .center, spacing: 12) {
-                        Text(site.badgeText)
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .tracking(0.3)
-                            .foregroundStyle(NeiroTheme.textPrimary)
-                            .frame(width: 26, height: 26)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(NeiroTheme.controlFill)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.5)
-                            )
+                    let isSiteMeasuring = networkRoute.isMeasuringExternalSite(site.id)
+                    Button {
+                        networkRoute.measureExternalSite(site)
+                    } label: {
+                        HStack(alignment: .center, spacing: 12) {
+                            Text(site.badgeText)
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .tracking(0.3)
+                                .foregroundStyle(NeiroTheme.textSecondary)
+                                .frame(width: 26, height: 26)
 
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(site.name)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(NeiroTheme.textPrimary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(site.name)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(NeiroTheme.textPrimary)
 
-                            HStack(spacing: 4) {
-                                if let ping = networkRoute.externalLatencies[site.id] {
-                                    Circle()
-                                        .fill(ping.isOK ? NeiroTheme.successText : NeiroTheme.dangerText)
-                                        .frame(width: 6, height: 6)
-                                    Text(NeiroLocalization.string(ping.isOK ? "连通" : "连通失败"))
-                                        .font(.caption2)
-                                        .foregroundStyle(ping.isOK ? NeiroTheme.successText : NeiroTheme.dangerText)
-                                    if ping.isOK {
-                                        Text("·")
+                                HStack(spacing: 4) {
+                                    if let ping = networkRoute.externalLatencies[site.id] {
+                                        Circle()
+                                            .fill(ping.isOK ? NeiroTheme.successText : NeiroTheme.dangerText)
+                                            .frame(width: 6, height: 6)
+                                        Text(NeiroLocalization.string(ping.isOK ? "连通" : "连通失败"))
+                                            .font(.caption2)
+                                            .foregroundStyle(ping.isOK ? NeiroTheme.successText : NeiroTheme.dangerText)
+                                        if ping.isOK {
+                                            Text("·")
+                                                .font(.caption2)
+                                                .foregroundStyle(NeiroTheme.textTertiary)
+                                            Text(NeiroLocalization.string("业务正常"))
+                                                .font(.caption2)
+                                                .foregroundStyle(NeiroTheme.textSecondary)
+                                        }
+                                    } else {
+                                        Circle()
+                                            .fill(NeiroTheme.textTertiary)
+                                            .frame(width: 6, height: 6)
+                                        Text(NeiroLocalization.string("未测速"))
                                             .font(.caption2)
                                             .foregroundStyle(NeiroTheme.textTertiary)
-                                        Text(NeiroLocalization.string("业务正常"))
-                                            .font(.caption2)
-                                            .foregroundStyle(NeiroTheme.textSecondary)
                                     }
-                                } else {
-                                    Circle()
-                                        .fill(NeiroTheme.textTertiary)
-                                        .frame(width: 6, height: 6)
-                                    Text(NeiroLocalization.string("未测速"))
-                                        .font(.caption2)
-                                        .foregroundStyle(NeiroTheme.textTertiary)
                                 }
                             }
-                        }
 
-                        Spacer()
+                            Spacer(minLength: 8)
 
-                        if let ping = networkRoute.externalLatencies[site.id], ping.isOK {
-                            Text(String(format: "%d ms", Int(ping.latency * 1000)))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(NeiroTheme.textTertiary)
-                        } else {
-                            Text("—")
-                                .font(.caption)
-                                .foregroundStyle(NeiroTheme.textTertiary)
+                            if isSiteMeasuring {
+                                Text(NeiroLocalization.string("测速中…"))
+                                    .font(.caption)
+                                    .foregroundStyle(NeiroTheme.textTertiary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            } else if let ping = networkRoute.externalLatencies[site.id], ping.isOK {
+                                Text(EndpointSettingsPresentation.latencyText(ping.latency))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(EndpointColors.bandColor(
+                                        EndpointSettingsPresentation.latencyBand(latency: ping.latency)
+                                    ))
+                            } else {
+                                Text("—")
+                                    .font(.caption)
+                                    .foregroundStyle(NeiroTheme.textTertiary)
+                            }
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
+                    .buttonStyle(.plain)
+                    .disabled(isPureOfflineMode || isMeasuringAll || isSiteMeasuring)
 
                     if idx < ExternalSourcePingItem.allSites.count - 1 {
                         Divider().padding(.leading, 52)
@@ -371,13 +432,191 @@ struct EndpointSettingsView: View {
         .padding(.horizontal, 20)
     }
 
+    // MARK: - 自建服务器
+
+    private var selfHostedPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            NeiroSectionHeader(verbatim: NeiroLocalization.string("自建服务器")) {
+                if selfHostedStore.isEnabled {
+                    HStack(spacing: 14) {
+                        if !selfHostedStore.servers.isEmpty {
+                            Button {
+                                selfHostedStore.startMeasurement()
+                            } label: {
+                                Text(NeiroLocalization.string(selfHostedStore.isMeasuring ? "测速中…" : "测速"))
+                            }
+                            .buttonStyle(NeiroCompactTextActionStyle(
+                                tint: selfHostedStore.isMeasuring ? NeiroTheme.textTertiary : NeiroTheme.textSecondary
+                            ))
+                            .disabled(selfHostedStore.isMeasuring || isPureOfflineMode)
+                            .accessibilityLabel(NeiroLocalization.string("测速"))
+                        }
+
+                        Button(NeiroLocalization.string("添加")) {
+                            editorTarget = .add
+                        }
+                        .buttonStyle(NeiroCompactTextActionStyle())
+                    }
+                }
+            }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Image(systemName: "rectangle.connected.to.line.below")
+                        .font(.system(size: 18))
+                        .foregroundStyle(selfHostedStore.isEnabled ? NeiroTheme.accentCrimson : NeiroTheme.textSecondary)
+                        .frame(width: 26, height: 26)
+
+                    Text(NeiroLocalization.string("自建 Kikoeru"))
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.textPrimary)
+
+                    Spacer()
+
+                    Toggle("", isOn: Binding(
+                        get: { selfHostedStore.isEnabled },
+                        set: { enabled in
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                selfHostedStore.setEnabled(enabled)
+                            }
+                            if enabled && !isPureOfflineMode {
+                                selfHostedStore.startMeasurement()
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(NeiroTheme.accentCrimson)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(minHeight: 44)
+
+                if selfHostedStore.isEnabled {
+                    if selfHostedStore.servers.isEmpty {
+                        Divider().padding(.leading, 52)
+                        Button {
+                            editorTarget = .add
+                        } label: {
+                            Text(NeiroLocalization.string("暂未添加服务器"))
+                                .font(.subheadline)
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        ForEach(selfHostedStore.servers) { server in
+                            Divider().padding(.leading, 52)
+                            selfHostedServerRow(server)
+                        }
+                    }
+                }
+            }
+            .neiroCardSurface(cornerRadius: 12)
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private func selfHostedServerRow(_ server: SelfHostedServerProfile) -> some View {
+        let snapshot = selfHostedStore.snapshots[server.id]
+        let trimmedUser = server.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return Button {
+            editorTarget = .edit(server)
+        } label: {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "server.rack")
+                    .font(.system(size: 18))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .frame(width: 26, height: 26)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(server.displayName)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(NeiroTheme.textPrimary)
+                        .lineLimit(1)
+
+                    HStack(spacing: 4) {
+                        if let snapshot {
+                            Circle()
+                                .fill(snapshot.isReachable ? NeiroTheme.successText : NeiroTheme.dangerText)
+                                .frame(width: 6, height: 6)
+                            Text(NeiroLocalization.string(snapshot.isReachable ? "连通" : "连通失败"))
+                                .font(.caption2)
+                                .foregroundStyle(snapshot.isReachable ? NeiroTheme.successText : NeiroTheme.dangerText)
+                            Text("·")
+                                .font(.caption2)
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                            if snapshot.isReachable {
+                                let requiresAuth = snapshot.requiresAuth ?? server.requiresAuth
+                                let authStateKey = requiresAuth
+                                    ? (selfHostedStore.hasSavedToken(forServerID: server.id) ? "已登录" : "需登录")
+                                    : "免密"
+                                Text(NeiroLocalization.string(authStateKey))
+                                    .font(.caption2)
+                                    .foregroundStyle(NeiroTheme.textSecondary)
+                                if requiresAuth, !trimmedUser.isEmpty {
+                                    Text("·")
+                                        .font(.caption2)
+                                        .foregroundStyle(NeiroTheme.textTertiary)
+                                    Text(trimmedUser)
+                                        .font(.caption2)
+                                        .foregroundStyle(NeiroTheme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            } else {
+                                Text(NeiroLocalization.string(snapshot.errorKey ?? "不可达"))
+                                    .font(.caption2)
+                                    .foregroundStyle(NeiroTheme.textSecondary)
+                            }
+                        } else {
+                            Circle()
+                                .fill(NeiroTheme.textTertiary)
+                                .frame(width: 6, height: 6)
+                            Text(NeiroLocalization.string("未测速"))
+                                .font(.caption2)
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if selfHostedStore.isMeasuring {
+                    Text(NeiroLocalization.string("测速中…"))
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if let snapshot, snapshot.isReachable {
+                    Text(EndpointSettingsPresentation.latencyText(snapshot.latency))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(EndpointColors.bandColor(
+                            EndpointSettingsPresentation.latencyBand(latency: snapshot.latency)
+                        ))
+                } else {
+                    Text("—")
+                        .font(.caption)
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(server.displayName)
+        .accessibilityHint(NeiroLocalization.string("编辑服务器"))
+    }
+
     private var endpointRowsData: [EndpointID] { EndpointID.allCases }
 
     private var autoRow: some View {
-        let isAuto = store.selectionMode.allowsAutomaticSwitch
-        let effectiveID = store.effectiveEndpointID
+        let isAuto = !selfHostedStore.isSelfHostedActive && store.selectionMode.allowsAutomaticSwitch
+        let effectiveID = selfHostedStore.isSelfHostedActive ? nil : store.effectiveEndpointID
         let effectiveName = effectiveID.map { EndpointSettingsPresentation.displayName(for: $0) }
         return Button {
+            selfHostedStore.selectOfficialCluster()
             store.setAuto()
         } label: {
             endpointRowLabel(
@@ -389,6 +628,7 @@ struct EndpointSettingsView: View {
                 },
                 isSelected: isAuto,
                 latency: nil,
+                isMeasuring: false,
                 snapshot: nil,
                 lastSuccess: nil,
                 showsStatus: false
@@ -409,12 +649,13 @@ struct EndpointSettingsView: View {
 
     /// 手动选择固定端点，不随自动测速结果切换。
     private func manualRow(_ id: EndpointID) -> some View {
-        let isManual = store.selectionMode.pinnedEndpointID == id
-        let isEffective = store.effectiveEndpointID == id
+        let isManual = !selfHostedStore.isSelfHostedActive && store.selectionMode.pinnedEndpointID == id
+        let isEffective = !selfHostedStore.isSelfHostedActive && store.effectiveEndpointID == id
         let snapshot = store.snapshot(for: id)
         let lastSuccess = store.lastSuccessAt(for: id)
         let latency = snapshot.flatMap { $0.failure == .none ? $0.latency : nil }
         return Button {
+            selfHostedStore.selectOfficialCluster()
             store.setManual(id)
         } label: {
             endpointRowLabel(
@@ -424,6 +665,7 @@ struct EndpointSettingsView: View {
                 subtitle: nil,
                 isSelected: isManual,
                 latency: latency,
+                isMeasuring: store.state == .measuring,
                 snapshot: snapshot,
                 lastSuccess: lastSuccess,
                 showsStatus: true
@@ -443,59 +685,6 @@ struct EndpointSettingsView: View {
     }
 
 
-    private var retestButton: some View {
-        let isMeasuring = store.state == .measuring || networkRoute.isMeasuringExternal
-        return VStack(spacing: 8) {
-            Button {
-                store.startMeasurement()
-                networkRoute.startExternalMeasurement()
-            } label: {
-                HStack(spacing: 8) {
-                    if isMeasuring {
-                        ProgressView()
-                            .tint(.white)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 16, weight: .semibold))
-                    }
-                    Text(isPureOfflineMode ? NeiroLocalization.string("已阻断网络请求") : NeiroLocalization.string("重新测速"))
-                        .font(.body.weight(.semibold))
-                }
-                .foregroundStyle(isPureOfflineMode ? NeiroTheme.textTertiary : Color.white)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 44)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isPureOfflineMode ? NeiroTheme.controlFill : NeiroTheme.accentCrimson)
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(isMeasuring || isPureOfflineMode)
-            .accessibilityLabel(NeiroLocalization.string("重新测速"))
-            .accessibilityHint(isMeasuring ? "正在测速中" : "并发探测端点与外部音源")
-
-            if isPureOfflineMode {
-                Text(NeiroLocalization.string("离线模式下已停止测速"))
-                    .font(.caption)
-                    .foregroundStyle(NeiroTheme.textTertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else if let measuredAt = store.lastSuccessAt {
-                Text(String(format: NeiroLocalization.string("最近成功：%@"), EndpointSettingsPresentation.relativeTime(measuredAt)))
-                    .font(.caption)
-                    .foregroundStyle(NeiroTheme.textTertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel("最近成功时间 \(EndpointSettingsPresentation.relativeTime(measuredAt))")
-            } else {
-                Text(NeiroLocalization.string("尚未完成测速"))
-                    .font(.caption)
-                    .foregroundStyle(NeiroTheme.textTertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(.horizontal, 20)
-    }
-
-
     /// 显示端点状态；自动选择摘要隐藏延迟与重复状态，避免将自动模式误读为独立端点。
     @ViewBuilder
     private func endpointRowLabel(
@@ -505,6 +694,7 @@ struct EndpointSettingsView: View {
         subtitle: String?,
         isSelected: Bool,
         latency: TimeInterval?,
+        isMeasuring: Bool,
         snapshot: EndpointHealthSnapshot?,
         lastSuccess: Date?,
         showsStatus: Bool
@@ -529,14 +719,10 @@ struct EndpointSettingsView: View {
                     statusLine(snapshot: snapshot, lastSuccess: lastSuccess)
                 }
             }
-            if showsStatus {
-                Spacer(minLength: 8)
-            } else {
-                Spacer(minLength: 8)
-            }
+            Spacer(minLength: 8)
             HStack(alignment: .center, spacing: 8) {
                 if showsStatus {
-                    latencyView(latency: latency)
+                    latencyView(latency: latency, isMeasuring: isMeasuring)
                 }
                 Image(systemName: isSelected ? "checkmark" : "circle")
                     .font(.system(size: 12, weight: .bold))
@@ -605,15 +791,9 @@ struct EndpointSettingsView: View {
                 Text("连通失败").foregroundStyle(EndpointColors.segmentColor(.connectivityFail))
             }
         case .businessOK:
-            HStack(spacing: 3) {
-                Circle().fill(EndpointColors.segmentColor(.businessOK)).frame(width: 6, height: 6)
-                Text("业务正常").foregroundStyle(EndpointColors.segmentColor(.businessOK))
-            }
+            Text("业务正常").foregroundStyle(EndpointColors.segmentColor(.businessOK))
         case .businessFail:
-            HStack(spacing: 3) {
-                Circle().fill(EndpointColors.segmentColor(.businessFail)).frame(width: 6, height: 6)
-                Text("业务不可用").foregroundStyle(EndpointColors.segmentColor(.businessFail))
-            }
+            Text("业务不可用").foregroundStyle(EndpointColors.segmentColor(.businessFail))
         case .failure(let category):
             Text(EndpointSettingsPresentation.failureText(category))
                 .foregroundStyle(EndpointColors.segmentColor(.failure(category)))
@@ -625,21 +805,27 @@ struct EndpointSettingsView: View {
         }
     }
 
-    /// 健康时显示延迟，失败原因统一由状态行展示。
+    /// 健康时显示延迟；测速阶段以紧凑文字展示“测速中…”，不用菊花转圈。
     @ViewBuilder
-    private func latencyView(latency: TimeInterval?) -> some View {
-        if let latency {
+    private func latencyView(latency: TimeInterval?, isMeasuring: Bool) -> some View {
+        if isMeasuring {
+            Text(NeiroLocalization.string("测速中…"))
+                .font(.caption)
+                .foregroundStyle(NeiroTheme.textTertiary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        } else if let latency {
             Text(EndpointSettingsPresentation.latencyText(latency))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(EndpointColors.bandColor(
                     EndpointSettingsPresentation.latencyBand(latency: latency)
                 ))
-                .frame(maxWidth: 60, alignment: .trailing)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         } else {
             Text("—")
                 .font(.caption)
                 .foregroundStyle(NeiroTheme.textTertiary)
-                .frame(maxWidth: 60, alignment: .trailing)
         }
     }
 }

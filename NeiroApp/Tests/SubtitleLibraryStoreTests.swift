@@ -1553,6 +1553,44 @@ final class SubtitleLibraryStoreTests: XCTestCase {
         try await env.store.registerPlaybackWorkIfRelevant(matching)
         XCTAssertEqual(env.store.revision, revisionAfterAssoc, "已关联且标题一致时重复播放应直接跳过写盘")
     }
+
+    func testResolutionAcceptsSandboxedLocalWorkFileURLsAndRebasesContainerUUID() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SubtitleFileRoute-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let worksDir = root
+            .appendingPathComponent(LocalAudioSource.libraryFolderName, isDirectory: true)
+            .appendingPathComponent(LocalAudioSource.worksFolderName, isDirectory: true)
+        let workID = UUID()
+        let subtitleFile = worksDir
+            .appendingPathComponent(workID.uuidString, isDirectory: true)
+            .appendingPathComponent("Files", isDirectory: true)
+            .appendingPathComponent("01.lrc", isDirectory: false)
+        try FileManager.default.createDirectory(at: subtitleFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try verse.write(to: subtitleFile)
+
+        let outsideFile = root.appendingPathComponent("outside.lrc", isDirectory: false)
+        try verse.write(to: outsideFile)
+
+        let store = SubtitleLibraryStore(
+            directory: root.appendingPathComponent("Subtitles", isDirectory: true),
+            importService: SubtitleImportService(),
+            localWorksDirectory: worksDir
+        )
+        let ctx = SubtitleTrackContext(workID: -999, sourceID: nil, relativePath: ["01.wav"], trackHash: "local/h1", duration: 10)
+
+        let staleOldURL = URL(fileURLWithPath: "/var/mobile/Containers/Data/Application/OLD-UUID/Library/Application Support/\(LocalAudioSource.libraryFolderName)/\(LocalAudioSource.worksFolderName)/\(workID.uuidString)/Files/01.lrc").absoluteString
+        let resolved = store.resolution(for: ctx, remoteURL: staleOldURL)
+        XCTAssertEqual(resolved.status, .ready)
+        guard case .remote(let resolvedURL, _) = resolved.source else {
+            return XCTFail("本地导入作品的沙盒字幕 file:// 地址应直接解析成功")
+        }
+        XCTAssertEqual(URL(string: resolvedURL)?.standardizedFileURL.resolvingSymlinksInPath().path,
+                       subtitleFile.standardizedFileURL.resolvingSymlinksInPath().path)
+
+        let outside = store.resolution(for: ctx, remoteURL: outsideFile.absoluteString)
+        XCTAssertEqual(outside.status, .none)
+        XCTAssertNil(outside.source, "Works 沙盒之外的 file:// 地址不得作为字幕源放行")
+    }
 }
 
 private final class PartialBatchTracker: @unchecked Sendable {

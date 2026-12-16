@@ -79,8 +79,14 @@ struct ExternalWorkLinks {
            let url = Self.webURL(URL(string: value)) {
             return url
         }
-        guard isExternalSource, let rj = ExternalRJPattern.normalized(displayID ?? "") else { return nil }
-        return URL(string: "https://www.dlsite.com/maniax/work/=/product_id/\(rj).html")
+        guard isExternalSource, let code = ExternalRJPattern.normalizedCatalogCode(displayID ?? "") else { return nil }
+        let site: String
+        switch code.prefix(2) {
+        case "VJ": site = "pro"
+        case "BJ": site = "books"
+        default: site = "maniax"
+        }
+        return URL(string: "https://www.dlsite.com/\(site)/work/=/product_id/\(code).html")
     }
 }
 
@@ -95,6 +101,7 @@ struct PlayerMenuSnapshot: Equatable {
     /// 外部音源作品页；非空时分享与复制都指向该地址。
     var sourcePageURL: URL? = nil
     var isExternalSource = false
+    var isLocalSource = false
     var detailLoadError: String? = nil
     var hasAudioChapters = false
 
@@ -102,9 +109,9 @@ struct PlayerMenuSnapshot: Equatable {
         ExternalWorkLinks(workID: workID, displayID: displayID,
                           sourceURLString: sourceURLString,
                           sourcePageURL: sourcePageURL,
-                          isExternalSource: isExternalSource)
+                          isExternalSource: isExternalSource || isLocalSource)
     }
-    var canonicalURL: URL? { links.canonicalURL }
+    var canonicalURL: URL? { isLocalSource ? nil : links.canonicalURL }
     var dlsiteURL: URL? { links.dlsiteURL }
     var canViewDetail: Bool { hasCurrentWork || (isExternalSource && detailLoadError != nil) }
     var canCopy: Bool { canonicalURL != nil }
@@ -115,6 +122,14 @@ struct PlayerMenuSnapshot: Equatable {
     static func current(track: AudioTrack?, work: Work?, detailLoadError: String? = nil) -> Self {
         let request = PlayerWorkRequest(track: track)
         let matchingWork = work.flatMap { request?.matches($0) == true ? $0 : nil }
+        if request?.isLocalSource == true {
+            return Self(workID: track?.workId,
+                        displayID: matchingWork?.sourceId ?? track?.sourceId,
+                        sourceURLString: nil,
+                        hasCurrentWork: matchingWork != nil,
+                        isLocalSource: true,
+                        detailLoadError: detailLoadError)
+        }
         if request?.isExternalSource == true {
             return Self(workID: track?.workId,
                         displayID: track?.sourceMount?.catalogRJ,

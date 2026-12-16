@@ -110,6 +110,7 @@ struct PlayerPagingContainer<Main: View, PageContent: View>: View {
     @GestureState private var dragGestureActive = false
     @State private var gestureGeneration: UInt64 = 0
     @State private var dragSettledDown = false
+    @State private var verticalVelocityTracker = PlayerDragVelocityTracker()
 
     init(pageSize: CGSize,
          pages: [PlayerPageDescriptor],
@@ -163,20 +164,20 @@ struct PlayerPagingContainer<Main: View, PageContent: View>: View {
         .onChange(of: dragGestureActive) { wasActive, isActive in
             if isActive {
                 dragSettledDown = false
-            } else if wasActive {
+            } else if wasActive && !dragSettledDown {
                 scheduleCancelledDragRecovery()
             }
         }
         .onChange(of: coordinator.phase) { _, phase in
             if phase != .expanded {
-                dragOwner = .idle
-                dragSettledDown = true
+                if dragOwner != .idle { dragOwner = .idle }
+                if !dragSettledDown { dragSettledDown = true }
             }
         }
         .onChange(of: isInteractionEnabled) { _, enabled in
             if !enabled {
-                dragOwner = .idle
-                dragSettledDown = true
+                if dragOwner != .idle { dragOwner = .idle }
+                if !dragSettledDown { dragSettledDown = true }
                 coordinator.cancelBounceForNewDrag()
             }
         }
@@ -208,13 +209,17 @@ struct PlayerPagingContainer<Main: View, PageContent: View>: View {
 
                 switch dragOwner {
                 case .vertical:
+                    let releaseVelocity = max(max(0, value.velocity.height), verticalVelocityTracker.velocity())
+                    verticalVelocityTracker.reset()
                     coordinator.endVerticalDrag(
                         effectiveY: PlayerVerticalDragMetrics.effectiveDisplacement(value.translation.height),
                         screenHeight: verticalDismissDistance,
                         effectivePredictedY: PlayerVerticalDragMetrics.effectiveDisplacement(
-                            value.predictedEndTranslation.height)
+                            value.predictedEndTranslation.height),
+                        velocityY: releaseVelocity
                     )
                 case .idle:
+                    verticalVelocityTracker.reset()
                     // 手势未认领任何方向：只有正处于未完成的翻页中才需要归位。
                     if coordinator.isPaging
                         || coordinator.pagingProgress != CGFloat(coordinator.currentPageIndex) {
@@ -239,6 +244,7 @@ struct PlayerPagingContainer<Main: View, PageContent: View>: View {
               value.translation.height >= abs(value.translation.width) * 1.5 else { return }
 
         dragOwner = .vertical
+        verticalVelocityTracker.record(value.translation.height, time: value.time.timeIntervalSinceReferenceDate)
         var transaction = Transaction()
         transaction.animation = nil
         withTransaction(transaction) {
@@ -273,13 +279,9 @@ struct PlayerEdgeChevronBadge: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(NeiroTheme.textTertiary.opacity(0.7))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(NeiroTheme.textTertiary.opacity(0.68))
                 .frame(width: 14, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(NeiroTheme.controlFill.opacity(0.22))
-                )
                 .contentShape(Rectangle())
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
@@ -320,6 +322,17 @@ enum PlayerPreferencesKeys {
     static let halfSheetPanelEnabled = "playerHalfSheetEnabled"
     static let pageOrder = "playerPageOrder"
     static let disabledPages = "playerDisabledPages"
+    static let seekStepSeconds = "neiro.audioPreferences.seekStepSeconds"
+    static let sleepFadeOutEnabled = "neiro.audioPreferences.sleepFadeOutEnabled"
+    static let rewindOnInterruption = "neiro.audioPreferences.rewindOnInterruption"
+    static let systemVolumeEnabled = "neiro.audioPreferences.systemVolumeEnabled"
+    static let blockSpeakerPlayback = "neiro.audioPreferences.blockSpeakerPlayback"
+
+    static let supportedSeekSteps: [Int] = [5, 15, 30]
+
+    static func normalizedSeekStep(_ value: Int) -> Int {
+        supportedSeekSteps.contains(value) ? value : 15
+    }
 }
 
 enum PlayerPagePreferences {

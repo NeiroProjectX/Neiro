@@ -6,6 +6,7 @@ enum TrackTitleFormatter {
     /// 已知音频/字幕扩展名（小写）。新增扩展名在此维护，保持显示层单一来源。
     private static let knownExtensions: Set<String> = [
         "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "wma",
+        "m3u8",
         "vtt", "srt", "lrc",
     ]
 

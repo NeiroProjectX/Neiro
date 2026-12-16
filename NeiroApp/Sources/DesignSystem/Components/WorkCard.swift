@@ -2,6 +2,16 @@ import SwiftUI
 import UIKit
 
 
+private struct WeakDashedUnderlineShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let y = rect.maxY - 0.5
+        path.move(to: CGPoint(x: rect.minX, y: y))
+        path.addLine(to: CGPoint(x: rect.maxX, y: y))
+        return path
+    }
+}
+
 /// 为弱相关标签绘制点状下划线，与普通标签区分。
 struct WeakTagUnderlineModifier: ViewModifier {
     let isActive: Bool
@@ -11,20 +21,11 @@ struct WeakTagUnderlineModifier: ViewModifier {
     func body(content: Content) -> some View {
         if isActive {
             content.overlay(alignment: .bottom) {
-                Canvas { context, size in
-                    var path = Path()
-                    let y = size.height - 0.5
-                    path.move(to: CGPoint(x: 0, y: y))
-                    path.addLine(to: CGPoint(x: size.width, y: y))
-                    context.stroke(
-                        path,
-                        with: .color(color.opacity(0.6)),
-                        style: StrokeStyle(lineWidth: 1, dash: [1.5, 2])
-                    )
-                }
-                .frame(height: 1)
-                .padding(.horizontal, horizontalPadding)
-                .padding(.bottom, 1)
+                WeakDashedUnderlineShape()
+                    .stroke(color.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [1.5, 2]))
+                    .frame(height: 1)
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.bottom, 1)
             }
         } else {
             content
@@ -56,10 +57,15 @@ private struct WorkCardContextMenuModifier: ViewModifier {
     var favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil
     var onRefreshMetadata: ((Work) -> Void)? = nil
     var onRefreshMainSiteWork: (() -> Void)? = nil
+    var onRematchLocalWork: ((Work) -> Void)? = nil
+    var onRemoveLocalWork: ((Work) -> Void)? = nil
     var artworkBottomLeading: AnyView? = nil
     var artworkTopLeading: AnyView? = nil
+    var cornerSourceCode: String? = nil
     var coverImage: RemoteImageSeed? = nil
     var coverReloadToken: Int = 0
+    var hidesSourceBadgeInCard: Bool = false
+    var appliesBlocklistBadge: Bool = false
     @Environment(BlocklistStore.self) private var blocklist
     @State private var blockError: String?
     @State private var isPresented = false
@@ -67,9 +73,13 @@ private struct WorkCardContextMenuModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .buttonStyle(WorkCardActivationStyle(onLongPress: { isPresented = true }))
-            .neiroCompactPopover(isPresented: $isPresented, preview: AnyView(menuPreview),
-                                 presentationStyle: .work, appearance: .compactActions) {
-                menuButtons
+            .neiroCompactPopover(isPresented: $isPresented,
+                                 preview: isPresented ? AnyView(menuPreview) : nil,
+                                 presentationStyle: .work,
+                                 appearance: .compactActions) {
+                if isPresented {
+                    menuButtons
+                }
             }
             .accessibilityAction(named: Text("更多操作")) { isPresented = true }
             .floatingConfirmation(
@@ -87,8 +97,11 @@ private struct WorkCardContextMenuModifier: ViewModifier {
     private var menuPreview: some View {
         WorkCardContent(work: work, coverURL: coverURL, density: .detail,
                         artworkBottomLeading: artworkBottomLeading, artworkTopLeading: artworkTopLeading,
+                        cornerSourceCode: cornerSourceCode,
                         showsFullTitle: true, initialCoverImage: coverImage,
-                        coverReloadToken: coverReloadToken, isMenuPreview: true)
+                        coverReloadToken: coverReloadToken, isMenuPreview: true,
+                        hidesSourceBadgeInCard: hidesSourceBadgeInCard,
+                        appliesBlocklistBadge: appliesBlocklistBadge)
             .padding(10)
             .frame(maxWidth: 320, alignment: .leading)
     }
@@ -99,44 +112,68 @@ private struct WorkCardContextMenuModifier: ViewModifier {
 
     @ViewBuilder
     private var menuButtons: some View {
-        if let callback {
-            ForEach(availableActions, id: \.self) { action in
-                let favourite = action == .favourite ? favouriteLabel?(work) : nil
-                NeiroMenuButton(LocalizedStringKey(favourite?.title ?? action.title),
-                                systemImage: favourite?.image ?? action.systemImage, trailingImage: true) {
-                    callback(work, action)
-                }
-                .disabled((favourite?.disabled ?? false) || (action == .copyRJ && !hasRealRJ))
-                Divider()
+        if work.isLocalImported {
+            NeiroMenuButton("复制标题", systemImage: "doc.on.doc", trailingImage: true) {
+                callback?(work, .copyTitle)
             }
-        }
-        if work.sourceMount != nil {
+            if work.hasRealRJ {
+                Divider()
+                NeiroMenuButton("复制 RJ 号", systemImage: "number", trailingImage: true) {
+                    callback?(work, .copyRJ)
+                }
+            }
             if let onRefreshMetadata {
+                Divider()
                 NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath", trailingImage: true) {
                     onRefreshMetadata(work)
                 }
+            }
+            if let onRematchLocalWork {
+                Divider()
+                NeiroMenuButton("重新匹配", systemImage: "text.magnifyingglass", trailingImage: true) {
+                    onRematchLocalWork(work)
+                }
+            }
+            if let onRemoveLocalWork {
+                Divider()
+                NeiroMenuButton("移除作品", systemImage: "trash", role: .destructive, trailingImage: true) {
+                    onRemoveLocalWork(work)
+                }
+            }
+        } else {
+            if let callback {
+                ForEach(availableActions, id: \.self) { action in
+                    let favourite = action == .favourite ? favouriteLabel?(work) : nil
+                    NeiroMenuButton(LocalizedStringKey(favourite?.title ?? action.title),
+                                    systemImage: favourite?.image ?? action.systemImage, trailingImage: true) {
+                        callback(work, action)
+                    }
+                    .disabled((favourite?.disabled ?? false) || (action == .copyRJ && !work.hasRealRJ))
+                    Divider()
+                }
+            }
+            if work.sourceMount != nil {
+                if let onRefreshMetadata {
+                    NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath", trailingImage: true) {
+                        onRefreshMetadata(work)
+                    }
+                    Divider()
+                }
+            } else if let onRefreshMainSiteWork {
+                NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath", trailingImage: true) {
+                    onRefreshMainSiteWork()
+                }
                 Divider()
             }
-        } else if let onRefreshMainSiteWork {
-            NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath", trailingImage: true) {
-                onRefreshMainSiteWork()
-            }
-            Divider()
-        }
-        NeiroMenuButton("屏蔽作品", systemImage: "eye.slash", trailingImage: true) {
-            do {
-                try BlockTarget.work(work).block(in: blocklist)
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-            } catch {
-                blockError = NetworkErrorText.message(for: error)
+            NeiroMenuButton("屏蔽作品", systemImage: "eye.slash", trailingImage: true) {
+                do {
+                    try BlockTarget.work(work).block(in: blocklist)
+                    NeiroHaptics.notification(.success)
+                } catch {
+                    blockError = NetworkErrorText.message(for: error)
+                }
             }
         }
-    }
-
-    private var hasRealRJ: Bool {
-        guard let sid = work.sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !sid.isEmpty else { return false }
-        return sid.range(of: #"^RJ\d{6,8}$"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 }
 
@@ -144,7 +181,6 @@ private struct WorkCardContextMenuModifier: ViewModifier {
 private struct WorkCardActivationStyle: PrimitiveButtonStyle {
     let onLongPress: () -> Void
     @Environment(\.isEnabled) private var isEnabled
-    @State private var feedback = UIImpactFeedbackGenerator(style: .medium)
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -152,13 +188,11 @@ private struct WorkCardActivationStyle: PrimitiveButtonStyle {
                 if isEnabled { configuration.trigger() }
             }, minimumDuration: 0.35, onLongPress: {
                 guard isEnabled else { return }
-                feedback.impactOccurred(intensity: 0.75)
+                NeiroHaptics.impact(.medium)
                 onLongPress()
             })
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { if isEnabled { configuration.trigger() } }
-            // 出现时预热触感反馈，避免在手势识别期间更新状态。
-            .onAppear { if isEnabled { feedback.prepare() } }
     }
 }
 
@@ -216,6 +250,7 @@ struct WorkCardContent: View {
     /// 封面左下保留给排名等外部角标，与右上进度、右下日期分离。
     var artworkBottomLeading: AnyView? = nil
     var artworkTopLeading: AnyView? = nil
+    var cornerSourceCode: String? = nil
     var showsFullTitle = false
     var initialCoverImage: RemoteImageSeed? = nil
     var coverReloadToken: Int = 0
@@ -223,6 +258,7 @@ struct WorkCardContent: View {
     var isMenuPreview = false
     var suppressesRawExternalTags = false
     var hidesLegacyUpdatedDate = false
+    var hidesSourceBadgeInCard = false
     var appliesBlocklistBadge = false
     /// 标记状态优先来自共享服务；独立预览未注入服务时使用作品快照。
     @Environment(UserReviewService.self) private var review: UserReviewService?
@@ -256,6 +292,8 @@ struct WorkCardContent: View {
 
             if work.sourceMount != nil && usesRichCatalogProvider && suppressesRawExternalTags {
                 ExternalWorkRichSkeletonRows()
+            } else if work.isLocalImported && suppressesRawExternalTags {
+                ExternalWorkRichSkeletonRows()
             } else if work.sourceMount != nil && !isRichExternalWork {
                 if let metadata = work.externalMetadata, metadata.hasContent {
                     ExternalWorkCardMetadata(
@@ -283,9 +321,13 @@ struct WorkCardContent: View {
     private var coverBase: some View {
         Color(.secondarySystemBackground)
             .overlay {
-                RemoteImage(url: coverURL, contentMode: .fill, initialImage: initialCoverImage,
+                RemoteImage(url: coverURL, contentMode: .fill,
+                            targetPointSize: coverFrame ?? CGSize(width: 360, height: 270),
+                            initialImage: initialCoverImage,
                             reloadToken: coverReloadToken,
-                            fallbackImage: work.sourceMount.flatMap { ExternalFallbackArtwork.image(for: $0) },
+                            fallbackImage: (suppressesRawExternalTags && coverURL == nil)
+                                ? nil
+                                : ExternalFallbackArtwork.image(for: work),
                             onLoadedImage: onLoadedCoverImage)
             }
     }
@@ -307,7 +349,7 @@ struct WorkCardContent: View {
         }
         .overlay(alignment: .top) {
             WorkCardTopBadges(
-                displayID: work.displayId,
+                displayID: work.cardDisplayId(hidesSourceBadge: hidesSourceBadgeInCard),
                 progress: markedProgress,
                 leadingArtworkBadge: artworkTopLeading
             )
@@ -326,16 +368,18 @@ struct WorkCardContent: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
+            let resolvedCornerSourceCode = cornerSourceCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasCornerSourceCode = !(resolvedCornerSourceCode ?? "").isEmpty
             let isRevealedBlocked = appliesBlocklistBadge
                 && (blocklist?.temporarilyRevealsBlocked ?? false)
                 && (blocklist?.isBlocked(work) ?? false)
-            if artworkBottomLeading != nil || isRevealedBlocked {
+            if artworkBottomLeading != nil || hasCornerSourceCode || isRevealedBlocked {
                 HStack(spacing: 4) {
                     if let artworkBottomLeading {
                         artworkBottomLeading
                     }
-                    if isRevealedBlocked {
-                        Text("已屏蔽")
+                    if let code = resolvedCornerSourceCode, !code.isEmpty {
+                        Text(verbatim: code)
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(NeiroTheme.mediaPrimary)
                             .lineLimit(1)
@@ -346,12 +390,30 @@ struct WorkCardContent: View {
                             .padding(.leading, artworkBottomLeading == nil ? 8 : -2)
                             .padding(.vertical, 8)
                     }
+                    if isRevealedBlocked {
+                        Text("已屏蔽")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(NeiroTheme.mediaPrimary)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(NeiroTheme.mediaScrim, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .padding(.leading, hasCornerSourceCode ? 0 : (artworkBottomLeading == nil ? 8 : -2))
+                            .padding(.vertical, 8)
+                    }
                 }
                 .allowsHitTesting(false)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.04), radius: 6, y: 2)
+        // 浅色模式使用轻细描边分隔底色，避免多卡片瀑布流在弹窗缩放期间产生离屏阴影重绘与额外原生视图。
+        .overlay {
+            if colorScheme == .light {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(NeiroTheme.hairline.opacity(0.65), lineWidth: 0.5)
+            }
+        }
     }
 
 
@@ -372,12 +434,8 @@ struct WorkCardContent: View {
                                 .foregroundStyle(NeiroTheme.textTertiary)
                         }
                     }
-                    ForEach(Array(effectiveVAs.enumerated()), id: \.offset) { idx, vaName in
-                        if idx > 0 {
-                            Text(" ∙ ")
-                                .foregroundStyle(NeiroTheme.textTertiary)
-                        }
-                        Text(vaName)
+                    if !effectiveVAs.isEmpty {
+                        Text(effectiveVAs.joined(separator: " ∙ "))
                             .foregroundStyle(NeiroTheme.accentText)
                     }
                 }
@@ -412,7 +470,8 @@ struct WorkCardContent: View {
             .foregroundStyle(NeiroTheme.textSecondary)
         }
 
-        if let rc = work.reviewCount, rc > 0 {
+        let effectiveReviewCount = work.reviewCount ?? (isRichExternalWork ? work.externalMetadata?.reviewCount : nil)
+        if let rc = effectiveReviewCount, rc > 0 {
             HStack(spacing: 2) {
                 Image(systemName: "text.bubble")
                     .font(.system(size: 9))
@@ -435,24 +494,13 @@ struct WorkCardContent: View {
         }
     }
 
-    /// 底部信息优先单行，窄屏时换行以保留全部信息。
+    /// 底部信息优先单行，窄屏时自动换行以保留全部信息。
     private var footer: some View {
-        ViewThatFits(in: .horizontal) {
-            // 按理想宽度测量，超出时交由流式布局换行。
-            HStack(spacing: 8) {
-                footerItems
-                Spacer(minLength: 0)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(minHeight: 14, alignment: .leading)
-
-            FlowLayout(spacing: 8) {
-                footerItems
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(minHeight: 14, alignment: .leading)
+        FlowLayout(spacing: 8) {
+            footerItems
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minHeight: 14, alignment: .leading)
     }
 
     private var effectiveAgeString: String? {
@@ -563,6 +611,7 @@ struct WorkCardContent: View {
     /// 优先读取已加载的权威标记快照，包括已确认无状态。
     /// 服务未注入或该作品尚未加载时使用作品自带进度，避免把服务存在误判为缓存就绪。
     private var markedProgress: ReviewProgress? {
+        guard !work.isLocalImported, work.sourceMount == nil else { return nil }
         if let snapshot = review?.snapshot(for: work.id) {
             return snapshot.progress
         }
@@ -692,11 +741,7 @@ struct ExternalWorkCardMetadata: View {
                             if price == 0 { Text("免费") } else { Text("\(price) JPY") }
                         }
                         .foregroundStyle(NeiroTheme.accentText)
-                        if metadata.strikethroughPrice != nil,
-                           let discount = metadata.discountRate, discount > 0 {
-                            Text("-\(discount)%")
-                                .foregroundStyle(NeiroTheme.accentText)
-                        }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     if let sales = metadata.salesCount, sales > 0 {
                         Text("售出 \(sales)")
@@ -730,21 +775,28 @@ struct WorkCard: View {
     let work: Work
     let coverURL: URL?
     var density: CardDensity = .detail
+    var layoutMode: WorkCardLayoutMode? = nil
     var onTap: (() -> Void)? = nil
     /// 由宿主路由业务动作及后续呈现，卡片不自行管理登录或表单。
     var onContextAction: ((Work, WorkContextAction) -> Void)? = nil
     /// 收藏状态由持有库服务的宿主提供；缺省时使用静态动作描述。
     var favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil
     var onRefreshMetadata: ((Work) -> Void)? = nil
+    var onRematchLocalWork: ((Work) -> Void)? = nil
+    var onRemoveLocalWork: ((Work) -> Void)? = nil
     var artworkBottomLeading: AnyView? = nil
     var artworkTopLeading: AnyView? = nil
+    var cornerSourceCode: String? = nil
     var suppressesRawExternalTags = false
     var hidesLegacyUpdatedDate = false
+    var hidesSourceBadgeInCard = false
     var appliesBlocklistBadge = false
     @Environment(\.asmrAPI) private var api
+    @Environment(\.sourceRequestContext) private var sourceRequestContext
     @Environment(UserLibraryService.self) private var library: UserLibraryService?
     @Environment(UserReviewService.self) private var review: UserReviewService?
     @Environment(AuthSession.self) private var auth: AuthSession?
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
     @State private var coverImage: RemoteImageSeed?
     @State private var artworkTransition = WorkMenuArtworkTransition()
     @State private var refreshedWork: Work?
@@ -757,33 +809,71 @@ struct WorkCard: View {
         refreshedWork?.id == work.id ? refreshedWork! : work
     }
 
+    private var effectiveLayoutMode: WorkCardLayoutMode {
+        layoutMode ?? (WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid)
+    }
+
+    private var isRefreshingLocalWork: Bool {
+        work.isLocalImported && LocalAudioLibraryStore.shared.refreshingWorkIDs.contains(work.id)
+    }
+
     var body: some View {
         Button(action: { onTap?() }) {
-            WorkCardContent(work: displayedWork, coverURL: coverURL, density: density,
-                            artworkBottomLeading: artworkBottomLeading, artworkTopLeading: artworkTopLeading,
-                            initialCoverImage: coverImage,
-                            coverReloadToken: imageReloadToken,
-                            onLoadedCoverImage: { url, image in
-                                coverImage = RemoteImageSeed(url: url, image: image)
-                            },
-                            suppressesRawExternalTags: suppressesRawExternalTags || isRefreshingMainSite,
-                            hidesLegacyUpdatedDate: hidesLegacyUpdatedDate,
-                            appliesBlocklistBadge: appliesBlocklistBadge)
-                .contentShape(Rectangle())
+            Group {
+                if effectiveLayoutMode == .list {
+                    ExperimentalListWorkCardContent(
+                        work: displayedWork,
+                        coverURL: coverURL,
+                        density: density,
+                        artworkBottomLeading: artworkBottomLeading,
+                        artworkTopLeading: artworkTopLeading,
+                        cornerSourceCode: cornerSourceCode,
+                        initialCoverImage: coverImage,
+                        coverReloadToken: imageReloadToken,
+                        onLoadedCoverImage: { url, image in
+                            coverImage = RemoteImageSeed(url: url, image: image)
+                        },
+                        suppressesRawExternalTags: suppressesRawExternalTags || isRefreshingMainSite || isRefreshingLocalWork,
+                        hidesLegacyUpdatedDate: hidesLegacyUpdatedDate,
+                        hidesSourceBadgeInCard: hidesSourceBadgeInCard,
+                        appliesBlocklistBadge: appliesBlocklistBadge
+                    )
+                } else {
+                    WorkCardContent(work: displayedWork, coverURL: coverURL, density: density,
+                                    artworkBottomLeading: artworkBottomLeading, artworkTopLeading: artworkTopLeading,
+                                    cornerSourceCode: cornerSourceCode,
+                                    initialCoverImage: coverImage,
+                                    coverReloadToken: imageReloadToken,
+                                    onLoadedCoverImage: { url, image in
+                                        coverImage = RemoteImageSeed(url: url, image: image)
+                                    },
+                                    suppressesRawExternalTags: suppressesRawExternalTags || isRefreshingMainSite || isRefreshingLocalWork,
+                                    hidesLegacyUpdatedDate: hidesLegacyUpdatedDate,
+                                    hidesSourceBadgeInCard: hidesSourceBadgeInCard,
+                                    appliesBlocklistBadge: appliesBlocklistBadge)
+                }
+            }
+            .contentShape(Rectangle())
         }
         .frame(maxWidth: .infinity)
         .accessibilityIdentifier("work-card-\(work.id)")
+        .environment(\.sourceRequestContext, displayedWork.sourceMount == nil ? sourceRequestContext : .external)
         .modifier(WorkCardContextMenuModifier(
             work: displayedWork,
             coverURL: coverURL,
             callback: onContextAction,
             favouriteLabel: favouriteLabel,
             onRefreshMetadata: onRefreshMetadata,
-            onRefreshMainSiteWork: work.sourceMount == nil ? { refreshMainSiteWork() } : nil,
+            onRefreshMainSiteWork: (work.sourceMount == nil && !work.isLocalImported) ? { refreshMainSiteWork() } : nil,
+            onRematchLocalWork: onRematchLocalWork,
+            onRemoveLocalWork: onRemoveLocalWork,
             artworkBottomLeading: artworkBottomLeading,
             artworkTopLeading: artworkTopLeading,
+            cornerSourceCode: cornerSourceCode,
             coverImage: coverImage,
-            coverReloadToken: imageReloadToken
+            coverReloadToken: imageReloadToken,
+            hidesSourceBadgeInCard: hidesSourceBadgeInCard,
+            appliesBlocklistBadge: appliesBlocklistBadge
         ))
         .environment(\.workMenuArtworkTransition, artworkTransition)
         .onChange(of: work.id) { _, _ in
@@ -821,11 +911,12 @@ struct WorkCard: View {
                     isRefreshingMainSite = false
                 }
             }
+            let imageContext = SelfHostedServerStore.shared.activeImageRequestContext
             if let coverURL {
-                await ImageDiskCache.shared.remove(coverURL, sourceContext: .asmrOne)
+                await ImageDiskCache.shared.remove(coverURL, sourceContext: imageContext)
             }
-            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "main"), sourceContext: .asmrOne)
-            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: .asmrOne)
+            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "main"), sourceContext: imageContext)
+            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: imageContext)
             guard !Task.isCancelled, refreshGeneration == gen else { return }
             imageReloadToken &+= 1
             if let fresh = try? await api.getWork(id: targetID),

@@ -14,7 +14,9 @@ if [[ -z "${TEST_DESTINATION:-}" ]]; then
 fi
 
 xcodebuild -version
-xcodegen generate
+if [[ "${CI_SKIP_XCODEGEN:-0}" != 1 || ! -d Neiro.xcodeproj ]]; then
+  xcodegen generate
+fi
 mkdir -p build
 case "${TEST_RESULT_BUNDLE_PREFIX:-Tests}" in
   Tests|UIRegression) ;;
@@ -27,5 +29,6 @@ xcodebuild test \
   -derivedDataPath build/DerivedData \
   -resultBundlePath "$RESULT_BUNDLE" \
   -parallel-testing-enabled NO \
+  -test-timeouts-enabled YES -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 180 \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
   SWIFT_STRICT_CONCURRENCY=complete "$@"

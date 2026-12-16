@@ -6,6 +6,7 @@ import Observation
 final class ClipboardWorkCoordinator {
     static let shared = ClipboardWorkCoordinator()
     static let settingsKey = "clipboardDetectionEnabled"
+    private static let lastChangeCountKey = "clipboardLastObservedChangeCount"
 
     var detectedWork: Work?
     var detectedMatch: RJMatchResult?
@@ -13,15 +14,31 @@ final class ClipboardWorkCoordinator {
 
     @ObservationIgnored private var dismissTask: Task<Void, Never>?
     @ObservationIgnored private var lastCheckedToken: String?
-    @ObservationIgnored private var lastObservedChangeCount: Int = -1
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var lastObservedChangeCount: Int
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if defaults.object(forKey: Self.lastChangeCountKey) != nil {
+            self.lastObservedChangeCount = defaults.integer(forKey: Self.lastChangeCountKey)
+        } else {
+            self.lastObservedChangeCount = -1
+        }
+    }
+
+    /// 只有系统剪贴板变更计数推进时才执行读取决策，防止冷启动重复读取旧剪贴板内容触发系统粘贴弹窗。
+    func shouldReadClipboard(forChangeCount changeCount: Int) -> Bool {
+        let isEnabled = defaults.object(forKey: Self.settingsKey) as? Bool ?? true
+        guard isEnabled else { return false }
+        guard changeCount != lastObservedChangeCount else { return false }
+        lastObservedChangeCount = changeCount
+        defaults.set(changeCount, forKey: Self.lastChangeCountKey)
+        return true
+    }
 
     func checkClipboard(api: AsmrAPI) {
-        let isEnabled = UserDefaults.standard.object(forKey: Self.settingsKey) as? Bool ?? true
-        guard isEnabled else { return }
-
         let currentChangeCount = UIPasteboard.general.changeCount
-        guard currentChangeCount != lastObservedChangeCount else { return }
-        lastObservedChangeCount = currentChangeCount
+        guard shouldReadClipboard(forChangeCount: currentChangeCount) else { return }
 
         guard UIPasteboard.general.hasStrings else { return }
         guard let text = UIPasteboard.general.string else { return }

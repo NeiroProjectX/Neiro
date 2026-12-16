@@ -180,7 +180,10 @@ final class SeriesTimelineExtractorTests: XCTestCase {
         sourceID: String,
         title: String,
         release: String?,
-        otherLanguageEditions: [[String: Any]]? = nil
+        otherLanguageEditions: [[String: Any]]? = nil,
+        translationInfo: [String: Any]? = nil,
+        languageEditions: [[String: Any]]? = nil,
+        originalWorkno: String? = nil
     ) throws -> Work {
         var object: [String: Any] = ["id": id, "source_id": sourceID, "title": title]
         if let release {
@@ -188,6 +191,15 @@ final class SeriesTimelineExtractorTests: XCTestCase {
         }
         if let otherLanguageEditions {
             object["other_language_editions_in_db"] = otherLanguageEditions
+        }
+        if let translationInfo {
+            object["translation_info"] = translationInfo
+        }
+        if let languageEditions {
+            object["language_editions"] = languageEditions
+        }
+        if let originalWorkno {
+            object["original_workno"] = originalWorkno
         }
         let data = try JSONSerialization.data(withJSONObject: object)
         return try JSONDecoder().decode(Work.self, from: data)
@@ -403,7 +415,126 @@ final class SeriesTimelineExtractorTests: XCTestCase {
         let vmMixed = WorkDetailViewModel(work: jaWithKoAndZh, api: AsmrAPI())
         XCTAssertEqual(
             vmMixed.editionsState,
-            WorkEditionsState(japaneseWorkID: 803, chineseWorkID: 805, activeEdition: .japanese)
+            WorkEditionsState(
+                items: [
+                    .init(kind: .japanese, workID: 803),
+                    .init(kind: .simplifiedChinese, workID: 805)
+                ],
+                activeKind: .japanese
+            )
         )
+    }
+
+    @MainActor
+    func testThreeEditionSwitcherShowsJapaneseSimplifiedAndTraditionalChinese() throws {
+        let jaWork = try makeWork(
+            id: 901,
+            sourceID: "RJ0901",
+            title: "星空のささやき",
+            release: "2024-01-01",
+            otherLanguageEditions: [
+                ["id": 902, "lang": "CHI_HANS", "title": "【简中版】星空低语", "source_id": "RJ0902", "is_original": false, "source_type": "dlsite"],
+                ["id": 903, "lang": "CHI_HANT", "title": "【繁中版】星空低語", "source_id": "RJ0903", "is_original": false, "source_type": "dlsite"]
+            ],
+            translationInfo: ["lang": "JPN", "is_original": true]
+        )
+        let vm = WorkDetailViewModel(work: jaWork, api: AsmrAPI())
+        XCTAssertEqual(
+            vm.editionsState,
+            WorkEditionsState(
+                items: [
+                    .init(kind: .japanese, workID: 901),
+                    .init(kind: .simplifiedChinese, workID: 902),
+                    .init(kind: .traditionalChinese, workID: 903)
+                ],
+                activeKind: .japanese
+            )
+        )
+    }
+
+    @MainActor
+    func testTwoChineseEditionsWithoutJapaneseAreStillSwitchable() throws {
+        let scWork = try makeWork(
+            id: 911,
+            sourceID: "RJ0911",
+            title: "甜蜜日常",
+            release: "2024-03-01",
+            otherLanguageEditions: [
+                ["id": 912, "lang": "CHI_HANT", "title": "甜蜜日常", "source_id": "RJ0912", "is_original": false, "source_type": "dlsite"]
+            ],
+            translationInfo: ["lang": "CHI_HANS", "is_original": false, "original_workno": "RJ0910"]
+        )
+        let vmFromSC = WorkDetailViewModel(work: scWork, api: AsmrAPI())
+        XCTAssertEqual(
+            vmFromSC.editionsState,
+            WorkEditionsState(
+                items: [
+                    .init(kind: .simplifiedChinese, workID: 911),
+                    .init(kind: .traditionalChinese, workID: 912)
+                ],
+                activeKind: .simplifiedChinese
+            )
+        )
+
+        // 当 title 不含“简体/繁体”且 other_language_editions_in_db 的 lang 为空时，由 language_editions 补全区分。
+        let tcWork = try makeWork(
+            id: 912,
+            sourceID: "RJ0912",
+            title: "甜蜜日常",
+            release: "2024-03-02",
+            otherLanguageEditions: [
+                ["id": 911, "lang": "", "title": "甜蜜日常", "source_id": "RJ0911", "is_original": false, "source_type": "dlsite"]
+            ],
+            languageEditions: [
+                ["lang": "CHI_HANS", "label": "简中", "workno": "RJ0911"],
+                ["lang": "CHI_HANT", "label": "繁中", "workno": "RJ0912"]
+            ]
+        )
+        let vmFromTC = WorkDetailViewModel(work: tcWork, api: AsmrAPI())
+        XCTAssertEqual(
+            vmFromTC.editionsState,
+            WorkEditionsState(
+                items: [
+                    .init(kind: .simplifiedChinese, workID: 911),
+                    .init(kind: .traditionalChinese, workID: 912)
+                ],
+                activeKind: .traditionalChinese
+            )
+        )
+    }
+
+    @MainActor
+    func testSeriesTimelineMergesSimplifiedAndTraditionalChineseWithoutFakeJapanese() throws {
+        let scVol1 = try makeWork(
+            id: 921,
+            sourceID: "RJ0921_cn",
+            title: "【简中】深夜陪伴 Vol.1",
+            release: "2024-01-01",
+            translationInfo: ["lang": "CHI_HANS", "is_original": false, "original_workno": "RJ0920"]
+        )
+        let tcVol1 = try makeWork(
+            id: 922,
+            sourceID: "RJ0922_tw",
+            title: "【繁中】深夜陪伴 Vol.1",
+            release: "2024-02-01",
+            translationInfo: ["lang": "CHI_HANT", "is_original": false, "original_workno": "RJ0920"]
+        )
+        let scVol2 = try makeWork(
+            id: 923,
+            sourceID: "RJ0923_cn",
+            title: "【简中】深夜陪伴 Vol.2",
+            release: "2024-03-01"
+        )
+
+        let group = SeriesTimelineExtractor.extract(
+            currentWork: tcVol1,
+            circleWorks: [scVol1, tcVol1, scVol2]
+        )
+        XCTAssertEqual(group?.totalCount, 2)
+        let vol1 = try XCTUnwrap(group?.items.first)
+        XCTAssertEqual(vol1.primaryWork.id, scVol1.id)
+        XCTAssertNil(vol1.originalJapaneseWork, "仅简中与繁中存在时不得把繁中误判为日文原版")
+        XCTAssertFalse(vol1.isBilingual)
+        XCTAssertTrue(vol1.isCurrent)
     }
 }

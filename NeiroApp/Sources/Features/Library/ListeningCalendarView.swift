@@ -290,28 +290,36 @@ struct ListeningCalendarView: View {
 
     @ViewBuilder
     private var heatmapSection: some View {
-        switch fetchStatus {
-        case .idle, .loading:
+        let isHeatmapLoading: Bool = switch fetchStatus {
+        case .idle, .loading: true
+        case .empty, .error, .content: false
+        }
+        NeiroSkeletonCrossfade(isLoading: isHeatmapLoading) {
             heatmapLoading
-        case .empty:
-            heatmapEmpty
-        case .error(let msg):
-            heatmapError(msg)
-        case .content:
-            if let year = requestedYear ?? viewModel.selectedYear {
-                HeatMapGrid(
-                    columns: heatmapColumns,
-                    year: year,
-                    dayStats: viewModel.dayStats,
-                    calendar: viewModel.calendarForView,
-                    selectedDay: viewModel.selectedDay,
-                    onSelectDay: { day in viewModel.selectDay(day, records: comparisonRecords) }
-                )
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: HeatmapWidthKey.self, value: proxy.size.width)
-                    }
-                )
+        } content: {
+            switch fetchStatus {
+            case .idle, .loading:
+                EmptyView()
+            case .empty:
+                heatmapEmpty
+            case .error(let msg):
+                heatmapError(msg)
+            case .content:
+                if let year = requestedYear ?? viewModel.selectedYear {
+                    HeatMapGrid(
+                        columns: heatmapColumns,
+                        year: year,
+                        dayStats: viewModel.dayStats,
+                        calendar: viewModel.calendarForView,
+                        selectedDay: viewModel.selectedDay,
+                        onSelectDay: { day in viewModel.selectDay(day, records: comparisonRecords) }
+                    )
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: HeatmapWidthKey.self, value: proxy.size.width)
+                        }
+                    )
+                }
             }
         }
     }
@@ -319,7 +327,7 @@ struct ListeningCalendarView: View {
     private var heatmapLoading: some View {
         VStack(spacing: 16) {
             StatsCardSkeleton(showHeatmapGrid: true)
-            ListeningTimelineSkeleton(count: 3, horizontalPadding: 0)
+            PlaybackHistorySkeleton(count: 3, horizontalPadding: 0)
         }
         .padding(.vertical, 8)
     }
