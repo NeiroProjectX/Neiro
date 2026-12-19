@@ -123,15 +123,18 @@ struct SubtitleMatchLookupIndex: Sendable {
         for group in snapshot.groups {
             if let work = group.resolvedWork {
                 byWork[WorkKey(catalogueID: work.catalogueID, workID: work.workID), default: []].append(group)
-            }
-            if group.recognitionIssue == nil, !group.isManuallyAssociated, let rj = group.detectedSourceID {
+                if SubtitleMatching.supportsLocalLibraryCatalogue(work.catalogueID),
+                   let rj = SubtitleRJ.normalized(work.sourceID) {
+                    byRJ[rj, default: []].append(group)
+                }
+            } else if group.recognitionIssue == nil, let rj = group.detectedSourceID {
                 byRJ[rj, default: []].append(group)
             }
         }
         groupsByWork = byWork
         groupsByRJ = byRJ
         externalConflictRJs = Set(snapshot.verifiedWorks.compactMap { work in
-            guard work.catalogueID != "asmr.one" else { return nil }
+            guard !SubtitleMatching.supportsLocalLibraryCatalogue(work.catalogueID) else { return nil }
             return SubtitleRJ.normalized(work.sourceID)
         })
         entriesByGroupID = Dictionary(grouping: snapshot.entries, by: \.groupID)
@@ -140,18 +143,20 @@ struct SubtitleMatchLookupIndex: Sendable {
     }
 
     func candidateGroups(for context: SubtitleTrackContext) -> [SubtitleWorkGroup] {
-        if let exact = groupsByWork[WorkKey(catalogueID: context.catalogueID, workID: context.workID)],
-           !exact.isEmpty {
-            return exact
-        }
-        guard context.catalogueID == "asmr.one",
+        var result = groupsByWork[WorkKey(catalogueID: context.catalogueID, workID: context.workID)] ?? []
+        var seen = Set(result.map(\.id))
+        guard SubtitleMatching.supportsLocalLibraryCatalogue(context.catalogueID),
               let normalizedRJ = SubtitleRJ.normalized(context.sourceID),
-              !externalConflictRJs.contains(normalizedRJ) else { return [] }
-        return (groupsByRJ[normalizedRJ] ?? []).filter { group in
-            if group.resolvedWork == nil { return true }
-            return group.resolvedWork?.catalogueID == "asmr.one"
-                && SubtitleRJ.normalized(group.resolvedWork?.sourceID) == normalizedRJ
+              !externalConflictRJs.contains(normalizedRJ) else { return result }
+        for group in groupsByRJ[normalizedRJ] ?? [] where !seen.contains(group.id) {
+            if let resolved = group.resolvedWork {
+                guard SubtitleMatching.supportsLocalLibraryCatalogue(resolved.catalogueID),
+                      SubtitleRJ.normalized(resolved.sourceID) == normalizedRJ else { continue }
+            }
+            seen.insert(group.id)
+            result.append(group)
         }
+        return result
     }
 
     func entries(for groups: [SubtitleWorkGroup]) -> [SubtitleLibraryEntry] {
@@ -443,26 +448,34 @@ enum SubtitleMatching {
                                        candidates: candidates, diagnostic: diagnostic)
     }
 
+    /// 仅主站、本机导入与自建音源允许按 RJ 共享本地字幕候选，外源目录不跨站借用。
+    static func supportsLocalLibraryCatalogue(_ catalogueID: String) -> Bool {
+        catalogueID == "asmr.one" || catalogueID == "local" || catalogueID.hasPrefix("selfhosted_") || catalogueID == "selfhosted"
+    }
+
     static func candidateGroups(for context: SubtitleTrackContext, in snapshot: SubtitleLibrarySnapshot) -> [SubtitleWorkGroup] {
-        let exact = snapshot.groups.filter {
+        var result = snapshot.groups.filter {
             $0.resolvedWork?.catalogueID == context.catalogueID && $0.resolvedWork?.workID == context.workID
         }
-        if !exact.isEmpty { return exact }
-        guard context.catalogueID == "asmr.one",
-              let normalizedRJ = SubtitleRJ.normalized(context.sourceID) else { return [] }
-        // 仅主站在未关联或多版本同 RJ 时按标准化 RJ 实时兜底定位组，外源目录不跨站借用。
+        var seen = Set(result.map(\.id))
+        guard supportsLocalLibraryCatalogue(context.catalogueID),
+              let normalizedRJ = SubtitleRJ.normalized(context.sourceID) else { return result }
         let hasExternalCatalogueConflict = snapshot.verifiedWorks.contains {
-            $0.catalogueID != "asmr.one" && SubtitleRJ.normalized($0.sourceID) == normalizedRJ
+            !supportsLocalLibraryCatalogue($0.catalogueID) && SubtitleRJ.normalized($0.sourceID) == normalizedRJ
         }
-        guard !hasExternalCatalogueConflict else { return [] }
-        return snapshot.groups.filter { group in
-            guard group.recognitionIssue == nil,
-                  !group.isManuallyAssociated,
-                  group.detectedSourceID == normalizedRJ else { return false }
-            if group.resolvedWork == nil { return true }
-            return group.resolvedWork?.catalogueID == "asmr.one"
-                && SubtitleRJ.normalized(group.resolvedWork?.sourceID) == normalizedRJ
+        guard !hasExternalCatalogueConflict else { return result }
+        for group in snapshot.groups where !seen.contains(group.id) {
+            if let resolved = group.resolvedWork {
+                guard supportsLocalLibraryCatalogue(resolved.catalogueID),
+                      SubtitleRJ.normalized(resolved.sourceID) == normalizedRJ else { continue }
+            } else {
+                guard group.recognitionIssue == nil,
+                      group.detectedSourceID == normalizedRJ else { continue }
+            }
+            seen.insert(group.id)
+            result.append(group)
         }
+        return result
     }
 
     private struct ComparisonPath {

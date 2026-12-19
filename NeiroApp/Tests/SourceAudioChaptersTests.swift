@@ -139,6 +139,25 @@ final class SourceAudioChaptersTests: XCTestCase {
         XCTAssertEqual(engine.seekTargets.last, 100)
     }
 
+    func testChapterHeaderDomainNamesRenderFullUppercaseDomains() {
+        let cases: [(String, String, String)] = [
+            (ExternalSourceID.asmr18FansProvider, ExternalSourceID.asmr18FansInstance, "ASMR18.FANS"),
+            (ExternalSourceID.jasmrProvider, ExternalSourceID.jasmrInstance, "JASMR.NET"),
+            (ExternalSourceID.japaneseAsmrProvider, ExternalSourceID.japaneseAsmrInstance, "JAPANESEASMR.COM"),
+            (ExternalSourceID.hentaiAsmrProvider, ExternalSourceID.hentaiAsmrInstance, "HENTAIASMR.MOE"),
+            (ExternalSourceID.asmrHentaiProvider, ExternalSourceID.asmrHentaiInstance, "ASMRHENTAI.NET"),
+            ("custom", "example.test", "EXAMPLE.TEST")
+        ]
+        for (provider, instance, expected) in cases {
+            let mount = SourceMountIdentity(
+                providerID: provider, instanceID: instance, rawWorkKey: "post:1",
+                catalogRJ: nil, sourcePageURL: nil, coverURL: nil,
+                displayTitle: "Work", sourceBadge: "ShortBadge"
+            )
+            XCTAssertEqual(mount.presentedDomainName, expected)
+        }
+    }
+
     private func makeWork(provider: String = "japaneseasmr", instance: String = "japaneseasmr.com",
                           rawWorkKey: String = "post:42") throws -> Work {
         var work = try Work(id: 42, title: "章节夹具", sourceId: "RJ01234567",

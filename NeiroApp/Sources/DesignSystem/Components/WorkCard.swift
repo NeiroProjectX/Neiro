@@ -919,11 +919,18 @@ struct WorkCard: View {
             await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: imageContext)
             guard !Task.isCancelled, refreshGeneration == gen else { return }
             imageReloadToken &+= 1
-            if let fresh = try? await api.getWork(id: targetID),
-               !Task.isCancelled, refreshGeneration == gen {
+            do {
+                let fresh = try await api.getWork(id: targetID)
+                guard !Task.isCancelled, refreshGeneration == gen else { return }
                 refreshedWork = fresh
                 WorkMetadataSnapshotStore.shared.record(mainSiteWork: fresh)
                 review?.hydrate(from: fresh)
+            } catch {
+                guard !Task.isCancelled, refreshGeneration == gen else { return }
+                if error.isWorkNotFoundAPIError {
+                    await AudioPlayerService.shared.purgeDeletedServerWork(workID: targetID, api: api)
+                    return
+                }
             }
             if auth?.state == .authenticated,
                !Task.isCancelled, refreshGeneration == gen {

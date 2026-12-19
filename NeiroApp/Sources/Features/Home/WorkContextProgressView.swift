@@ -240,34 +240,41 @@ private struct ProgressRowSyncOverlay: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @State private var sweepPhase: CGFloat = -0.65
 
     var body: some View {
         if !reduceMotion {
             let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            GeometryReader { proxy in
-                let width = max(proxy.size.width, 80)
-                let height = max(proxy.size.height, 44)
-                LinearGradient(
-                    colors: [
-                        .clear,
-                        (colorScheme == .dark ? Color.white : NeiroTheme.accentCrimson).opacity(colorScheme == .dark ? 0.12 : 0.14),
-                        .clear
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
+            let highlightColor = (colorScheme == .dark ? Color.white : NeiroTheme.accentCrimson)
+                .opacity(colorScheme == .dark ? 0.12 : 0.14)
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { timeline in
+                let progress = NeiroSkeletonClock.normalizedProgress(
+                    at: timeline.date.timeIntervalSinceReferenceDate,
+                    duration: 1.05
                 )
-                .frame(width: width * 0.45, height: height * 2.2)
-                .rotationEffect(.degrees(20))
-                .offset(x: sweepPhase * width * 1.4, y: -height * 0.6)
-                .onAppear {
-                    sweepPhase = -0.65
-                    withAnimation(.linear(duration: 1.05).repeatForever(autoreverses: false)) {
-                        sweepPhase = 1.15
-                    }
+                let phase = CGFloat(-0.65 + progress * 1.80)
+
+                Canvas { context, size in
+                    guard size.width > 0, size.height > 0 else { return }
+                    let rect = CGRect(origin: .zero, size: size)
+                    context.clip(to: shape.path(in: rect))
+
+                    let width = max(size.width, 80)
+                    let height = max(size.height, 44)
+                    let bandW = width * 0.45
+                    let bandH = height * 2.2
+                    context.translateBy(x: 0.5 * size.width + phase * width * 1.4, y: 0.5 * size.height - height * 0.6)
+                    context.rotate(by: .degrees(20))
+                    let bandRect = CGRect(x: -0.5 * bandW, y: -0.5 * bandH, width: bandW, height: bandH)
+                    context.fill(
+                        Path(bandRect),
+                        with: .linearGradient(
+                            Gradient(colors: [.clear, highlightColor, .clear]),
+                            startPoint: CGPoint(x: bandRect.minX, y: bandRect.midY),
+                            endPoint: CGPoint(x: bandRect.maxX, y: bandRect.midY)
+                        )
+                    )
                 }
             }
-            .clipShape(shape)
             .allowsHitTesting(false)
         }
     }

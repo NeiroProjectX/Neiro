@@ -49,6 +49,7 @@ struct WorkDetailView: View {
     /// workID 由 `init` 按传入作品直接注入，使首帧起选中键即为合法身份。
     @State private var cacheSelection: WorkCacheSelectionState
     @Environment(\.dismiss) private var dismiss
+    @Environment(PlayerPresentationCoordinator.self) private var playerCoordinator: PlayerPresentationCoordinator?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.playerDetailArtwork) private var playerDetailArtwork
     @Environment(AuthSession.self) private var auth
@@ -108,7 +109,9 @@ struct WorkDetailView: View {
             VStack(alignment: .leading, spacing: 0) {
                 // 替代系统导航栏的 44pt 占位，封面初始位置保持在导航行下方。
                 Color.clear.frame(height: TransparentHeaderStyle.compact.slotHeight)
-                coverSection
+                if !isSelfHostedFileTreeOnlyMode {
+                    coverSection
+                }
                 if isRichExternalProvider {
                     NeiroSkeletonCrossfade(isLoading: isRichExternalSkeletonActive) {
                         richExternalContentSkeleton
@@ -168,9 +171,28 @@ struct WorkDetailView: View {
     private func applySheets(to content: some View) -> some View {
         applyEntitySheets(to: content)
             .sheet(item: $selectedFile) { node in
-                FilePreviewView(node: node, api: api, resolveMedia: previewMediaResolver(for: node),
-                                sourcePageURL: previewSourcePageURL(for: node))
-                    .neiroSheetSurface()
+                let siblingGroup = vm.siblingVideoNodes(for: node)
+                let episodes = siblingGroup.nodes.map { candidate in
+                    NeiroVideoEpisode(
+                        node: candidate,
+                        sourcePageURL: previewSourcePageURL(for: candidate),
+                        resolveMedia: previewMediaResolver(for: candidate)
+                    )
+                }
+                FilePreviewView(
+                    node: node,
+                    api: api,
+                    resolveMedia: previewMediaResolver(for: node),
+                    sourcePageURL: previewSourcePageURL(for: node),
+                    videoEpisodes: episodes,
+                    initialVideoEpisodeIndex: siblingGroup.startIndex,
+                    onSwitchVideoToAudioOnly: { currentTime, epIndex in
+                        let targetNode = siblingGroup.nodes.indices.contains(epIndex) ? siblingGroup.nodes[epIndex] : node
+                        selectedFile = nil
+                        playVideoAudioOnly(node: targetNode, seekTo: currentTime, expandFullScreen: true)
+                    }
+                )
+                .neiroSheetSurface()
             }
             .onChange(of: showLoginPrompt) { _, isOn in
                 guard isOn else { return }
@@ -731,11 +753,30 @@ struct WorkDetailView: View {
         }
     }
 
+    /// 自建服务器下无真实 DLsite 番号（如 TG 频道导入、纯目录项）不展示封面、评分、标签、收藏或伪造 RJ 详情，仅以纯文件树形态呈现；经典 Kikoeru 带真实 RJ/元数据的作品沿用完整详情样式。
+    nonisolated static func resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: Bool, work: Work) -> Bool {
+        isSelfHosted
+            && work.sourceMount == nil
+            && !work.isLocalImported
+            && !work.hasRealRJ
+    }
+
+    private var isSelfHostedFileTreeOnlyMode: Bool {
+        Self.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: auth.isSelfHostedCloudSession, work: displayWork)
+    }
+
     private var detailNavigationTitle: String {
         if let mount = displayWork.sourceMount,
            mount.providerID == ExternalSourceID.alistProvider,
            mount.instanceID == ExternalSourceID.alistGayInstance {
             return ExternalSourceID.displayName(for: ExternalSourceID.alistGay)
+        }
+        if isSelfHostedFileTreeOnlyMode {
+            let sid = displayWork.sourceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !sid.isEmpty { return sid }
+            let trimmedTitle = displayWork.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTitle.isEmpty { return trimmedTitle }
+            return SelfHostedServerStore.shared.activeServer?.displayName ?? NeiroLocalization.string("目录")
         }
         return displayWork.displayId
     }
@@ -755,16 +796,18 @@ struct WorkDetailView: View {
         showsBodyTitle || showsCatalogMetadata || displayWork.externalMetadata?.hasContent == true
     }
 
-    /// 外部音源与本地导入作品均不读 asmr.one 账户数据，避免用本地或虚拟 ID 发起带认证的请求。
-    private var allowsAsmrAccountReads: Bool { displayWork.sourceMount == nil && !displayWork.isLocalImported }
+    /// 外部音源、本地导入作品以及自建无番号目录作品均不读账户收藏/进度/评价接口。
+    private var allowsAsmrAccountReads: Bool {
+        displayWork.sourceMount == nil && !displayWork.isLocalImported && !isSelfHostedFileTreeOnlyMode
+    }
 
     /// 外部音源、本地导入及自建服务器不请求主站语义相似推荐。
     private var allowsRelatedWorks: Bool {
         displayWork.sourceMount == nil && !displayWork.isLocalImported && !auth.isSelfHostedCloudSession
     }
-    /// 主站作品与非纯离线态的本地导入作品加载社团及声优关联作品。
+    /// 主站作品与非纯离线态的本地导入作品加载社团及声优关联作品；自建纯文件树作品不加载。
     private var allowsCreatorWorks: Bool {
-        displayWork.sourceMount == nil && (!displayWork.isLocalImported || !APIClient.isPureOfflineMode)
+        displayWork.sourceMount == nil && !isSelfHostedFileTreeOnlyMode && (!displayWork.isLocalImported || !APIClient.isPureOfflineMode)
     }
 
     private var effectiveCreatorCircleID: Int? {
@@ -790,8 +833,8 @@ struct WorkDetailView: View {
         displayWork.sourceMount == nil && !displayWork.isLocalImported && !auth.isSelfHostedCloudSession
     }
 
-    /// 主站与本地作品使用标准目录元数据区块；外部音源由 `externalMetadata` 分支按来源能力展示。
-    private var showsCatalogMetadata: Bool { displayWork.sourceMount == nil }
+    /// 主站与本地作品使用标准目录元数据区块；外部音源与自建无番号纯文件树不展示主站评分/价格等冗余区块。
+    private var showsCatalogMetadata: Bool { displayWork.sourceMount == nil && !isSelfHostedFileTreeOnlyMode }
 
     private var audioFormatOrder: [String] {
         let useLossy = displayWork.sourceMount == nil && preferLossyFormats
@@ -1235,7 +1278,7 @@ struct ResumeFloatingPanel: View {
             }
             tagsSection
             externalGenresSection
-            if displayWork.sourceMount != nil && !vm.tracks.isEmpty {
+            if (displayWork.sourceMount != nil || isSelfHostedFileTreeOnlyMode) && !vm.tracks.isEmpty {
                 Divider()
                     .opacity(0.45)
                     .padding(.horizontal, 20)
@@ -1243,7 +1286,7 @@ struct ResumeFloatingPanel: View {
                     .padding(.bottom, 4)
             }
             fileBrowserSection
-                .padding(.top, displayWork.sourceMount == nil ? 24 : 8)
+                .padding(.top, (displayWork.sourceMount == nil && !isSelfHostedFileTreeOnlyMode) ? 24 : 8)
             sourceAudioChaptersSection
             seriesTimelineSection
             relatedWorksSection
@@ -2627,6 +2670,9 @@ struct ResumeFloatingPanel: View {
                             displayWork.sourceMount == nil ? .loaded : vm.directoryLoadState(at: path)
                         },
                         onPlay: { node, path in playFromTreeNode(node, at: path) },
+                        onPlayVideoAudioOnly: { node, _ in
+                            playVideoAudioOnly(node: node, seekTo: nil, expandFullScreen: false)
+                        },
                         onOpenFile: { node in selectedFile = node },
                         // 目录型来源的子目录按需展开，避免一次拉取整棵树。
                         onLoadFolder: { path in
@@ -3066,7 +3112,7 @@ struct ResumeFloatingPanel: View {
             ) {
                 subtitleVisibilityOverride = !effectiveHidesSubtitles
             }
-            if displayWork.sourceMount == nil {
+            if displayWork.sourceMount == nil && !isSelfHostedFileTreeOnlyMode {
                 NeiroMenuButton("生成海报", systemImage: "photo.artframe") {
                     showPosterExport = true
                 }
@@ -3106,21 +3152,39 @@ struct ResumeFloatingPanel: View {
         .accessibilityLabel("更多操作")
     }
 
-    /// 规范链接：本地导入作品无在线短链；外部音源指向其站点页，asmr.one 作品沿用既有短路由。
+    private var resolvedSelfHostedBaseURL: URL? {
+        guard displayWork.sourceMount == nil, !displayWork.isLocalImported else { return nil }
+        if api.client.isSelfHostedActive {
+            return api.client.effectiveBaseURL
+        }
+        if let urlStr = displayWork.sourceUrl, let url = URL(string: urlStr),
+           let matched = SelfHostedServerStore.shared.routeOverride(forURL: url) {
+            return matched.baseURL
+        }
+        return nil
+    }
+
+    /// 规范链接：本地导入作品无在线短链；外部音源指向其站点页，自建服使用自身服务器地址，asmr.one 作品沿用既有短路由。
     private var detailCanonicalURL: URL? {
         if displayWork.isLocalImported { return nil }
+        let selfHostedBase = resolvedSelfHostedBaseURL
+        let effectiveCatalogID = displayWork.sourceMount?.catalogRJ
+            ?? (displayWork.hasRealRJ ? displayWork.displayId : displayWork.sourceId)
         return ExternalWorkLinks(
             workID: displayWork.id,
-            displayID: displayWork.sourceMount?.catalogRJ ?? displayWork.sourceId,
+            displayID: effectiveCatalogID,
             sourceURLString: displayWork.sourceUrl,
             sourceType: displayWork.sourceType,
             sourcePageURL: displayWork.sourceMount?.sourcePageURL,
-            isExternalSource: displayWork.sourceMount != nil
+            isExternalSource: displayWork.sourceMount != nil,
+            isSelfHostedSource: selfHostedBase != nil,
+            selfHostedBaseURL: selfHostedBase
         ).canonicalURLFull
     }
 
-    /// 原始商品页链接；本地作品仅绑定了真实 DLsite 番号时返回对应商品页。
+    /// 原始商品页链接；本地作品及自建无番号纯文件树仅在存在真实 DLsite 番号时返回对应商品页。
     private var detailDLSiteURL: URL? {
+        if isSelfHostedFileTreeOnlyMode { return nil }
         if displayWork.isLocalImported {
             guard displayWork.hasRealRJ else { return nil }
             return ExternalWorkLinks(
@@ -3132,13 +3196,18 @@ struct ResumeFloatingPanel: View {
                 isExternalSource: true
             ).dlsiteURL
         }
+        let selfHostedBase = resolvedSelfHostedBaseURL
+        let effectiveCatalogID = displayWork.sourceMount?.catalogRJ
+            ?? (displayWork.hasRealRJ ? displayWork.displayId : displayWork.sourceId)
         return ExternalWorkLinks(
             workID: displayWork.id,
-            displayID: displayWork.sourceMount?.catalogRJ ?? displayWork.sourceId,
+            displayID: effectiveCatalogID,
             sourceURLString: displayWork.sourceUrl,
             sourceType: displayWork.sourceType,
             sourcePageURL: displayWork.sourceMount?.sourcePageURL,
-            isExternalSource: displayWork.sourceMount != nil
+            isExternalSource: displayWork.sourceMount != nil,
+            isSelfHostedSource: selfHostedBase != nil,
+            selfHostedBaseURL: selfHostedBase
         ).dlsiteURL
     }
 
@@ -3247,6 +3316,19 @@ struct ResumeFloatingPanel: View {
             }
             player.cacheWork(displayWork)
             player.playQueue(queue.tracks, from: queue.startIndex)
+        }
+    }
+
+    private func playVideoAudioOnly(node: TrackNode, seekTo position: Double?, expandFullScreen: Bool) {
+        guard let queue = vm.videoAudioOnlyPlaybackQueue(for: node) else {
+            presentFilePlaybackError()
+            return
+        }
+        NeiroVideoPlaybackCoordinator.shared.stopAllPiP()
+        player.cacheWork(displayWork)
+        player.playQueue(queue.tracks, from: queue.startIndex, seekTo: position)
+        if expandFullScreen {
+            NeiroVideoPlaybackCoordinator.shared.scheduleExpandedAudioPlayer(playerCoordinator: playerCoordinator)
         }
     }
 

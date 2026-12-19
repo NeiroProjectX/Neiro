@@ -90,8 +90,10 @@ final class HomeRJSearchCoordinatorTests: XCTestCase {
         XCTAssertEqual(HomeRJSourceCode.sourceCode(forProviderID: ExternalSourceID.japaneseAsmr), "JA")
         XCTAssertNil(HomeRJSourceCode.sourceCode(forProviderID: ExternalSourceID.alistMoon))
         XCTAssertNil(HomeRJSourceCode.sourceCode(forProviderID: ExternalSourceID.alistGay))
+        XCTAssertNil(HomeRJSourceCode.sourceCode(forProviderID: ExternalSourceID.alistRainyAsmr))
         XCTAssertFalse(HomeRJSourceCode.isEligibleContentProvider(ExternalSourceID.alistMoon))
         XCTAssertFalse(HomeRJSourceCode.isEligibleContentProvider(ExternalSourceID.alistGay))
+        XCTAssertFalse(HomeRJSourceCode.isEligibleContentProvider(ExternalSourceID.alistRainyAsmr))
 
         let settingsHomepage = makeSettings(enabled: true, placement: .home, homeProvider: nil)
         XCTAssertTrue(HomeRJSearchCoordinator.shouldAggregateOfficialHome(settings: settingsHomepage, isSelfHosted: false))

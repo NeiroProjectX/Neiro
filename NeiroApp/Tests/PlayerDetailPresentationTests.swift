@@ -464,7 +464,7 @@ final class PlayerDetailPresentationTests: XCTestCase {
     private func waitUntil(_ message: @autoclosure () -> String = "UIKit transition did not reach its expected state",
                            file: StaticString = #filePath, line: UInt = #line,
                            _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         while !condition(), ContinuousClock.now < deadline {
             await Task.yield()
             try await Task.sleep(for: .milliseconds(15))

@@ -51,6 +51,7 @@ struct RootView: View {
     @State private var bootstrap = RootBootstrapTask()
     /// 当前已挂载到本地隔离存储（SQLite/打点/画像/足迹/待命队列）的账户键；nil 代表访客存储。
     @State private var activeStorageAccountKey: String?
+    @State private var activeAuthAccountKey: String?
     @State private var didInitializeStorageScope = false
     /// 启动初期的基础设施（旧数据认领 + 协调器注入）就绪任务；切号同步须先等其完成。
     @State private var coreBootstrapTask: Task<Void, Never>?
@@ -87,7 +88,12 @@ struct RootView: View {
                             WorkDetailView(work: work, api: api, externalSources: externalSources)
                                 .environment(
                                     \.sourceRequestContext,
-                                    work.sourceMount == nil ? selfHostedStore.activeImageRequestContext : .external
+                                    work.sourceMount == nil
+                                        ? selfHostedStore.imageRequestContext(
+                                            forURL: api.coverURL(workId: work.id, type: "main"),
+                                            fallbackToActive: true
+                                        )
+                                        : .external
                                 )
                         }
                     }
@@ -115,6 +121,8 @@ struct RootView: View {
 
             FloatingPanelHost()
                 .zIndex(200)
+
+            NeiroPersistentVideoPiPHostOverlay()
 
             LyricsPiPHostOverlay(manager: lyricsPiPManager)
                 .frame(width: LyricsPiPManager.hostPointSize.width,
@@ -224,6 +232,11 @@ struct RootView: View {
             let targetKey = effectiveStorageAccountKey
             enqueueAccountStorageSync(targetKey: targetKey)
         }
+        .onChange(of: selfHostedStore.isSelfHostedActive) { wasSelfHosted, isSelfHosted in
+            if wasSelfHosted && !isSelfHosted && auth.state == .restoring && auth.isOffline {
+                Task { await auth.restoreSession() }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: SelfHostedServerStore.loginRequestedNotification)) { _ in
             SelfHostedLoginPresenter.presentActiveServerEditor()
         }
@@ -257,6 +270,7 @@ struct RootView: View {
         let coreTask = Task { @MainActor in
             if !didInitializeStorageScope {
                 activeStorageAccountKey = selfHostedStore.activeServer?.storageAccountKey ?? accountRegistry.activeAccountKey
+                activeAuthAccountKey = auth.storageAccountKey
                 didInitializeStorageScope = true
             }
             // 启动阶段先检查当前已激活账号是否尚未认领旧版遗留或 guest 历史数据，避免首个账号看到空统计。
@@ -330,12 +344,20 @@ struct RootView: View {
     private func switchIsolatedStorageIfNeeded(to nextKey: String?) async {
         if !didInitializeStorageScope {
             activeStorageAccountKey = selfHostedStore.activeServer?.storageAccountKey ?? accountRegistry.activeAccountKey
+            activeAuthAccountKey = auth.storageAccountKey
             didInitializeStorageScope = true
         }
-        guard nextKey != activeStorageAccountKey else { return }
+        let currentAuthKey = auth.storageAccountKey
+        if nextKey == activeStorageAccountKey {
+            // 自建源保持激活期间若官方登录态变化，需同步基准认证键，防止稍后切回主站或外源时误判换号并覆写迷你播放器。
+            activeAuthAccountKey = currentAuthKey
+            return
+        }
         let previousKey = activeStorageAccountKey
+        let authAccountChanged = (currentAuthKey != activeAuthAccountKey)
+        let preserveActivePlayback = !authAccountChanged && (player.currentTrack != nil)
 
-        await player.prepareForAccountSwitch()
+        await player.prepareForStorageScopeSwitch(preservingActivePlayback: preserveActivePlayback)
         if let previousKey {
             let previousSeconds = await persistenceStore.totalListeningSeconds()
             if let prevServer = selfHostedStore.servers.first(where: { $0.storageAccountKey == previousKey }) {
@@ -364,7 +386,11 @@ struct RootView: View {
         let maxRev = await persistenceStore.maxKnownSessionRevision()
         if let coordinator = player.persistenceCoordinator {
             await coordinator.resetForAccountSwitch(initialSessionRevision: maxRev)
-            _ = await coordinator.recoverActiveSessions(now: Date())
+            if preserveActivePlayback {
+                player.seedPersistenceFromCurrentState()
+            } else {
+                _ = await coordinator.recoverActiveSessions(now: Date())
+            }
         }
 
         // 切换账号与自建服务器隔离的单例存储；屏蔽规则全机共享，不随账号切换。
@@ -372,9 +398,14 @@ struct RootView: View {
         WorkMetadataSnapshotStore.shared.switchDirectory(AccountStorageScope.workMetadataDirectory(forAccountKey: nextKey))
         FootprintsStore.shared.switchDirectory(AccountStorageScope.footprintsDirectory(forAccountKey: nextKey))
         SearchHistoryStore.shared.switchScope(nextKey)
-        player.finishAccountSwitchAndRestoreStandby(toDirectory: AccountStorageScope.standbyDirectory(forAccountKey: nextKey))
+        // 待命迷你播放器队列按当前官方账号（或访客）统一维护，使主站、外源与自建音源切换时持续保持同一播放条，仅在切换账号时切换待命队列。
+        player.finishStorageScopeSwitch(
+            toDirectory: AccountStorageScope.standbyDirectory(forAccountKey: currentAuthKey),
+            preservingActivePlayback: preserveActivePlayback
+        )
 
         activeStorageAccountKey = nextKey
+        activeAuthAccountKey = currentAuthKey
         NotificationCenter.default.post(name: AccountStorageScope.didSwitchNotification, object: nil)
     }
 

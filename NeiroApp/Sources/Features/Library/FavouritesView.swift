@@ -81,7 +81,8 @@ struct FavouritesView: View {
         let isLoadingSkeleton = auth.isCloudAuthenticated
             && library.discoverState != .notFound
             && { if case .error = library.discoverState { return false }; return true }()
-            && (library.likedPlaylistId == nil || s == .loading || (isEmpty && s == .idle))
+            && isEmpty
+            && (library.likedPlaylistId == nil || s == .loading || s == .idle)
         NeiroSkeletonCrossfade(isLoading: isLoadingSkeleton) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
@@ -112,6 +113,7 @@ struct FavouritesView: View {
                     showsEmptyState: false,
                     appliesBlocklist: false
                 )
+                .opacity(s == .loading ? 0.55 : 1.0)
             }
         }
     }

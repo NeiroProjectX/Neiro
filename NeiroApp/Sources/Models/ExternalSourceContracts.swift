@@ -572,6 +572,16 @@ struct SourceMountIdentity: Hashable, Sendable, Codable {
         return providerID
     }
 
+    /// 章节等细节头部的全大写完整域名（与主页切源列表展示名保持一致）。
+    var presentedDomainName: String {
+        let key = "\(providerID)|\(instanceID)"
+        let resolved = ExternalSourceID.displayName(for: key)
+        if resolved != key { return resolved }
+        let cleanInstance = instanceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanInstance.isEmpty { return cleanInstance.uppercased() }
+        return presentedBadge.uppercased()
+    }
+
     /// 与描述符比较，用于校验 provider 返回的作品确实属于请求的来源。
     func belongs(to descriptor: ExternalSourceDescriptor) -> Bool {
         providerID == descriptor.providerID && instanceID == descriptor.instanceID

@@ -34,19 +34,40 @@ struct SelfHostedServerProfile: Identifiable, Codable, Equatable, Hashable, Send
     var baseURLString: String
     var username: String?
     var requiresAuth: Bool
+    var supportsDirectories: Bool
+    var directoryLabel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, baseURLString, username, requiresAuth, supportsDirectories, directoryLabel
+    }
 
     init(
         id: UUID = UUID(),
         name: String,
         baseURLString: String,
         username: String? = nil,
-        requiresAuth: Bool = false
+        requiresAuth: Bool = false,
+        supportsDirectories: Bool = false,
+        directoryLabel: String? = nil
     ) {
         self.id = id
         self.name = name
         self.baseURLString = baseURLString
         self.username = username
         self.requiresAuth = requiresAuth
+        self.supportsDirectories = supportsDirectories
+        self.directoryLabel = directoryLabel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        baseURLString = try c.decode(String.self, forKey: .baseURLString)
+        username = try c.decodeIfPresent(String.self, forKey: .username)
+        requiresAuth = try c.decodeIfPresent(Bool.self, forKey: .requiresAuth) ?? false
+        supportsDirectories = try c.decodeIfPresent(Bool.self, forKey: .supportsDirectories) ?? false
+        directoryLabel = try c.decodeIfPresent(String.self, forKey: .directoryLabel)
     }
 
     var baseURL: URL? {
@@ -81,17 +102,20 @@ struct SelfHostedProbeSnapshot: Equatable, Sendable {
     let isReachable: Bool
     let requiresAuth: Bool?
     let errorKey: String?
+    let capabilities: SelfHostedCapabilitiesPayload?
 
     init(
         latency: TimeInterval,
         isReachable: Bool,
         requiresAuth: Bool? = nil,
-        errorKey: String? = nil
+        errorKey: String? = nil,
+        capabilities: SelfHostedCapabilitiesPayload? = nil
     ) {
         self.latency = latency
         self.isReachable = isReachable
         self.requiresAuth = requiresAuth
         self.errorKey = errorKey
+        self.capabilities = capabilities
     }
 }
 
@@ -119,6 +143,7 @@ final class SelfHostedServerStore {
     private(set) var switchRevision: UInt64 = 0
     /// 每次自建凭据写入或失效时递增，用于驱动视图门禁重新评估登录状态。
     private(set) var tokenRevision: UInt64 = 0
+    private(set) var discoveredCapabilitiesByURL: [String: SelfHostedCapabilitiesPayload] = [:]
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let keychain: AccountTokenKeychain
@@ -198,6 +223,82 @@ final class SelfHostedServerStore {
     var activeImageRequestContext: SourceRequestContext {
         guard let override = currentRouteOverride else { return .asmrOne }
         return .selfHosted(headers: override.additionalHeaders)
+    }
+
+    /// 根据资源 URL 的协议/主机/端口（及可选路径前缀）匹配对应已保存自建服的实时鉴权覆盖，
+    /// 即便用户已切换回官方主站或其他站点，仍能为常驻播放器和封面请求提供正确凭据。
+    func routeOverride(forURL url: URL?) -> SelfHostedRouteOverride? {
+        _ = tokenRevision
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased() else {
+            return nil
+        }
+        let targetPort = Self.effectivePort(for: url, scheme: scheme)
+        let targetPath = url.path
+
+        var bestMatch: (server: SelfHostedServerProfile, baseURL: URL, pathScore: Int)?
+        for server in servers {
+            guard let base = server.baseURL,
+                  let baseScheme = base.scheme?.lowercased(),
+                  let baseHost = base.host?.lowercased(),
+                  baseScheme == scheme,
+                  baseHost == host,
+                  Self.effectivePort(for: base, scheme: baseScheme) == targetPort else {
+                continue
+            }
+            var basePath = base.path
+            while basePath.hasSuffix("/") {
+                basePath.removeLast()
+            }
+            if !basePath.isEmpty {
+                guard targetPath == basePath || targetPath.hasPrefix(basePath + "/") else {
+                    continue
+                }
+            }
+            let score = basePath.count
+            let candidateHasCreds = !server.requiresAuth || hasSavedToken(forServerID: server.id)
+            if let existing = bestMatch {
+                let existingHasCreds = !existing.server.requiresAuth || hasSavedToken(forServerID: existing.server.id)
+                let prefersCandidate = score > existing.pathScore
+                    || (score == existing.pathScore
+                        && (server.id == activeServerID
+                            || (existing.server.id != activeServerID && candidateHasCreds && !existingHasCreds)))
+                if prefersCandidate {
+                    bestMatch = (server, base, score)
+                }
+            } else {
+                bestMatch = (server, base, score)
+            }
+        }
+        guard let match = bestMatch else { return nil }
+        return SelfHostedRouteOverride(
+            serverID: match.server.id,
+            baseURL: match.baseURL,
+            displayName: match.server.displayName,
+            username: match.server.username,
+            requiresAuth: match.server.requiresAuth,
+            bearerToken: readToken(forServerID: match.server.id),
+            cookieHeader: readCookie(forServerID: match.server.id)
+        )
+    }
+
+    /// 按资源 URL 解析实时图片请求上下文；未命中已配置自建服时可选回退到当前活动源。
+    func imageRequestContext(forURL url: URL?, fallbackToActive: Bool = false) -> SourceRequestContext {
+        if let override = routeOverride(forURL: url) {
+            return .selfHosted(headers: override.additionalHeaders)
+        }
+        if fallbackToActive {
+            return activeImageRequestContext
+        }
+        return .asmrOne
+    }
+
+    private static func effectivePort(for url: URL, scheme: String) -> Int? {
+        if let port = url.port { return port }
+        if scheme == "https" { return 443 }
+        if scheme == "http" { return 80 }
+        return nil
     }
 
     // MARK: - 开关与切换
@@ -448,6 +549,9 @@ final class SelfHostedServerStore {
                 for await result in group {
                     guard !Task.isCancelled, let (id, snap) = result else { continue }
                     self.snapshots[id] = snap
+                    if snap.isReachable {
+                        self.applyCapabilities(snap.capabilities, forServerID: id)
+                    }
                 }
             }
         }
@@ -468,7 +572,44 @@ final class SelfHostedServerStore {
             bearerToken: bearerToken,
             session: session
         )
+        if let caps = snap.capabilities {
+            discoveredCapabilitiesByURL[baseURL.absoluteString] = caps
+        }
         return snap
+    }
+
+    func discoveredCapabilities(for baseURL: URL) -> SelfHostedCapabilitiesPayload? {
+        discoveredCapabilitiesByURL[baseURL.absoluteString]
+    }
+
+    func applyCapabilities(_ capabilities: SelfHostedCapabilitiesPayload?, forServerID id: UUID) {
+        guard let capabilities,
+              let idx = servers.firstIndex(where: { $0.id == id }) else { return }
+        let nextSupports = (capabilities.directories == true)
+        let trimmedLabel = capabilities.directoryLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextLabel = (trimmedLabel?.isEmpty == false) ? trimmedLabel : nil
+        guard servers[idx].supportsDirectories != nextSupports || servers[idx].directoryLabel != nextLabel else {
+            return
+        }
+        servers[idx].supportsDirectories = nextSupports
+        servers[idx].directoryLabel = nextLabel
+        saveProfiles()
+    }
+
+    /// 激活既有自建服后按需刷新一次 `/api/auth/me`，让旧配置也能无感发现服务端新增目录能力。
+    func refreshActiveServerCapabilities() async {
+        guard let server = activeServer, let baseURL = server.baseURL else { return }
+        let snap = await Self.performProbe(
+            baseURL: baseURL,
+            cookie: readCookie(forServerID: server.id),
+            bearerToken: readToken(forServerID: server.id),
+            session: session
+        )
+        guard !Task.isCancelled else { return }
+        snapshots[server.id] = snap
+        if snap.isReachable {
+            applyCapabilities(snap.capabilities, forServerID: server.id)
+        }
     }
 
     func loginToServer(
@@ -510,11 +651,15 @@ final class SelfHostedServerStore {
         struct SelfHostedLoginPayload: Decodable {
             let token: String?
             let user: AccountUser?
+            let capabilities: SelfHostedCapabilitiesPayload?
         }
         let loginPayload = try JSONDecoder().decode(SelfHostedLoginPayload.self, from: data)
         let trimmedToken = loginPayload.token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !trimmedToken.isEmpty else {
             throw AsmrAPIError.custom(NeiroLocalization.string("登录响应无效"))
+        }
+        if let caps = loginPayload.capabilities {
+            discoveredCapabilitiesByURL[baseURL.absoluteString] = caps
         }
 
         if let user = loginPayload.user, user.loggedIn, user.isValid {
@@ -536,6 +681,9 @@ final class SelfHostedServerStore {
            (200..<300).contains(meHTTP.statusCode),
            let mePayload = try? JSONDecoder().decode(AuthMeResponse.self, from: meData),
            mePayload.user.isValid {
+            if let caps = mePayload.capabilities ?? loginPayload.capabilities {
+                discoveredCapabilitiesByURL[baseURL.absoluteString] = caps
+            }
             return (trimmedToken, mePayload.user)
         }
 
@@ -600,13 +748,15 @@ final class SelfHostedServerStore {
             if (200..<300).contains(http.statusCode) {
                 struct ProbeAuthEnvelope: Decodable {
                     let auth: Bool?
+                    let capabilities: SelfHostedCapabilitiesPayload?
                 }
                 if let me = try? JSONDecoder().decode(AuthMeResponse.self, from: authData) {
                     return SelfHostedProbeSnapshot(
                         latency: authElapsed,
                         isReachable: true,
                         requiresAuth: me.auth,
-                        errorKey: nil
+                        errorKey: nil,
+                        capabilities: me.capabilities
                     )
                 }
                 if let authOnly = try? JSONDecoder().decode(ProbeAuthEnvelope.self, from: authData),
@@ -615,7 +765,8 @@ final class SelfHostedServerStore {
                         latency: authElapsed,
                         isReachable: true,
                         requiresAuth: requiresAuthFlag,
-                        errorKey: nil
+                        errorKey: nil,
+                        capabilities: authOnly.capabilities
                     )
                 }
                 if !authData.isEmpty, (try? JSONSerialization.jsonObject(with: authData)) == nil {

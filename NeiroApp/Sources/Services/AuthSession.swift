@@ -385,9 +385,11 @@ final class AuthSession {
 
         let storedToken: String?
         var restoredFromLegacyToken = false
+        var restoredAccountKey: String?
         do {
             if let registry {
                 if let activeKey = registry.activeAccountKey, let accountKeychain {
+                    restoredAccountKey = activeKey
                     storedToken = try accountKeychain.readToken(forAccountKey: activeKey)
                 } else if accountKeychain?.hasLegacyToken() == true,
                           !AccountStorageScope.isLegacyStorageMigrated(defaults: legacyDefaults) {
@@ -478,8 +480,21 @@ final class AuthSession {
                         base: legacyBaseDirectory ?? AccountStorageScope.defaultApplicationSupportDirectory(),
                         defaults: legacyDefaults
                     )
+                    registry.upsertAndActivate(user: bound.value.user)
+                } else if let restoredAccountKey {
+                    guard resolvedKey == restoredAccountKey else {
+                        // 非旧版迁移恢复时仅刷新目标账户自身资料；若远端返回不一致用户名，保留原账户与凭据不复活已删条目。
+                        NeiroLogger(category: "Auth").warning("会话恢复返回的账户与当前活动账户不匹配，已跳过注册表写入")
+                        user = nil
+                        isOffline = true
+                        state = .restoring
+                        errorMessage = "暂时无法验证账户"
+                        return
+                    }
+                    registry.refreshUser(bound.value.user, forAccountKey: restoredAccountKey)
+                } else {
+                    registry.upsertAndActivate(user: bound.value.user)
                 }
-                registry.upsertAndActivate(user: bound.value.user)
             }
             wireAuthHandlers(authority: bound.endpoint)
             user = bound.value.user

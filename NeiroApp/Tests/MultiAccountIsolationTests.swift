@@ -465,4 +465,50 @@ final class MultiAccountIsolationTests: XCTestCase {
         try isolatedStandby.clear()
         XCTAssertNotNil(defaults.data(forKey: StandbyQueueStore.queueKey))
     }
+
+    func testRestoreSessionDoesNotResurrectDeletedAccountOnMismatchedMeUser() async throws {
+        let api = MockAuthAPI()
+        let keychain = InMemoryMultiKeychain()
+        let registryURL = AccountStorageScope.registryURL(base: tempBase)!
+        let registry = AccountRegistryStore(fileURL: registryURL)
+        let auth = AuthSession(
+            api: api,
+            keychain: keychain,
+            registry: registry,
+            accountKeychain: keychain,
+            legacyBaseDirectory: tempBase,
+            legacyDefaults: defaults
+        )
+
+        api.nextLoginHandler = { name, _ in
+            try self.makeLoginResponse(name: name, token: "token-\(name.lowercased())")
+        }
+        await auth.login(name: "PrimaryUser", password: "pw")
+        _ = await auth.loginAddingAccount(name: "DeletedUser", password: "pw")
+        let primaryKey = AccountStorageScope.accountKey(forUserName: "PrimaryUser")!
+        let deletedKey = AccountStorageScope.accountKey(forUserName: "DeletedUser")!
+        XCTAssertTrue(auth.switchAccount(to: primaryKey))
+        auth.removeSavedAccount(deletedKey)
+        XCTAssertEqual(registry.accounts.map(\.accountKey), [primaryKey])
+
+        // 模拟远端意外返回已删除用户名 DeletedUser 时：绝不能将其重新写入注册表，也不得破坏 PrimaryUser 凭据
+        api.nextMeHandler = {
+            try self.makeAuthMeResponse(name: "DeletedUser")
+        }
+        await auth.restoreSession()
+        XCTAssertEqual(registry.accounts.map(\.accountKey), [primaryKey])
+        XCTAssertEqual(registry.activeAccountKey, primaryKey)
+        XCTAssertEqual(try keychain.readToken(forAccountKey: primaryKey), "token-primaryuser")
+        XCTAssertEqual(auth.state, .restoring)
+
+        // 当官方端点恢复返回正确账户 PrimaryUser 时，直接恢复已认证态
+        api.nextMeHandler = {
+            try self.makeAuthMeResponse(name: "PrimaryUser")
+        }
+        await auth.restoreSession()
+        XCTAssertEqual(registry.accounts.map(\.accountKey), [primaryKey])
+        XCTAssertEqual(registry.activeAccountKey, primaryKey)
+        XCTAssertEqual(auth.state, .authenticated)
+        XCTAssertEqual(auth.user?.name, "PrimaryUser")
+    }
 }

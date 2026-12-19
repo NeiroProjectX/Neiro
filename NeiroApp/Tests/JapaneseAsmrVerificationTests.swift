@@ -43,11 +43,10 @@ final class JapaneseAsmrVerificationTests: XCTestCase {
         let separate = JapaneseAsmrVerificationSession()
         XCTAssertFalse(verified.dataStore.isPersistent)
         XCTAssertFalse(separate.dataStore.isPersistent)
-        for value in [try cookie(), try cookie(name: "wordpress_logged_in", value: "unrelated-login")] {
-            await withCheckedContinuation { continuation in
-                verified.dataStore.httpCookieStore.setCookie(value) { continuation.resume() }
-            }
-        }
+        verified.setTestingCookies([
+            try cookie(),
+            try cookie(name: "wordpress_logged_in", value: "unrelated-login")
+        ])
         let url = try XCTUnwrap(URL(string: "https://japaneseasmr.com/"))
         let beforeBrowser = try await verified.request(for: url)
         XCTAssertNil(beforeBrowser.value(forHTTPHeaderField: "Cookie"), "尚未确定验证浏览器身份时不复用 Cookie")

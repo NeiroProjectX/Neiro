@@ -246,6 +246,24 @@ struct SubtitleAssetView: View {
     @State private var showRaw = false
     @State private var isEncodingExpanded = false
     @State private var changingEncoding = false
+    @State private var selectedTargetTrackID: String?
+    @State private var isTrackPickerExpanded = false
+    private let player = AudioPlayerService.shared
+
+    private var bindableTracks: [AudioTrack] {
+        player.queue.filter { $0.subtitleContext != nil }
+    }
+
+    private var targetTrack: AudioTrack? {
+        if let selectedTargetTrackID,
+           let matched = bindableTracks.first(where: { $0.id == selectedTargetTrackID }) {
+            return matched
+        }
+        if let current = player.currentTrack, current.subtitleContext != nil {
+            return current
+        }
+        return bindableTracks.first
+    }
 
     var body: some View {
         Group {
@@ -320,6 +338,10 @@ struct SubtitleAssetView: View {
                         .foregroundStyle(NeiroTheme.dangerText)
                 }
 
+                if let target = targetTrack, let targetContext = target.subtitleContext {
+                    trackBindingCard(target: target, targetContext: targetContext)
+                }
+
                 // 单张一体化阅读卡片：控制条、展开后的 3+2 编码选项与正文同卡呈现，避免多层框套框。
                 VStack(alignment: .leading, spacing: 12) {
                     SubtitleInlineModeEncodingBar(
@@ -380,6 +402,145 @@ struct SubtitleAssetView: View {
             .miniPlayerContentPadding()
         }
         .scrollIndicators(.hidden)
+    }
+
+    @ViewBuilder
+    private func trackBindingCard(target: AudioTrack, targetContext: SubtitleTrackContext) -> some View {
+        let isMultipleTracks = bindableTracks.count > 1
+        let isCurrentPlaying = target.id == player.currentTrack?.id
+        let isAlreadyBound = library.resolution(for: targetContext, remoteURL: target.lyricUrl).selection == .asset(assetID)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Button {
+                    guard isMultipleTracks else { return }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isTrackPickerExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(String(format: NeiroLocalization.string("绑定：%@"),
+                                    TrackTitleFormatter.displayTitle(from: target.title)))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if isCurrentPlaying {
+                            Text("当前")
+                                .font(.caption2)
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                                .fixedSize()
+                        }
+                        if isMultipleTracks {
+                            Image(systemName: isTrackPickerExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isMultipleTracks)
+
+                if isAlreadyBound {
+                    Text("已选中")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            NeiroTheme.accentCrimson,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                } else {
+                    Button {
+                        bindToTrack(targetContext)
+                    } label: {
+                        Text("绑定")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                NeiroTheme.accentCrimson,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .neiroCardSurface(cornerRadius: 12)
+
+            if isTrackPickerExpanded && isMultipleTracks {
+                VStack(spacing: 0) {
+                    ForEach(Array(bindableTracks.enumerated()), id: \.element.id) { index, item in
+                        let itemBound = item.subtitleContext.map {
+                            library.resolution(for: $0, remoteURL: item.lyricUrl).selection == .asset(assetID)
+                        } ?? false
+                        let isTarget = item.id == target.id
+                        Button {
+                            selectedTargetTrackID = item.id
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                isTrackPickerExpanded = false
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(TrackTitleFormatter.displayTitle(from: item.title))
+                                    .font(.caption.weight(isTarget ? .semibold : .regular))
+                                    .foregroundStyle(isTarget ? NeiroTheme.textPrimary : NeiroTheme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                if item.id == player.currentTrack?.id {
+                                    Text("正在播放")
+                                        .font(.caption2)
+                                        .foregroundStyle(NeiroTheme.textTertiary)
+                                }
+                                if itemBound {
+                                    Text("已选中")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(
+                                            NeiroTheme.accentCrimson,
+                                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        )
+                                } else if isTarget {
+                                    Text("目标")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(NeiroTheme.accentText)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if index + 1 < bindableTracks.count {
+                            Divider().padding(.horizontal, 12)
+                        }
+                    }
+                }
+                .neiroCardSurface(cornerRadius: 12)
+            }
+        }
+    }
+
+    private func bindToTrack(_ context: SubtitleTrackContext) {
+        do {
+            try library.bindAsset(assetID, to: context)
+            errorMessage = nil
+        } catch {
+            errorMessage = NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试")
+        }
     }
 
     private func changeEncoding(_ encoding: SubtitleTextEncoding) {

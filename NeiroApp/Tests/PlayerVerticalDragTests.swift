@@ -9,12 +9,22 @@ final class PlayerVerticalDragTests: XCTestCase {
 
     private let screenHeight: CGFloat = 844
 
+    private func waitFor(_ expected: PlayerPresentationPhase, on c: PlayerPresentationCoordinator,
+                         timeout: Duration = .seconds(3)) async {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while (c.phase != expected || c.isAnimating) && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(c.phase, expected)
+        XCTAssertFalse(c.isAnimating)
+    }
+
     /// 展开到 expanded 稳态（等待 transitionDuration 完成）。
     private func makeExpandedCoordinator(reduceMotion: Bool = false) async -> PlayerPresentationCoordinator {
         let c = PlayerPresentationCoordinator()
         c.reduceMotion = reduceMotion
         c.expand()
-        try? await Task.sleep(for: .milliseconds(450))
+        await waitFor(.expanded, on: c)
         return c
     }
 
@@ -221,12 +231,10 @@ final class PlayerVerticalDragTests: XCTestCase {
         c.endHorizontalDrag(dragWidth: 100, screenWidth: 390, predictedWidth: 100)
         c.cancelInteractiveGestureAndRestoreExpanded(animated: true)
         XCTAssertEqual(c.phase, .dismissingHorizontal, "迟到的取消不能逆转正常结束")
-        try await Task.sleep(for: .milliseconds(250))
-        XCTAssertEqual(c.phase, .mini)
+        await waitFor(.mini, on: c)
         XCTAssertTrue(c.allowsMiniPlayerInteraction(blocked: false))
         c.expand()
-        try await Task.sleep(for: .milliseconds(250))
-        XCTAssertEqual(c.phase, .expanded)
+        await waitFor(.expanded, on: c)
         XCTAssertEqual(c.cardProgress, 1)
         XCTAssertEqual(c.horizontalProgress, 0)
         c.resetAfterPlaybackStopped()
@@ -320,8 +328,7 @@ final class PlayerVerticalDragTests: XCTestCase {
 
         let c2 = await makeExpandedCoordinator()
         c2.openLyrics()
-        try? await Task.sleep(for: .milliseconds(500))
-        XCTAssertEqual(c2.phase, .lyricsFullscreen)
+        await waitFor(.lyricsFullscreen, on: c2)
         c2.cancelInteractiveGestureAndRestoreExpanded()
         XCTAssertEqual(c2.phase, .lyricsFullscreen, "lyrics 不受影响")
     }
@@ -347,9 +354,8 @@ final class PlayerVerticalDragTests: XCTestCase {
 
         c.endHorizontalDrag(dragWidth: 85, screenWidth: 390, predictedWidth: 130, velocityX: 640)
         XCTAssertEqual(c.phase, .dismissingHorizontal)
-        // 右滑收敛不干等竖向 580ms 下落周期，460ms 时已完成交接并恢复 Mini 交互。
-        try await Task.sleep(for: .milliseconds(460))
-        XCTAssertEqual(c.phase, .mini)
+        // 右滑收敛不干等竖向 580ms 下落周期；等待水平退场状态机完成并恢复 Mini 交互。
+        await waitFor(.mini, on: c)
         XCTAssertEqual(c.cardProgress, 0)
         XCTAssertEqual(c.horizontalProgress, 0)
         XCTAssertTrue(c.allowsMiniPlayerInteraction(blocked: false))

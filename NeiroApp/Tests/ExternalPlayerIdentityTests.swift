@@ -11,7 +11,8 @@ final class ExternalPlayerIdentityTests: XCTestCase {
         let sites = [
             (ExternalSourceID.hentaiAsmrProvider, ExternalSourceID.hentaiAsmrInstance, "HENTAIASMR.MOE"),
             (ExternalSourceID.alistProvider, ExternalSourceID.alistMoonInstance, "ASMRMOON.COM"),
-            (ExternalSourceID.alistProvider, ExternalSourceID.alistGayInstance, "ASMRGAY.COM")
+            (ExternalSourceID.alistProvider, ExternalSourceID.alistGayInstance, "ASMRGAY.COM"),
+            (ExternalSourceID.alistProvider, ExternalSourceID.alistRainyAsmrInstance, "RAINYASMR.COM")
         ]
         for (providerID, instanceID, siteName) in sites {
             let mount = SourceMountIdentity(providerID: providerID, instanceID: instanceID,
@@ -428,6 +429,101 @@ final class ExternalPlayerIdentityTests: XCTestCase {
         window.isHidden = true
         window.rootViewController = nil
         previousKeyWindow?.makeKey()
+    }
+
+    func testSelfHostedAndDirectoryTracksNeverEmitOfficialLinksAndHideDetailEntry() throws {
+        let selfHostedBase = try XCTUnwrap(URL(string: "https://selfhosted.example.test"))
+        let shTrackWithID = AudioTrack(
+            id: "sh-110",
+            title: "selfhosted_part1.mp3",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/110",
+            workId: 110,
+            hash: "110/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: true
+        )
+        let dirMenuWithServer = PlayerMenuSnapshot.current(
+            track: shTrackWithID,
+            work: nil,
+            selfHostedBaseURL: selfHostedBase
+        )
+        XCTAssertTrue(dirMenuWithServer.isSelfHostedSource)
+        XCTAssertTrue(dirMenuWithServer.isFromDirectoryTree)
+        XCTAssertFalse(dirMenuWithServer.canViewDetail)
+        XCTAssertEqual(dirMenuWithServer.canonicalURL?.absoluteString, "https://selfhosted.example.test/work/110")
+
+        // 自建目录项缺少服务地址时也绝对不得回落构造 www.asmr.one 链接
+        let orphanSelfHostedMenu = PlayerMenuSnapshot.current(
+            track: shTrackWithID,
+            work: nil,
+            selfHostedBaseURL: nil
+        )
+        XCTAssertNil(orphanSelfHostedMenu.canonicalURL)
+        XCTAssertFalse(orphanSelfHostedMenu.canCopy)
+        XCTAssertFalse(orphanSelfHostedMenu.canShare)
+
+        // 自建纯目录项无 workId 时分享站点基址，不指向 asmr.one
+        let shFolderTrack = AudioTrack(
+            id: "sh-dir",
+            title: "folder_track.mp3",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/path",
+            workId: nil,
+            hash: "/folder/track",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: true
+        )
+        let folderMenu = PlayerMenuSnapshot.current(
+            track: shFolderTrack,
+            work: nil,
+            selfHostedBaseURL: selfHostedBase
+        )
+        XCTAssertEqual(folderMenu.canonicalURL?.absoluteString, "https://selfhosted.example.test")
+        XCTAssertFalse(folderMenu.canViewDetail)
+
+        // 外源目录树（如 AList / OpenList）同样禁用“查看作品页面”，链接指向真实站点页
+        let pageURL = try XCTUnwrap(URL(string: "https://openlist.example.test/dir/work"))
+        let mount = SourceMountIdentity(
+            providerID: ExternalSourceID.alistProvider,
+            instanceID: ExternalSourceID.alistRainyAsmrInstance,
+            rawWorkKey: "/dir/work",
+            catalogRJ: nil,
+            sourcePageURL: pageURL,
+            coverURL: nil
+        )
+        let extDirTrack = AudioTrack(
+            id: "ext-dir-1",
+            title: "track.mp3",
+            streamUrl: nil,
+            workId: 1_000_000_110,
+            sourceMount: mount,
+            mediaRoute: .external(ExternalMediaRoute(
+                headers: [:],
+                userAgent: "test",
+                supportsByteRangeCache: false,
+                supportsAudioEffects: false,
+                requiresPerPlaybackResolution: true
+            )),
+            isFromDirectoryTree: true
+        )
+        let extDirMenu = PlayerMenuSnapshot.current(
+            track: extDirTrack,
+            work: nil,
+            detailLoadError: "Restricted"
+        )
+        XCTAssertFalse(extDirMenu.canViewDetail)
+        XCTAssertEqual(extDirMenu.canonicalURL, pageURL)
+
+        let playlist = PlaylistSummary(
+            id: "pl-1",
+            name: "List",
+            privacy: 1,
+            locale: nil,
+            worksCount: 1,
+            latestWorkID: nil,
+            userName: "admin"
+        )
+        XCTAssertEqual(playlist.shareURL(baseURL: selfHostedBase)?.absoluteString, "https://selfhosted.example.test/playlist?id=pl-1")
+        XCTAssertEqual(playlist.shareURL?.absoluteString, "https://www.asmr.one/playlist?id=pl-1")
     }
 }
 

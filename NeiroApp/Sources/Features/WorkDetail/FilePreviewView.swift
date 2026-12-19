@@ -11,6 +11,9 @@ struct FilePreviewView: View {
     let resolveMedia: (@MainActor () async throws -> ResolvedExternalMedia)?
     let sourcePageURL: URL?
     let previewData: Data?
+    let videoEpisodes: [NeiroVideoEpisode]?
+    let initialVideoEpisodeIndex: Int
+    let onSwitchVideoToAudioOnly: ((_ currentTime: Double, _ episodeIndex: Int) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var media: FilePreviewMediaState
@@ -19,12 +22,18 @@ struct FilePreviewView: View {
     init(node: TrackNode, api: AsmrAPI,
          resolveMedia: (@MainActor () async throws -> ResolvedExternalMedia)? = nil,
          mediaState: FilePreviewMediaState? = nil,
-         sourcePageURL: URL? = nil, previewData: Data? = nil) {
+         sourcePageURL: URL? = nil, previewData: Data? = nil,
+         videoEpisodes: [NeiroVideoEpisode]? = nil,
+         initialVideoEpisodeIndex: Int = 0,
+         onSwitchVideoToAudioOnly: ((_ currentTime: Double, _ episodeIndex: Int) -> Void)? = nil) {
         self.node = node
         self.api = api
         self.resolveMedia = resolveMedia
         self.sourcePageURL = sourcePageURL
         self.previewData = previewData
+        self.videoEpisodes = videoEpisodes
+        self.initialVideoEpisodeIndex = initialVideoEpisodeIndex
+        self.onSwitchVideoToAudioOnly = onSwitchVideoToAudioOnly
         _media = State(initialValue: mediaState ?? FilePreviewMediaState())
     }
 
@@ -143,7 +152,10 @@ struct FilePreviewView: View {
             TextPreview(node: node, initialData: previewData, onRetry: onRetry)
         } else if node.isNativelyPlayableVideoFile {
             VideoPreview(node: node, onRetry: onRetry, isExternalSource: resolveMedia != nil,
-                         sourcePageURL: sourcePageURL)
+                         sourcePageURL: sourcePageURL,
+                         episodes: videoEpisodes,
+                         initialEpisodeIndex: initialVideoEpisodeIndex,
+                         onSwitchToAudioOnly: onSwitchVideoToAudioOnly)
         } else {
             OtherFilePreview(node: node, sourcePageURL: sourcePageURL)
         }
@@ -756,126 +768,60 @@ enum MarkdownBlockParser {
     }
 }
 
-// MARK: - 视频预览（AVKit）
+// MARK: - 视频预览（Neiro 影院预览 + 全屏接力）
 
-/// 预览视频附件，并随视图生命周期管理播放器。
+/// 预览视频附件，并随视图生命周期管理播放器、横竖屏全屏与只听音频切换。
 private struct VideoPreview: View {
     let node: TrackNode
     let onRetry: (() -> Void)?
     let isExternalSource: Bool
     let sourcePageURL: URL?
-    @Environment(\.sourceRequestContext) private var sourceRequestContext
-    @State private var player: AVPlayer?
-    @State private var playbackFailure: VideoPreviewFailure?
-    @State private var playlistPlayback: HLSPlaylistPlayback?
-    @State private var isPreparing = false
-    @State private var retryID = 0
-    @State private var loadID = UUID()
+    let episodes: [NeiroVideoEpisode]?
+    let initialEpisodeIndex: Int
+    let onSwitchToAudioOnly: ((_ currentTime: Double, _ episodeIndex: Int) -> Void)?
 
-    private var url: URL? { mediaURL(node) }
+    @Environment(\.sourceRequestContext) private var sourceRequestContext
+    @State private var model: NeiroVideoPlayerModel?
 
     var body: some View {
-        ZStack {
-            if let failure = playbackFailure {
-                FilePreviewErrorView(
-                    title: "视频无法播放",
-                    message: LocalizedStringKey(failure.message),
-                    onRetry: {
-                        if let onRetry { onRetry() }
-                        else {
-                            playbackFailure = nil
-                            player = nil
-                            retryID += 1
-                        }
-                    },
-                    secondaryLinkTitle: sourcePageURL == nil ? nil : "在源站查看",
-                    secondaryLinkURL: sourcePageURL,
-                    diagnostics: failure.diagnostics
+        FilePreviewFramedContainer {
+            if let model {
+                NeiroVideoPreviewPlayer(
+                    model: model,
+                    onRetry: onRetry,
+                    onSwitchToAudioOnly: onSwitchToAudioOnly
                 )
-            } else if let player, let item = player.currentItem {
-                FilePreviewFramedContainer {
-                    Group {
-                        if isExternalSource {
-                            NativeVideoPreview(player: player)
-                                .id(ObjectIdentifier(player))
-                        } else {
-                            VideoPlayer(player: player)
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .padding(12)
-                }
-                    .onReceive(item.publisher(for: \.status)) { status in
-                        guard status == .failed else { return }
-                        player.pause()
-                        playlistPlayback?.stop()
-                        playbackFailure = VideoPreviewFailure(error: item.error,
-                            isExternalHLS: isExternalSource && node.fileExtension == "m3u8",
-                            comments: item.errorLog()?.events.map(\.errorComment) ?? [])
-                    }
-                    .onReceive(NotificationCenter.default.publisher(
-                        for: .AVPlayerItemFailedToPlayToEndTime, object: item)) { notification in
-                        player.pause()
-                        playlistPlayback?.stop()
-                        let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
-                        playbackFailure = VideoPreviewFailure(error: error ?? item.error,
-                            isExternalHLS: isExternalSource && node.fileExtension == "m3u8",
-                            comments: item.errorLog()?.events.map(\.errorComment) ?? [])
-                    }
-            } else if isPreparing {
+            } else {
                 FilePreviewSkeleton(kind: .video)
-            } else {
-                FilePreviewErrorView(
-                    title: "视频无法播放",
-                    message: "视频地址不可用",
-                    onRetry: nil
-                )
             }
         }
-        // 系统全屏会暂时遮盖行内界面，外源播放项只在首次出现时创建。
-        .task(id: retryID) {
-            if !isExternalSource || (player == nil && playbackFailure == nil) { await setupPlayer() }
-        }
-        .onDisappear { if !isExternalSource { player?.pause() } }
-    }
-
-    @MainActor
-    private func setupPlayer() async {
-        guard let url else { return }
-        let requestID = UUID()
-        loadID = requestID
-        isPreparing = true
-        defer { if loadID == requestID { isPreparing = false } }
-        player?.pause()
-        player?.replaceCurrentItem(with: nil)
-        player = nil
-        playlistPlayback?.stop()
-        playlistPlayback = nil
-        playbackFailure = nil
-        do {
-            let playlist: HLSPlaylistPlayback?
-            if isExternalSource && node.fileExtension == "m3u8" {
-                playlist = try await HLSPlaylistPlayback.prepare(url: url, context: sourceRequestContext)
+        .onAppear {
+            guard model == nil else { return }
+            let resolvedEpisodes: [NeiroVideoEpisode]
+            let resolvedIndex: Int
+            if let episodes, !episodes.isEmpty {
+                var patched = episodes
+                if patched.indices.contains(initialEpisodeIndex) {
+                    // 首集沿用 FilePreviewMediaState 已解析的媒体节点与上下文，避免重复请求。
+                    patched[initialEpisodeIndex] = NeiroVideoEpisode(
+                        node: node,
+                        sourcePageURL: patched[initialEpisodeIndex].sourcePageURL ?? sourcePageURL
+                    )
+                    resolvedIndex = initialEpisodeIndex
+                } else {
+                    resolvedIndex = 0
+                }
+                resolvedEpisodes = patched
             } else {
-                playlist = nil
+                resolvedEpisodes = [NeiroVideoEpisode(node: node, sourcePageURL: sourcePageURL)]
+                resolvedIndex = 0
             }
-            guard !Task.isCancelled, loadID == requestID else { playlist?.stop(); return }
-            var request = URLRequest(url: url)
-            sourceRequestContext.apply(to: &request)
-            let asset = AVURLAsset(url: playlist?.url ?? url, options: [
-                AVURLAssetHTTPUserAgentKey: request.value(forHTTPHeaderField: "User-Agent") ?? sourceRequestContext.userAgent,
-                "AVURLAssetHTTPHeaderFieldsKey": request.allHTTPHeaderFields ?? [:]
-            ])
-            let p = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-            // 与播放器共用 SwiftUI 状态寿命；系统全屏遮盖行内预览时仍保留清单。
-            playlistPlayback = playlist
-            player = p
-            AudioPlayerService.shared.pause()
-            p.play()
-        } catch {
-            guard !Task.isCancelled, loadID == requestID else { return }
-            playbackFailure = VideoPreviewFailure(error: error,
-                isExternalHLS: isExternalSource && node.fileExtension == "m3u8")
+            model = NeiroVideoPlayerModel(
+                episodes: resolvedEpisodes,
+                initialIndex: resolvedIndex,
+                isExternalSource: isExternalSource,
+                defaultContext: sourceRequestContext
+            )
         }
     }
 }
@@ -1166,7 +1112,7 @@ private struct PDFLoadedView: View {
 }
 
 /// 预览弹窗共享错误视图：短句说明、纯文字无背景并排操作与可折叠诊断卡。
-private struct FilePreviewErrorView: View {
+struct FilePreviewErrorView: View {
     let title: LocalizedStringKey
     let message: LocalizedStringKey?
     let onRetry: (() -> Void)?

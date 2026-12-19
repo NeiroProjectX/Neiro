@@ -236,7 +236,11 @@ private struct JapaneseAsmrVerificationWebView: UIViewRepresentable {
         private func setOverlayPhase(_ phase: ExternalVerificationOverlayPhase, onlyIfBrowsing: Bool = false) {
             guard isActive else { return }
             if onlyIfBrowsing, overlayPhase.wrappedValue != .browsing { return }
+            let previous = overlayPhase.wrappedValue
             overlayPhase.wrappedValue = phase
+            if phase == .verified && previous != .verified {
+                NetworkRouteManager.shared.refreshVerifiedSiteLatencyIfFailed("japanese-asmr")
+            }
         }
 
         /// 状态文案经 `String` 通道直接渲染（`Text(message)` 按原样显示），

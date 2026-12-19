@@ -1,7 +1,7 @@
 import Foundation
 
 /// Wraps the work list and pagination metadata returned by list and search endpoints.
-struct WorksResponse: Codable, Equatable {
+struct WorksResponse: Codable, Equatable, Sendable {
     let works: [Work]
     let pagination: Pagination
 
@@ -11,7 +11,7 @@ struct WorksResponse: Codable, Equatable {
 }
 
 /// Pagination metadata returned by the API.
-struct Pagination: Codable, Equatable {
+struct Pagination: Codable, Equatable, Sendable {
     let currentPage: Int
     let pageSize: Int
     let totalCount: Int

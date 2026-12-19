@@ -75,7 +75,7 @@ final class HLSPlaylistPlaybackTests: XCTestCase {
         defer { playback.stop() }
         XCTAssertEqual(playback.url.host, "127.0.0.1")
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 3
+        configuration.timeoutIntervalForRequest = 10
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
 

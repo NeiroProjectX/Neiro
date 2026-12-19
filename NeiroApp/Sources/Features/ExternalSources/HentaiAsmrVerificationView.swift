@@ -237,7 +237,11 @@ private struct HentaiAsmrVerificationWebView: UIViewRepresentable {
         private func setOverlayPhase(_ phase: ExternalVerificationOverlayPhase, onlyIfBrowsing: Bool = false) {
             guard isActive else { return }
             if onlyIfBrowsing, overlayPhase.wrappedValue != .browsing { return }
+            let previous = overlayPhase.wrappedValue
             overlayPhase.wrappedValue = phase
+            if phase == .verified && previous != .verified {
+                NetworkRouteManager.shared.refreshVerifiedSiteLatencyIfFailed("hentai-asmr")
+            }
         }
 
         private func report(_ text: String) {

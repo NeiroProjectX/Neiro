@@ -86,6 +86,7 @@ struct SubtitleImportService: Sendable {
         let canonicalRoot = extractionDirectory.standardizedFileURL.resolvingSymlinksInPath().path + "/"
         var seenEntryIDs = Set<String>()
         var occurrencesByPath: [String: Set<UInt32>] = [:]
+        var verifiedParents = Set<String>()
         var sanitizedPaths = 0
 
         struct ValidatedEntry: Sendable {
@@ -113,7 +114,7 @@ struct SubtitleImportService: Sendable {
                     displayPath = sanitized
                     sanitizedPaths += 1
                 }
-                try Self.validateEntry(entry, logicalPath: displayPath, beneath: canonicalRoot)
+                try Self.validateEntry(entry, logicalPath: displayPath, beneath: canonicalRoot, verifiedParents: &verifiedParents)
                 let sourceID = SubtitleLibraryEntry.stableID(packageID: packageID,
                     originalPath: entry.relativePath, occurrence: entry.occurrence)
                 guard seenEntryIDs.insert(sourceID).inserted else {
@@ -125,8 +126,10 @@ struct SubtitleImportService: Sendable {
                     occurrence += 1
                 }
                 occurrencesByPath[displayPath, default: []].insert(occurrence)
-                let entryID = SubtitleLibraryEntry.stableID(packageID: packageID,
-                    originalPath: displayPath, occurrence: occurrence)
+                let entryID = (displayPath == entry.relativePath && occurrence == entry.occurrence)
+                    ? sourceID
+                    : SubtitleLibraryEntry.stableID(packageID: packageID,
+                                                    originalPath: displayPath, occurrence: occurrence)
                 let grouping = SubtitleGrouping.group(path: displayPath, packageName: archiveURL.lastPathComponent)
                 let groupID = SubtitleContentHash.identity([packageID, grouping.scopePath,
                                                             grouping.sourceID ?? "", grouping.issue ?? ""])
@@ -651,14 +654,25 @@ struct SubtitleImportService: Sendable {
         }
     }
 
-    private static func validateEntry(_ entry: SubtitleArchiveEntry, logicalPath: String, beneath canonicalRoot: String) throws {
+    private static func validateEntry(_ entry: SubtitleArchiveEntry,
+                                      logicalPath: String,
+                                      beneath canonicalRoot: String,
+                                      verifiedParents: inout Set<String>) throws {
         guard isSafeRelativePath(logicalPath),
               entry.byteCount >= 0, entry.byteCount <= SubtitleArchiveLimits.default.maximumSubtitleBytes,
               ["lrc", "srt", "vtt", "txt"].contains((logicalPath as NSString).pathExtension.lowercased()) else {
             throw SubtitleLibraryError.invalid("归档读取器返回了无效字幕路径：\(entry.relativePath)")
         }
-        guard entry.fileURL.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(canonicalRoot) else {
-            throw SubtitleLibraryError.invalid("归档条目逃逸暂存目录：\(entry.relativePath)")
+        // 同目录内大量条目复用已校验的父目录真实路径，随后立即校验条目本身非符号链接，减少重复系统调用。
+        let parentURL = entry.fileURL.deletingLastPathComponent().standardizedFileURL
+        let parentKey = parentURL.path
+        if !verifiedParents.contains(parentKey) {
+            let resolvedParent = parentURL.resolvingSymlinksInPath().path
+            let canonicalParent = resolvedParent.hasSuffix("/") ? resolvedParent : resolvedParent + "/"
+            guard canonicalParent.hasPrefix(canonicalRoot) else {
+                throw SubtitleLibraryError.invalid("归档条目逃逸暂存目录：\(entry.relativePath)")
+            }
+            verifiedParents.insert(parentKey)
         }
         let values = try entry.fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true,

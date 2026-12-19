@@ -12,7 +12,12 @@ final class PlayerPagingTests: XCTestCase {
     private func makeExpandedCoordinator() async -> PlayerPresentationCoordinator {
         let c = PlayerPresentationCoordinator()
         c.expand()
-        try? await Task.sleep(for: .milliseconds(450))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while (c.phase != .expanded || c.isAnimating) && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(c.phase, .expanded)
+        XCTAssertFalse(c.isAnimating)
         return c
     }
 

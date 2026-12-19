@@ -30,6 +30,21 @@ enum AsmrAPIError: Error, LocalizedError {
         case .custom(let msg):          return msg
         }
     }
+
+    /// 作品在服务端已被永久移除（HTTP 404 / 410），可安全清理本机陈旧续听/历史缓存。
+    /// 认证失效（401）、服务端故障（5xx）、限流（429）与网络超时绝不视为不存在。
+    var isWorkNotFound: Bool {
+        if case .httpStatus(let code, _) = self {
+            return code == 404 || code == 410
+        }
+        return false
+    }
+}
+
+extension Error {
+    var isWorkNotFoundAPIError: Bool {
+        (self as? AsmrAPIError)?.isWorkNotFound == true
+    }
 }
 
 enum HTTPRetryAfter {
@@ -232,11 +247,17 @@ final class APIClient: ObservableObject {
     }
 
     /// 按请求能力解析候选端点；未配置路由策略时只返回初始化时提供的端点。
-    private func routingCandidates(for capability: RequestCapability) -> [APIEndpoint] {
+    private func routingCandidates(
+        for capability: RequestCapability,
+        ignoresSelfHostedOverride: Bool = false
+    ) -> [APIEndpoint] {
         guard let policy = routingPolicy else {
             return [APIEndpoint(baseURL: baseURL, displayName: "configured", kind: .official)]
         }
-        return policy.resolveCandidates(for: capability)
+        return policy.resolveCandidates(
+            for: capability,
+            ignoringSelfHostedOverride: ignoresSelfHostedOverride
+        )
     }
 
     // MARK: - 通用请求
@@ -321,12 +342,13 @@ final class APIClient: ObservableObject {
         as type: T.Type,
         validator: ((T) -> BusinessValidation)?,
         candidateOverride: [APIEndpoint]? = nil,
+        ignoresSelfHostedOverride: Bool = false,
         urlBuilder: (APIEndpoint) throws -> URL
     ) async throws -> EndpointBoundResponse<T> {
         if Self.isPureOfflineMode {
             throw AsmrAPIError.transport(URLError(.notConnectedToInternet))
         }
-        let selfHostedOverride = routingPolicy?.currentSelfHostedOverride()
+        let selfHostedOverride = ignoresSelfHostedOverride ? nil : routingPolicy?.currentSelfHostedOverride()
         if capability.allowsMirrorFallback && selfHostedOverride == nil { await prepareRouting?() }
         try Task.checkCancellation()
         let candidates: [APIEndpoint]
@@ -341,12 +363,17 @@ final class APIClient: ObservableObject {
             candidates = [selfHostedOverride.endpoint]
             authSnapshot = nil
         } else if capability.requiresAuth {
-            let context = authHandlers.capture { routingCandidates(for: capability) }
+            let context = authHandlers.capture {
+                routingCandidates(for: capability, ignoresSelfHostedOverride: ignoresSelfHostedOverride)
+            }
             authSnapshot = context.0
             candidates = context.1
         } else {
             authSnapshot = nil
-            candidates = routingCandidates(for: capability)
+            candidates = routingCandidates(
+                for: capability,
+                ignoresSelfHostedOverride: ignoresSelfHostedOverride
+            )
         }
         // 编码结果在所有候选间复用，避免同一逻辑请求的 body 随重试变化。
         let bodyData: Data?
@@ -589,9 +616,11 @@ final class APIClient: ObservableObject {
                                          body: Encodable? = nil,
                                          query: [URLQueryItem] = [],
                                          as type: T.Type,
-                                         capability: RequestCapability) async throws -> EndpointBoundResponse<T> {
+                                         capability: RequestCapability,
+                                         ignoresSelfHostedOverride: Bool = false) async throws -> EndpointBoundResponse<T> {
         try await routed(capability: capability,
-                         method: "POST", body: body, as: type, validator: nil) { endpoint in
+                         method: "POST", body: body, as: type, validator: nil,
+                         ignoresSelfHostedOverride: ignoresSelfHostedOverride) { endpoint in
             try buildURL(endpoint: endpoint, path: path, query: query)
         }
     }
@@ -600,9 +629,11 @@ final class APIClient: ObservableObject {
     func getWithEndpoint<T: Decodable>(_ path: String,
                                         query: [URLQueryItem] = [],
                                         as type: T.Type,
-                                        capability: RequestCapability) async throws -> EndpointBoundResponse<T> {
+                                        capability: RequestCapability,
+                                        ignoresSelfHostedOverride: Bool = false) async throws -> EndpointBoundResponse<T> {
         try await routed(capability: capability,
-                         method: "GET", body: nil, as: type, validator: nil) { endpoint in
+                         method: "GET", body: nil, as: type, validator: nil,
+                         ignoresSelfHostedOverride: ignoresSelfHostedOverride) { endpoint in
             try buildURL(endpoint: endpoint, path: path, query: query)
         }
     }

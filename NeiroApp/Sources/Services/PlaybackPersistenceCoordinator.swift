@@ -1012,6 +1012,8 @@ extension Notification.Name {
     static let playbackDataCleared = Notification.Name("neiro.playbackDataCleared")
     /// Posted on the main actor after a listening-session deletion succeeds.
     static let listeningSessionDeleted = Notification.Name("neiro.listeningSessionDeleted")
+    /// 自建服务器手动刷新目录或作品列表后广播，触发「继续收听」等本地记录按最新服务端状态复核。
+    static let selfHostedCatalogRefreshed = Notification.Name("neiro.selfHostedCatalogRefreshed")
 }
 
 // MARK: - Session deletion outcome

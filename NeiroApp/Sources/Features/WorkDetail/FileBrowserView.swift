@@ -13,6 +13,7 @@ struct FileBrowserView: View {
     var isSourceLoading = false
     var directoryLoadState: (([Int]) -> ExternalDirectoryLoadState)? = nil
     var onPlay: ((TrackNode, [Int]) -> Void)? = nil
+    var onPlayVideoAudioOnly: ((TrackNode, [Int]) -> Void)? = nil
     var onOpenFile: ((TrackNode) -> Void)? = nil
     /// 进入尚未加载的目录时上报该目录的绝对路径，由上层补齐子节点。
     var onLoadFolder: (([Int]) -> Void)? = nil
@@ -62,6 +63,7 @@ struct FileBrowserView: View {
         isSourceLoading: Bool = false,
         directoryLoadState: (([Int]) -> ExternalDirectoryLoadState)? = nil,
         onPlay: ((TrackNode, [Int]) -> Void)? = nil,
+        onPlayVideoAudioOnly: ((TrackNode, [Int]) -> Void)? = nil,
         onOpenFile: ((TrackNode) -> Void)? = nil,
         onLoadFolder: (([Int]) -> Void)? = nil,
         hidesSubtitles: Bool = false,
@@ -82,6 +84,7 @@ struct FileBrowserView: View {
         self.isSourceLoading = isSourceLoading
         self.directoryLoadState = directoryLoadState
         self.onPlay = onPlay
+        self.onPlayVideoAudioOnly = onPlayVideoAudioOnly
         self.onOpenFile = onOpenFile
         self.onLoadFolder = onLoadFolder
         self.selection = selection
@@ -104,6 +107,7 @@ struct FileBrowserView: View {
         isSourceLoading: Bool = false,
         directoryLoadState: (([Int]) -> ExternalDirectoryLoadState)? = nil,
         onPlay: ((TrackNode, [Int]) -> Void)? = nil,
+        onPlayVideoAudioOnly: ((TrackNode, [Int]) -> Void)? = nil,
         onOpenFile: ((TrackNode) -> Void)? = nil,
         onLoadFolder: (([Int]) -> Void)? = nil,
         hidesSubtitles: Bool = false,
@@ -119,6 +123,7 @@ struct FileBrowserView: View {
         self.init(nodes: nodes, preferredPath: initialPath, isExternalSource: isExternalSource,
                   sourceMount: sourceMount, isSourceLoading: isSourceLoading,
                   directoryLoadState: directoryLoadState, onPlay: onPlay,
+                  onPlayVideoAudioOnly: onPlayVideoAudioOnly,
                   onOpenFile: onOpenFile, onLoadFolder: onLoadFolder,
                   hidesSubtitles: hidesSubtitles,
                   selection: selection, onStartCaching: onStartCaching,
@@ -431,6 +436,7 @@ struct FileBrowserView: View {
                                     isExternalSource: isExternalSource,
                                     sourceMount: sourceMount,
                                     onPlay: { onPlay?($0, path + [index]) },
+                                    onPlayAudioOnly: node.isNativelyPlayableVideoFile ? { onPlayVideoAudioOnly?($0, path + [index]) } : nil,
                                     onOpenFile: onOpenFile,
                                     onEnterFolder: { enter(index) },
                                     isManaging: isManagingActive,
@@ -653,7 +659,7 @@ struct FileBrowserView: View {
 enum FilePlaybackIdentity {
     static func matches(_ node: TrackNode, current: AudioTrack?, sourceMount: SourceMountIdentity? = nil,
                         isExternalSource: Bool = false) -> Bool {
-        guard node.isAudio, let current else { return false }
+        guard (node.isAudio || node.isNativelyPlayableVideoFile), let current else { return false }
         if isExternalSource || sourceMount != nil || node.sourceTrackMount != nil {
             guard current.mediaRoute.isExternal,
                   let sourceMount, let currentMount = current.sourceMount,
@@ -686,6 +692,7 @@ private struct FileRow: View {
     let isExternalSource: Bool
     let sourceMount: SourceMountIdentity?
     var onPlay: ((TrackNode) -> Void)?
+    var onPlayAudioOnly: ((TrackNode) -> Void)? = nil
     var onOpenFile: ((TrackNode) -> Void)?
     var onEnterFolder: (() -> Void)?
     /// 管理态点按改为切换选择，不触发播放、进目录或菜单。
@@ -717,47 +724,74 @@ private struct FileRow: View {
             .accessibilityValue(Text(isCurrent ? (player.isPlaying ? "当前曲目，正在播放" : "当前曲目，已暂停") : ""))
     }
 
-    /// 紧凑微卡行视图：保持 `9pt` 圆角与轻细描边，管理态在可缓存卡片内左侧呈现勾选圈。
+    private var showsInlineAudioButton: Bool {
+        !isFolder && !isCurrent && !isManaging && node.isNativelyPlayableVideoFile && onPlayAudioOnly != nil
+    }
+
+    /// 紧凑微卡行视图：保持 `9pt` 圆角与轻细描边，管理态在可缓存卡片内左侧呈现勾选圈；可播视频右侧直接提供纯白只听音频入口。
     @ViewBuilder
     private var activatedRow: some View {
-        let cardContent = HStack(spacing: 9) {
-            if isManaging && allowsCacheSelection {
-                selectionSlot
-            }
-            rowContent
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, isFolder ? 7 : 6)
-        .frame(minHeight: isFolder ? 38 : 42, alignment: .leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .neiroCardSurface(cornerRadius: 9)
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.04), radius: 3.5, y: 1.5)
-        .overlay {
-            if (isManaging && isSelected && allowsCacheSelection) || isCurrent {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(NeiroTheme.accentCrimson, lineWidth: 1.5)
-            }
-        }
-        .contentShape(Rectangle())
-        .sensoryFeedback(.selection, trigger: node.id) { _, _ in
-            InteractionPreferences.isHapticFeedbackEnabled()
-        }
-
         if isManaging && node.isAudio && allowsCacheSelection {
-            cardContent
-                .onTapGesture { onToggleSelection?() }
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction(.default) { onToggleSelection?() }
-        } else {
-            cardContent
-                .neiroCompactContextMenu(onOpen: activate, appearance: .compactActions) {
-                    NeiroMenuButton("复制文件名", systemImage: "doc.on.doc", centersLabel: true) {
-                        ClipboardFeedback.copy(node.title, message: "已复制文件名")
-                    }
-                } preview: {
-                    NeiroMenuNamePreview(node.title)
+            rowCardSurface {
+                HStack(spacing: 9) {
+                    selectionSlot
+                    rowContent
                 }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { onToggleSelection?() }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(.default) { onToggleSelection?() }
+        } else {
+            rowCardSurface {
+                HStack(spacing: 9) {
+                    if isManaging && allowsCacheSelection {
+                        selectionSlot
+                    }
+                    Button(action: activate) {
+                        rowContent
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if isCurrent {
+                        NowPlayingWaveform(color: NeiroTheme.accentText, isPlaying: player.isPlaying)
+                    } else if showsInlineAudioButton, let onPlayAudioOnly {
+                        Button {
+                            onPlayAudioOnly(node)
+                        } label: {
+                            Image(systemName: "headphones")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(NeiroTheme.textSecondary)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("只听音频")
+                    }
+                }
+            }
         }
+    }
+
+    private func rowCardSurface<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(.leading, 11)
+            .padding(.trailing, showsInlineAudioButton ? 4 : 11)
+            .padding(.vertical, isFolder ? 7 : 6)
+            .frame(minHeight: isFolder ? 38 : 42, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .neiroCardSurface(cornerRadius: 9)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.04), radius: 3.5, y: 1.5)
+            .overlay {
+                if (isManaging && isSelected && allowsCacheSelection) || isCurrent {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(NeiroTheme.accentCrimson, lineWidth: 1.5)
+                }
+            }
+            .sensoryFeedback(.selection, trigger: node.id) { _, _ in
+                InteractionPreferences.isHapticFeedbackEnabled()
+            }
     }
 
     /// 勾选按钮热区：文件夹仅勾选圈切换，行主体仍保持点击进目录。
@@ -802,7 +836,6 @@ private struct FileRow: View {
                         .foregroundStyle(NeiroTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .neiroMenuSourceAnchor()
                     HStack(spacing: 5) {
                         Text(secondaryLine)
                             .font(.system(size: 10).monospacedDigit())
@@ -826,9 +859,6 @@ private struct FileRow: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if isCurrent {
-                    NowPlayingWaveform(color: NeiroTheme.accentText, isPlaying: player.isPlaying)
-                }
             }
         }
     }
@@ -839,7 +869,6 @@ private struct FileRow: View {
             .foregroundStyle(NeiroTheme.textPrimary)
             .lineLimit(1)
             .truncationMode(.tail)
-            .neiroMenuSourceAnchor()
     }
 
     /// 文件夹右侧数字：管理态为递归可选音频轨数，浏览态保持直接子节点数。

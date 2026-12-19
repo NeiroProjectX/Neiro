@@ -184,12 +184,14 @@ final class ExternalSourceIdentityTests: XCTestCase {
     func testSourceIDDisplayAndBadgeNames() {
         XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.alistMoon), "ASMRMOON.COM", "Moon 实例展示名")
         XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.alistGay), "ASMRGAY.COM", "Gay 实例展示名")
+        XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.alistRainyAsmr), "RAINYASMR.COM", "RainyASMR 实例展示名")
         XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.hentaiAsmr), "HENTAIASMR.MOE", "HentaiASMR 展示名")
         XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.japaneseAsmr), "JAPANESEASMR.COM", "JapaneseASMR 展示名")
         XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.asmrHentai), "ASMRHENTAI.NET", "ASMRHentai 展示名")
         XCTAssertEqual(ExternalSourceID.displayName(for: ExternalSourceID.asmr18Fans), "ASMR18.FANS", "ASMR18Fans 展示名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.alistMoon), "Moon", "角标短名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.alistGay), "Gay", "角标短名")
+        XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.alistRainyAsmr), "RainyASMR", "角标短名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.hentaiAsmr), "HentaiASMR", "角标短名")
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.alistProvider), ExternalSourceID.alistProvider,
                        "只传 providerID 时未命中品牌名，回退为原值")
@@ -197,12 +199,14 @@ final class ExternalSourceIdentityTests: XCTestCase {
         XCTAssertEqual(ExternalSourceID.badgeName(for: ExternalSourceID.jasmr), "JASMR", "JASMR 角标短名")
         XCTAssertEqual(ExternalSourceID.pingSiteID(for: ExternalSourceID.jasmr), "jasmr")
         XCTAssertEqual(ExternalSourceID.pingSiteID(for: ExternalSourceID.alistMoon), "asmrmoon")
+        XCTAssertEqual(ExternalSourceID.pingSiteID(for: ExternalSourceID.alistRainyAsmr), "rainyasmr")
         XCTAssertEqual(ExternalSourceID.defaultProviderID, ExternalSourceID.jasmr)
         XCTAssertEqual(ExternalSourceID.allProviderIDs, [ExternalSourceID.jasmr, ExternalSourceID.asmrHentai,
                                                         ExternalSourceID.asmr18Fans, ExternalSourceID.hentaiAsmr,
                                                         ExternalSourceID.japaneseAsmr,
                                                         ExternalSourceID.alistMoon,
-                                                        ExternalSourceID.alistGay])
+                                                        ExternalSourceID.alistGay,
+                                                        ExternalSourceID.alistRainyAsmr])
     }
 
     func testOpeningBrowserActivatesDefaultProviderWithoutOverridingChoicesWithinThePage() throws {

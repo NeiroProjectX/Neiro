@@ -7,6 +7,7 @@ import XCTest
 final class ExternalArtworkRequestTests: XCTestCase {
     func testExternalProfileWithoutFallbackYieldsNilArtwork() async throws {
         XCTAssertNil(AListInstanceProfile.asmrGay.fallbackCoverURL)
+        XCTAssertNil(AListInstanceProfile.rainyAsmr.fallbackCoverURL)
         let placeholder = UIImage(named: "NeiroLogo")
         XCTAssertNotNil(placeholder)
     }
@@ -189,10 +190,20 @@ final class ExternalArtworkRequestTests: XCTestCase {
             sourcePageURL: nil,
             coverURL: nil
         )
+        let rainyMount = SourceMountIdentity(
+            providerID: ExternalSourceID.alistProvider,
+            instanceID: ExternalSourceID.alistRainyAsmrInstance,
+            rawWorkKey: "Fansly/alekirser",
+            catalogRJ: nil,
+            sourcePageURL: nil,
+            coverURL: nil
+        )
         XCTAssertEqual(ExternalFallbackArtwork.assetName(for: moonMount), "NeiroLogo")
         XCTAssertEqual(ExternalFallbackArtwork.assetName(for: gayMount), "AsmrGayLogo")
+        XCTAssertEqual(ExternalFallbackArtwork.assetName(for: rainyMount), "RainyAsmrLogo")
         XCTAssertNotNil(ExternalFallbackArtwork.image(for: moonMount))
         XCTAssertNotNil(ExternalFallbackArtwork.image(for: gayMount))
+        XCTAssertNotNil(ExternalFallbackArtwork.image(for: rainyMount))
 
         let failedURL = try XCTUnwrap(URL(string: "https://artwork.invalid/recent-failure-\(UUID().uuidString).jpg"))
         let req = SourceImageRequest(url: failedURL, context: .external)

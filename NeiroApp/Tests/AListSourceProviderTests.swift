@@ -1034,6 +1034,98 @@ final class AListSourceProviderTests: XCTestCase {
         XCTAssertEqual(cachedPass.first { $0.title == "voice.m4a" }?.duration ?? 0, 75.0, accuracy: 0.01)
     }
 
+    func testRainyAsmrAttachesOriginRefererHeadersCleansTitlesAndSortsNewestFirst() async throws {
+        let olderFile = "[2026-05-07] 古い配信 05.07_210107 #RPLAY TG@rainingASMR.m4a"
+        let middleFile = "[2026-08-08] HENTAI NIGHT 08.08_100019 #Fansly TG@rainingASMR.m4a"
+        let newestFile = "[2026-08-22] 最新配信 08.22_200200 #withny TG@rainingASMR.m4a"
+        let undatedFile = "no_date_clip.m4a"
+        let signedURL = "https://www.rainyasmr.com/p/Fansly/alekirser/file.m4a?sign=abc:1797505704"
+        let targetRawKey = "Fansly/alekirser/\(newestFile)"
+
+        let fixture = AListFixture(
+            directories: [
+                "/Fansly/alekirser": [
+                    AListFixtureEntry(olderFile, type: 3, modified: "2026-05-07T12:00:00Z"),
+                    AListFixtureEntry(undatedFile, type: 3, modified: "2026-09-01T12:00:00Z"),
+                    AListFixtureEntry("2026-Subfolder", isDirectory: true),
+                    AListFixtureEntry(middleFile, type: 3, modified: "2026-08-08T12:00:00Z"),
+                    AListFixtureEntry(newestFile, type: 3, modified: "2026-08-22T12:00:00Z")
+                ]
+            ],
+            profile: .rainyAsmr,
+            media: [
+                "/\(targetRawKey)": AListFixtureMedia(signedURL, type: 3)
+            ]
+        )
+        defer { fixture.close() }
+
+        XCTAssertNil(AListInstanceProfile.rainyAsmr.coverBaseURL)
+        XCTAssertNil(AListInstanceProfile.rainyAsmr.fallbackCoverURL)
+        XCTAssertTrue(fixture.provider.descriptor.capabilities.requiresCustomMediaHeaders)
+
+        let ref = SourceWorkRef(descriptor: fixture.provider.descriptor, rawWorkKey: "Fansly/alekirser")
+        let nodes = try await fixture.provider.fetchTracks(ref: ref)
+
+        XCTAssertEqual(nodes.map(\.isFolder), [true, false, false, false, false], "文件夹置顶，文件按日期倒序")
+        XCTAssertEqual(nodes.map(\.title), [
+            "2026-Subfolder",
+            "最新配信 08.22_200200 #withny.m4a",
+            "HENTAI NIGHT 08.08_100019 #Fansly.m4a",
+            "古い配信 05.07_210107 #RPLAY.m4a",
+            undatedFile
+        ])
+        XCTAssertEqual(nodes[1].sourceTrackMount?.rawTrackKey, targetRawKey, "清洗标题不能破坏真实服务端路径")
+
+        let media = try await fixture.provider.resolveMedia(track: SourceTrackRef(work: ref, rawTrackKey: targetRawKey))
+        XCTAssertEqual(media.headers, ["Referer": "https://www.rainyasmr.com/"])
+        XCTAssertEqual(media.expiresAt, Date(timeIntervalSince1970: 1_797_505_704))
+
+        // 后台批量探测已禁用，避免并发 api/fs/get 触发站点 429 限流。
+        let requestsBeforeEnrich = fixture.server.requests.count
+        let enriched = await fixture.provider.enrichTracks(nodes, ref: ref)
+        XCTAssertEqual(fixture.server.requests.count, requestsBeforeEnrich)
+        XCTAssertEqual(enriched, nodes)
+
+        for req in fixture.server.requests where req.endpoint.hasPrefix("/api/") {
+            XCTAssertEqual(req.origin, "https://www.rainyasmr.com")
+            XCTAssertEqual(req.referer, "https://www.rainyasmr.com/")
+        }
+    }
+
+    func testExternalAudioDurationParserForwardsCustomMediaHeaders() async throws {
+        let m4aBytes = Self.makeM4ABytes(timescale: 1_000, durationTicks: 48_000, mdatPayloadLength: 64)
+        let mediaURL = "https://media.example.test/rainy/track.m4a"
+        let fixture = AListFixture(
+            directories: [:],
+            profile: .rainyAsmr,
+            mediaPayloads: [mediaURL: m4aBytes]
+        )
+        defer { fixture.close() }
+
+        let token = UUID().uuidString
+        AListFixtureURLProtocol.fixtures.set(fixture.server, for: token)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AListFixtureURLProtocol.self]
+        config.httpAdditionalHeaders = ["X-AList-Fixture": token]
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            AListFixtureURLProtocol.fixtures.set(nil, for: token)
+        }
+
+        let probed = await ExternalAudioDurationParser.probeDuration(
+            for: try XCTUnwrap(URL(string: mediaURL)),
+            fileExtension: "m4a",
+            fileSize: m4aBytes.count,
+            headers: ["Referer": "https://www.rainyasmr.com/"],
+            session: session
+        )
+        XCTAssertEqual(probed ?? 0, 48.0, accuracy: 0.01)
+        let getRequests = fixture.server.requests.filter { $0.method == "GET" }
+        XCTAssertFalse(getRequests.isEmpty)
+        XCTAssertTrue(getRequests.allSatisfy { $0.referer == "https://www.rainyasmr.com/" })
+    }
+
     func testDirectoryPaginationSlicesLargeFileListKeepsFullQueueAndHidesResultCount() async throws {
         let entries = (1...45).map { AListFixtureEntry(String(format: "%02d_track.m4a", $0), type: 3) }
         let fixture = AListFixture(
@@ -1087,6 +1179,112 @@ final class AListSourceProviderTests: XCTestCase {
         XCTAssertTrue(vm.showsResultCountLabel)
     }
 
+    func testRainyAsmrDirectoryPaginationSlicesNewestFirstAndRespectsPageSizeChange() async throws {
+        let entries = (1...45).map { day in
+            let date = String(format: "2026-%02d-%02d", ((day - 1) / 28) + 1, ((day - 1) % 28) + 1)
+            return AListFixtureEntry("[\(date)] 录播 \(day) TG@rainingASMR.m4a", type: 3)
+        }
+        let fixture = AListFixture(
+            directories: [
+                "/": [AListFixtureEntry("RPLAY", isDirectory: true)],
+                "/RPLAY": [AListFixtureEntry("Arin", isDirectory: true)],
+                "/RPLAY/Arin": entries
+            ],
+            profile: .rainyAsmr
+        )
+        defer { fixture.close() }
+        let suiteName = "AListSourceProviderTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = ExternalSourcesSettings(defaults: defaults)
+        settings.setEnabled(true)
+        settings.setSelectedProviderID(fixture.provider.descriptor.identityKey)
+        let registry = ExternalSourceRegistry(settings: settings)
+        registry.register(fixture.provider)
+        let vm = ExternalSourcesViewModel(registry: registry, settings: settings)
+
+        await vm.loadInitialContent()
+        await vm.openDirectoryInline("RPLAY/Arin")
+        for _ in 0..<120 where vm.isLoadingDirectoryNodes || vm.inlineDirectoryFiles.isEmpty {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(vm.effectivePaginationTotalCount(hidingSubtitles: false), 45)
+        XCTAssertEqual(vm.effectiveTotalPages(hidingSubtitles: false), 3)
+
+        let page1 = vm.directoryFilesForCurrentPage(hidingSubtitles: false)
+        XCTAssertEqual(page1.count, 20)
+        XCTAssertEqual(page1.first?.title, "录播 45.m4a")
+        XCTAssertEqual(page1.last?.title, "录播 26.m4a")
+
+        vm.pageSize = 30
+        await vm.load(page: 2)
+        XCTAssertEqual(vm.effectiveTotalPages(hidingSubtitles: false), 2)
+        let page2 = vm.directoryFilesForCurrentPage(hidingSubtitles: false)
+        XCTAssertEqual(page2.count, 15)
+        XCTAssertEqual(page2.first?.title, "录播 15.m4a")
+        XCTAssertEqual(page2.last?.title, "录播 1.m4a")
+    }
+
+    func testSearchPaginatesLocallyWhenServerIgnoresPerPageAndRateLimitSurfacesFriendlyError() async throws {
+        let searchHits = (1...45).map { idx in
+            AListFixtureEntry("Creator \(idx)", isDirectory: true, parent: "/RPLAY")
+        }
+        let searchFixture = AListFixture(directories: [:], profile: .rainyAsmr, searchEntries: searchHits)
+        defer { searchFixture.close() }
+
+        let p1 = try await searchFixture.provider.search(keyword: "Creator", page: 1, pageSize: 20)
+        XCTAssertEqual(p1.items.count, 20)
+        XCTAssertEqual(p1.totalPages, 3)
+
+        let p3 = try await searchFixture.provider.search(keyword: "Creator", page: 3, pageSize: 20)
+        XCTAssertEqual(p3.items.count, 5)
+
+        let http429 = AListFixture(
+            directories: [:],
+            profile: .rainyAsmr,
+            rawResponses: [
+                "/limited": AListFixtureResponse(
+                    data: Data("<html>429 Too Many Requests</html>".utf8),
+                    statusCode: 429,
+                    contentType: "text/html",
+                    extraHeaders: ["Retry-After": "12"]
+                ),
+                "/json-limited": AListFixtureResponse(
+                    data: Data(#"{"code":429,"message":"too many requests"}"#.utf8),
+                    statusCode: 200,
+                    contentType: "application/json"
+                )
+            ]
+        )
+        defer { http429.close() }
+        await assertFailure(.rateLimited(retryAfterSeconds: 12)) {
+            _ = try await http429.provider.browse(inDirectory: "limited", page: 1, pageSize: 20)
+        }
+        await assertFailure(.rateLimited(retryAfterSeconds: nil)) {
+            _ = try await http429.provider.browse(inDirectory: "json-limited", page: 1, pageSize: 20)
+        }
+    }
+
+    func testResolveMediaFallsBackToSignedDirectProxyURLWhenRawURLIsMissing() async throws {
+        let trackPath = "Fansly/alekirser/[2026-08-08] 标题 #Fansly TG@rainingASMR.m4a"
+        let getResponse = #"{"code":200,"message":"success","data":{"name":"track.m4a","size":123,"type":3,"raw_url":"","sign":"tok123:1797505704"}}"#
+        let fixture = AListFixture(
+            directories: [:],
+            profile: .rainyAsmr,
+            rawResponses: [
+                "/\(trackPath)": AListFixtureResponse(data: Data(getResponse.utf8))
+            ]
+        )
+        defer { fixture.close() }
+
+        let ref = SourceWorkRef(descriptor: fixture.provider.descriptor, rawWorkKey: "Fansly/alekirser")
+        let media = try await fixture.provider.resolveMedia(track: SourceTrackRef(work: ref, rawTrackKey: trackPath))
+        XCTAssertEqual(media.url.scheme, "https")
+        XCTAssertEqual(media.url.host, "www.rainyasmr.com")
+        XCTAssertTrue(media.url.path.hasPrefix("/d/Fansly/alekirser/"))
+        XCTAssertEqual(media.expiresAt, Date(timeIntervalSince1970: 1_797_505_704))
+    }
+
     func testExternalAudioDurationParserHandlesExtended64BitBoxOverflowAndEdgeHeaders() {
         // 先放一个 16 字节的 free 原子使 cursor > 0，再放 64 位扩展长度为 Int.max 的原子，验证溢出保护不崩溃。
         var payload = Data([
@@ -1102,6 +1300,153 @@ final class AListSourceProviderTests: XCTestCase {
             UInt8((lo >> 24) & 0xFF), UInt8((lo >> 16) & 0xFF), UInt8((lo >> 8) & 0xFF), UInt8(lo & 0xFF)
         ])
         XCTAssertNil(ExternalAudioDurationParser.parseMVHDDuration(fromMoovPayload: payload))
+    }
+
+    func testExternalAudioDurationParserExtractsOggOpusAndVorbisDurationsViaHTTPAndLocalFile() async throws {
+        XCTAssertTrue(ExternalAudioDurationParser.supportsExtension("opus"))
+        XCTAssertTrue(ExternalAudioDurationParser.supportsExtension("ogg"))
+
+        let serial: UInt32 = 0x11223344
+        let opusPayload = Self.makeOpusOggBytes(
+            serialNumber: serial,
+            preSkip: 312,
+            finalGranule: 66_886_332,
+            includeTrailingUnsetPage: true,
+            includeFalseCaptureWithWrongSerial: true
+        )
+        let direct = ExternalAudioDurationParser.parseOggDuration(
+            head: opusPayload.prefix(4_096),
+            tail: opusPayload.suffix(16_384)
+        )
+        let expectedOpus = Double(66_886_332 - 312) / 48_000.0
+        XCTAssertEqual(try XCTUnwrap(direct), expectedOpus, accuracy: 0.001)
+
+        let vorbisPayload = Self.makeVorbisOggBytes(
+            serialNumber: 0x55667788,
+            sampleRate: 44_100,
+            finalGranule: 44_100 * 600
+        )
+        let vorbisSeconds = ExternalAudioDurationParser.parseOggDuration(head: vorbisPayload, tail: vorbisPayload)
+        XCTAssertEqual(try XCTUnwrap(vorbisSeconds), 600.0, accuracy: 0.001)
+
+        let opusURL = "https://www.rainyasmr.com/media/a_j41.opus"
+        let fixture = AListFixture(
+            directories: [:],
+            profile: .rainyAsmr,
+            mediaPayloads: [opusURL: opusPayload]
+        )
+        defer { fixture.close() }
+
+        let url = try XCTUnwrap(URL(string: opusURL))
+        let probedKnownSize = await ExternalAudioDurationParser.probeDuration(
+            for: url,
+            fileExtension: "opus",
+            fileSize: opusPayload.count,
+            headers: [:],
+            session: fixture.session
+        )
+        XCTAssertEqual(try XCTUnwrap(probedKnownSize), expectedOpus, accuracy: 0.001)
+
+        let probedUnknownSize = await ExternalAudioDurationParser.probeDuration(
+            for: url,
+            fileExtension: "opus",
+            fileSize: nil,
+            headers: [:],
+            session: fixture.session
+        )
+        XCTAssertEqual(try XCTUnwrap(probedUnknownSize), expectedOpus, accuracy: 0.001)
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("neiro-ogg-test-\(UUID().uuidString).opus")
+        try opusPayload.write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let localDuration = ExternalAudioDurationParser.probeLocalFileDuration(at: tempURL)
+        XCTAssertEqual(try XCTUnwrap(localDuration), expectedOpus, accuracy: 0.001)
+    }
+
+    private static func makeOggPage(
+        serialNumber: UInt32,
+        sequenceNumber: UInt32,
+        headerType: UInt8,
+        granule: Int64,
+        payload: Data
+    ) -> Data {
+        var page = Data("OggS".utf8)
+        page.append(0x00)
+        page.append(headerType)
+        let granuleBits = UInt64(bitPattern: granule)
+        for shift in 0..<8 {
+            page.append(UInt8((granuleBits >> (shift * 8)) & 0xFF))
+        }
+        func appendLE32(_ v: UInt32) {
+            page.append(contentsOf: [
+                UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)
+            ])
+        }
+        appendLE32(serialNumber)
+        appendLE32(sequenceNumber)
+        appendLE32(0)
+        var segments: [UInt8] = []
+        var remaining = payload.count
+        while remaining >= 255 {
+            segments.append(255)
+            remaining -= 255
+        }
+        segments.append(UInt8(remaining))
+        page.append(UInt8(segments.count))
+        page.append(contentsOf: segments)
+        page.append(payload)
+        return page
+    }
+
+    private static func makeOpusOggBytes(
+        serialNumber: UInt32,
+        preSkip: UInt16,
+        finalGranule: Int64,
+        includeTrailingUnsetPage: Bool = false,
+        includeFalseCaptureWithWrongSerial: Bool = false
+    ) -> Data {
+        var opusHead = Data("OpusHead".utf8)
+        opusHead.append(1) // version
+        opusHead.append(2) // channels
+        opusHead.append(contentsOf: [UInt8(preSkip & 0xFF), UInt8((preSkip >> 8) & 0xFF)])
+        opusHead.append(contentsOf: [0x80, 0xBB, 0x00, 0x00]) // 48000 input sample rate
+        opusHead.append(contentsOf: [0, 0, 0])
+
+        var data = makeOggPage(serialNumber: serialNumber, sequenceNumber: 0, headerType: 0x02, granule: 0, payload: opusHead)
+        data.append(makeOggPage(serialNumber: serialNumber, sequenceNumber: 1, headerType: 0x00, granule: 47_520,
+                                payload: Data(repeating: 0x11, count: 24_000)))
+        data.append(makeOggPage(serialNumber: serialNumber, sequenceNumber: 2, headerType: 0x04, granule: finalGranule,
+                                payload: Data(repeating: 0x22, count: 120)))
+        if includeFalseCaptureWithWrongSerial {
+            let decoy = makeOggPage(serialNumber: serialNumber ^ 0xFF, sequenceNumber: 9, headerType: 0x00, granule: 999_999_999,
+                                    payload: Data([0x01, 0x02]))
+            data.append(decoy)
+        }
+        if includeTrailingUnsetPage {
+            let unset = makeOggPage(serialNumber: serialNumber, sequenceNumber: 3, headerType: 0x01, granule: -1,
+                                    payload: Data([0x33, 0x44]))
+            data.append(unset)
+        }
+        return data
+    }
+
+    private static func makeVorbisOggBytes(serialNumber: UInt32, sampleRate: UInt32, finalGranule: Int64) -> Data {
+        var vorbisHead = Data([0x01])
+        vorbisHead.append(contentsOf: "vorbis".utf8)
+        vorbisHead.append(contentsOf: [0, 0, 0, 0]) // version 0
+        vorbisHead.append(2) // channels
+        vorbisHead.append(contentsOf: [
+            UInt8(sampleRate & 0xFF),
+            UInt8((sampleRate >> 8) & 0xFF),
+            UInt8((sampleRate >> 16) & 0xFF),
+            UInt8((sampleRate >> 24) & 0xFF)
+        ])
+        vorbisHead.append(contentsOf: [UInt8](repeating: 0, count: 14))
+        var data = makeOggPage(serialNumber: serialNumber, sequenceNumber: 0, headerType: 0x02, granule: 0, payload: vorbisHead)
+        data.append(makeOggPage(serialNumber: serialNumber, sequenceNumber: 1, headerType: 0x04, granule: finalGranule,
+                                payload: Data(repeating: 0x55, count: 64)))
+        return data
     }
 
     private static func makeFLACHeader(sampleRate: UInt32, totalSamples: UInt64) -> Data {
@@ -1223,7 +1568,7 @@ private struct AListFixtureResponse: Sendable {
 private struct AListFixture {
     let server: AListFixtureServer
     let provider: AListSourceProvider
-    private let session: URLSession
+    let session: URLSession
     private let token: String
 
     init(directories: [String: [AListFixtureEntry]], profile: AListInstanceProfile = .asmrMoon,
@@ -1262,6 +1607,7 @@ private final class AListFixtureServer: @unchecked Sendable {
         let method: String?
         let authorization: String?
         let cookie: String?
+        let origin: String?
         let referer: String?
         let userAgent: String?
         let password: String?
@@ -1331,6 +1677,7 @@ private final class AListFixtureServer: @unchecked Sendable {
                                       page: nil, pageSize: nil, method: request.httpMethod,
                                       authorization: request.value(forHTTPHeaderField: "Authorization"),
                                       cookie: request.value(forHTTPHeaderField: "Cookie"),
+                                      origin: request.value(forHTTPHeaderField: "Origin"),
                                       referer: request.value(forHTTPHeaderField: "Referer"),
                                       userAgent: request.value(forHTTPHeaderField: "User-Agent"),
                                       password: nil))
@@ -1365,6 +1712,7 @@ private final class AListFixtureServer: @unchecked Sendable {
                                   page: page, pageSize: pageSize, method: request.httpMethod,
                                   authorization: request.value(forHTTPHeaderField: "Authorization"),
                                   cookie: request.value(forHTTPHeaderField: "Cookie"),
+                                  origin: request.value(forHTTPHeaderField: "Origin"),
                                   referer: request.value(forHTTPHeaderField: "Referer"),
                                   userAgent: request.value(forHTTPHeaderField: "User-Agent"),
                                   password: body["password"] as? String))

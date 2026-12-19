@@ -357,11 +357,15 @@ final class AudioPlayerServiceLifecycleTests: XCTestCase {
                              itemFactory: ((AudioTrack) -> AVPlayerItem?)? = nil,
                              recoverySleep: @escaping @Sendable (UInt64) async throws -> Void = {
                                  try await Task.sleep(nanoseconds: $0)
-                             }) -> AudioPlayerService {
+                             },
+                             interruptionSessionReclaimer: (@MainActor () -> Bool)? = nil,
+                             stallWatchdogDelayNanoseconds: UInt64 = 8_000_000_000) -> AudioPlayerService {
         AudioPlayerService(player: player, systemIntegrationEnabled: false,
                            itemFactory: itemFactory ?? { _ in SeekableTestPlayerItem(asset: AVMutableComposition()) },
                            effectTrackLoader: { _ in .unsupported("命令链测试不渲染音频") },
-                           recoverySleep: recoverySleep)
+                           recoverySleep: recoverySleep,
+                           interruptionSessionReclaimer: interruptionSessionReclaimer,
+                           stallWatchdogDelayNanoseconds: stallWatchdogDelayNanoseconds)
     }
 
     private func finishPreparation(_ service: AudioPlayerService) async {
@@ -605,6 +609,77 @@ final class AudioPlayerServiceLifecycleTests: XCTestCase {
         await service.waitForPendingPersistence()
         XCTAssertEqual(service.persistenceFailureCount, 1, "普通成功/no-op 不能清除最近失败或增加失败计数")
         XCTAssertNotNil(service.lastPersistenceFailure)
+    }
+
+    func testStaleInterruptionReclaimedOnManualPlayWhenSessionActivationSucceeds() async {
+        let player = ControlledQueuePlayer()
+        var allowReclaim = false
+        let service = makeService(player: player, interruptionSessionReclaimer: { allowReclaim })
+        service.playQueue([track])
+        await finishPreparation(service)
+
+        let system = SystemMediaCoordinator(playerAdapter: service)
+        service.attachSystemMediaCoordinator(system)
+        system.handleInterruption(Notification(name: AVAudioSession.interruptionNotification,
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue]))
+        let beforePlayCalls = player.playCalls
+
+        // 会话仍被占线时，只保留播放意图，不抢占通话。
+        service.play()
+        XCTAssertEqual(player.playCalls, beforePlayCalls)
+        XCTAssertTrue(service.wantsToPlay)
+
+        // 系统未补发 .ended 但会话已空闲时，主动点击 Play 自动解除滞留中断并续播。
+        allowReclaim = true
+        service.play()
+        XCTAssertEqual(player.playCalls, beforePlayCalls + 1)
+        XCTAssertEqual(system.currentInterruptionState, .none)
+    }
+
+    func testPlayRebuildsWhenCurrentItemIsMissingEvenIfEffectsReady() async throws {
+        let player = ControlledQueuePlayer()
+        let service = makeService(player: player)
+        service.playQueue([track])
+        await finishPreparation(service)
+        let oldGen = service.playbackGeneration
+        let oldPlays = player.playCalls
+
+        service.pause()
+        player.removeAllItems()
+        XCTAssertNil(player.currentItem)
+
+        service.play()
+        await finishPreparation(service)
+        XCTAssertEqual(service.playbackGeneration, oldGen + 1)
+        XCTAssertNotNil(player.currentItem)
+        XCTAssertEqual(player.playCalls, oldPlays + 1)
+    }
+
+    func testRemoteStallNotificationRebuildsAtSavedPositionWithRetryBudget() async throws {
+        let player = ControlledQueuePlayer()
+        let service = makeService(player: player)
+        service.playQueue([track])
+        await finishPreparation(service)
+        service.seek(to: 47)
+        await finishPreparation(service)
+        let gen1 = service.playbackGeneration
+        let item1 = try XCTUnwrap(player.currentItem)
+
+        NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: item1)
+        await finishPreparation(service)
+        XCTAssertEqual(service.playbackGeneration, gen1 + 1)
+        XCTAssertEqual(player.seekTargets.last, 47)
+
+        let item2 = try XCTUnwrap(player.currentItem)
+        NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: item2)
+        await finishPreparation(service)
+        XCTAssertEqual(service.playbackGeneration, gen1 + 2)
+
+        // 超出单次卡顿重建预算后不再无限循环重建，直到重新出声或用户操作。
+        let item3 = try XCTUnwrap(player.currentItem)
+        NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: item3)
+        await finishPreparation(service)
+        XCTAssertEqual(service.playbackGeneration, gen1 + 2)
     }
 }
 

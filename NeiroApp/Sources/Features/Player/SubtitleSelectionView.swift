@@ -7,6 +7,7 @@ struct SubtitleSelectionView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var floatingPanel = FloatingPanelCoordinator()
     @State private var errorMessage: String?
+    @State private var previewingCandidate: SubtitleMatchCandidate?
     private let player = AudioPlayerService.shared
 
     private var resolution: SubtitleResolvedSelection {
@@ -43,6 +44,10 @@ struct SubtitleSelectionView: View {
                                 .frame(maxWidth: .infinity)
                         }
 
+                        if !resolution.candidates.isEmpty {
+                            localCandidatesSection(track: track)
+                        }
+
                         if let context = track.subtitleContext {
                             timingControls(context: context)
                             if case .remote? = resolution.source {
@@ -62,9 +67,6 @@ struct SubtitleSelectionView: View {
                             .foregroundStyle(NeiroTheme.dangerText)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity)
-                    }
-                    if let track = player.currentTrack, !resolution.candidates.isEmpty {
-                        candidateFolder(track: track)
                     }
                     subtitleActions
                 }
@@ -90,6 +92,12 @@ struct SubtitleSelectionView: View {
         .task(id: playbackRequest.key) {
             let request = playbackRequest
             if let source = request.source { await lyrics.ensureLoaded(key: request.key, source: source) }
+        }
+        .sheet(item: $previewingCandidate) { candidate in
+            SubtitleAssetView(assetID: candidate.assetID, title: candidate.fileName, showsSheetHeader: true)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .neiroSheetSurface()
         }
     }
 
@@ -125,10 +133,10 @@ struct SubtitleSelectionView: View {
                       url.isFileURL else { return nil }
                 return url.lastPathComponent
             }()
-            if let assetID = localAssetID {
+            if let assetID = localAssetID,
+               !resolution.candidates.contains(where: { $0.assetID == assetID }) {
                 let normalizedRJ = SubtitleRJ.normalized(track.subtitleContext?.sourceID)
-                let fileName = resolution.candidates.first(where: { $0.assetID == assetID })?.fileName
-                    ?? normalizedRJ.flatMap { rj in
+                let fileName = normalizedRJ.flatMap { rj in
                         library.browseProjection.folders
                             .first(where: { $0.sourceID == rj })
                             .flatMap { library.browseProjection.files(in: $0.groupIDs).first(where: { $0.assetID == assetID })?.title }
@@ -173,17 +181,7 @@ struct SubtitleSelectionView: View {
                 Button("清除绑定") {
                     select(.automatic)
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(NeiroTheme.accentText)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 30)
-                .background(NeiroTheme.controlFill,
-                            in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
-                        .strokeBorder(NeiroTheme.hairline, lineWidth: 0.7)
-                }
-                .buttonStyle(.plain)
+                .buttonStyle(NeiroCompactTextActionStyle(font: .caption.weight(.semibold)))
                 .accessibilityIdentifier("subtitles.selection.clear")
             }
         }
@@ -218,26 +216,121 @@ struct SubtitleSelectionView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func candidateFolder(track: AudioTrack) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("本地候选").font(.headline)
-            NavigationLink {
-                SubtitleCandidateListView()
-            } label: {
-                HStack(spacing: 12) {
-                    SubtitleListIcon(role: .work)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text((track.album ?? track.subtitleContext?.sourceID ?? "当前作品").neiroLocalized)
-                            .font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.tail)
-                        Text([track.subtitleContext?.sourceID, "\(resolution.candidates.count) 份字幕"]
-                            .compactMap { $0 }.joined(separator: " · "))
-                            .font(.caption).foregroundStyle(NeiroTheme.textSecondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(NeiroTheme.textTertiary)
+    private func localCandidatesSection(track: AudioTrack) -> some View {
+        let isManualSelection: Bool = {
+            if case .asset = resolution.selection { return true }
+            return false
+        }()
+        let activeAutoAssetID: String? = {
+            if resolution.selection == .automatic,
+               case .local(let id, _, _, _) = resolution.source {
+                return id
+            }
+            return nil
+        }()
+        let headerTitle = [
+            NeiroLocalization.string("本地候选"),
+            SubtitleRJ.normalized(track.subtitleContext?.sourceID)
+        ].compactMap { $0 }.joined(separator: " · ")
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(verbatim: headerTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                Spacer(minLength: 8)
+                if isManualSelection {
+                    Button("清除绑定") {
+                        select(.automatic)
+                    }
+                    .buttonStyle(NeiroCompactTextActionStyle(font: .subheadline.weight(.semibold)))
+                    .accessibilityIdentifier("subtitles.selection.clear")
                 }
-                .padding(14).neiroCardSurface(cornerRadius: 12)
-            }.buttonStyle(.plain)
-                .accessibilityIdentifier("subtitles.candidates.folder")
+            }
+            .padding(.horizontal, 2)
+
+            ForEach(resolution.candidates) { candidate in
+                let directory = (candidate.relativePath as NSString).deletingLastPathComponent
+                let isSelected = resolution.selection == .asset(candidate.assetID)
+                    || activeAutoAssetID == candidate.assetID
+                Button {
+                    select(.asset(candidate.assetID))
+                } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(candidate.fileName)
+                                .font(.subheadline.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(NeiroTheme.textPrimary)
+                                .lineLimit(2)
+                                .truncationMode(.tail)
+                                .multilineTextAlignment(.leading)
+
+                            HStack(spacing: 5) {
+                                Group {
+                                    if !candidate.packageName.isEmpty {
+                                        Text(verbatim: candidate.packageName)
+                                    } else if directory.isEmpty {
+                                        Text("作品根目录")
+                                    } else {
+                                        Text(verbatim: directory)
+                                    }
+                                }
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                                if candidate.isAutomaticMatch {
+                                    Text("·")
+                                    Text("自动推荐")
+                                        .foregroundStyle(NeiroTheme.successText)
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if isSelected {
+                            Text("已选中")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    NeiroTheme.accentCrimson,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                        } else {
+                            Text("选用")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NeiroTheme.accentText)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .background(
+                        NeiroTheme.surface,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                isSelected ? NeiroTheme.accentCrimson : NeiroTheme.hairline,
+                                lineWidth: isSelected ? 1.5 : 0.8
+                            )
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .contextMenu {
+                    Button {
+                        previewingCandidate = candidate
+                    } label: {
+                        Label("预览字幕", systemImage: "doc.text.magnifyingglass")
+                    }
+                }
+            }
         }
     }
 
@@ -414,146 +507,5 @@ enum SubtitleCandidateDisambiguation {
             }
         }
         return details
-    }
-}
-
-private struct SubtitleCandidateListView: View {
-    @Environment(SubtitleLibraryStore.self) private var library
-    @Environment(\.dismiss) private var dismiss
-    @State private var errorMessage: String?
-    private let player = AudioPlayerService.shared
-
-    private var resolution: SubtitleResolvedSelection {
-        library.resolution(for: player.currentTrack?.subtitleContext, remoteURL: player.currentTrack?.lyricUrl)
-    }
-
-    var body: some View {
-        let resolved = resolution
-        let details = SubtitleCandidateDisambiguation.details(for: resolved.candidates)
-        let isManualSelection: Bool = {
-            if case .asset = resolved.selection { return true }
-            return false
-        }()
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                if let errorMessage {
-                    Text(errorMessage).font(.caption).foregroundStyle(NeiroTheme.dangerText)
-                }
-                if let context = player.currentTrack?.subtitleContext,
-                   isManualSelection || resolved.selection != .disabled {
-                    HStack(spacing: 8) {
-                        if isManualSelection {
-                            Button("恢复自动匹配") {
-                                applySelection(.automatic, context: context, dismissAfter: false)
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(NeiroTheme.textPrimary)
-                            .frame(maxWidth: .infinity, minHeight: 36)
-                            .background(NeiroTheme.surface,
-                                        in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
-                                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("subtitles.candidates.clear")
-                        }
-                        if resolved.selection != .disabled {
-                            Button("关闭字幕") {
-                                applySelection(.disabled, context: context, dismissAfter: true)
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(NeiroTheme.textSecondary)
-                            .frame(maxWidth: .infinity, minHeight: 36)
-                            .background(NeiroTheme.controlFill,
-                                        in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous)
-                                    .strokeBorder(NeiroTheme.hairline, lineWidth: 0.8)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("subtitles.candidates.disable")
-                        }
-                    }
-                }
-                ForEach(resolved.candidates) { candidate in
-                    let directory = (candidate.relativePath as NSString).deletingLastPathComponent
-                    VStack(alignment: .leading, spacing: 0) {
-                        Button { select(candidate) } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(candidate.fileName).font(.subheadline.weight(.semibold)).lineLimit(2)
-                                    HStack(spacing: 5) {
-                                        if let sourceID = player.currentTrack?.subtitleContext?.sourceID {
-                                            Text(sourceID)
-                                            Text("·")
-                                        }
-                                        Group {
-                                            if directory.isEmpty {
-                                                Text("作品根目录")
-                                            } else {
-                                                Text(verbatim: directory)
-                                            }
-                                        }
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                        if candidate.isAutomaticMatch {
-                                            Text("·")
-                                            Text("自动推荐")
-                                                .foregroundStyle(NeiroTheme.successText)
-                                        }
-                                    }
-                                    .font(.caption)
-                                    .foregroundStyle(NeiroTheme.textSecondary)
-                                    if let detail = details[candidate.assetID] {
-                                        Text(detail).font(.caption).foregroundStyle(NeiroTheme.textSecondary)
-                                    }
-                                }.frame(maxWidth: .infinity, alignment: .leading)
-                                if resolved.selection == .asset(candidate.assetID) {
-                                    SubtitleSelectionMark(isSelected: true)
-                                }
-                            }
-                            .padding(16).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        if details[candidate.assetID] != nil {
-                            NavigationLink {
-                                SubtitleAssetView(assetID: candidate.assetID, title: candidate.fileName)
-                            } label: {
-                                Label("预览字幕", systemImage: "doc.text.magnifyingglass")
-                                    .font(.caption).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                    .padding(.horizontal, 16).padding(.bottom, 8)
-                            }
-                            .buttonStyle(.plain).foregroundStyle(NeiroTheme.accentText)
-                        }
-                    }
-                    .neiroCardSurface(cornerRadius: 14)
-                }
-            }
-            .foregroundStyle(NeiroTheme.textPrimary)
-            .padding(.horizontal, 20)
-            .padding(.top, TransparentHeaderStyle.secondary.slotHeight)
-            .miniPlayerContentPadding()
-        }
-        .scrollIndicators(.hidden)
-        .background(NeiroTheme.background)
-        .transparentHeader(.secondary, player.currentTrack?.album
-                              ?? NeiroLocalization.string("本地候选")) { dismiss() }
-    }
-
-    private func select(_ candidate: SubtitleMatchCandidate) {
-        guard let context = player.currentTrack?.subtitleContext else { return }
-        applySelection(.asset(candidate.assetID), context: context, dismissAfter: true)
-    }
-
-    private func applySelection(_ selection: SubtitleSelection,
-                                context: SubtitleTrackContext,
-                                dismissAfter: Bool) {
-        do {
-            try library.setSelection(selection, for: context)
-            errorMessage = nil
-            if dismissAfter { dismiss() }
-        } catch {
-            errorMessage = NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试")
-        }
     }
 }

@@ -291,7 +291,8 @@ struct PlaylistDetailView: View {
     @ViewBuilder
     private var shareTextButton: some View {
         let summary = effectiveSummary
-        if canShareCurrent, let url = summary.shareURL {
+        let activeBaseURL = api.flatMap { $0.client.isSelfHostedActive ? $0.client.effectiveBaseURL : nil }
+        if canShareCurrent, let url = summary.shareURL(baseURL: activeBaseURL) {
             Button { showShareMenu = true } label: {
                 Text("分享")
             }
@@ -299,11 +300,11 @@ struct PlaylistDetailView: View {
             .accessibilityLabel("分享链接")
             .neiroCompactPopover(isPresented: $showShareMenu) {
                 NeiroMenuButton("分享链接", systemImage: "square.and.arrow.up", centersLabel: true) {
-                    guard canShareCurrent, effectiveSummary.shareURL == url else { return }
+                    guard canShareCurrent, effectiveSummary.shareURL(baseURL: activeBaseURL) == url else { return }
                     shareURL = url
                 }
                 NeiroMenuButton("复制链接", systemImage: "doc.on.doc", centersLabel: true) {
-                    guard canShareCurrent, effectiveSummary.shareURL == url else { return }
+                    guard canShareCurrent, effectiveSummary.shareURL(baseURL: activeBaseURL) == url else { return }
                     ClipboardFeedback.copy(url.absoluteString, message: "已复制链接")
                 }
             }
@@ -361,15 +362,10 @@ struct PlaylistDetailView: View {
             if case .loading = detail.state { return true }
             return false
         }()
-        NeiroSkeletonCrossfade(isLoading: isDetailLoading) {
-            if detail.works.isEmpty {
-                WorkGridSkeleton()
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 260, alignment: .top)
-            } else {
-                WorkGridSkeleton(itemCount: 4)
-                    .padding(.horizontal, 16)
-            }
+        NeiroSkeletonCrossfade(isLoading: isDetailLoading && detail.works.isEmpty) {
+            WorkGridSkeleton()
+                .padding(.horizontal, 16)
+                .frame(minHeight: 260, alignment: .top)
         } content: {
             if detail.works.isEmpty {
                 if case .error(let msg) = detail.state {
@@ -395,6 +391,7 @@ struct PlaylistDetailView: View {
                     showsEmptyState: false,
                     appliesBlocklist: false
                 )
+                .opacity(isDetailLoading ? 0.55 : 1.0)
             }
         }
     }

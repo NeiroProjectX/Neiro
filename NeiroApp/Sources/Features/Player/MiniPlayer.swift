@@ -124,9 +124,9 @@ struct MiniPlayer: View {
             if let url = artworkURL(for: track) {
                 RemoteImage(url: url, contentMode: .fill,
                             targetPointSize: CGSize(width: 184, height: 184),
-                            fallbackImage: ExternalFallbackArtwork.image(for: track.sourceMount))
+                            fallbackImage: ExternalFallbackArtwork.image(for: track))
                     .environment(\.sourceRequestContext, track.liveImageRequestContext)
-            } else if let logo = ExternalFallbackArtwork.image(for: track.sourceMount) {
+            } else if let logo = ExternalFallbackArtwork.image(for: track) {
                 Image(uiImage: logo)
                     .resizable()
                     .interpolation(.high)

@@ -401,4 +401,49 @@ final class PageRequestGenerationTests: XCTestCase {
             }
         }
     }
+
+    func testHomeFeedSwitchRestoresCachedOnlineFeedsWithoutSkeletonFlash() async throws {
+        let host = UUID().uuidString.lowercased() + ".test"
+        let started = (0..<2).map { expectation(description: "feed request \($0)") }
+        let gate = UIRequestGate(started: started)
+        UIControlledURLProtocol.register(gate, host: host)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UIControlledURLProtocol.self]
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            UIControlledURLProtocol.register(nil, host: host)
+        }
+        let client = APIClient(baseURL: URL(string: "https://" + host)!, session: session)
+        let vm = HomeViewModel(api: AsmrAPI(client: client), snapshotStore: nil)
+        vm.feed = .latest
+
+        let initial = Task { await vm.loadFirst() }
+        await fulfillment(of: [started[0]], timeout: 2)
+        gate.respond(0, json: #"{"works":[{"id":1758486,"title":"Latest Work"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":1}}"#)
+        await initial.value
+        XCTAssertEqual(vm.works.map(\.id), [1758486])
+        XCTAssertFalse(vm.isLoading)
+
+        let toPopular = Task { await vm.changeFeed(.popular) }
+        await fulfillment(of: [started[1]], timeout: 2)
+        gate.respond(1, json: #"{"works":[{"id":200,"title":"Popular Work"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":1}}"#)
+        await toPopular.value
+        XCTAssertEqual(vm.works.map(\.id), [200])
+
+        // 切回已加载过的最新频道时直接从内存恢复列表，不置入 loading 骨架态，也不发起第 3 次重复请求。
+        let restoredLatest = vm.beginFeedSwitch(.latest)
+        XCTAssertTrue(restoredLatest)
+        XCTAssertEqual(vm.feed, .latest)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(vm.works.map(\.id), [1758486])
+
+        // 再切入本地后切回热门同样保留已加载结果。
+        XCTAssertTrue(vm.beginFeedSwitch(.local))
+        let restoredPopular = vm.beginFeedSwitch(.popular)
+        XCTAssertTrue(restoredPopular)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(vm.works.map(\.id), [200])
+    }
 }

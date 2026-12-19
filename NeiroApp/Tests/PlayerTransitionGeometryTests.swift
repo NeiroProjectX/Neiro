@@ -150,7 +150,11 @@ final class PlayerTransitionGeometryTests: XCTestCase {
         let coordinator = PlayerPresentationCoordinator()
         coordinator.reduceMotion = true
         coordinator.expand()
-        try await Task.sleep(for: .milliseconds(250))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while (coordinator.phase != .expanded || coordinator.isAnimating) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(coordinator.phase, .expanded)
         coordinator.updateVerticalDrag(effectiveY: 100, screenHeight: geometry.verticalTravelDistance)
         XCTAssertLessThan(coordinator.cardProgress, 1)
         coordinator.endVerticalDrag(effectiveY: 100, screenHeight: geometry.verticalTravelDistance,

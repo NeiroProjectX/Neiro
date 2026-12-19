@@ -1006,6 +1006,7 @@ struct ExternalSourceResultsSection: View {
     @AppStorage(FileBrowserPreferencesKeys.hideSubtitles) private var hideSubtitlesInFileBrowser = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(PlayerPresentationCoordinator.self) private var playerCoordinator: PlayerPresentationCoordinator?
     private let player = AudioPlayerService.shared
 
     var body: some View {
@@ -1039,11 +1040,8 @@ struct ExternalSourceResultsSection: View {
     @ViewBuilder
     private var resultsContent: some View {
         let showsInitialSkeleton = !state.hasStarted || (vm.isLoading && vm.works.isEmpty && vm.visibleDirectoryWork == nil)
-        let showsGridReloadSkeleton = vm.error == nil
-            && !(vm.works.isEmpty && vm.visibleDirectoryWork == nil)
-            && vm.isLoading && !vm.isDirectorySource
-        NeiroSkeletonCrossfade(isLoading: showsInitialSkeleton || showsGridReloadSkeleton) {
-            if showsInitialSkeleton && vm.isDirectorySource {
+        NeiroSkeletonCrossfade(isLoading: showsInitialSkeleton) {
+            if vm.isDirectorySource {
                 DirectoryRowsSkeleton(count: 6, horizontalPadding: 16)
                     .padding(.top, 10)
                     .frame(minHeight: 300, alignment: .top)
@@ -1101,6 +1099,8 @@ struct ExternalSourceResultsSection: View {
                                 }
                             )
                             .padding(.horizontal, horizontalPadding)
+                            .opacity(vm.isLoading ? 0.5 : 1.0)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: vm.isLoading)
                         }
                     }
                     if let directoryWork = vm.visibleDirectoryWork {
@@ -1131,6 +1131,11 @@ struct ExternalSourceResultsSection: View {
                     }
                     .onChange(of: vm.inlineDirectoryFiles.count) { _, _ in
                         reconcileDirectoryPageIfNeeded(hidingSubtitles: hideSubtitlesInFileBrowser)
+                    }
+                    .onChange(of: vm.isLoadingDirectoryNodes) { _, isLoadingNodes in
+                        if !isLoadingNodes {
+                            reconcileDirectoryPageIfNeeded(hidingSubtitles: hideSubtitlesInFileBrowser)
+                        }
                     }
                 }
             }
@@ -1227,6 +1232,7 @@ struct ExternalSourceResultsSection: View {
     }
 
     private func reconcileDirectoryPageIfNeeded(hidingSubtitles: Bool) {
+        guard !vm.isLoadingDirectoryNodes else { return }
         let clamped = max(1, vm.effectiveTotalPages(hidingSubtitles: hidingSubtitles))
         guard vm.page > clamped else { return }
         vm.page = clamped
@@ -1247,51 +1253,78 @@ struct ExternalSourceResultsSection: View {
         let isLoadingNodes: Bool
     }
 
+    private func playInlineVideoAudioOnly(_ node: TrackNode, seekTo position: Double?, expandFullScreen: Bool) {
+        playExternalInlineVideoAudioOnly(
+            vm: vm,
+            node: node,
+            seekTo: position,
+            expandFullScreen: expandFullScreen,
+            coordinator: playerCoordinator
+        )
+    }
+
     private func inlineDirectoryFileRow(_ node: TrackNode) -> some View {
-        let isPlayingCurrent = node.isAudio
+        let isPlayingCurrent = (node.isAudio || node.isNativelyPlayableVideoFile)
             && node.sourceTrackMount?.rawTrackKey != nil
             && player.currentTrack?.hash == node.sourceTrackMount?.rawTrackKey
-        return Button {
-            openInlineFile(node)
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: TrackNodeFileStyle.iconName(for: node))
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(isPlayingCurrent ? NeiroTheme.accentText : TrackNodeFileStyle.iconColor(for: node, colorScheme: colorScheme))
-                    .frame(width: 22)
-                VStack(alignment: .leading, spacing: 2.5) {
-                    Text(TrackNodeFileStyle.displayTitle(for: node))
-                        .font(.system(size: 12.5, weight: isPlayingCurrent ? .bold : .regular))
-                        .foregroundStyle(NeiroTheme.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    let meta = inlineNodeMetaText(for: node)
-                    if !meta.isEmpty {
-                        Text(meta)
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(NeiroTheme.textTertiary)
+        let showsAudioButton = !isPlayingCurrent && node.isNativelyPlayableVideoFile
+        return HStack(spacing: 10) {
+            Button {
+                openInlineFile(node)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: TrackNodeFileStyle.iconName(for: node))
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(isPlayingCurrent ? NeiroTheme.accentText : TrackNodeFileStyle.iconColor(for: node, colorScheme: colorScheme))
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text(TrackNodeFileStyle.displayTitle(for: node))
+                            .font(.system(size: 12.5, weight: isPlayingCurrent ? .bold : .regular))
+                            .foregroundStyle(NeiroTheme.textPrimary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
+                        let meta = inlineNodeMetaText(for: node)
+                        if !meta.isEmpty {
+                            Text(meta)
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                                .lineLimit(1)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if isPlayingCurrent {
-                    NowPlayingWaveform(color: NeiroTheme.accentText, isPlaying: player.isPlaying)
-                }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .frame(minHeight: 42)
-            .neiroCardSurface(cornerRadius: 9)
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.04), radius: 3.5, y: 1.5)
-            .overlay {
-                if isPlayingCurrent {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(NeiroTheme.accentCrimson, lineWidth: 1.5)
+            .buttonStyle(.plain)
+
+            if isPlayingCurrent {
+                NowPlayingWaveform(color: NeiroTheme.accentText, isPlaying: player.isPlaying)
+            } else if showsAudioButton {
+                Button {
+                    playInlineVideoAudioOnly(node, seekTo: nil, expandFullScreen: false)
+                } label: {
+                    Image(systemName: "headphones")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(NeiroTheme.textSecondary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("只听音频")
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .padding(.leading, 11)
+        .padding(.trailing, showsAudioButton ? 4 : 11)
+        .padding(.vertical, 6)
+        .frame(minHeight: 42)
+        .neiroCardSurface(cornerRadius: 9)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.04), radius: 3.5, y: 1.5)
+        .overlay {
+            if isPlayingCurrent {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(NeiroTheme.accentCrimson, lineWidth: 1.5)
+            }
+        }
     }
 
     private func inlineNodeMetaText(for node: TrackNode) -> String {
@@ -1416,6 +1449,7 @@ struct ExternalBrowsePresentationModifier: ViewModifier {
     let registry: ExternalSourceRegistry
 
     @Environment(\.asmrAPI) private var api
+    @Environment(PlayerPresentationCoordinator.self) private var playerCoordinator: PlayerPresentationCoordinator?
 
     func body(content: Content) -> some View {
         content
@@ -1474,15 +1508,48 @@ struct ExternalBrowsePresentationModifier: ViewModifier {
             }
             .sheet(item: $state.previewFileItem) { item in
                 if let api, let vm {
+                    let epGroup = vm.inlineVideoEpisodes(for: item.node)
                     FilePreviewView(
                         node: item.node,
                         api: api,
                         resolveMedia: vm.inlineMediaResolver(for: item.node),
-                        sourcePageURL: vm.visibleDirectoryWork?.sourceMount?.sourcePageURL
+                        sourcePageURL: vm.visibleDirectoryWork?.sourceMount?.sourcePageURL,
+                        videoEpisodes: epGroup.episodes,
+                        initialVideoEpisodeIndex: epGroup.initialIndex,
+                        onSwitchVideoToAudioOnly: { currentTime, epIndex in
+                            let targetNode = epGroup.episodes.indices.contains(epIndex)
+                                ? epGroup.episodes[epIndex].node : item.node
+                            state.previewFileItem = nil
+                            playExternalInlineVideoAudioOnly(
+                                vm: vm,
+                                node: targetNode,
+                                seekTo: currentTime,
+                                expandFullScreen: true,
+                                coordinator: playerCoordinator
+                            )
+                        }
                     )
                     .environment(\.sourceRequestContext, .external)
                 }
             }
+    }
+}
+
+@MainActor
+private func playExternalInlineVideoAudioOnly(
+    vm: ExternalSourcesViewModel,
+    node: TrackNode,
+    seekTo position: Double?,
+    expandFullScreen: Bool,
+    coordinator: PlayerPresentationCoordinator?
+) {
+    guard let queue = vm.inlineVideoAudioOnlyQueue(for: node) else { return }
+    NeiroVideoPlaybackCoordinator.shared.stopAllPiP()
+    let player = AudioPlayerService.shared
+    player.cacheWork(queue.work)
+    player.playQueue(queue.tracks, from: queue.startIndex, seekTo: position)
+    if expandFullScreen {
+        NeiroVideoPlaybackCoordinator.shared.scheduleExpandedAudioPlayer(playerCoordinator: coordinator)
     }
 }
 

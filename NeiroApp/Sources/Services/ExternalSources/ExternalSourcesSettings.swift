@@ -204,6 +204,7 @@ enum ExternalSourceID {
     static let alistProvider = "alist"
     static let alistMoonInstance = "asmrmoon.com"
     static let alistGayInstance = "asmrgay.com"
+    static let alistRainyAsmrInstance = "rainyasmr.com"
 
     static let jasmrProvider = "jasmr"
     static let jasmrInstance = "jasmr.net"
@@ -218,6 +219,7 @@ enum ExternalSourceID {
 
     static let alistMoon = "\(alistProvider)|\(alistMoonInstance)"
     static let alistGay = "\(alistProvider)|\(alistGayInstance)"
+    static let alistRainyAsmr = "\(alistProvider)|\(alistRainyAsmrInstance)"
     static let jasmr = "\(jasmrProvider)|\(jasmrInstance)"
     static let hentaiAsmr = "\(hentaiAsmrProvider)|\(hentaiAsmrInstance)"
     static let japaneseAsmr = "\(japaneseAsmrProvider)|\(japaneseAsmrInstance)"
@@ -225,7 +227,7 @@ enum ExternalSourceID {
     static let asmr18Fans = "\(asmr18FansProvider)|\(asmr18FansInstance)"
 
     /// 来源展示顺序与每次新打开页面的默认来源保持一致。
-    static let allProviderIDs = [jasmr, asmrHentai, asmr18Fans, hentaiAsmr, japaneseAsmr, alistMoon, alistGay]
+    static let allProviderIDs = [jasmr, asmrHentai, asmr18Fans, hentaiAsmr, japaneseAsmr, alistMoon, alistGay, alistRainyAsmr]
 
     /// 未选择或设置残留时使用的默认来源。
     static let defaultProviderID = jasmr
@@ -244,6 +246,7 @@ enum ExternalSourceID {
         switch providerID {
         case alistMoon: return "ASMRMOON.COM"
         case alistGay: return "ASMRGAY.COM"
+        case alistRainyAsmr: return "RAINYASMR.COM"
         case jasmr: return "JASMR.NET"
         case hentaiAsmr: return "HENTAIASMR.MOE"
         case japaneseAsmr: return "JAPANESEASMR.COM"
@@ -263,6 +266,7 @@ enum ExternalSourceID {
         case asmrHentai: return "asmr-hentai"
         case alistMoon: return "asmrmoon"
         case alistGay: return "asmrgay"
+        case alistRainyAsmr: return "rainyasmr"
         default: return nil
         }
     }
@@ -272,6 +276,7 @@ enum ExternalSourceID {
         switch providerID {
         case alistMoon: return "Moon"
         case alistGay: return "Gay"
+        case alistRainyAsmr: return "RainyASMR"
         case jasmr: return "JASMR"
         case hentaiAsmr: return "HentaiASMR"
         case japaneseAsmr: return "JapaneseASMR"

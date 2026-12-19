@@ -181,8 +181,15 @@ struct PlaylistSummary: Codable, Identifiable, Equatable, Hashable {
 
     var isPrivate: Bool { (privacy ?? 0) == 0 }
 
-    /// 不含分页参数的播放列表分享地址。
-    var shareURL: URL? { URL(string: "https://www.asmr.one/playlist?id=\(id)") }
+    /// 不含分页参数的播放列表分享地址；自建服务器使用对应站点基址，主站使用 asmr.one。
+    var shareURL: URL? { shareURL(baseURL: nil) }
+
+    func shareURL(baseURL: URL?) -> URL? {
+        let base = baseURL ?? URL(string: "https://www.asmr.one")!
+        var components = URLComponents(url: base.appendingPathComponent("playlist"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "id", value: id)]
+        return components?.url
+    }
 }
 
 // MARK: - 播放列表列表响应

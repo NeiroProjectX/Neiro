@@ -141,7 +141,7 @@ struct PlayerHalfSheetPanel: View {
 
     private var actionRows: some View {
         VStack(spacing: 8) {
-            if !snapshot.isExternalSource && snapshot.hasCurrentWork, let onExportPoster {
+            if !snapshot.isExternalSource && !snapshot.isFromDirectoryTree && !snapshot.blocksWorkDetailNavigation && snapshot.hasCurrentWork, let onExportPoster {
                 panelRow(
                     title: LocalizedStringKey("生成海报"),
                     systemImage: "photo.artframe",
@@ -171,17 +171,19 @@ struct PlayerHalfSheetPanel: View {
                 )
             }
 
-            panelRow(
-                title: snapshot.detailLoadError == nil
-                    ? LocalizedStringKey("查看作品页面")
-                    : LocalizedStringKey("重试加载作品页面"),
-                systemImage: "arrow.up.forward.app",
-                action: {
-                    dismiss()
-                    onViewDetail()
-                },
-                disabled: !snapshot.canViewDetail
-            )
+            if !snapshot.blocksWorkDetailNavigation && !snapshot.isFromDirectoryTree {
+                panelRow(
+                    title: snapshot.detailLoadError == nil
+                        ? LocalizedStringKey("查看作品页面")
+                        : LocalizedStringKey("重试加载作品页面"),
+                    systemImage: "arrow.up.forward.app",
+                    action: {
+                        dismiss()
+                        onViewDetail()
+                    },
+                    disabled: !snapshot.canViewDetail
+                )
+            }
 
             if snapshot.hasAudioChapters {
                 panelRow(

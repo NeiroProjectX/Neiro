@@ -58,6 +58,15 @@ final class UserReviewService {
     /// 列表是否过期（详情页写入后置 true，MyProgressView 返回时刷新）。
     private(set) var myListStale: Bool = false
 
+    private struct MyProgressCacheEntry {
+        let works: [Work]
+        let pageSize: Int
+        let totalPages: Int
+        let totalCount: Int
+    }
+    /// 按筛选与分页键保留已加载列表，切换标签或从空筛选项切回时先展示旧数据，避免骨架屏闪烁。
+    private var myPageCache: [String: MyProgressCacheEntry] = [:]
+
     // MARK: - 依赖
 
     private let api: AsmrAPI
@@ -126,6 +135,7 @@ final class UserReviewService {
         myListState = .idle
         myListStale = false
         myFilter = nil
+        myPageCache.removeAll()
         listGeneration += 1
         statusGeneration.removeAll()
         hasExhaustedFullIndex = false
@@ -535,6 +545,7 @@ final class UserReviewService {
         listGeneration += 1
         if myListState == .loading { myListState = .idle }
         myListStale = true
+        myPageCache.removeAll()
         guard let f = myFilter else { return }
         let wasInFilter = oldProgress == f
         let isInFilter = newProgress == f
@@ -591,6 +602,13 @@ final class UserReviewService {
             myListState = .idle
             return
         }
+        let cacheKey = myProgressCacheKey(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort)
+        if !myListStale, let cached = myPageCache[cacheKey] {
+            myWorks = cached.works
+            myPageSize = cached.pageSize
+            myTotalPages = cached.totalPages
+            myTotalCount = cached.totalCount
+        }
         listGeneration += 1
         let gen = listGeneration
         let token = sessionGeneration
@@ -613,6 +631,12 @@ final class UserReviewService {
             }
             myTotalCount = resp.pagination.totalCount
             myTotalPages = max(1, (myTotalCount + myPageSize - 1) / myPageSize)
+            myPageCache[cacheKey] = MyProgressCacheEntry(
+                works: resp.works,
+                pageSize: myPageSize,
+                totalPages: myTotalPages,
+                totalCount: myTotalCount
+            )
             myListState = .loaded
             for w in resp.works where !writingWorks.contains(w.id) {
                 let p = w.progress.flatMap { ReviewProgress(rawValue: $0) }
@@ -634,6 +658,16 @@ final class UserReviewService {
     }
 
     // MARK: - 辅助
+
+    private func myProgressCacheKey(
+        filter: ReviewProgress?,
+        page: Int,
+        pageSize: Int,
+        order: ReviewOrder,
+        sort: WorkSort
+    ) -> String {
+        "\(filter?.rawValue ?? "all")|\(page)|\(pageSize)|\(String(describing: order))|\(sort.rawValue)"
+    }
 
     private func friendlyError(_ error: Error) -> String {
         guard let apiError = error as? AsmrAPIError else {

@@ -6,6 +6,11 @@ import UIKit
 /// 接收系统后台 URLSession 唤醒事件，确保杀进程或挂起期间的离线下载完成回调直达无头运行时。
 final class NeiroAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        InterfaceOrientationController.shared.supportedInterfaceOrientations
+    }
+
+    func application(_ application: UIApplication,
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         guard identifier == BackgroundAudioDownloadManager.sessionIdentifier else {
@@ -148,8 +153,9 @@ struct NeiroApp: App {
             initialValue: FirstLaunchNoticeStore.shared.hasAccepted
                 && InteractionPreferences.isLaunchSplashEnabled()
         )
+        // 迷你播放器待命队列随主站用户作用域（或访客）互通，跨自建源与主站/外源浏览时保持连续不跳转旧轨。
         AudioPlayerService.shared.configureInitialStandbyDirectory(
-            AccountStorageScope.standbyDirectory(forAccountKey: initialScopeKey)
+            AccountStorageScope.standbyDirectory(forAccountKey: registry.activeAccountKey)
         )
     }
 

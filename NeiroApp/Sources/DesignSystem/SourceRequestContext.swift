@@ -74,11 +74,25 @@ extension AudioTrack {
         }
     }
 
-    /// 供主视图树与浮层在主隔离读取实时自建凭据头（兼容冷启动恢复时仅含空头的待命轨道）。
+    /// 供主视图树与浮层在主隔离读取实时自建凭据头（兼容冷启动恢复、旧待命快照及切源后常驻播放）。
     @MainActor
     var liveImageRequestContext: SourceRequestContext {
-        if case .selfHosted(let headers) = mediaRoute, headers.isEmpty {
-            return SelfHostedServerStore.shared.activeImageRequestContext
+        liveImageRequestContext(using: .shared)
+    }
+
+    @MainActor
+    func liveImageRequestContext(using serverStore: SelfHostedServerStore) -> SourceRequestContext {
+        if !mediaRoute.isLocal && !mediaRoute.isExternal {
+            let candidateURL = artworkUrl.flatMap(URL.init(string:)) ?? streamUrl.flatMap(URL.init(string:))
+            if let matched = serverStore.routeOverride(forURL: candidateURL) {
+                let headers = matched.additionalHeaders
+                if !headers.isEmpty || mediaRoute.headers.isEmpty || !mediaRoute.isSelfHosted {
+                    return .selfHosted(headers: headers)
+                }
+            }
+            if case .selfHosted(let headers) = mediaRoute, headers.isEmpty {
+                return serverStore.activeImageRequestContext
+            }
         }
         return imageRequestContext
     }

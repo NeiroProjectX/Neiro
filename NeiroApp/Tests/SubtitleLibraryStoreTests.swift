@@ -855,7 +855,7 @@ final class SubtitleLibraryStoreTests: XCTestCase {
             active += 1
             peak = max(peak, active)
             defer { active -= 1 }
-            try await Task.sleep(for: .milliseconds(1))
+            try await Task.sleep(for: .microseconds(250))
             let workID = try XCTUnwrap(Int(identifier.dropFirst(2)))
             return .init(works: [.init(workID: workID, sourceID: identifier,
                                       title: "Synthetic \(identifier)")], hasNextPage: false)
@@ -1268,12 +1268,19 @@ final class SubtitleLibraryStoreTests: XCTestCase {
             let token = String(data: try Data(contentsOf: archive), encoding: .utf8) ?? ""
             guard let files = packages[token] else { throw TestFailure.missingFixture }
             var entries: [SubtitleArchiveEntry] = []
+            entries.reserveCapacity(files.count)
+            var createdDirectories = Set<URL>()
             for path in files.keys.sorted() {
-                let data = files[path]!
-                let url = destination.appendingPathComponent(path)
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: url)
-                entries.append(SubtitleArchiveEntry(relativePath: path, fileURL: url, byteCount: Int64(data.count)))
+                try autoreleasepool {
+                    let data = files[path]!
+                    let url = destination.appendingPathComponent(path)
+                    let directory = url.deletingLastPathComponent()
+                    if createdDirectories.insert(directory).inserted {
+                        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    }
+                    try data.write(to: url)
+                    entries.append(SubtitleArchiveEntry(relativePath: path, fileURL: url, byteCount: Int64(data.count)))
+                }
             }
             return SubtitleArchiveExtraction(entries: entries, diagnostics: [])
         }
@@ -1590,6 +1597,79 @@ final class SubtitleLibraryStoreTests: XCTestCase {
         let outside = store.resolution(for: ctx, remoteURL: outsideFile.absoluteString)
         XCTAssertEqual(outside.status, .none)
         XCTAssertNil(outside.source, "Works 沙盒之外的 file:// 地址不得作为字幕源放行")
+    }
+
+    @MainActor
+    func testManualSelectionAndDirectAssetBindingAcrossNegativeLocalSelfHostedAndCrossEditionWorks() async throws {
+        let customDraft = Data("[00:01.00]Custom draft subtitle".utf8)
+        let env = try environment(packages: [
+            "one": [
+                "RJ00910003/01_正篇.lrc": verse,
+                "RJ00910003/02_特典.lrc": otherVerse,
+                "自制字幕/未标注编号初稿.lrc": customDraft
+            ]
+        ])
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        let verified = reference(910003, "RJ00910003")
+        try env.store.registerVerifiedWork(verified)
+        let imported = try await env.store.importArchive(url: archive("bundle.zip", token: "one", in: env.root))
+        let verseID = SubtitleContentHash.string(verse)
+        let otherID = SubtitleContentHash.string(otherVerse)
+        let customID = SubtitleContentHash.string(customDraft)
+
+        // 1. 同一 RJ 的不同版本（workID 不同）、本地导入（负数 workID）与自建音源均可直接手动选用同 RJ 候选，且不覆盖原组归属。
+        let crossEdition = SubtitleTrackContext(catalogueID: "asmr.one", workID: 990003, sourceID: "RJ00910003",
+                                                relativePath: ["track.wav"], trackHash: "990003/1", duration: nil)
+        let localTrack = SubtitleTrackContext(catalogueID: "local", workID: -501, sourceID: "RJ00910003",
+                                              relativePath: ["01.wav"], trackHash: "local/501", duration: nil)
+        let selfHostedTrack = SubtitleTrackContext(catalogueID: "selfhosted_home", workID: 77, sourceID: "RJ00910003",
+                                                   relativePath: ["01.mp3"], trackHash: "home/77", duration: nil)
+
+        try env.store.setSelection(.asset(otherID), for: crossEdition)
+        try env.store.setSelection(.asset(verseID), for: localTrack)
+        try env.store.setSelection(.asset(otherID), for: selfHostedTrack)
+
+        XCTAssertEqual(env.store.resolution(for: crossEdition, remoteURL: nil).selection, .asset(otherID))
+        XCTAssertEqual(env.store.resolution(for: localTrack, remoteURL: nil).selection, .asset(verseID))
+        XCTAssertEqual(env.store.resolution(for: selfHostedTrack, remoteURL: nil).selection, .asset(otherID))
+        XCTAssertEqual(env.store.snapshot.groups.first(where: { $0.detectedSourceID == "RJ00910003" })?.resolvedWork, verified)
+
+        // 2. 无 RJ 的自制字幕资产可通过 bindAsset 直接绑定到任意支持的音轨（含无 RJ 的本地导入音轨）。
+        let untitledLocal = SubtitleTrackContext(catalogueID: "local", workID: -999, sourceID: nil,
+                                                 relativePath: ["custom.wav"], trackHash: "local/999", duration: 120)
+        try env.store.bindAsset(customID, to: untitledLocal)
+        let directResolved = env.store.resolution(for: untitledLocal, remoteURL: nil)
+        XCTAssertEqual(directResolved.selection, .asset(customID))
+        XCTAssertEqual(directResolved.status, .ready)
+        XCTAssertEqual(directResolved.candidates.first?.assetID, customID)
+
+        // 重新启动后持久化绑定依然生效，clearTrackBindings 可干净解除。
+        let reopened = SubtitleLibraryStore(directory: env.library, importService: env.service)
+        XCTAssertEqual(reopened.resolution(for: untitledLocal, remoteURL: nil).selection, .asset(customID))
+        try reopened.clearTrackBindings(ids: [untitledLocal.stableKey])
+        XCTAssertEqual(reopened.resolution(for: untitledLocal, remoteURL: nil).selection, .automatic)
+        XCTAssertFalse(reopened.snapshot.bindings.contains { $0.id == untitledLocal.stableKey })
+
+        // 删除字幕包后，跨版本 / 直绑的失效记录应随资产一同清理。
+        try reopened.removePackage(id: imported.packageID)
+        XCTAssertTrue(reopened.snapshot.bindings.isEmpty)
+    }
+
+    @MainActor
+    func testRegisterPlaybackWorkIfRelevantDoesNotTriggerCrossCatalogueConflictWhenAlreadyResolved() async throws {
+        let env = try environment(packages: ["one": ["RJ00910003/01.lrc": verse]])
+        defer { try? FileManager.default.removeItem(at: env.root) }
+        let mainWork = reference(910003, "RJ00910003")
+        try env.store.registerVerifiedWork(mainWork)
+        _ = try await env.store.importArchive(url: archive("pack.zip", token: "one", in: env.root))
+        let revisionAfterMain = env.store.revision
+
+        let localWork = SubtitleWorkReference(catalogueID: "local", workID: -301, sourceID: "RJ00910003", title: "本地同号")
+        XCTAssertFalse(env.store.browseProjection.hasPendingPlaybackAssociation(for: localWork))
+        try await env.store.registerPlaybackWorkIfRelevant(localWork)
+        XCTAssertEqual(env.store.revision, revisionAfterMain)
+        XCTAssertEqual(env.store.snapshot.groups.first?.resolvedWork, mainWork)
+        XCTAssertNil(env.store.snapshot.groups.first?.associationIssue)
     }
 }
 

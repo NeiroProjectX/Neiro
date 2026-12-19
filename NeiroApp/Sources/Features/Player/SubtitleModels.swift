@@ -212,8 +212,12 @@ enum SubtitleParser {
     }
 
     private static func normalizedText(_ content: String) -> String {
-        if !content.contains("\u{FEFF}") && !content.contains("\r") { return content }
-        let text = content.hasPrefix("\u{FEFF}") ? String(content.dropFirst()) : content
+        let hasBOM = content.unicodeScalars.first == "\u{FEFF}"
+        // `\r\n` 在 Swift 中属于单个扩展字素簇，`String.contains("\r")` 在 iOS 26 上会返回 false。
+        let hasCR = content.utf8.contains(0x0D)
+        if !hasBOM && !hasCR { return content }
+        let text = hasBOM ? String(content.unicodeScalars.dropFirst()) : content
+        guard hasCR else { return text }
         return text.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
     }

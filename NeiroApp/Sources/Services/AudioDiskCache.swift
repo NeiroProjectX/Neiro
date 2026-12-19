@@ -384,7 +384,7 @@ final class AudioDiskCache: @unchecked Sendable {
         guard !workIds.isEmpty else { return 0 }
         advanceAndPersistWriteEpochLocked()
         let keys = try listAllManifestsLocked()
-            .filter { workIds.contains($0.key.workId) }
+            .filter { $0.key.scope == nil && workIds.contains($0.key.workId) }
             .map(\.key)
         return try clearKeysLocked(keys)
     }

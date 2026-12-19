@@ -48,8 +48,8 @@ enum AudioMediaRoute: Hashable, Sendable {
 
     var supportsByteRangeCache: Bool {
         switch self {
-        case .asmrOne: return true
-        case .local, .selfHosted: return false
+        case .asmrOne, .selfHosted: return true
+        case .local: return false
         case .external(let route): return route.supportsByteRangeCache
         }
     }
@@ -126,6 +126,38 @@ struct AudioTrack: Identifiable, Equatable, Hashable, Sendable {
     /// 作品声优名单；随音轨与待命队列持久化，全屏播放器展开首帧即可展示完整副标题。
     let voiceActors: [String]?
 
+    /// 来自节点元数据的格式提示，用于无扩展名流或代理返回通用二进制 MIME 时识别格式。
+    let formatHint: String?
+    /// 是否由原生可播视频（mp4/m4v/mov/m3u8）以「只听音频」模式转入。
+    let isVideoAudioTrack: Bool
+    /// 是否来自目录文件树浏览（如自建 `/api/directories` 或网盘目录）；文件树轨禁用音频页双击封面跳详情，避免重复弹出不适用的主站式详情页。
+    let isFromDirectoryTree: Bool
+
+    /// 是否允许写入「继续收听」与断点续听历史。
+    /// 主站常规作品与本地导入作品均允许；目录文件树轨及自建服务器无真实 RJ/VJ/BJ 番号作品不持久化，避免生成伪造 RJ 卡片。
+    var supportsResumeHistoryPersistence: Bool {
+        guard mediaRoute.persistsResumeCheckpoint else { return false }
+        if isFromDirectoryTree { return false }
+        if mediaRoute.isSelfHosted {
+            return Work.isRealCatalogIdentity(workID: workId, sourceId: sourceId)
+        }
+        return true
+    }
+
+    /// 是否允许从播放器界面打开主站式作品详情页（双击封面 / 更多菜单「查看作品页面」）。
+    /// 目录文件树轨与自建无真实 RJ/VJ/BJ 作品禁用主站式详情入口。
+    var canOpenWorkDetail: Bool {
+        if isFromDirectoryTree { return false }
+        if mediaRoute.isSelfHosted {
+            return Work.isRealCatalogIdentity(workID: workId, sourceId: sourceId)
+        }
+        return true
+    }
+
+    var supportsAudioEffectsPlayback: Bool {
+        !isVideoAudioTrack && mediaRoute.supportsAudioEffects
+    }
+
     var pendingSourceTrackRef: SourceTrackRef? { streamUrl == nil ? sourceTrackRef : nil }
 
     /// 校验集中在模型边界，重取地址前和解析结果安装时使用同一份来源身份。
@@ -159,7 +191,10 @@ struct AudioTrack: Identifiable, Equatable, Hashable, Sendable {
          mediaRoute: AudioMediaRoute,
          sourceTrackRef: SourceTrackRef? = nil,
          subtitleContext: SubtitleTrackContext? = nil,
-         voiceActors: [String]? = nil) {
+         voiceActors: [String]? = nil,
+         formatHint: String? = nil,
+         isVideoAudioTrack: Bool = false,
+         isFromDirectoryTree: Bool = false) {
         self.id = id
         self.title = title
         self.streamUrl = streamUrl
@@ -178,6 +213,9 @@ struct AudioTrack: Identifiable, Equatable, Hashable, Sendable {
         self.sourceTrackRef = sourceTrackRef
         self.subtitleContext = subtitleContext
         self.voiceActors = voiceActors
+        self.formatHint = formatHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nonEmptyOrNil
+        self.isVideoAudioTrack = isVideoAudioTrack
+        self.isFromDirectoryTree = isFromDirectoryTree
     }
 }
 
@@ -208,8 +246,11 @@ extension AudioTrack {
           workTitle: String? = nil, circleName: String? = nil,
           subtitleContext: SubtitleTrackContext? = nil,
           voiceActors: [String]? = nil,
-          mediaRoute: AudioMediaRoute = .asmrOne) {
-        guard node.isAudio else { return nil }
+          mediaRoute: AudioMediaRoute = .asmrOne,
+          allowsPlayableVideo: Bool = false,
+          isFromDirectoryTree: Bool = false) {
+        let videoAudioOnly = !node.isAudio && allowsPlayableVideo && node.isNativelyPlayableVideoFile
+        guard node.isAudio || videoAudioOnly else { return nil }
         let resolvedStreamURL: URL?
         if mediaRoute.isSelfHosted,
            let raw = node.mediaStreamUrl,
@@ -249,6 +290,9 @@ extension AudioTrack {
         self.sourceTrackRef = nil
         self.subtitleContext = subtitleContext
         self.voiceActors = voiceActors
+        self.formatHint = node.fileExtension.nonEmptyOrNil
+        self.isVideoAudioTrack = videoAudioOnly
+        self.isFromDirectoryTree = isFromDirectoryTree
     }
 
     /// 外部音源的轨道构造入口：直接使用站点媒体地址，不走镜像与哈希拼接。
@@ -260,8 +304,11 @@ extension AudioTrack {
                          workTitle: String?,
                          circleName: String? = nil,
                          sourceTrackRef: SourceTrackRef? = nil,
-                         voiceActors: [String]? = nil) -> AudioTrack? {
-        guard node.isAudio,
+                         voiceActors: [String]? = nil,
+                         allowsPlayableVideo: Bool = false,
+                         isFromDirectoryTree: Bool = false) -> AudioTrack? {
+        let videoAudioOnly = !node.isAudio && allowsPlayableVideo && node.isNativelyPlayableVideoFile
+        guard (node.isAudio || videoAudioOnly),
               let trackKey = node.sourceTrackMount?.rawTrackKey, !trackKey.isEmpty else { return nil }
         if let sourceTrackRef, !matches(sourceTrackRef, mount: mount, trackKey: trackKey) { return nil }
         if capabilities.requiresPerPlaybackMediaResolution && sourceTrackRef == nil { return nil }
@@ -299,12 +346,15 @@ extension AudioTrack {
                 headers: [:],
                 userAgent: ExternalSourceRequestFactory.userAgent,
                 supportsByteRangeCache: capabilities.supportsByteRangeCache,
-                supportsAudioEffects: capabilities.supportsAudioEffects,
+                supportsAudioEffects: videoAudioOnly ? false : capabilities.supportsAudioEffects,
                 requiresPerPlaybackResolution: capabilities.requiresPerPlaybackMediaResolution
             )),
             sourceTrackRef: sourceTrackRef,
             subtitleContext: nil,
-            voiceActors: resolvedVoiceActors
+            voiceActors: resolvedVoiceActors,
+            formatHint: node.fileExtension.nonEmptyOrNil,
+            isVideoAudioTrack: videoAudioOnly,
+            isFromDirectoryTree: isFromDirectoryTree
         )
     }
 
@@ -317,7 +367,9 @@ extension AudioTrack {
         guard Self.isValidExternalURL(media.url) else { throw ExternalSourceError.unsupportedMedia }
         switch media.kind {
         case .progressiveAudio, .hls: break
-        case .progressiveVideo, .file: throw ExternalSourceError.unsupportedMedia
+        case .progressiveVideo:
+            guard isVideoAudioTrack else { throw ExternalSourceError.unsupportedMedia }
+        case .file: throw ExternalSourceError.unsupportedMedia
         }
         let capabilities = reference.work.descriptor.capabilities
         return AudioTrack(
@@ -327,11 +379,13 @@ extension AudioTrack {
             sourcePath: sourcePath, subtitleWorkDirPath: subtitleWorkDirPath, sourceMount: mount,
             mediaRoute: .external(ExternalMediaRoute(
                 headers: media.headers, userAgent: media.userAgent,
-                supportsByteRangeCache: capabilities.supportsByteRangeCache && media.supportsByteRangeCache,
-                supportsAudioEffects: capabilities.supportsAudioEffects && media.supportsAudioEffects,
+                supportsByteRangeCache: isVideoAudioTrack ? false : (capabilities.supportsByteRangeCache && media.supportsByteRangeCache),
+                supportsAudioEffects: isVideoAudioTrack ? false : (capabilities.supportsAudioEffects && media.supportsAudioEffects),
                 requiresPerPlaybackResolution: route.requiresPerPlaybackResolution,
                 kind: media.kind, expiresAt: media.expiresAt)),
-            sourceTrackRef: reference, subtitleContext: subtitleContext, voiceActors: voiceActors)
+            sourceTrackRef: reference, subtitleContext: subtitleContext, voiceActors: voiceActors,
+            formatHint: formatHint,
+            isVideoAudioTrack: isVideoAudioTrack, isFromDirectoryTree: isFromDirectoryTree)
     }
 
     private static func matches(_ reference: SourceTrackRef, mount: SourceMountIdentity,
@@ -376,7 +430,8 @@ extension AudioTrack {
             mediaRoute: .local,
             sourceTrackRef: nil,
             subtitleContext: subtitleContext,
-            voiceActors: voiceActors
+            voiceActors: voiceActors,
+            formatHint: node.fileExtension.nonEmptyOrNil
         )
     }
 
@@ -389,7 +444,10 @@ extension AudioTrack {
                    subtitleWorkDirPath: subtitleWorkDirPath,
                    sourceMount: sourceMount, mediaRoute: mediaRoute,
                    sourceTrackRef: sourceTrackRef, subtitleContext: subtitleContext,
-                   voiceActors: voiceActors)
+                   voiceActors: voiceActors,
+                   formatHint: formatHint,
+                   isVideoAudioTrack: isVideoAudioTrack,
+                   isFromDirectoryTree: isFromDirectoryTree)
     }
 }
 

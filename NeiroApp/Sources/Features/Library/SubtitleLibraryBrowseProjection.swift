@@ -167,7 +167,8 @@ struct SubtitleLibraryBrowseProjection: Sendable {
                 guard let group = groups[groupID],
                       !group.isManuallyAssociated,
                       group.recognitionIssue == nil else { continue }
-                if group.resolvedWork != work {
+                if group.resolvedWork == nil
+                    || (group.resolvedWork?.catalogueID == work.catalogueID && group.resolvedWork != work) {
                     return true
                 }
             }

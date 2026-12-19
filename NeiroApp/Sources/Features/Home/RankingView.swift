@@ -160,7 +160,7 @@ struct RankingView: View {
     @ViewBuilder
     private var contentSection: some View {
         let isRankingLoading: Bool = switch rankingService.state {
-        case .idle, .loading, .refreshing: true
+        case .idle, .loading, .refreshing: rankingService.pool == nil
         case .error, .empty, .loaded: false
         }
         NeiroSkeletonCrossfade(isLoading: isRankingLoading) {
@@ -170,7 +170,12 @@ struct RankingView: View {
         } content: {
             switch rankingService.state {
             case .idle, .loading, .refreshing:
-                EmptyView()
+                if rankingService.pool != nil {
+                    filterableGrid
+                        .opacity(rankingService.state == .loading || rankingService.state == .refreshing ? 0.55 : 1.0)
+                } else {
+                    EmptyView()
+                }
             case .error(let msg):
                 EmptyStateView(title: "加载失败",
                                systemImage: "wifi.exclamationmark",

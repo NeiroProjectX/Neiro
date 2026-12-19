@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import XCTest
 @testable import Neiro
 
@@ -108,5 +109,142 @@ final class AudioCacheExternalRouteTests: XCTestCase {
                                                   cacheKey: makeCacheKey(),
                                                   cachingEnabled: true),
                        .native, "无地址 → 原生播放")
+    }
+
+    func testSelfHostedAudioTrackBuildsScopedCacheKeyAndRoutesToCustomLoader() throws {
+        let tgURL = URL(string: "https://tg.example.com/api/media/stream/581/0")!
+        let tgTrack = AudioTrack(
+            id: "0-tg-581-0",
+            title: "深夜录播.mp3",
+            streamUrl: tgURL.absoluteString,
+            workId: nil,
+            hash: "tg/581/0",
+            mediaRoute: .selfHosted(headers: ["Authorization": "Bearer secret"])
+        )
+        let tgKey = try XCTUnwrap(AudioCacheKey(track: tgTrack))
+        XCTAssertEqual(tgKey.workId, 0)
+        XCTAssertEqual(tgKey.scope, "selfhosted:https://tg.example.com:443")
+        XCTAssertEqual(AudioPlaybackRouting.route(
+            forStreamURL: tgURL,
+            cacheKey: tgKey,
+            cachingEnabled: true,
+            mediaRoute: tgTrack.mediaRoute
+        ), .customLoader)
+
+        // 同 workId/hash 在主站与不同自建服间必须拥有不同 stableIdentifier，防止磁盘分片碰撞。
+        let mainKey = try XCTUnwrap(AudioCacheKey(workId: 1, hash: "1/2"))
+        let serverATrack = AudioTrack(
+            id: "1-1/2",
+            title: "track.mp3",
+            streamUrl: "https://nas-a.example.com:8888/api/media/stream/1/2",
+            workId: 1,
+            hash: "1/2",
+            mediaRoute: .selfHosted(headers: [:])
+        )
+        let serverBTrack = AudioTrack(
+            id: "1-1/2",
+            title: "track.mp3",
+            streamUrl: "https://nas-b.example.com:8888/api/media/stream/1/2",
+            workId: 1,
+            hash: "1/2",
+            mediaRoute: .selfHosted(headers: [:])
+        )
+        let serverAKey = try XCTUnwrap(AudioCacheKey(track: serverATrack))
+        let serverBKey = try XCTUnwrap(AudioCacheKey(track: serverBTrack))
+        XCTAssertEqual(Set([mainKey.stableIdentifier, serverAKey.stableIdentifier, serverBKey.stableIdentifier]).count, 3)
+
+        // 编码解码往返保持作用域完整。
+        let encoded = try JSONEncoder().encode(tgKey)
+        let decoded = try JSONDecoder().decode(AudioCacheKey.self, from: encoded)
+        XCTAssertEqual(decoded, tgKey)
+    }
+
+    func testSelfHostedRedirectPolicyStripsSensitiveAuthHeadersCrossHost() throws {
+        let context = AudioResourceRequestContext(
+            headers: ["Authorization": "Bearer topsecret", "Cookie": "sid=abc", "Referer": "https://tg.example.com/"],
+            userAgent: "Neiro",
+            bypassProxy: true,
+            stripsAuthHeadersOnCrossHostRedirect: true
+        )
+        let dummyResponse = try XCTUnwrap(HTTPURLResponse(
+            url: URL(string: "https://tg.example.com/api/media/stream/1/2")!,
+            statusCode: 302,
+            httpVersion: nil,
+            headerFields: nil
+        ))
+        var original = URLRequest(url: URL(string: "https://tg.example.com/api/media/stream/1/2")!)
+        original.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+
+        let sameHost = AudioCacheRedirectPolicy.resolve(
+            originalRequest: original,
+            response: dummyResponse,
+            newRequest: URLRequest(url: URL(string: "https://tg.example.com/cdn/1/2")!),
+            context: context
+        )
+        XCTAssertEqual(sameHost.value(forHTTPHeaderField: "Authorization"), "Bearer topsecret")
+        XCTAssertEqual(sameHost.value(forHTTPHeaderField: "Cookie"), "sid=abc")
+        XCTAssertEqual(sameHost.value(forHTTPHeaderField: "Range"), "bytes=0-1023")
+        XCTAssertEqual(sameHost.value(forHTTPHeaderField: "User-Agent"), "Neiro")
+
+        let crossHost = AudioCacheRedirectPolicy.resolve(
+            originalRequest: original,
+            response: dummyResponse,
+            newRequest: URLRequest(url: URL(string: "https://cdn-other.example.net/file.mp3")!),
+            context: context
+        )
+        XCTAssertNil(crossHost.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(crossHost.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertEqual(crossHost.value(forHTTPHeaderField: "Referer"), "https://tg.example.com/")
+        XCTAssertEqual(crossHost.value(forHTTPHeaderField: "Range"), "bytes=0-1023")
+    }
+
+    func testClearWorksKeepsScopedSelfHostedCacheEntries() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NeiroScopeCacheClear-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let cache = AudioDiskCache.makeForTesting(rootURL: root, availabilityProvider: { 10_000_000_000 })
+        let mainKey = try XCTUnwrap(AudioCacheKey(workId: 1, hash: "1/2"))
+        let selfHostedKey = try XCTUnwrap(
+            AudioCacheKey.scoped(scope: "selfhosted:https://tg.example.com:443", workId: 1, hash: "1/2")
+        )
+        let byteRange = try XCTUnwrap(ByteRange(lower: 0, upper: 3))
+        let payload = Data([1, 2, 3, 4])
+
+        try cache.writeRange(key: mainKey, contentLength: 4, range: byteRange, data: payload)
+        try cache.writeRange(key: selfHostedKey, contentLength: 4, range: byteRange, data: payload)
+
+        try cache.clearWorks(workIds: [1])
+        XCTAssertNil(try cache.manifest(for: mainKey), "主站清理应移除 scope == nil 的同名作品")
+        XCTAssertNotNil(try cache.manifest(for: selfHostedKey), "主站清理不得误删自建域的同 workId 缓存")
+    }
+
+    func testGenericBinaryMIMETypeFallsBackToExtensionHintForSelfHostedStreams() throws {
+        let opaqueURL = URL(string: "https://tg.example.com/api/media/stream/581/0")!
+        let resolvedMP3 = audioContentTypeIdentifier(
+            mime: "application/octet-stream",
+            url: opaqueURL,
+            extensionHint: "mp3"
+        )
+        XCTAssertEqual(resolvedMP3, UTType.mp3.identifier)
+
+        let entry = SelfHostedDirectoryEntry(
+            type: .audio,
+            name: "深夜耳语无后缀",
+            path: "SUZU/581/0",
+            hash: "581/0",
+            workId: nil,
+            formatHint: "m4a",
+            mediaStreamUrl: "/api/media/stream/581/0"
+        )
+        let track = try XCTUnwrap(entry.toAudioTrack(
+            baseURL: URL(string: "https://tg.example.com")!,
+            mediaRoute: .selfHosted(headers: [:]),
+            directoryFolderName: "SUZU"
+        ))
+        XCTAssertEqual(track.formatHint, "m4a")
+        let restored = StandbyTrackSnapshot(track: track, position: 15).toAudioTrack()
+        XCTAssertEqual(restored.formatHint, "m4a")
     }
 }

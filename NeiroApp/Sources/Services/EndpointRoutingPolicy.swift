@@ -105,8 +105,11 @@ final class EndpointRoutingPolicy: @unchecked Sendable {
     /// 仅允许重试的请求追加其他可用端点，保持延迟顺序。
     /// 无健康快照（冷启动或全部过期）时按规范顺序返回全部端点：主站在首位，
     /// 其余镜像作为灾备候选，避免主站不可达时回退链路退化为单点。
-    func resolveCandidates(for capability: RequestCapability) -> [APIEndpoint] {
-        if let custom = currentSelfHostedOverride() {
+    func resolveCandidates(
+        for capability: RequestCapability,
+        ignoringSelfHostedOverride: Bool = false
+    ) -> [APIEndpoint] {
+        if !ignoringSelfHostedOverride, let custom = currentSelfHostedOverride() {
             return [custom.endpoint]
         }
 

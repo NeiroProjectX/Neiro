@@ -98,7 +98,7 @@ struct TrackNode: Codable, Identifiable, Equatable, Hashable, Sendable {
     }
 
     /// 未知类型映射为 other，避免新增资源类型导致解码失败。
-    enum NodeType: String, Codable {
+    enum NodeType: String, Codable, Sendable {
         case folder, audio, video, text, image
         case other
 

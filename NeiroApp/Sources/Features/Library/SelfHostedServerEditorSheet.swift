@@ -397,13 +397,22 @@ struct SelfHostedServerEditorSheet: View {
             resolvedToken = ""
         }
 
+        let discoveredCaps = probeSnapshot?.capabilities ?? store.discoveredCapabilities(for: url)
+        let supportsDirectories = discoveredCaps?.directories ?? existingServer?.supportsDirectories ?? false
+        let trimmedDirLabel = discoveredCaps?.directoryLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDirLabel = (trimmedDirLabel?.isEmpty == false)
+            ? trimmedDirLabel
+            : existingServer?.directoryLabel
+
         let profileID = existingServer?.id ?? UUID()
         let finalProfile = SelfHostedServerProfile(
             id: profileID,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             baseURLString: url.absoluteString,
             username: requiresAuth ? (trimmedUsername.isEmpty ? existingServer?.username : trimmedUsername) : nil,
-            requiresAuth: requiresAuth
+            requiresAuth: requiresAuth,
+            supportsDirectories: supportsDirectories,
+            directoryLabel: resolvedDirLabel
         )
         store.upsertServer(
             finalProfile,

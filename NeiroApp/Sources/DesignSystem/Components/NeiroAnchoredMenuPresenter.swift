@@ -13,6 +13,8 @@ struct NeiroAnchoredMenuPresenter<Content: View>: UIViewControllerRepresentable 
     var preview: AnyView? = nil
     var presentationStyle = NeiroMenuPresentationStyle.anchored
     var appearance = NeiroMenuAppearance.standard
+    var sizePolicy = NeiroMenuSizePolicy.default
+    var initialScrollID: String? = nil
     @ViewBuilder let content: Content
 
     func makeUIViewController(context: Context) -> NeiroMenuSourceController {
@@ -25,6 +27,8 @@ struct NeiroAnchoredMenuPresenter<Content: View>: UIViewControllerRepresentable 
         controller.update(requested: isPresented, content: AnyView(content), preview: preview,
                           presentationStyle: presentationStyle,
                           appearance: appearance,
+                          sizePolicy: sizePolicy,
+                          initialScrollID: initialScrollID,
                           environment: context.environment) { value in
             if isPresented != value { isPresented = value }
         }
@@ -43,6 +47,8 @@ final class NeiroMenuSourceController: UIViewController {
     private var preview: AnyView?
     private var presentationStyle = NeiroMenuPresentationStyle.anchored
     private var appearance = NeiroMenuAppearance.standard
+    private var sizePolicy = NeiroMenuSizePolicy.default
+    private var initialScrollID: String?
     private var environment = EnvironmentValues()
     private var setPresented: ((Bool) -> Void)?
     private var presentation = NeiroMenuPresentationState()
@@ -59,6 +65,8 @@ final class NeiroMenuSourceController: UIViewController {
 
     func update(requested: Bool, content: AnyView, preview: AnyView?, presentationStyle: NeiroMenuPresentationStyle = .anchored,
                 appearance: NeiroMenuAppearance = .standard,
+                sizePolicy: NeiroMenuSizePolicy = .default,
+                initialScrollID: String? = nil,
                 environment: EnvironmentValues,
                 setPresented: @escaping (Bool) -> Void) {
         self.requested = requested
@@ -66,6 +74,8 @@ final class NeiroMenuSourceController: UIViewController {
         self.preview = preview
         self.presentationStyle = presentationStyle
         self.appearance = appearance
+        self.sizePolicy = sizePolicy
+        self.initialScrollID = initialScrollID
         self.environment = environment
         self.setPresented = setPresented
         guard environment.isEnabled else { invalidateMenu(); return }
@@ -74,7 +84,9 @@ final class NeiroMenuSourceController: UIViewController {
                 self.requested = false
                 synchronizeBinding(false)
             } else if let menuController {
-                menuController.update(content: content, preview: preview, appearance: appearance, environment: environment)
+                menuController.update(content: content, preview: preview, appearance: appearance,
+                                      sizePolicy: sizePolicy, initialScrollID: initialScrollID,
+                                      environment: environment)
             } else {
                 presentIfReady()
             }
@@ -136,7 +148,9 @@ final class NeiroMenuSourceController: UIViewController {
         let generation = presentation.generation
         let menu = NeiroAnchoredMenuController(source: source, generation: generation, presentationStyle: presentationStyle)
         menu.setPageBackdrop(pageFrames, window: window)
-        menu.update(content: content, preview: preview, appearance: appearance, environment: environment)
+        menu.update(content: content, preview: preview, appearance: appearance,
+                    sizePolicy: sizePolicy, initialScrollID: initialScrollID,
+                    environment: environment)
         menu.onAction = { [weak self] action in self?.dismissMenu(generation: generation, action: action) }
         menu.onCancel = { [weak self] in self?.dismissMenu(generation: generation) }
         menu.onDisappear = { [weak self, weak menu] in
@@ -342,6 +356,8 @@ final class NeiroAnchoredMenuController: UIViewController, UIGestureRecognizerDe
     private var content = AnyView(EmptyView())
     private var preview: AnyView?
     private var appearance = NeiroMenuAppearance.standard
+    private var sizePolicy = NeiroMenuSizePolicy.default
+    private var initialScrollID: String?
     private var environment = EnvironmentValues()
     private var menuLimits: CGSize?
     private var previewLimits: CGSize?
@@ -405,6 +421,8 @@ final class NeiroAnchoredMenuController: UIViewController, UIGestureRecognizerDe
     }
 
     func update(content: AnyView, preview: AnyView?, appearance: NeiroMenuAppearance = .standard,
+                sizePolicy: NeiroMenuSizePolicy = .default,
+                initialScrollID: String? = nil,
                 environment: EnvironmentValues) {
         if hasConfiguredEnvironment, presentationStyle == .work, backdrop.pageImage != nil,
            self.environment.colorScheme != environment.colorScheme {
@@ -415,6 +433,8 @@ final class NeiroAnchoredMenuController: UIViewController, UIGestureRecognizerDe
         self.content = content
         self.preview = preview
         self.appearance = appearance
+        self.sizePolicy = sizePolicy
+        self.initialScrollID = initialScrollID
         self.environment = environment
         hasConfiguredEnvironment = true
         menuLimits = nil
@@ -512,16 +532,28 @@ final class NeiroAnchoredMenuController: UIViewController, UIGestureRecognizerDe
         }
         let anchor = source.convert(source.bounds, to: view)
         let placement = NeiroAnchoredMenuPlacement(anchor: anchor, bounds: available)
-        let maximumHeight = presentationStyle != .anchored && preview != nil ? available.height : placement.maximumHeight
+        let baseMaxHeight = presentationStyle != .anchored && preview != nil ? available.height : placement.maximumHeight
+        let maximumHeight = presentationStyle == .anchored
+            ? sizePolicy.resolveMaximumHeight(available: available.size, placementMaxHeight: baseMaxHeight)
+            : baseMaxHeight
         let reservedPreview = preview == nil ? 0 : min(96, maximumHeight / 3) + 8
-        let menuWidth = presentationStyle == .work ? min(320, available.width) : available.width
+        let menuWidth: CGFloat
+        switch presentationStyle {
+        case .work:
+            menuWidth = min(320, available.width)
+        case .anchored:
+            menuWidth = sizePolicy.resolveMaximumWidth(available: available.size)
+        case .text:
+            menuWidth = available.width
+        }
         let limits = CGSize(width: menuWidth, height: max(44, maximumHeight - reservedPreview))
         if menuLimits != limits {
             menuLimits = limits
             menuHost.rootView = AnyView(NeiroCompactMenuContent(maximumWidth: limits.width, maximumHeight: limits.height,
                                                               minimumWidth: presentationStyle == .work ? NeiroMenuMetrics.workMinimumWidth
                                                                                                        : NeiroMenuMetrics.minimumWidth,
-                                                              verticalPadding: appearance == .compactActions ? 0 : 6) {
+                                                              verticalPadding: appearance == .compactActions ? 0 : 6,
+                                                              initialScrollID: initialScrollID) {
                 content
             }
             .modifier(NeiroMenuContainerSurface())

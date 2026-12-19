@@ -38,12 +38,32 @@ struct SubtitleTrackContext: Codable, Hashable, Sendable {
 }
 
 enum SubtitleContentHash {
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     static func string(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        hex(SHA256.hash(data: data))
     }
 
     static func identity(_ components: [String]) -> String {
-        string(Data(components.map { "\($0.utf8.count):\($0)" }.joined().utf8))
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(components.count * 24)
+        for component in components {
+            bytes.append(contentsOf: String(component.utf8.count).utf8)
+            bytes.append(UInt8(ascii: ":"))
+            bytes.append(contentsOf: component.utf8)
+        }
+        return hex(SHA256.hash(data: bytes))
+    }
+
+    private static func hex(_ digest: SHA256.Digest) -> String {
+        var output = [UInt8](repeating: 0, count: 64)
+        var index = 0
+        for byte in digest {
+            output[index] = hexDigits[Int(byte >> 4)]
+            output[index + 1] = hexDigits[Int(byte & 0x0F)]
+            index += 2
+        }
+        return String(decoding: output, as: UTF8.self)
     }
 
     static func isValid(_ value: String) -> Bool {
@@ -117,6 +137,10 @@ struct SubtitleTrackBinding: Codable, Identifiable, Hashable, Sendable {
     var selection: SubtitleSelection
     var offset: Double = 0
     var remoteEncoding: SubtitleTextEncoding = .automatic
+    /// 从字幕库单文件详情显式绑到某条音轨的直接覆盖标记；组改绑其他作品时保留，删包或删该文件时清理。
+    var isDirectAssetBinding: Bool? = nil
+
+    var isDirectAsset: Bool { isDirectAssetBinding == true }
 }
 
 /// 统一记录压缩包来源、作品分组与用户显式选择。
@@ -272,7 +296,9 @@ extension SubtitleLibraryAsset {
 }
 
 extension SubtitleTrackBinding {
-    private enum CodingKeys: String, CodingKey { case context, selection, offset, remoteEncoding }
+    private enum CodingKeys: String, CodingKey {
+        case context, selection, offset, remoteEncoding, isDirectAssetBinding
+    }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -280,6 +306,18 @@ extension SubtitleTrackBinding {
         selection = try values.decode(SubtitleSelection.self, forKey: .selection)
         offset = try values.decodeIfPresent(Double.self, forKey: .offset) ?? 0
         remoteEncoding = try values.decodeIfPresent(SubtitleTextEncoding.self, forKey: .remoteEncoding) ?? .automatic
+        isDirectAssetBinding = try values.decodeIfPresent(Bool.self, forKey: .isDirectAssetBinding)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(context, forKey: .context)
+        try values.encode(selection, forKey: .selection)
+        try values.encode(offset, forKey: .offset)
+        try values.encode(remoteEncoding, forKey: .remoteEncoding)
+        if let isDirectAssetBinding {
+            try values.encode(isDirectAssetBinding, forKey: .isDirectAssetBinding)
+        }
     }
 }
 

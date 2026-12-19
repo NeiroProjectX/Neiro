@@ -226,6 +226,44 @@ final class ReviewAPIContractTests: XCTestCase {
     }
 
     @MainActor
+    func testLoadMyProgressPrefillsCachedFilterAcrossEmptySwitch() async throws {
+        let (api, host, session) = makeAPI()
+        defer {
+            ReviewContractURLProtocol.release(host: host)
+            session.invalidateAndCancel()
+            ReviewContractURLProtocol.remove(host: host)
+        }
+        let auth = AuthSession(api: ReviewBatchAuthAPI(client: api.client), keychain: ReviewBatchKeychain())
+        await auth.login(name: "owner", password: "test")
+        let service = UserReviewService(api: api, auth: auth)
+        await service.ensureSynced()
+
+        ReviewContractURLProtocol.respond(host: host, responses: [
+            (200, #"{"works":[{"id":77,"title":"marked-work","progress":"marked"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":1}}"#),
+            (200, #"{"works":[],"pagination":{"currentPage":1,"pageSize":20,"totalCount":0}}"#),
+            (200, #"{"works":[{"id":77,"title":"marked-work","progress":"marked"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":1}}"#)
+        ])
+
+        await service.loadMyProgress(filter: .marked, page: 1, pageSize: 20)
+        XCTAssertEqual(service.myWorks.map(\.id), [77])
+
+        await service.loadMyProgress(filter: .listening, page: 1, pageSize: 20)
+        XCTAssertTrue(service.myWorks.isEmpty)
+
+        // 请求仍在途时应同步回填对应筛选的缓存列表，不以空数组触发骨架屏。
+        ReviewContractURLProtocol.hold(host: host)
+        let reloadTask = Task { await service.loadMyProgress(filter: .marked, page: 1, pageSize: 20) }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(service.myListState, .loading)
+        XCTAssertEqual(service.myWorks.map(\.id), [77])
+
+        ReviewContractURLProtocol.release(host: host)
+        await reloadTask.value
+        XCTAssertEqual(service.myListState, .loaded)
+        XCTAssertEqual(service.myWorks.map(\.id), [77])
+    }
+
+    @MainActor
     private func makeAPI() -> (AsmrAPI, String, URLSession) {
         let host = "review-\(UUID().uuidString.lowercased()).invalid"
         let configuration = URLSessionConfiguration.ephemeral

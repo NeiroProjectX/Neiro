@@ -266,7 +266,8 @@ final class SubtitleLibraryStore {
                     let current = snapshot
                     let merged = try await Self.prepareOffMain(before: _testBeforeBackgroundPreparation) {
                         let merged = Self.merge(prepared, into: current)
-                        return (index: try Self.encode(merged.snapshot, after: baseRevision, prepareBrowse: true), report: merged.report)
+                        return (index: try Self.encode(merged.snapshot, after: baseRevision,
+                                                       prepareBrowse: true, validation: .commit), report: merged.report)
                     }
                     if !prepared.wasPartial {
                         try Task.checkCancellation()
@@ -426,10 +427,26 @@ final class SubtitleLibraryStore {
             return result(remote, remote == nil ? .unavailable : .ready,
                           remote == nil ? (isBundledLocal ? "当前音轨没有可用的随附字幕。" : "当前音轨没有可用的在线字幕。") : nil)
         case .asset(let id):
-            guard match.candidates.contains(where: { $0.assetID == id }) else {
-                return result(nil, .missingAsset, "手动选择的字幕已没有当前作品的有效来源。")
+            if match.candidates.contains(where: { $0.assetID == id }) {
+                return localResolution(id: id, candidates: match.candidates, selection: selection, offset: offset)
             }
-            return localResolution(id: id, candidates: match.candidates, selection: selection, offset: offset)
+            if binding?.isDirectAsset == true,
+               let asset = snapshot.assets.first(where: { $0.id == id }) {
+                let entry = snapshot.entries.first(where: { $0.assetID == id })
+                let pkgName = entry.flatMap { e in snapshot.packages.first(where: { $0.id == e.packageID })?.fileName } ?? ""
+                let directCandidate = SubtitleMatchCandidate(
+                    assetID: asset.id,
+                    entryID: entry?.id ?? asset.id,
+                    fileName: entry?.fileName ?? URL(fileURLWithPath: asset.relativeStoragePath).lastPathComponent,
+                    relativePath: entry?.relativeTrackPath ?? "",
+                    packageName: pkgName,
+                    reason: NeiroLocalization.string("手动指定"),
+                    isAutomaticMatch: false
+                )
+                return localResolution(id: id, candidates: [directCandidate] + match.candidates,
+                                       selection: selection, offset: offset)
+            }
+            return result(nil, .missingAsset, "手动选择的字幕已没有当前作品的有效来源。")
         case .automatic:
             if let candidate = match.automaticCandidate {
                 return localResolution(id: candidate.assetID, candidates: match.candidates, selection: selection, offset: offset)
@@ -451,6 +468,7 @@ final class SubtitleLibraryStore {
         try mutate { next in
             try Self.validateContext(context)
             var confirmedAssociation = false
+            var usesDirectAssetOverride = false
             if case .asset(let id) = selection {
                 let hasExactGroup = next.groups.contains {
                     $0.resolvedWork?.catalogueID == context.catalogueID && $0.resolvedWork?.workID == context.workID
@@ -459,7 +477,8 @@ final class SubtitleLibraryStore {
                     let candidateGroups = SubtitleMatching.candidateGroups(for: context, in: next).filter { group in
                         next.entries.contains { $0.groupID == group.id && $0.assetID == id }
                     }
-                    if !candidateGroups.isEmpty {
+                    let unassociated = candidateGroups.filter { $0.resolvedWork == nil }
+                    if !unassociated.isEmpty {
                         let verifiedTitle = next.verifiedWorks.first {
                             $0.catalogueID == context.catalogueID && $0.workID == context.workID
                         }?.title ?? ""
@@ -471,7 +490,7 @@ final class SubtitleLibraryStore {
                         if !next.verifiedWorks.contains(where: { $0.identityKey == work.identityKey }) {
                             next.verifiedWorks.append(work)
                         }
-                        let candidateIDs = Set(candidateGroups.map(\.id))
+                        let candidateIDs = Set(unassociated.map(\.id))
                         for index in next.groups.indices where candidateIDs.contains(next.groups[index].id) {
                             next.groups[index].resolvedWork = work
                             next.groups[index].isManuallyAssociated = true
@@ -479,9 +498,13 @@ final class SubtitleLibraryStore {
                             next.groups[index].lookupMissed = false
                         }
                         confirmedAssociation = true
+                    } else if !candidateGroups.isEmpty {
+                        // 跨版本或跨站共享同 RJ 候选，使用音轨级直绑标记避免改写原作品组的关联归属。
+                        usesDirectAssetOverride = true
                     }
                 }
-                guard Self.hasContribution(assetID: id, for: context, in: next) else {
+                let hasExactContribution = Self.hasContribution(assetID: id, for: context, in: next)
+                guard hasExactContribution || usesDirectAssetOverride else {
                     throw SubtitleLibraryError.invalid("所选字幕不属于当前作品，需先关联作品组。")
                 }
                 let sourceGroups = Set(next.entries.filter { $0.assetID == id }.map(\.groupID))
@@ -500,13 +523,37 @@ final class SubtitleLibraryStore {
                     next.bindings.remove(at: existingIndex)
                     return true
                 }
-                guard next.bindings[existingIndex].selection != .automatic else { return confirmedAssociation }
+                guard next.bindings[existingIndex].selection != .automatic || next.bindings[existingIndex].isDirectAsset else {
+                    return confirmedAssociation
+                }
                 next.bindings[existingIndex].selection = .automatic
+                next.bindings[existingIndex].isDirectAssetBinding = nil
                 return true
             }
             let index = Self.bindingIndex(for: context, in: &next)
-            guard next.bindings[index].selection != selection else { return confirmedAssociation }
+            let targetDirect: Bool? = usesDirectAssetOverride ? true : nil
+            guard next.bindings[index].selection != selection || next.bindings[index].isDirectAssetBinding != targetDirect else {
+                return confirmedAssociation
+            }
             next.bindings[index].selection = selection
+            next.bindings[index].isDirectAssetBinding = targetDirect
+            return true
+        }
+    }
+
+    /// 从字幕库文档页直接将指定字幕资产绑定到某条播放音轨（支持自制未标注 RJ 或任意跨组字幕）。
+    func bindAsset(_ assetID: String, to context: SubtitleTrackContext) throws {
+        try mutate { next in
+            try Self.validateContext(context)
+            guard next.assets.contains(where: { $0.id == assetID }) else {
+                throw SubtitleLibraryError.missingAsset(assetID)
+            }
+            let index = Self.bindingIndex(for: context, in: &next)
+            guard next.bindings[index].selection != .asset(assetID) || next.bindings[index].isDirectAssetBinding != true else {
+                return false
+            }
+            next.bindings[index].selection = .asset(assetID)
+            next.bindings[index].isDirectAssetBinding = true
             return true
         }
     }
@@ -544,8 +591,9 @@ final class SubtitleLibraryStore {
                     kept.append(binding)
                     continue
                 }
-                if binding.selection != .automatic {
+                if binding.selection != .automatic || binding.isDirectAsset {
                     binding.selection = .automatic
+                    binding.isDirectAssetBinding = nil
                     changed = true
                 }
                 if binding.selection == .automatic && binding.offset == 0 && binding.remoteEncoding == .automatic {
@@ -1157,8 +1205,14 @@ final class SubtitleLibraryStore {
     nonisolated private static func pruneBindings(in snapshot: inout SubtitleLibrarySnapshot) {
         guard !snapshot.bindings.isEmpty else { return }
         let contributions = contributionKeys(in: snapshot)
+        let validAssetIDs = Set(snapshot.assets.map(\.id))
         let bindings = snapshot.bindings.filter { binding in
-            if case .asset(let id) = binding.selection { return contributions.contains(contributionKey(assetID: id, context: binding.context)) }
+            if case .asset(let id) = binding.selection {
+                if binding.isDirectAsset {
+                    return validAssetIDs.contains(id)
+                }
+                return contributions.contains(contributionKey(assetID: id, context: binding.context))
+            }
             return true
         }
         snapshot.bindings = bindings
@@ -1222,16 +1276,23 @@ final class SubtitleLibraryStore {
         for binding in snapshot.bindings {
             try validateContext(binding.context)
             guard binding.offset.isFinite else { throw SubtitleLibraryError.invalid("字幕偏移值无效。") }
-            if case .asset(let id) = binding.selection, !contributions.contains(contributionKey(assetID: id, context: binding.context)) {
-                throw SubtitleLibraryError.invalid("字幕手动绑定没有对应作品的有效来源。")
+            if case .asset(let id) = binding.selection {
+                let validContribution = contributions.contains(contributionKey(assetID: id, context: binding.context))
+                let validDirectAsset = binding.isDirectAsset && assetIDs.contains(id)
+                guard validContribution || validDirectAsset else {
+                    throw SubtitleLibraryError.invalid("字幕手动绑定没有对应作品的有效来源。")
+                }
             }
         }
         for work in snapshot.verifiedWorks { try validateWork(work) }
     }
 
     nonisolated private static func validateWork(_ work: SubtitleWorkReference) throws {
-        guard work.workID > 0, !work.catalogueID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              work.catalogueID.rangeOfCharacter(from: .controlCharacters) == nil else {
+        let catalogue = work.catalogueID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validNegativeLocal = work.workID < 0 && (catalogue == "local" || catalogue == "asmr.one")
+        guard (work.workID > 0 || validNegativeLocal),
+              !catalogue.isEmpty,
+              catalogue.rangeOfCharacter(from: .controlCharacters) == nil else {
             throw SubtitleLibraryError.invalid("作品缺少有效的目录服务身份或真实 API ID。")
         }
     }

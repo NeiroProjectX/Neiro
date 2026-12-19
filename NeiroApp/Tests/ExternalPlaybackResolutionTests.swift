@@ -370,6 +370,121 @@ final class ExternalPlaybackResolutionTests: XCTestCase {
         XCTAssertNil(AudioCacheKey(track: track))
     }
 
+    func testPlaybackDurationPolicyProtectsOpusAndInflatedRemoteVBRDurations() {
+        let opusRoute = ExternalMediaRoute(
+            headers: [:],
+            userAgent: "Neiro/Fixture",
+            supportsByteRangeCache: false,
+            supportsAudioEffects: true,
+            requiresPerPlaybackResolution: false
+        )
+        let opusTrack = AudioTrack(
+            id: "rj01496665-aj41",
+            title: "特典②23分間.opus",
+            streamUrl: "https://media.example.test/RJ01496665/a_j41.opus",
+            duration: 1393,
+            mediaRoute: .external(opusRoute)
+        )
+        XCTAssertEqual(
+            PlaybackDurationPolicy.resolvedDuration(
+                for: opusTrack,
+                authoritativeDuration: opusTrack.duration,
+                observedItemDuration: 5410.9
+            ),
+            1393,
+            accuracy: 0.001
+        )
+
+        let mp3Track = AudioTrack(
+            id: "remote-vbr-mp3",
+            title: "01.mp3",
+            streamUrl: "https://media.example.test/01.mp3",
+            duration: 600,
+            mediaRoute: .external(opusRoute)
+        )
+        XCTAssertEqual(
+            PlaybackDurationPolicy.resolvedDuration(
+                for: mp3Track,
+                authoritativeDuration: mp3Track.duration,
+                observedItemDuration: 2400
+            ),
+            600,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            PlaybackDurationPolicy.resolvedDuration(
+                for: mp3Track,
+                authoritativeDuration: mp3Track.duration,
+                observedItemDuration: 604.2
+            ),
+            604.2,
+            accuracy: 0.001
+        )
+
+        let missingDurationTrack = AudioTrack(
+            id: "missing-dur",
+            title: "01.mp3",
+            streamUrl: "https://media.example.test/01.mp3",
+            duration: nil,
+            mediaRoute: .asmrOne
+        )
+        XCTAssertEqual(
+            PlaybackDurationPolicy.resolvedDuration(
+                for: missingDurationTrack,
+                authoritativeDuration: nil,
+                observedItemDuration: 240
+            ),
+            240,
+            accuracy: 0.001
+        )
+    }
+
+    func testAudioPlayerServiceKeepsAuthoritativeOpusDurationAndRefinesMissingOggDuration() async throws {
+        let player = ExternalResolutionQueuePlayer()
+        let service = AudioPlayerService(
+            player: player,
+            systemIntegrationEnabled: false,
+            itemFactory: { _ in InflatedOpusReadyItem(asset: AVMutableComposition()) },
+            effectTrackLoader: { _ in .unsupported("测试边界") }
+        )
+        defer { service.stopPlayback() }
+
+        let opusRoute = ExternalMediaRoute(
+            headers: [:],
+            userAgent: "Neiro/Fixture",
+            supportsByteRangeCache: false,
+            supportsAudioEffects: true,
+            requiresPerPlaybackResolution: false
+        )
+        let trackWithMeta = AudioTrack(
+            id: "opus-with-meta",
+            title: "a_j41.opus",
+            streamUrl: "https://media.example.test/a_j41.opus",
+            duration: 1393,
+            mediaRoute: .external(opusRoute)
+        )
+        service.playQueue([trackWithMeta])
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(service.duration, 1393, accuracy: 0.001)
+
+        service.streamingDurationProber = { _, ext, _, _ in
+            ext == "opus" ? 1393.459 : nil
+        }
+        let durationlessOpus = AudioTrack(
+            id: "opus-without-meta",
+            title: "no_meta.opus",
+            streamUrl: "https://media.example.test/no_meta.opus",
+            duration: nil,
+            mediaRoute: .external(opusRoute)
+        )
+        service.playQueue([durationlessOpus])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while abs(service.duration - 1393.459) > 0.01, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(service.duration, 1393.459, accuracy: 0.001)
+    }
+
     private func pendingTrack(key: String, instance: String = "source",
                               requiresPerPlaybackResolution: Bool = false) throws -> AudioTrack {
         var capabilities = SourceCapabilities.readOnlyExternal
@@ -488,6 +603,11 @@ private final class ExternalResolutionItemRecorder {
 private final class ExternalResolutionReadyItem: AVPlayerItem {
     override var status: AVPlayerItem.Status { .readyToPlay }
     override var duration: CMTime { CMTime(seconds: 180, preferredTimescale: 600) }
+}
+
+private final class InflatedOpusReadyItem: AVPlayerItem {
+    override var status: AVPlayerItem.Status { .readyToPlay }
+    override var duration: CMTime { CMTime(seconds: 5410.9, preferredTimescale: 600) }
 }
 
 /// 只替换 SDK 命令边界，不创建音频输出；业务状态仍由 AudioPlayerService 维护。

@@ -181,7 +181,7 @@ struct SourceAudioChaptersView: View {
                 Spacer()
 
                 if let mount = work.sourceMount {
-                    Text(mount.presentedBadge)
+                    Text(verbatim: mount.presentedDomainName)
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .tracking(0.4)
                         .foregroundStyle(NeiroTheme.textTertiary)

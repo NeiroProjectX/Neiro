@@ -15,6 +15,8 @@ final class JapaneseAsmrVerificationSession {
     private let userDefaults: UserDefaults?
     private let userAgentKey: String?
     private var browserUserAgent: String?
+    /// 仅用于无头单测注入临时 Cookie，避免模拟器无宿主 WebView 时 WebKit XPC 阻塞或丢失。
+    private var testingCookies: [HTTPCookie]?
     /// 默认优先走原生 URLSession；仅当 CF 因 TLS 指纹拦截时升级至站内 WebKit。
     private var prefersOriginWebKitClient = false
     private lazy var originClient = VerifiedOriginWebKitClient(
@@ -146,10 +148,19 @@ final class JapaneseAsmrVerificationSession {
         }.sorted { $0.path.count > $1.path.count }
     }
 
+    func setTestingCookies(_ cookies: [HTTPCookie]) {
+        testingCookies = cookies
+    }
+
     private func clearanceCookies(for url: URL) async -> [HTTPCookie] {
         guard Self.isSourceURL(url) else { return [] }
-        let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
-            dataStore.httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
+        let cookies: [HTTPCookie]
+        if let testingCookies {
+            cookies = testingCookies
+        } else {
+            cookies = await withCheckedContinuation { continuation in
+                dataStore.httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
+            }
         }
         return Self.permittedClearanceCookies(cookies, for: url)
     }

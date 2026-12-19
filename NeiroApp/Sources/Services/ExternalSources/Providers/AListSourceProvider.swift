@@ -20,6 +20,16 @@ struct AListInstanceProfile: Sendable, Equatable {
     let mediaURLIsSigned: Bool
     /// 目录列表是否要求路径带前导斜杠。
     let requiresLeadingSlash: Bool
+    /// 接口 POST 请求所需的自定义请求头（例如按实例附带 Origin / Referer）。
+    let requestHeaders: [String: String]
+    /// 媒体直链请求头（例如音频流防盗链所需 Referer）。
+    let mediaHeaders: [String: String]
+    /// 目录内文件是否按 `[YYYY-MM-DD]` 前导日期倒序排列。
+    let sortsFilesByNewestDate: Bool
+    /// 是否剥离录播文件名的前导日期与频道水印。
+    let stripsArchiveTrackAffixes: Bool
+    /// 是否允许进目录时在后台并发探测音轨时长；限流严厉的站点可关闭以保留起播配额。
+    let allowsBackgroundDurationProbe: Bool
 
     init(providerID: String,
          instanceID: String,
@@ -29,7 +39,12 @@ struct AListInstanceProfile: Sendable, Equatable {
          coverBaseURL: URL?,
          fallbackCoverURL: URL?,
          mediaURLIsSigned: Bool,
-         requiresLeadingSlash: Bool) {
+         requiresLeadingSlash: Bool,
+         requestHeaders: [String: String] = [:],
+         mediaHeaders: [String: String] = [:],
+         sortsFilesByNewestDate: Bool = false,
+         stripsArchiveTrackAffixes: Bool = false,
+         allowsBackgroundDurationProbe: Bool = true) {
         self.providerID = providerID
         self.instanceID = instanceID
         self.displayName = displayName
@@ -39,6 +54,11 @@ struct AListInstanceProfile: Sendable, Equatable {
         self.fallbackCoverURL = fallbackCoverURL
         self.mediaURLIsSigned = mediaURLIsSigned
         self.requiresLeadingSlash = requiresLeadingSlash
+        self.requestHeaders = requestHeaders
+        self.mediaHeaders = mediaHeaders
+        self.sortsFilesByNewestDate = sortsFilesByNewestDate
+        self.stripsArchiveTrackAffixes = stripsArchiveTrackAffixes
+        self.allowsBackgroundDurationProbe = allowsBackgroundDurationProbe
     }
 
     var identityKey: String { "\(providerID)|\(instanceID)" }
@@ -89,7 +109,29 @@ struct AListInstanceProfile: Sendable, Equatable {
         requiresLeadingSlash: true
     )
 
-    static let all: [AListInstanceProfile] = [.asmrMoon, .asmrGay]
+    /// rainyasmr.com（OpenList）：接口与 `/p/` 音频流均受来源头校验保护，封面使用本地裁切资源。
+    static let rainyAsmr = AListInstanceProfile(
+        providerID: ExternalSourceID.alistProvider,
+        instanceID: ExternalSourceID.alistRainyAsmrInstance,
+        displayName: ExternalSourceID.displayName(for: ExternalSourceID.alistRainyAsmr),
+        baseURL: URL(string: "https://www.rainyasmr.com")!,
+        coverBaseURL: nil,
+        fallbackCoverURL: nil,
+        mediaURLIsSigned: true,
+        requiresLeadingSlash: true,
+        requestHeaders: [
+            "Origin": "https://www.rainyasmr.com",
+            "Referer": "https://www.rainyasmr.com/"
+        ],
+        mediaHeaders: [
+            "Referer": "https://www.rainyasmr.com/"
+        ],
+        sortsFilesByNewestDate: true,
+        stripsArchiveTrackAffixes: true,
+        allowsBackgroundDurationProbe: false
+    )
+
+    static let all: [AListInstanceProfile] = [.asmrMoon, .asmrGay, .rainyAsmr]
 }
 
 // MARK: - 线上协议
@@ -167,10 +209,11 @@ private struct AListGetPayload: Decodable {
     let size: Int?
     let type: Int?
     let rawURL: String?
+    let sign: String?
     let signExpiresAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case name, size, type
+        case name, size, type, sign
         case rawURL = "raw_url"
         case signExpiresAt = "sign_expires_at"
     }
@@ -222,7 +265,7 @@ enum AListPaths {
 /// AList/OpenList 适配器：目录浏览型来源，元数据弱，不支持按番号检索。
 /// 音频、视频和附件共用文件树；`raw_url` 每次播放或预览前解析，不持久化。
 final class AListSourceProvider: ExternalSourceProvider {
-    static let audioExtensions: Set<String> = ["mp3", "m4a", "wav", "flac", "aac", "ogg", "opus"]
+    static let audioExtensions: Set<String> = ["mp3", "m4a", "wav", "flac", "aac", "ogg", "opus", "alac", "aiff", "aif"]
     static let videoExtensions: Set<String> = ["m3u8", "mp4", "m4v", "mov", "webm"]
     /// 多镜像轮换期间单次探测预算，避免失效域名长时间阻塞切向可用镜像。
     private static let mirrorFailoverTimeout: TimeInterval = 8
@@ -267,7 +310,7 @@ final class AListSourceProvider: ExternalSourceProvider {
                 canNavigateEntities: false,
                 supportsProgressiveDownload: true,
                 requiresPerPlaybackMediaResolution: profile.mediaURLIsSigned,
-                requiresCustomMediaHeaders: false
+                requiresCustomMediaHeaders: !profile.mediaHeaders.isEmpty
             )
         )
         self.session = session ?? ExternalSourceRequestFactory.makeSession()
@@ -368,8 +411,21 @@ final class AListSourceProvider: ExternalSourceProvider {
                 works.append(try makeWork(rawWorkKey: key, baseURL: activeBaseURL))
             }
         }
+        // 部分实例搜索接口忽略 per_page 返回全量命中时，按页边界本地切片避免单页一次展开过多条目。
+        let pagedWorks: [Work]
+        if entries.count > pageSize, works.count > pageSize {
+            let start = (entries.count == total) ? (page - 1) * pageSize : 0
+            if start < works.count {
+                let end = min(works.count, start + pageSize)
+                pagedWorks = Array(works[start..<end])
+            } else {
+                pagedWorks = []
+            }
+        } else {
+            pagedWorks = works
+        }
         // API 统计的是文件命中数，同目录文件会合并为一个作品，不能作为作品总数展示。
-        return ExternalSourcePage(items: works, page: page, pageSize: pageSize,
+        return ExternalSourcePage(items: pagedWorks, page: page, pageSize: pageSize,
                                   totalPages: Pagination.pageCount(totalCount: total, pageSize: pageSize),
                                   allowsPageSizeSelection: true)
     }
@@ -381,7 +437,39 @@ final class AListSourceProvider: ExternalSourceProvider {
         let key = try workKey(for: ref)
         _ = try await directoryEntries(for: key)
         let activeBaseURL = await mirrorPool.currentBaseURL
-        return await enrichWorkMetadataIfAvailable(try makeWork(rawWorkKey: key, baseURL: activeBaseURL))
+        let baseWork = try makeWork(rawWorkKey: key, baseURL: activeBaseURL)
+        let enriched = await enrichWorkMetadataIfAvailable(baseWork)
+        if let mount = enriched.sourceMount,
+           mount.coverURL == nil,
+           let rj = mount.catalogRJ,
+           let dlsiteCover = ExternalDLsiteArtwork.coverURL(catalogRJ: rj) {
+            let updatedMount = SourceMountIdentity(
+                providerID: mount.providerID,
+                instanceID: mount.instanceID,
+                rawWorkKey: mount.rawWorkKey,
+                catalogRJ: mount.catalogRJ,
+                sourcePageURL: mount.sourcePageURL,
+                coverURL: dlsiteCover,
+                displayTitle: mount.displayTitle,
+                sourceBadge: mount.sourceBadge
+            )
+            if var copy = try? Work(
+                id: enriched.id,
+                title: enriched.title,
+                sourceId: enriched.sourceId,
+                sourceType: enriched.sourceType,
+                sourceUrl: enriched.sourceUrl,
+                duration: enriched.duration.map(Double.init),
+                otherLanguageEditions: enriched.otherLanguageEditions,
+                circleName: enriched.circleName,
+                sourceMount: updatedMount
+            ) {
+                copy.externalMetadata = enriched.externalMetadata
+                copy.isSourceDirectory = enriched.isSourceDirectory
+                return copy
+            }
+        }
+        return enriched
     }
 
     // MARK: - 文件树
@@ -404,7 +492,12 @@ final class AListSourceProvider: ExternalSourceProvider {
     private func tracks(in key: String) async throws -> [TrackNode] {
         let entries = try await directoryEntries(for: key)
         let files = entries.filter { !$0.isDirectory }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            .sorted {
+                if profile.sortsFilesByNewestDate {
+                    return Self.compareFilesNewestFirst($0, $1)
+                }
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
         let directories = childDirectories(in: entries, includeMetadata: true)
 
         var nodes: [TrackNode] = []
@@ -414,10 +507,12 @@ final class AListSourceProvider: ExternalSourceProvider {
                                       size: nil, children: [], mount: rawPath, sourceModifiedAt: entry.sourceModifiedAt))
         }
         for entry in files {
-            // 轨道键就是该文件的完整路径：解析直链时无需再按下标反查目录，
-            // 目录与附件混排也不会错位。
+            // 轨道键保持原始完整路径，展示标题可按实例规则剥离前缀日期与水印。
             let filePath = try entry.fullPath(inside: key)
-            nodes.append(try makeNode(type: entry.nodeType, title: entry.name, hash: filePath,
+            let displayTitle = profile.stripsArchiveTrackAffixes
+                ? AListDisplayName.cleanedArchiveTrackTitle(rawName: entry.name)
+                : entry.name
+            nodes.append(try makeNode(type: entry.nodeType, title: displayTitle, hash: filePath,
                                       size: entry.size, children: nil, mount: filePath))
         }
         return nodes
@@ -445,7 +540,9 @@ final class AListSourceProvider: ExternalSourceProvider {
 
     /// 按需探测音视频轨时长并复用本地缓存；以有限并发请求降低列表首屏等待开销。
     func enrichTracks(_ tracks: [TrackNode], ref: SourceWorkRef) async -> [TrackNode] {
-        guard !tracks.isEmpty, ref.descriptor.identityKey == descriptor.identityKey else { return tracks }
+        guard profile.allowsBackgroundDurationProbe,
+              !tracks.isEmpty,
+              ref.descriptor.identityKey == descriptor.identityKey else { return tracks }
         var updated = tracks
         var pendingIndices: [Int] = []
         for index in updated.indices {
@@ -525,6 +622,7 @@ final class AListSourceProvider: ExternalSourceProvider {
             for: media.url,
             fileExtension: node.fileExtension,
             fileSize: node.size,
+            headers: media.headers,
             session: activeSession
         )
         if let probed, probed.isFinite, probed > 0 {
@@ -569,7 +667,15 @@ final class AListSourceProvider: ExternalSourceProvider {
             "path": apiPath(filePath),
             "password": ""
         ])
-        guard let raw = payload.rawURL, let url = URL(string: raw) else {
+        let activeBaseURL = await mirrorPool.currentBaseURL
+        let url: URL
+        if let raw = payload.rawURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let direct = URL(string: raw) {
+            url = direct
+        } else if let directFallback = Self.directProxyURL(baseURL: activeBaseURL, filePath: filePath, sign: payload.sign) {
+            url = directFallback
+        } else {
             throw ExternalSourceError.mediaNotFound
         }
         guard url.scheme?.lowercased() == "https", url.host?.isEmpty == false,
@@ -580,7 +686,7 @@ final class AListSourceProvider: ExternalSourceProvider {
         let kind = Self.mediaKind(for: filePath, resolvedURL: url, type: payload.type)
         return ResolvedExternalMedia(
             url: url,
-            headers: [:],
+            headers: profile.mediaHeaders,
             userAgent: ExternalSourceRequestFactory.userAgent,
             kind: kind,
             supportsByteRangeCache: false,
@@ -677,6 +783,26 @@ final class AListSourceProvider: ExternalSourceProvider {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private static func compareFilesNewestFirst(_ lhs: AListEntry, _ rhs: AListEntry) -> Bool {
+        let lhsDate = AListDisplayName.leadingBracketDate(in: lhs.name)
+        let rhsDate = AListDisplayName.leadingBracketDate(in: rhs.name)
+        if let lhsDate, let rhsDate, lhsDate != rhsDate {
+            return lhsDate > rhsDate
+        }
+        if (lhsDate != nil) != (rhsDate != nil) {
+            return lhsDate != nil
+        }
+        let lhsMod = lhs.sourceModifiedAt
+        let rhsMod = rhs.sourceModifiedAt
+        if let lhsMod, let rhsMod, lhsMod != rhsMod {
+            return lhsMod > rhsMod
+        }
+        if (lhsMod != nil) != (rhsMod != nil) {
+            return lhsMod != nil
+        }
+        return lhs.name.localizedStandardCompare(rhs.name) == .orderedDescending
+    }
+
     private enum MirrorAttemptOutcome<T> {
         case succeeded(T)
         case businessFailure(Error)
@@ -725,6 +851,9 @@ final class AListSourceProvider: ExternalSourceProvider {
     ) async throws -> MirrorAttemptOutcome<T> {
         let url = baseURL.appendingPathComponent(path)
         var request = try ExternalSourceRequestFactory.makePOST(url, body: bodyData, accept: "application/json")
+        for (headerName, headerValue) in profile.requestHeaders {
+            request.setValue(headerValue, forHTTPHeaderField: headerName)
+        }
         if let timeoutInterval {
             request.timeoutInterval = timeoutInterval
         }
@@ -743,6 +872,11 @@ final class AListSourceProvider: ExternalSourceProvider {
         }
 
         let status = ExternalHTTPValidator.statusCode(response)
+        if status == 429 {
+            return .businessFailure(ExternalSourceError.rateLimited(
+                retryAfterSeconds: Self.retryAfterSeconds(from: response)
+            ))
+        }
         let contentType = ExternalHTTPValidator.header(response, name: "Content-Type")?.lowercased() ?? ""
         let isJSONStatusEnvelope = status.map { [400, 401, 403, 404, 422].contains($0) } == true
             && contentType.hasPrefix("application/json")
@@ -762,6 +896,12 @@ final class AListSourceProvider: ExternalSourceProvider {
             return .mirrorFailure(Self.decodingFailure(error, endpoint: path))
         } catch {
             return .mirrorFailure(error)
+        }
+
+        if envelope.code == 429 {
+            return .businessFailure(ExternalSourceError.rateLimited(
+                retryAfterSeconds: Self.retryAfterSeconds(from: response)
+            ))
         }
 
         if envelope.code == 401 || envelope.code == 403 {
@@ -880,7 +1020,7 @@ final class AListSourceProvider: ExternalSourceProvider {
                 rawWorkKey: $0.rawWorkKey,
                 catalogRJ: $0.catalogRJ,
                 sourcePageURL: $0.sourcePageURL,
-                coverURL: rich.normalizedCoverURL ?? $0.coverURL,
+                coverURL: rich.normalizedCoverURL ?? $0.coverURL ?? ExternalDLsiteArtwork.coverURL(catalogRJ: rj),
                 displayTitle: resolvedTitle.isEmpty ? $0.displayTitle : resolvedTitle,
                 sourceBadge: $0.sourceBadge
             )
@@ -914,6 +1054,31 @@ final class AListSourceProvider: ExternalSourceProvider {
     private func coverURL(forRJ rj: String?) -> URL? {
         guard let baseURL = profile.coverBaseURL else { return nil }
         return ExternalDLsiteArtwork.coverURL(catalogRJ: rj, baseURL: baseURL)
+    }
+
+    /// 仅当 `raw_url` 缺失而响应携带有效 `sign` 时，回退构造 OpenList `/d/<path>?sign=...` 直链。
+    private static func directProxyURL(baseURL: URL, filePath: String, sign: String?) -> URL? {
+        guard let sign = sign?.trimmingCharacters(in: .whitespacesAndNewlines), !sign.isEmpty else {
+            return nil
+        }
+        let segments = AListPaths.components(filePath)
+        guard !segments.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = baseURL.scheme
+        components.host = baseURL.host
+        components.port = baseURL.port
+        components.path = "/d/" + segments.joined(separator: "/")
+        components.queryItems = [URLQueryItem(name: "sign", value: sign)]
+        return components.url
+    }
+
+    private static func retryAfterSeconds(from response: URLResponse) -> Int? {
+        guard let raw = ExternalHTTPValidator.header(response, name: "Retry-After")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              let seconds = Int(raw), seconds > 0 else {
+            return nil
+        }
+        return seconds
     }
 
     /// 签名过期时间的容错解析：支持秒级时间戳与 ISO 字符串。

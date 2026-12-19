@@ -155,7 +155,7 @@ struct TagWorksView: View {
 
     @ViewBuilder
     private var content: some View {
-        NeiroSkeletonCrossfade(isLoading: vm.isLoading) {
+        NeiroSkeletonCrossfade(isLoading: vm.isLoading && vm.works.isEmpty) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 300, alignment: .top)
@@ -187,6 +187,7 @@ struct TagWorksView: View {
                     showsEmptyState: false,
                     showsBlockedNotice: false
                 )
+                .opacity(vm.isLoading ? 0.55 : 1.0)
             }
         }
     }

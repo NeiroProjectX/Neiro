@@ -1,5 +1,31 @@
 import SwiftUI
 
+/// 全局骨架扫光与呼吸节律时钟；以系统参考时间为基准计算相位，保证懒加载条目、跨组件块与交叉淡入副本严格同相、零重置闪烁。
+enum NeiroSkeletonClock {
+    static let sweepDuration: TimeInterval = 1.25
+    static let pulseHalfDuration: TimeInterval = 0.95
+
+    /// 返回 `[0, 1)` 区间内归一化后的线性扫光进度。
+    static func normalizedProgress(at time: TimeInterval, duration: TimeInterval) -> Double {
+        guard time.isFinite, duration > 0 else { return 0 }
+        let remainder = time.truncatingRemainder(dividingBy: duration) / duration
+        let normalized = remainder < 0 ? remainder + 1 : remainder
+        return normalized >= 1 ? 0 : normalized
+    }
+
+    /// 计算 `[-1, 1)` 扫光中心偏移倍率。
+    static func sweepPhase(at time: TimeInterval) -> CGFloat {
+        CGFloat(normalizedProgress(at: time, duration: sweepDuration) * 2.0 - 1.0)
+    }
+
+    /// 计算平滑循环的底色透明度倍率（对齐 `0.68...1.0` 呼吸区间）。
+    static func pulseMultiplier(at time: TimeInterval) -> Double {
+        guard time.isFinite else { return 1.0 }
+        let wave = 0.5 + 0.5 * cos(time * (.pi / pulseHalfDuration))
+        return 0.68 + 0.32 * wave
+    }
+}
+
 /// 尊重“减弱动效”的全站扫光骨架基础块；仅使用 NeiroTheme 动态语义色，确保深浅主题与自定义色盘兼容。
 struct NeiroSkeletonBlock: View {
     var cornerRadius: CGFloat = 6
@@ -7,66 +33,50 @@ struct NeiroSkeletonBlock: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @State private var sweepPhase: CGFloat = -1.0
-    @State private var isPulsing = false
 
     var body: some View {
         let baseShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        baseShape
-            .fill(NeiroTheme.controlFill.opacity(opacity * ((!reduceMotion && isPulsing) ? 0.68 : 1.0)))
-            .overlay {
-                if !reduceMotion {
-                    GeometryReader { proxy in
-                        let width = max(proxy.size.width, 40)
-                        let height = max(proxy.size.height, 24)
-                        let bandW = max(width * 0.65, 36)
-                        let bandH = height * 2.4
-                        // 计入旋转后带体的水平投影半宽，确保任意宽高比都能完整扫过左右边界。
-                        let halfProj = 0.5 * bandW * 0.9272 + 0.5 * bandH * 0.3746
-                        let travel = 0.5 * width + halfProj
-                        let cx = 0.5 * width + sweepPhase * travel
-                        LinearGradient(
-                            colors: [
-                                .clear,
-                                Color.white.opacity(colorScheme == .dark ? 0.22 : 0.62),
-                                .clear
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
+        if reduceMotion {
+            baseShape
+                .fill(NeiroTheme.controlFill.opacity(opacity))
+                .accessibilityHidden(true)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { timeline in
+                let elapsed = timeline.date.timeIntervalSinceReferenceDate
+                let pulseOpacity = opacity * NeiroSkeletonClock.pulseMultiplier(at: elapsed)
+                let sweepPhase = NeiroSkeletonClock.sweepPhase(at: elapsed)
+                let baseColor = NeiroTheme.controlFill.opacity(pulseOpacity)
+                let highlightColor = Color.white.opacity(colorScheme == .dark ? 0.22 : 0.62)
+
+                Canvas { context, size in
+                    guard size.width > 0, size.height > 0 else { return }
+                    let rect = CGRect(origin: .zero, size: size)
+                    let path = baseShape.path(in: rect)
+                    context.fill(path, with: .color(baseColor))
+                    context.clip(to: path)
+
+                    let bandW = max(size.width * 0.65, 36)
+                    let bandH = max(size.height, 24) * 2.4
+                    // 计入旋转后带体的水平投影半宽，确保任意宽高比都能完整扫过左右边界。
+                    let halfProj = 0.5 * bandW * 0.9272 + 0.5 * bandH * 0.3746
+                    let travel = 0.5 * size.width + halfProj
+                    let cx = 0.5 * size.width + sweepPhase * travel
+
+                    context.translateBy(x: cx, y: 0.5 * size.height)
+                    context.rotate(by: .degrees(22))
+                    let bandRect = CGRect(x: -0.5 * bandW, y: -0.5 * bandH, width: bandW, height: bandH)
+                    context.fill(
+                        Path(bandRect),
+                        with: .linearGradient(
+                            Gradient(colors: [.clear, highlightColor, .clear]),
+                            startPoint: CGPoint(x: bandRect.minX, y: bandRect.midY),
+                            endPoint: CGPoint(x: bandRect.maxX, y: bandRect.midY)
                         )
-                        .frame(width: bandW, height: bandH)
-                        .rotationEffect(.degrees(22))
-                        .position(x: cx, y: 0.5 * height)
-                        .onAppear { startAnimations() }
-                    }
-                    .clipShape(baseShape)
-                    .allowsHitTesting(false)
+                    )
                 }
             }
-            .onDisappear { resetAnimations() }
-            .onChange(of: reduceMotion) { _, newValue in
-                if newValue { resetAnimations() }
-            }
+            .allowsHitTesting(false)
             .accessibilityHidden(true)
-    }
-
-    private func startAnimations() {
-        sweepPhase = -1.0
-        isPulsing = false
-        withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
-            sweepPhase = 1.0
-        }
-        withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
-            isPulsing = true
-        }
-    }
-
-    private func resetAnimations() {
-        var t = Transaction()
-        t.disablesAnimations = true
-        withTransaction(t) {
-            sweepPhase = -1.0
-            isPulsing = false
         }
     }
 }
@@ -97,7 +107,8 @@ struct WorkGridSkeleton: View {
 
     var body: some View {
         if effectiveLayoutMode == .list {
-            LazyVStack(spacing: 16) {
+            // 固定占位卡片数较少，直接全量挂载以消除可视底边延迟实例化导致的首帧错相。
+            VStack(spacing: 16) {
                 ForEach(0..<itemCount, id: \.self) { index in
                     WorkListSkeletonItem(
                         isFadeCover: isFadeCover,
@@ -740,7 +751,7 @@ struct PlaybackHistorySkeleton: View {
     var horizontalPadding: CGFloat = 20
 
     var body: some View {
-        LazyVStack(spacing: 0) {
+        VStack(spacing: 0) {
             ForEach(0..<count, id: \.self) { idx in
                 HStack(spacing: 12) {
                     NeiroSkeletonBlock(cornerRadius: 8)

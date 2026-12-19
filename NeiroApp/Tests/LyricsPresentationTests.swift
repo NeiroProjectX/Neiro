@@ -37,12 +37,22 @@ final class LyricsPresentationTests: XCTestCase {
         coordinator.resetAfterPlaybackStopped()
     }
 
+    private func waitFor(_ expected: PlayerPresentationPhase, on c: PlayerPresentationCoordinator,
+                         timeout: Duration = .seconds(3)) async {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while (c.phase != expected || c.isAnimating) && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(c.phase, expected)
+        XCTAssertFalse(c.isAnimating)
+    }
+
     /// 等待展开动画完成，确保测试从 expanded 稳态开始。
     private func makeExpandedCoordinator(reduceMotion: Bool = false) async -> PlayerPresentationCoordinator {
         let c = PlayerPresentationCoordinator()
         c.reduceMotion = reduceMotion
         c.expand()
-        try? await Task.sleep(for: .milliseconds(450))
+        await waitFor(.expanded, on: c)
         return c
     }
 
@@ -60,9 +70,7 @@ final class LyricsPresentationTests: XCTestCase {
     func testOpenLyricsCompletesToLyricsFullscreen() async {
         let c = await makeExpandedCoordinator()
         c.openLyrics()
-        try? await Task.sleep(for: .milliseconds(500))
-        XCTAssertEqual(c.phase, .lyricsFullscreen)
-        XCTAssertFalse(c.isAnimating)
+        await waitFor(.lyricsFullscreen, on: c)
         XCTAssertEqual(c.lyricsPresentationProgress, 0, accuracy: 0.001)
     }
 
@@ -71,13 +79,10 @@ final class LyricsPresentationTests: XCTestCase {
     func testCloseLyricsCompletesToExpanded() async {
         let c = await makeExpandedCoordinator()
         c.openLyrics()
-        try? await Task.sleep(for: .milliseconds(500))
-        XCTAssertEqual(c.phase, .lyricsFullscreen)
+        await waitFor(.lyricsFullscreen, on: c)
         c.closeLyrics()
         XCTAssertEqual(c.phase, .lyricsDismissing)
-        try? await Task.sleep(for: .milliseconds(500))
-        XCTAssertEqual(c.phase, .expanded)
-        XCTAssertFalse(c.isAnimating)
+        await waitFor(.expanded, on: c)
         XCTAssertEqual(c.lyricsPresentationProgress, 1, accuracy: 0.001)
     }
 
@@ -87,8 +92,7 @@ final class LyricsPresentationTests: XCTestCase {
         // 从 fullscreen 稳态回收
         let c = await makeExpandedCoordinator()
         c.openLyrics()
-        try? await Task.sleep(for: .milliseconds(500))
-        XCTAssertEqual(c.phase, .lyricsFullscreen)
+        await waitFor(.lyricsFullscreen, on: c)
         c.safeCollapseLyricsToExpanded()
         XCTAssertEqual(c.phase, .expanded)
         XCTAssertFalse(c.isAnimating)
@@ -111,9 +115,7 @@ final class LyricsPresentationTests: XCTestCase {
         c.openLyrics()
         c.closeLyrics()  // 立即关闭，取消 openLyrics 的 transitionTask
         XCTAssertEqual(c.phase, .lyricsDismissing)
-        try? await Task.sleep(for: .milliseconds(500))
-        XCTAssertEqual(c.phase, .expanded)
-        XCTAssertFalse(c.isAnimating)
+        await waitFor(.expanded, on: c)
     }
 
     // MARK: - ReduceMotion 动画策略
@@ -132,9 +134,7 @@ final class LyricsPresentationTests: XCTestCase {
         c.openLyrics()
         XCTAssertEqual(c.phase, .lyricsPresenting)
         XCTAssertEqual(c.lyricsPresentationProgress, 1, accuracy: 0.001)
-        try? await Task.sleep(for: .milliseconds(350))
-        XCTAssertEqual(c.phase, .lyricsFullscreen)
-        XCTAssertFalse(c.isAnimating)
+        await waitFor(.lyricsFullscreen, on: c)
     }
 
     // MARK: - 歌词正文遮罩布局

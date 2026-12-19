@@ -38,8 +38,15 @@ final class WindowMiniPlayerOverlay {
     }
 
     var sourceFrame: CGRect? {
-        guard let window, bar.window === window, !bar.bounds.isEmpty else { return nil }
-        return bar.convert(bar.bounds, to: window)
+        guard let window, let root = window.rootViewController, bar.window === window, !bar.bounds.isEmpty else { return nil }
+        let liveFrame = bar.convert(bar.bounds, to: window)
+        let expected = Self.barFrame(in: window.bounds, safeArea: root.view.safeAreaInsets)
+        // 横竖屏切换或弹窗收起过渡期若布局尚未刷新，自愈回当前窗口真实底栏坐标，避免下拉动画斜飞向旧位置。
+        if abs(liveFrame.width - expected.width) > 2 || abs(liveFrame.midY - expected.midY) > 12 {
+            DispatchQueue.main.async { [weak self] in self?.refresh() }
+            return expected
+        }
+        return liveFrame
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
@@ -125,9 +132,24 @@ final class WindowMiniPlayerOverlay {
     }
 
     fileprivate func observeTransition(_ controller: UIViewController) {
-        guard let transition = controller.transitionCoordinator, transition.isAnimated else { refresh(); return }
+        var candidates: [UIViewControllerTransitionCoordinator] = []
+        if let ownTransition = controller.transitionCoordinator {
+            candidates.append(ownTransition)
+        }
+        var current = window?.rootViewController?.presentedViewController
+        while let modal = current {
+            if let modalTransition = modal.transitionCoordinator {
+                candidates.append(modalTransition)
+            }
+            current = modal.presentedViewController
+        }
+        guard let transition = candidates.first(where: { $0.isAnimated }) else {
+            if !hasActiveDismissalTransition { refresh() }
+            return
+        }
         let dismissing = isControllerOrAncestorBeingDismissed(controller)
             || Self.isTransitionDismissingAncestor(of: controller, transition: transition)
+            || hasActiveDismissalTransition
         let id = ObjectIdentifier(transition as AnyObject)
         guard transitionIDs.insert(id).inserted else {
             if !transition.isInteractive, !dismissing { refresh() }
@@ -448,10 +470,27 @@ final class WindowMiniPlayerRegistrationController: UIViewController {
         return false
     }
 
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            self?.overlay?.refresh()
+            DispatchQueue.main.async { [weak self] in self?.overlay?.refresh() }
+        }
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        guard !isAnyAncestorOrPresentedDismissing else { return }
+        overlay?.refresh()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        // 本页、祖先或上方弹窗关闭过渡期跳过布局刷新，避免松手瞬间父容器抢帧，待解绑后复核。
-        guard !isAnyAncestorOrPresentedDismissing else { return }
+        // 本页、祖先或上方弹窗关闭过渡期跳过布局刷新，但挂接上层转场完成监听以确保解绑后必刷新。
+        if isAnyAncestorOrPresentedDismissing {
+            overlay?.observeTransition(self)
+            return
+        }
         overlay?.refresh()
     }
     override func didMove(toParent parent: UIViewController?) { super.didMove(toParent: parent); overlay?.refresh() }

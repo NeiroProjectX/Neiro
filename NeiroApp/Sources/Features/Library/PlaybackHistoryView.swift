@@ -89,9 +89,13 @@ struct PlaybackHistoryView: View {
             await loadFirst()
         }
         .onReceive(NotificationCenter.default.publisher(for: .playbackDataCleared)) { _ in
-            Task { await loadFirst() }
+            Task { await loadFirst(resetExisting: true) }
         }
         .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
+            Task { await loadFirst(resetExisting: true) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .selfHostedCatalogRefreshed)) { _ in
+            guard SelfHostedServerStore.shared.isSelfHostedActive else { return }
             Task { await loadFirst() }
         }
         .floatingConfirmation(NeiroLocalization.string("删除本作品数据？"),
@@ -438,12 +442,14 @@ struct PlaybackHistoryView: View {
     }
 
 
-    private func loadFirst() async {
+    private func loadFirst(resetExisting: Bool = false) async {
         guard let store else { status = .empty; return }
         loadGeneration += 1
         let gen = loadGeneration
-        status = .loading
-        records = []
+        if resetExisting || records.isEmpty {
+            status = .loading
+            records = []
+        }
         fetchedOffset = 0
         loadMoreFailed = false
         let result = await fetchFilteredMainSitePage(store: store, startingAt: 0)
@@ -502,8 +508,15 @@ struct PlaybackHistoryView: View {
                 let slice = Array(raw.prefix(pageSize))
                 cursor += slice.count
                 hasMore = raw.count > pageSize
+                let isSelfHosted = SelfHostedServerStore.shared.isSelfHostedActive
                 let mainSiteOnly = slice.filter {
-                    $0.workID > 0 && !($0.lastTrackHash ?? "").hasPrefix("local/")
+                    guard $0.workID > 0 && !($0.lastTrackHash ?? "").hasPrefix("local/") else {
+                        return false
+                    }
+                    if isSelfHosted {
+                        return Work.isRealCatalogCode($0.sourceID)
+                    }
+                    return true
                 }
                 collected.append(contentsOf: mainSiteOnly)
                 if slice.isEmpty { hasMore = false }

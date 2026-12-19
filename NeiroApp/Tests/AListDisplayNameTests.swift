@@ -100,4 +100,38 @@ final class AListDisplayNameTests: XCTestCase {
             XCTAssertFalse(AListDisplayName.isMetadataDirectory(raw), "\(raw) 是作品目录")
         }
     }
+
+    // MARK: - 录播日期与水印清洗
+
+    func testLeadingBracketDateParsesValidArchivePrefixesOnly() {
+        XCTAssertEqual(AListDisplayName.leadingBracketDate(in: "[2026-08-08] 标题.m4a"), "2026-08-08")
+        XCTAssertEqual(AListDisplayName.leadingBracketDate(in: " [2026-12-01]标题"), "2026-12-01")
+        XCTAssertNil(AListDisplayName.leadingBracketDate(in: "[2026-13-01] 无效月份"))
+        XCTAssertNil(AListDisplayName.leadingBracketDate(in: "[2026-00-10] 无效月份"))
+        XCTAssertNil(AListDisplayName.leadingBracketDate(in: "[2026-08-32] 无效日期"))
+        XCTAssertNil(AListDisplayName.leadingBracketDate(in: "2026-08-08 无括号"))
+    }
+
+    func testCleanedArchiveTrackTitleStripsDateAndChannelWatermarkAndKeepsFallback() {
+        XCTAssertEqual(
+            AListDisplayName.cleanedArchiveTrackTitle(
+                rawName: "[2026-08-08] HENTAI NIGHT 08.08_100019 #Fansly TG@rainingASMR.m4a"
+            ),
+            "HENTAI NIGHT 08.08_100019 #Fansly.m4a"
+        )
+        XCTAssertEqual(
+            AListDisplayName.cleanedArchiveTrackTitle(
+                rawName: "[2026-06-14] [러벤스] 그래비티.. 06.14_210503 #RPLAY #tg@rainingasmr.m4a"
+            ),
+            "[러벤스] 그래비티.. 06.14_210503 #RPLAY.m4a"
+        )
+        XCTAssertEqual(
+            AListDisplayName.cleanedArchiveTrackTitle(rawName: "  普通文件名.m3u8 "),
+            "  普通文件名.m3u8 "
+        )
+        XCTAssertEqual(
+            AListDisplayName.cleanedArchiveTrackTitle(rawName: "[2026-08-08] TG@rainingASMR.m4a"),
+            "[2026-08-08] TG@rainingASMR.m4a"
+        )
+    }
 }

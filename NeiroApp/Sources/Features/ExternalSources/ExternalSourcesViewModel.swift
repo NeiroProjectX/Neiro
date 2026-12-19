@@ -692,13 +692,103 @@ final class ExternalSourcesViewModel {
                 work: SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey),
                 rawTrackKey: trackKey
             )
+            let resolvedRJ = mount.catalogRJ
+                ?? ExternalRJPattern.firstMatch(in: node.title)
+                ?? ExternalRJPattern.firstMatch(in: work.title)
+            let trackMount: SourceMountIdentity
+            if mount.coverURL == nil,
+               let resolvedRJ,
+               let fallbackCover = ExternalDLsiteArtwork.coverURL(catalogRJ: resolvedRJ) {
+                trackMount = SourceMountIdentity(
+                    providerID: mount.providerID,
+                    instanceID: mount.instanceID,
+                    rawWorkKey: mount.rawWorkKey,
+                    catalogRJ: resolvedRJ,
+                    sourcePageURL: mount.sourcePageURL,
+                    coverURL: fallbackCover,
+                    displayTitle: mount.displayTitle,
+                    sourceBadge: mount.sourceBadge
+                )
+            } else {
+                trackMount = mount
+            }
             return AudioTrack.external(
                 from: node,
                 work: work,
-                mount: mount,
+                mount: trackMount,
                 capabilities: provider.descriptor.capabilities,
                 workTitle: work.title.isEmpty ? nil : work.title,
-                sourceTrackRef: ref
+                sourceTrackRef: ref,
+                isFromDirectoryTree: isDirectorySource
+            )
+        }
+        guard let selectedKey = selectedNode.sourceTrackMount?.rawTrackKey,
+              let startIndex = builtTracks.firstIndex(where: { $0.hash == selectedKey }) else {
+            return nil
+        }
+        return (work, builtTracks, startIndex)
+    }
+
+    func inlineVideoEpisodes(for selectedNode: TrackNode) -> (episodes: [NeiroVideoEpisode], initialIndex: Int) {
+        let videos = inlineDirectoryFiles.filter(\.isNativelyPlayableVideoFile)
+        let pageURL = visibleDirectoryWork?.sourceMount?.sourcePageURL
+        guard !videos.isEmpty else {
+            return ([NeiroVideoEpisode(node: selectedNode,
+                                       sourcePageURL: pageURL,
+                                       resolveMedia: inlineMediaResolver(for: selectedNode))], 0)
+        }
+        let episodes = videos.map { candidate in
+            NeiroVideoEpisode(node: candidate,
+                              sourcePageURL: pageURL,
+                              resolveMedia: inlineMediaResolver(for: candidate))
+        }
+        let index = videos.firstIndex(where: { $0.id == selectedNode.id }) ?? 0
+        return (episodes, index)
+    }
+
+    func inlineVideoAudioOnlyQueue(for selectedNode: TrackNode) -> (work: Work, tracks: [AudioTrack], startIndex: Int)? {
+        guard selectedNode.isNativelyPlayableVideoFile,
+              let work = visibleDirectoryWork,
+              let mount = work.sourceMount,
+              let provider = registry.provider(for: mount) else {
+            return nil
+        }
+        let videoNodes = inlineDirectoryFiles.filter(\.isNativelyPlayableVideoFile)
+        let builtTracks: [AudioTrack] = videoNodes.compactMap { node in
+            guard let trackKey = node.sourceTrackMount?.rawTrackKey, !trackKey.isEmpty else { return nil }
+            let ref = SourceTrackRef(
+                work: SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey),
+                rawTrackKey: trackKey
+            )
+            let resolvedRJ = mount.catalogRJ
+                ?? ExternalRJPattern.firstMatch(in: node.title)
+                ?? ExternalRJPattern.firstMatch(in: work.title)
+            let trackMount: SourceMountIdentity
+            if mount.coverURL == nil,
+               let resolvedRJ,
+               let fallbackCover = ExternalDLsiteArtwork.coverURL(catalogRJ: resolvedRJ) {
+                trackMount = SourceMountIdentity(
+                    providerID: mount.providerID,
+                    instanceID: mount.instanceID,
+                    rawWorkKey: mount.rawWorkKey,
+                    catalogRJ: resolvedRJ,
+                    sourcePageURL: mount.sourcePageURL,
+                    coverURL: fallbackCover,
+                    displayTitle: mount.displayTitle,
+                    sourceBadge: mount.sourceBadge
+                )
+            } else {
+                trackMount = mount
+            }
+            return AudioTrack.external(
+                from: node,
+                work: work,
+                mount: trackMount,
+                capabilities: provider.descriptor.capabilities,
+                workTitle: work.title.isEmpty ? nil : work.title,
+                sourceTrackRef: ref,
+                allowsPlayableVideo: true,
+                isFromDirectoryTree: isDirectorySource
             )
         }
         guard let selectedKey = selectedNode.sourceTrackMount?.rawTrackKey,
@@ -895,6 +985,37 @@ final class ExternalSourcesViewModel {
         loadGeneration &+= 1
         let generation = loadGeneration
         let location = operation.location
+        if useCache, !refreshCache, !operation.opensContentDirectly,
+           let cached = cache[location.cacheKey], cached.location == location,
+           let provider = registry.provider(forProviderID: location.providerID) {
+            failure = nil
+            do {
+                try validateFilters(in: location, descriptor: provider.descriptor)
+                if location != currentLocation(page: page) {
+                    appearedWorkKeys.removeAll()
+                    attemptedRichWorkKeys.removeAll()
+                    refreshingWorkKeys.removeAll()
+                }
+                applyLocation(location)
+                let detail = try consume(cached, opensContentDirectly: false)
+                isLoading = false
+                if let categories = try await fetchCategoriesIfNeeded(for: location, provider: provider) {
+                    guard isCurrent(generation, provider: provider) else { return nil }
+                    categoryOptions[location.providerID] = try orderedAudienceCategories(categories, descriptor: provider.descriptor)
+                }
+                guard isCurrent(generation, provider: provider) else { return nil }
+                if detail == nil {
+                    enrichListMetadata(cached, provider: provider, generation: generation)
+                    scheduleInlineDirectoryNodesLoadIfNeeded()
+                }
+                return detail
+            } catch {
+                guard isCurrent(generation, provider: provider) else { return nil }
+                isLoading = false
+                failure = FailedRequest(operation: operation, cause: error)
+                return nil
+            }
+        }
         isLoading = true
         failure = nil
         if !operation.opensContentDirectly {

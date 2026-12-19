@@ -192,6 +192,9 @@ actor JapaneseAsmrSourceProvider: ExternalSourceProvider {
         if track.formatHint == "mp3" {
             return (await probeMP3Metrics(for: track.url, rawTrackKey: key)).duration
         }
+        if ExternalAudioDurationParser.supportsExtension(track.formatHint) {
+            return await probeSupportedDuration(for: track.url, formatHint: track.formatHint, rawTrackKey: key)
+        }
         return nil
     }
 
@@ -299,6 +302,10 @@ actor JapaneseAsmrSourceProvider: ExternalSourceProvider {
                 let metrics = await probeMP3Metrics(for: parsed.url, rawTrackKey: rawKey)
                 resolvedSize = resolvedSize ?? metrics.size
                 if let dur = metrics.duration, dur > 0 {
+                    resolvedDuration = dur
+                }
+            } else if ExternalAudioDurationParser.supportsExtension(parsed.formatHint) {
+                if let dur = await probeSupportedDuration(for: parsed.url, formatHint: parsed.formatHint, rawTrackKey: rawKey), dur > 0 {
                     resolvedDuration = dur
                 }
             }
@@ -492,6 +499,26 @@ actor JapaneseAsmrSourceProvider: ExternalSourceProvider {
             durationCache[rawTrackKey] = estimated
         }
         return (totalBytes, estimated)
+    }
+
+    private func probeSupportedDuration(for url: URL, formatHint: String, rawTrackKey: String) async -> Double? {
+        if let cached = durationCache[rawTrackKey], cached > 0 {
+            return cached
+        }
+        guard let activeSession = try? AppNetworkSessions.shared.current(session),
+              let probed = await ExternalAudioDurationParser.probeDuration(
+                  for: url,
+                  fileExtension: formatHint,
+                  fileSize: nil,
+                  headers: ["Referer": descriptor.baseURL.absoluteString],
+                  session: activeSession
+              ),
+              probed > 0 else {
+            return nil
+        }
+        if durationCache.count > 128 { durationCache.removeAll() }
+        durationCache[rawTrackKey] = probed
+        return probed
     }
 
     private func fetchRichProducts(for rjs: [String], allowHTMLFallback: Bool = false) async -> [String: ExternalDLsiteRichProduct] {

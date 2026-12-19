@@ -88,7 +88,7 @@ final class NetworkRouteManagerTests: XCTestCase {
 
     func testExternalSourcePingItemURLsAlignWithProviderDescriptors() {
         let sites = ExternalSourcePingItem.allSites
-        XCTAssertEqual(sites.count, 7)
+        XCTAssertEqual(sites.count, 8)
         let siteMap = Dictionary(uniqueKeysWithValues: sites.map { ($0.id, $0.checkURL.absoluteString) })
         let badgeMap = Dictionary(uniqueKeysWithValues: sites.map { ($0.id, $0.badgeText) })
         XCTAssertEqual(siteMap["jasmr"], "https://www.jasmr.net")
@@ -99,6 +99,8 @@ final class NetworkRouteManagerTests: XCTestCase {
         XCTAssertEqual(siteMap["asmr18fans"], "https://asmr18.fans")
         XCTAssertEqual(siteMap["asmrmoon"], "https://asmrmoon.com")
         XCTAssertEqual(siteMap["asmrgay"], "https://www.asmrgay.com")
+        XCTAssertEqual(siteMap["rainyasmr"], "https://www.rainyasmr.com")
+        XCTAssertEqual(badgeMap["rainyasmr"], "RA")
     }
 
     @MainActor

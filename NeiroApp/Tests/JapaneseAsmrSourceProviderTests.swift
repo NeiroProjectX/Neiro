@@ -167,13 +167,11 @@ final class JapaneseAsmrSourceProviderTests: XCTestCase {
     func testVerifiedHTMLRequestsKeepCookieIsolatedFromMediaAndRefresh() async throws {
         let verification = JapaneseAsmrVerificationSession()
         try verification.setBrowserUserAgent("MobileDevice/WebKitVerifier")
-        for name in ["cf_clearance", "wordpress_logged_in"] {
-            let cookie = try XCTUnwrap(HTTPCookie(properties: [.name: name, .value: "test-value",
+        let injectedCookies = try ["cf_clearance", "wordpress_logged_in"].map { name in
+            try XCTUnwrap(HTTPCookie(properties: [.name: name, .value: "test-value",
                 .domain: ".japaneseasmr.com", .path: "/", .secure: "TRUE", .expires: Date().addingTimeInterval(60)]))
-            await withCheckedContinuation { continuation in
-                verification.dataStore.httpCookieStore.setCookie(cookie) { continuation.resume() }
-            }
         }
+        verification.setTestingCookies(injectedCookies)
         let (provider, fixture, session) = makeProvider(html: Self.detailHTML, verificationSession: verification)
         defer { session.invalidateAndCancel(); JapaneseAsmrFixtureURLProtocol.remove(fixture) }
         let reference = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "post:151342")

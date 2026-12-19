@@ -673,6 +673,450 @@ final class SelfHostedServerTests: XCTestCase {
         let reloaded = SelfHostedServerStore(defaults: defaults, keychain: FakeKeychain())
         XCTAssertEqual(reloaded.servers.map(\.name), ["Server B", "Server C", "Server A"])
     }
+
+    func testRouteOverrideMatchesSavedServerByURLWhenInactive() {
+        let (defaults, suite) = makeDefaults("urlRouteMatch")
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = SelfHostedServerStore(defaults: defaults, keychain: FakeKeychain())
+        store.setEnabled(true)
+        let primary = SelfHostedServerProfile(
+            name: "Media",
+            baseURLString: "https://media.example.com",
+            username: "admin",
+            requiresAuth: true
+        )
+        let subpath = SelfHostedServerProfile(
+            name: "Sub",
+            baseURLString: "https://media.example.com/kiko/",
+            username: "sub",
+            requiresAuth: true
+        )
+        store.upsertServer(primary, token: "jwt-primary", cookie: "c=1", activateImmediately: true)
+        store.upsertServer(subpath, token: "jwt-sub", cookie: nil, activateImmediately: false)
+
+        // 切回官方主站后 activeServer 为 nil，按 URL 仍能匹配已配置自建服的鉴权头。
+        store.selectOfficialCluster()
+        XCTAssertNil(store.activeServer)
+
+        let rootCover = URL(string: "https://media.example.com:443/api/cover/31?type=main")
+        let rootMatch = store.routeOverride(forURL: rootCover)
+        XCTAssertEqual(rootMatch?.serverID, primary.id)
+        XCTAssertEqual(
+            rootMatch?.additionalHeaders,
+            ["Authorization": "Bearer jwt-primary", "Cookie": "c=1"]
+        )
+        XCTAssertEqual(
+            store.imageRequestContext(forURL: rootCover),
+            .selfHosted(headers: ["Authorization": "Bearer jwt-primary", "Cookie": "c=1"])
+        )
+
+        let subStream = URL(string: "https://media.example.com/kiko/api/media/stream/9/0")
+        let subMatch = store.routeOverride(forURL: subStream)
+        XCTAssertEqual(subMatch?.serverID, subpath.id)
+        XCTAssertEqual(subMatch?.additionalHeaders, ["Authorization": "Bearer jwt-sub"])
+
+        let officialCover = URL(string: "https://api.asmr-200.com/api/cover/123.jpg")
+        XCTAssertNil(store.routeOverride(forURL: officialCover))
+        XCTAssertEqual(store.imageRequestContext(forURL: officialCover), .asmrOne)
+    }
+
+    func testTrackFallbackArtworkAvoidsNeiroLogoForSelfHostedAndOfficialTracks() {
+        let selfHostedTrack = AudioTrack(
+            id: "sh-1",
+            title: "Track 1",
+            streamUrl: "https://media.example.com/api/media/stream/1/0",
+            mediaRoute: .selfHosted(headers: [:])
+        )
+        XCTAssertNil(ExternalFallbackArtwork.image(for: selfHostedTrack))
+
+        let officialTrack = AudioTrack(
+            id: "off-1",
+            title: "Official Track",
+            streamUrl: "https://api.asmr.one/api/media/stream/1/0",
+            mediaRoute: .asmrOne
+        )
+        XCTAssertNil(ExternalFallbackArtwork.image(for: officialTrack))
+
+        let localTrack = AudioTrack(
+            id: "loc-1",
+            title: "Local Track",
+            streamUrl: "file:///tmp/test.mp3",
+            mediaRoute: .local
+        )
+        XCTAssertNotNil(ExternalFallbackArtwork.image(for: localTrack))
+
+        let mount = SourceMountIdentity(
+            providerID: ExternalSourceID.alistProvider,
+            instanceID: ExternalSourceID.alistRainyAsmrInstance,
+            rawWorkKey: "va/test",
+            catalogRJ: nil,
+            sourcePageURL: nil,
+            coverURL: nil
+        )
+        let externalTrack = AudioTrack(
+            id: "ext-1",
+            title: "External Track",
+            streamUrl: "https://rainyasmr.com/file.mp3",
+            sourceMount: mount,
+            mediaRoute: .external(ExternalMediaRoute(
+                headers: [:],
+                userAgent: "Neiro",
+                supportsByteRangeCache: false,
+                supportsAudioEffects: false,
+                requiresPerPlaybackResolution: false
+            ))
+        )
+        XCTAssertNotNil(ExternalFallbackArtwork.image(for: externalTrack))
+    }
+
+    func testLegacyStandbyTrackMatchingSelfHostedURLResolvesSelfHostedContext() {
+        let legacySelfHostedTrack = AudioTrack(
+            id: "legacy-sh-1",
+            title: "Legacy SelfHosted",
+            streamUrl: "https://media.example.test/api/media/stream/1/2",
+            artworkUrl: "https://media.example.test/api/cover/default",
+            workId: 1,
+            hash: "1/2",
+            mediaRoute: .asmrOne
+        )
+        let (defaults, suite) = makeDefaults("legacyStandbyMatch")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SelfHostedServerStore(defaults: defaults, keychain: FakeKeychain())
+
+        // 未匹配已配置自建节点时仍保持 official context。
+        XCTAssertEqual(legacySelfHostedTrack.liveImageRequestContext(using: store), .asmrOne)
+
+        let idA = UUID()
+        let idB = UUID()
+
+        store.setEnabled(true)
+        let profileNoToken = SelfHostedServerProfile(
+            id: idA,
+            name: "No Token",
+            baseURLString: "https://media.example.test",
+            requiresAuth: true
+        )
+        let profileWithToken = SelfHostedServerProfile(
+            id: idB,
+            name: "With Token",
+            baseURLString: "https://media.example.test",
+            username: "user",
+            requiresAuth: true
+        )
+        store.upsertServer(profileNoToken, token: nil, cookie: nil, activateImmediately: false)
+        store.upsertServer(profileWithToken, token: "jwt-valid", cookie: nil, activateImmediately: false)
+        store.selectOfficialCluster()
+
+        let matched = store.routeOverride(forURL: URL(string: "https://media.example.test/api/cover/default"))
+        XCTAssertEqual(matched?.serverID, idB)
+        XCTAssertEqual(matched?.additionalHeaders["Authorization"], "Bearer jwt-valid")
+        let resolvedContext = legacySelfHostedTrack.liveImageRequestContext(using: store)
+        XCTAssertTrue(resolvedContext.isSelfHosted)
+        XCTAssertEqual(
+            resolvedContext.additionalHeaders["Authorization"],
+            "Bearer jwt-valid"
+        )
+    }
+
+    func testOfficialAuthEndpointsIgnoreActiveSelfHostedOverride() async throws {
+        let (defaults, suite) = makeDefaults("officialAuthIsolation")
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let policy = EndpointRoutingPolicy()
+        policy.bindAuthority(.official)
+        let store = SelfHostedServerStore(defaults: defaults, keychain: FakeKeychain())
+        store.attachRoutingPolicy(policy)
+        store.setEnabled(true)
+
+        let profile = SelfHostedServerProfile(
+            name: "Custom Kikoeru",
+            baseURLString: "https://selfhosted.example.test",
+            username: "ServerUser",
+            requiresAuth: true
+        )
+        store.upsertServer(profile, token: "sh-token", cookie: nil, activateImmediately: true)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockSelfHostedURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let client = APIClient(session: session, policy: policy)
+        client.configureAuth(tokenProvider: { "official-jwt" }, onUnauthorized: {})
+        let api = AsmrAPI(client: client)
+
+        let requestedHosts = LockedBox<[String]>([])
+        MockSelfHostedURLProtocol.handler = { request in
+            let url = request.url!
+            let host = url.host ?? ""
+            requestedHosts.withValue { $0.append(host) }
+            if host == "selfhosted.example.test" {
+                let worksJSON = #"{"works":[],"pagination":{"currentPage":1,"pageSize":20,"totalCount":0}}"#
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(worksJSON.utf8))
+            }
+            if request.httpMethod == "POST" {
+                let loginJSON = #"{"token":"official-new","user":{"loggedIn":true,"name":"PrimaryUser","email":null,"group":"user","recommenderUuid":null}}"#
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(loginJSON.utf8))
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer official-jwt")
+            let meJSON = #"{"auth":true,"user":{"loggedIn":true,"name":"PrimaryUser","email":null,"group":"user","recommenderUuid":null},"reg":false}"#
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(meJSON.utf8))
+        }
+
+        _ = try await api.getWorks(page: 1, pageSize: 20)
+        let meBound = try await api.getCurrentUserWithEndpoint()
+        let loginBound = try await api.loginWithEndpoint(name: "PrimaryUser", password: "secret")
+
+        XCTAssertEqual(meBound.endpoint.kind, .official)
+        XCTAssertEqual(meBound.value.user.name, "PrimaryUser")
+        XCTAssertEqual(loginBound.endpoint.kind, .official)
+        XCTAssertEqual(loginBound.value.user.name, "PrimaryUser")
+        XCTAssertEqual(requestedHosts.withValue { $0 }, ["selfhosted.example.test", "api.asmr.one", "api.asmr.one"])
+    }
+
+    func testCatalogCodeValidationAndAudioTrackDetailAndHistoryGating() {
+        XCTAssertTrue(Work.isRealCatalogCode("RJ01496665"))
+        XCTAssertTrue(Work.isRealCatalogCode("vj012345"))
+        XCTAssertTrue(Work.isRealCatalogCode("  BJ12345678  "))
+        XCTAssertFalse(Work.isRealCatalogCode("TG-581"))
+        XCTAssertFalse(Work.isRealCatalogCode("119"))
+        XCTAssertFalse(Work.isRealCatalogCode("RJ123"))
+        XCTAssertFalse(Work.isRealCatalogCode(""))
+        XCTAssertFalse(Work.isRealCatalogCode(nil))
+
+        let selfHostedRJ = AudioTrack(
+            id: "sh-rj",
+            title: "track1.mp3",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/1496665/1",
+            workId: 1496665,
+            sourceId: "RJ01496665",
+            hash: "1496665/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: false
+        )
+        XCTAssertTrue(selfHostedRJ.supportsResumeHistoryPersistence)
+        XCTAssertTrue(selfHostedRJ.canOpenWorkDetail)
+
+        let selfHostedTG = AudioTrack(
+            id: "sh-tg",
+            title: "voice.mp3",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/581/1",
+            workId: 581,
+            sourceId: "TG-581",
+            hash: "581/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: false
+        )
+        XCTAssertFalse(selfHostedTG.supportsResumeHistoryPersistence)
+        XCTAssertFalse(selfHostedTG.canOpenWorkDetail)
+
+        let selfHostedDir = AudioTrack(
+            id: "sh-dir",
+            title: "dir.mp3",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/119/1",
+            workId: 119,
+            sourceId: nil,
+            hash: "119/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: true
+        )
+        XCTAssertFalse(selfHostedDir.supportsResumeHistoryPersistence)
+        XCTAssertFalse(selfHostedDir.canOpenWorkDetail)
+
+        let localNoRJ = AudioTrack(
+            id: "local-1",
+            title: "local.mp3",
+            streamUrl: nil,
+            workId: -101,
+            sourceId: nil,
+            hash: "local/uuid/1",
+            mediaRoute: .local,
+            isFromDirectoryTree: false
+        )
+        XCTAssertTrue(localNoRJ.supportsResumeHistoryPersistence)
+        XCTAssertTrue(localNoRJ.canOpenWorkDetail)
+
+        // 经典 Kikoeru（omit source_id，仅以 6~8 位 RJ 整数 ID 标识）保留完整详情、封面与续听资格。
+        let classicKikoeruTrack = AudioTrack(
+            id: "kikoeru-1758486",
+            title: "Track01.wav",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/1758486/1",
+            workId: 1758486,
+            sourceId: nil,
+            hash: "1758486/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: false
+        )
+        XCTAssertTrue(Work.isRealCatalogIdentity(workID: 1758486, sourceId: nil))
+        XCTAssertFalse(Work.isRealCatalogIdentity(workID: 119, sourceId: nil))
+        XCTAssertFalse(Work.isRealCatalogIdentity(workID: 1758486, sourceId: "TG-581"))
+        XCTAssertTrue(classicKikoeruTrack.supportsResumeHistoryPersistence)
+        XCTAssertTrue(classicKikoeruTrack.canOpenWorkDetail)
+    }
+
+    func testClassicKikoeruCatalogWorkUsesRichDetailAndExcludesTGWorks() throws {
+        let classicJSON = #"{"id":1758486,"title":"Classic Kikoeru Work","rate_average_2dp":4.8,"dl_count":500}"#
+        let classicWork = try JSONDecoder().decode(Work.self, from: Data(classicJSON.utf8))
+        XCTAssertNil(classicWork.sourceId)
+        XCTAssertTrue(classicWork.hasRealRJ)
+        XCTAssertEqual(classicWork.displayId, "RJ01758486")
+        XCTAssertFalse(WorkDetailView.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: true, work: classicWork))
+
+        let lowIDCatalogJSON = #"{"id":54321,"title":"Older Classic RJ","price":1100}"#
+        let lowIDCatalogWork = try JSONDecoder().decode(Work.self, from: Data(lowIDCatalogJSON.utf8))
+        XCTAssertTrue(lowIDCatalogWork.hasRealRJ)
+        XCTAssertFalse(WorkDetailView.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: true, work: lowIDCatalogWork))
+
+        let tgWork = Work.seedPlaceholder(id: 581, title: "TG Work", sourceId: "TG-581")
+        XCTAssertFalse(tgWork.hasRealRJ)
+        XCTAssertTrue(WorkDetailView.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: true, work: tgWork))
+
+        let orphanLowID = Work.seedPlaceholder(id: 119, title: "Orphan Bare Entry", sourceId: nil)
+        XCTAssertFalse(orphanLowID.hasRealRJ)
+        XCTAssertTrue(WorkDetailView.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: true, work: orphanLowID))
+    }
+
+    @MainActor
+    func testContinueListeningEligibilityAndPlayerMenuGating() {
+        let now = Date()
+        let localRecord = WorkPlaybackHistoryRecord(from: WorkPlaybackHistory(
+            workID: -10,
+            lastTrackHash: "local/abc",
+            lastPlayedAt: now,
+            workTitle: "Local Audio",
+            sourceID: "",
+            createdAt: now,
+            updatedAt: now
+        ))
+        XCTAssertTrue(ContinueListeningSection.isEligibleForContinueListening(
+            localRecord,
+            isSelfHosted: true,
+            hasLocalRecord: true
+        ))
+        XCTAssertFalse(ContinueListeningSection.isEligibleForContinueListening(
+            localRecord,
+            isSelfHosted: true,
+            hasLocalRecord: false
+        ))
+
+        let tgRecord = WorkPlaybackHistoryRecord(from: WorkPlaybackHistory(
+            workID: 581,
+            lastTrackHash: "581/1",
+            lastPlayedAt: now,
+            workTitle: "TG Stream",
+            sourceID: "TG-581",
+            createdAt: now,
+            updatedAt: now
+        ))
+        XCTAssertFalse(ContinueListeningSection.isEligibleForContinueListening(
+            tgRecord,
+            isSelfHosted: true,
+            hasLocalRecord: false
+        ))
+
+        let emptySelfHostedRecord = WorkPlaybackHistoryRecord(from: WorkPlaybackHistory(
+            workID: 119,
+            lastTrackHash: "119/1",
+            lastPlayedAt: now,
+            workTitle: "No RJ SelfHosted",
+            sourceID: "",
+            createdAt: now,
+            updatedAt: now
+        ))
+        XCTAssertFalse(ContinueListeningSection.isEligibleForContinueListening(
+            emptySelfHostedRecord,
+            isSelfHosted: true,
+            hasLocalRecord: false
+        ))
+
+        let realSelfHostedRJ = WorkPlaybackHistoryRecord(from: WorkPlaybackHistory(
+            workID: 1496665,
+            lastTrackHash: "1496665/1",
+            lastPlayedAt: now,
+            workTitle: "Valid RJ SelfHosted",
+            sourceID: "RJ01496665",
+            createdAt: now,
+            updatedAt: now
+        ))
+        XCTAssertTrue(ContinueListeningSection.isEligibleForContinueListening(
+            realSelfHostedRJ,
+            isSelfHosted: true,
+            hasLocalRecord: false
+        ))
+
+        let base = URL(string: "https://selfhosted.example.test")!
+        let tgWork = Work.seedPlaceholder(id: 581, title: "TG Work", sourceId: "TG-581")
+        let tgTrack = AudioTrack(
+            id: "tg-1",
+            title: "tg.mp3",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/581/1",
+            workId: 581,
+            sourceId: "TG-581",
+            hash: "581/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: false
+        )
+        let tgMenu = PlayerMenuSnapshot.current(track: tgTrack, work: tgWork, selfHostedBaseURL: base)
+        XCTAssertTrue(tgMenu.blocksWorkDetailNavigation)
+        XCTAssertFalse(tgMenu.canViewDetail)
+
+        let rjWork = Work.seedPlaceholder(id: 1496665, title: "RJ Work", sourceId: "RJ01496665")
+        let rjTrack = AudioTrack(
+            id: "rj-1",
+            title: "rj.mp3",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/1496665/1",
+            workId: 1496665,
+            sourceId: "RJ01496665",
+            hash: "1496665/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: false
+        )
+        let rjMenu = PlayerMenuSnapshot.current(track: rjTrack, work: rjWork, selfHostedBaseURL: base)
+        XCTAssertFalse(rjMenu.blocksWorkDetailNavigation)
+        XCTAssertTrue(rjMenu.canViewDetail)
+
+        let classicRecord = WorkPlaybackHistoryRecord(from: WorkPlaybackHistory(
+            workID: 1758486,
+            lastTrackHash: "1758486/1",
+            lastPlayedAt: now,
+            workTitle: "Classic Kikoeru",
+            sourceID: "",
+            createdAt: now,
+            updatedAt: now
+        ))
+        XCTAssertTrue(ContinueListeningSection.isEligibleForContinueListening(
+            classicRecord,
+            isSelfHosted: true,
+            hasLocalRecord: false
+        ))
+
+        let classicWork = Work.seedPlaceholder(id: 1758486, title: "Classic Kikoeru", sourceId: nil)
+        let classicTrack = AudioTrack(
+            id: "classic-1",
+            title: "Track01.wav",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/1758486/1",
+            workId: 1758486,
+            sourceId: nil,
+            hash: "1758486/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: false
+        )
+        let classicMenu = PlayerMenuSnapshot.current(track: classicTrack, work: classicWork, selfHostedBaseURL: base)
+        XCTAssertFalse(classicMenu.blocksWorkDetailNavigation)
+        XCTAssertTrue(classicMenu.canViewDetail)
+        XCTAssertEqual(classicMenu.displayID, "RJ01758486")
+    }
+
+    func testAsmrAPIErrorWorkNotFoundClassification() {
+        XCTAssertTrue(AsmrAPIError.httpStatus(404, "").isWorkNotFound)
+        XCTAssertTrue(AsmrAPIError.httpStatus(410, "").isWorkNotFound)
+        XCTAssertFalse(AsmrAPIError.httpStatus(500, "").isWorkNotFound)
+        XCTAssertFalse(AsmrAPIError.httpStatus(401, "").isWorkNotFound)
+        XCTAssertFalse(AsmrAPIError.rateLimited(retryAfter: nil).isWorkNotFound)
+        XCTAssertFalse(AsmrAPIError.transport(URLError(.timedOut)).isWorkNotFound)
+    }
 }
 
 private final class MockSelfHostedURLProtocol: URLProtocol {

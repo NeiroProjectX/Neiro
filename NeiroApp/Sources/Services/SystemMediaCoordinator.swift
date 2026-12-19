@@ -288,6 +288,14 @@ final class SystemMediaCoordinator {
         preInterruptionSnapshot = nil
     }
 
+    /// 清除系统未及时投递 `.ended` 通知而滞留的中断状态，允许用户主动恢复播放。
+    func clearStaleInterruptionState() {
+        guard case .began = interruptionState else { return }
+        playerAdapter?.sendInterruptionEvent(actual: false)
+        interruptionState = .none
+        preInterruptionSnapshot = nil
+    }
+
     // MARK: - Route changes
 
     /// Handles output changes using the previous route to identify headphone removal.

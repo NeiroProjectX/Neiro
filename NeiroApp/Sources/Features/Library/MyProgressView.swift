@@ -321,8 +321,7 @@ struct MyProgressView: View {
         let s = review.myListState
         let isEmpty = review.myWorks.isEmpty
         let isLoadingSkeleton: Bool = switch s {
-        case .loading: true
-        case .idle: isEmpty
+        case .loading, .idle: isEmpty
         case .error, .loaded: false
         }
         NeiroSkeletonCrossfade(isLoading: isLoadingSkeleton) {
@@ -340,6 +339,7 @@ struct MyProgressView: View {
                         ProgressManagementGrid(works: review.myWorks, coverURLs: coverURLs,
                                                selectedIDs: selection.ids, onToggle: { selection.toggle($0) })
                             .disabled(managementBusy)
+                            .opacity(s == .loading ? 0.55 : 1.0)
                         NumericPaginationBar(page: $page, totalPages: review.myTotalPages, pageSize: $pageSize,
                                              totalCount: review.myTotalCount,
                                              onApply: { Task { await review.loadMyProgress(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort) } })
@@ -361,6 +361,7 @@ struct MyProgressView: View {
                     showsEmptyState: false,
                     appliesBlocklist: false
                 )
+                .opacity(s == .loading ? 0.55 : 1.0)
                 }
             }
         }

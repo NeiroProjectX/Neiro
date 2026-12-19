@@ -52,13 +52,25 @@ struct AccountUser: Codable, Equatable, Sendable {
     }
 }
 
+/// 自建服务器在登录或 `/api/auth/me` 中声明的可选能力集；未返回时视为标准 Kikoeru。
+struct SelfHostedCapabilitiesPayload: Codable, Equatable, Hashable, Sendable {
+    let directories: Bool?
+    let directoryLabel: String?
+
+    init(directories: Bool? = nil, directoryLabel: String? = nil) {
+        self.directories = directories
+        self.directoryLabel = directoryLabel
+    }
+}
+
 /// `POST /api/auth/me` 登录响应。`token` 必须非空，否则解码失败。
 struct LoginResponse: Decodable, Equatable {
     let token: String
     let user: AccountUser
+    let capabilities: SelfHostedCapabilitiesPayload?
 
     enum CodingKeys: String, CodingKey {
-        case token, user
+        case token, user, capabilities
     }
 
     init(from decoder: Decoder) throws {
@@ -71,6 +83,7 @@ struct LoginResponse: Decodable, Equatable {
         }
         token = raw
         user = try c.decode(AccountUser.self, forKey: .user)
+        capabilities = try? c.decodeIfPresent(SelfHostedCapabilitiesPayload.self, forKey: .capabilities)
     }
 
     /// 是否同时具有有效令牌、已登录状态和非空用户名。
@@ -86,9 +99,10 @@ struct AuthMeResponse: Decodable, Equatable {
     let auth: Bool
     let user: AccountUser
     let reg: Bool?
+    let capabilities: SelfHostedCapabilitiesPayload?
 
     enum CodingKeys: String, CodingKey {
-        case auth, user, reg
+        case auth, user, reg, capabilities
     }
 
     init(from decoder: Decoder) throws {
@@ -97,6 +111,7 @@ struct AuthMeResponse: Decodable, Equatable {
         auth = (try? c.decodeIfPresent(Bool.self, forKey: .auth)) ?? true
         user = try c.decode(AccountUser.self, forKey: .user)
         reg = try? c.decodeIfPresent(Bool.self, forKey: .reg)
+        capabilities = try? c.decodeIfPresent(SelfHostedCapabilitiesPayload.self, forKey: .capabilities)
     }
 
     /// 是否满足恢复会话所需的认证状态与用户资料条件。

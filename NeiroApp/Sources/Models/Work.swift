@@ -542,10 +542,37 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         sourceType == LocalAudioSource.sourceType
     }
 
+    /// 校验番号是否为标准 DLsite 格式（RJ / VJ / BJ + 6~8 位数字），拒绝内部 ID 或自定义代号冒充。
+    static func isRealCatalogCode(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return false }
+        return trimmed.range(of: #"^(?:RJ|VJ|BJ)\d{6,8}$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// 识别真实 DLsite 作品身份：显式提供 `sourceId` 时严格校验番号格式，省略 `sourceId` 时兼容以 6~8 位 RJ 整数为主键的经典 Kikoeru。
+    static func isRealCatalogIdentity(workID: Int?, sourceId: String?) -> Bool {
+        if let trimmed = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return isRealCatalogCode(trimmed)
+        }
+        guard let workID else { return false }
+        return (100_000...99_999_999).contains(workID)
+    }
+
     var hasRealRJ: Bool {
-        guard let sid = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !sid.isEmpty else { return false }
-        return sid.range(of: #"^(?:RJ|VJ|BJ)\d{6,8}$"#, options: [.regularExpression, .caseInsensitive]) != nil
+        if let trimmed = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return Self.isRealCatalogCode(trimmed)
+        }
+        if Self.isRealCatalogIdentity(workID: id, sourceId: nil) {
+            return true
+        }
+        guard id > 0 else { return false }
+        return dlCount != nil
+            || price != nil
+            || rateAverage2dp != nil
+            || (rateCount ?? 0) > 0
+            || (reviewCount ?? 0) > 0
     }
 
     /// 显示用番号：优先 sourceId；本地未绑定作品显示「本地作品」，外部音源显示来源短名，主站由 id 格式化 RJ 码。
@@ -687,7 +714,7 @@ struct Tag: Codable, Equatable, Hashable, Identifiable, Sendable {
     var isVisible: Bool { visibility != .downvoted }
 }
 
-struct RatingDetail: Codable, Equatable, Hashable {
+struct RatingDetail: Codable, Equatable, Hashable, Sendable {
     let reviewPoint: Int
     let count: Int
     let ratio: Int
@@ -707,7 +734,7 @@ struct RatingDetail: Codable, Equatable, Hashable {
 }
 
 /// 其他语言版本（asmr.one 的多语言译本关联）。
-struct TranslationInfo: Codable, Equatable, Hashable, Identifiable {
+struct TranslationInfo: Codable, Equatable, Hashable, Identifiable, Sendable {
     let id: Int
     let lang: String
     let title: String

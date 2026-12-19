@@ -71,6 +71,18 @@ struct EndpointSettingsView: View {
         .onChange(of: networkRoute.proxyMode) { _, _ in
             networkRoute.clearExternalLatencies()
         }
+        .onChange(of: networkRoute.proxyHost) { _, _ in
+            guard networkRoute.proxyMode != .direct, !networkRoute.externalLatencies.isEmpty else { return }
+            networkRoute.clearExternalLatencies()
+        }
+        .onChange(of: networkRoute.proxyPort) { _, _ in
+            guard networkRoute.proxyMode != .direct, !networkRoute.externalLatencies.isEmpty else { return }
+            networkRoute.clearExternalLatencies()
+        }
+        .onChange(of: networkRoute.isProxyAuthEnabled) { _, _ in
+            guard networkRoute.proxyMode != .direct, !networkRoute.externalLatencies.isEmpty else { return }
+            networkRoute.clearExternalLatencies()
+        }
     }
 
     /// 仅按需探测当前激活数据源，避免打开代理页时向全部外部站点盲目并发请求。

@@ -166,6 +166,24 @@ final class AsmrAPI: ObservableObject {
            capability: .publicMetadataRead)
     }
 
+    /// 自建服务器的扁平目录浏览接口（仅当服务器主动声明支持目录模式时调用）。
+    func getSelfHostedDirectories(path: String = "", page: Int = 1, pageSize: Int = 60) async throws -> SelfHostedDirectoryResponse {
+        try await client.get("/api/directories", query: [
+            URLQueryItem(name: "path", value: path),
+            URLQueryItem(name: "page", value: "\(page)"),
+            URLQueryItem(name: "pageSize", value: "\(pageSize)")
+        ], as: SelfHostedDirectoryResponse.self, capability: .publicMetadataRead)
+    }
+
+    /// 自建服务器的目录关键词检索。
+    func searchSelfHostedDirectories(keyword: String, page: Int = 1, pageSize: Int = 60) async throws -> SelfHostedDirectoryResponse {
+        try await client.get("/api/directories/search", query: [
+            URLQueryItem(name: "keyword", value: keyword),
+            URLQueryItem(name: "page", value: "\(page)"),
+            URLQueryItem(name: "pageSize", value: "\(pageSize)")
+        ], as: SelfHostedDirectoryResponse.self, capability: .publicMetadataRead)
+    }
+
     /// 搜索表达式须保持未编码，由 APIClient 统一编码，避免百分号被二次编码。
     /// withPlaylistStatus 使用动态发现的列表 UUID，未发现时可留空。
     /// `endpoint` 非空时固定请求该端点，供字幕匹配 lane 使用。
@@ -598,10 +616,12 @@ final class AsmrAPI: ObservableObject {
             let name: String
             let password: String
         }
+        // 官方主站登录固定绕过自建源路由覆盖，避免浏览自建服时添加/登录主站账号误发往自建服。
         return try await client.postWithEndpoint("/api/auth/me",
                                      body: LoginBody(name: name, password: password),
                                      as: LoginResponse.self,
-                                     capability: .authentication)
+                                     capability: .authentication,
+                                     ignoresSelfHostedOverride: true)
     }
 
     /// 读取携带 Bearer 的当前用户信息；需要绑定账户端点时使用 getCurrentUserWithEndpoint。
@@ -611,8 +631,10 @@ final class AsmrAPI: ObservableObject {
 
     /// 当前用户回执（模型 + 实际成功端点）。供 AuthSession 恢复校验通过后提交 authority。
     func getCurrentUserWithEndpoint() async throws -> EndpointBoundResponse<AuthMeResponse> {
+        // 官方会话恢复固定绕过自建源路由覆盖，防止冷启动或切回主站时把自建服用户写入主站账号表。
         try await client.getWithEndpoint("/api/auth/me", as: AuthMeResponse.self,
-                            capability: .accountRead)
+                            capability: .accountRead,
+                            ignoresSelfHostedOverride: true)
     }
 
     // MARK: - 系统收藏与播放列表

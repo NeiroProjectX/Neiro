@@ -69,6 +69,7 @@ jobs:
         env:
           TEST_SCOPE: ${{ inputs.test_scope || 'full' }}
           NEIRO_ARCHIVE_CACHE_DIR: ${{ github.workspace }}/build/ArchiveNativeCache
+          NEIRO_PARALLEL_WORKERS: "1"
         run: |
           case "$TEST_SCOPE" in
             full) REGRESSION_SCOPE=full bash tools/test_ui_regressions.sh ;;

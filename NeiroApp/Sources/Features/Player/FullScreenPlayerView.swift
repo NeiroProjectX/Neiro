@@ -77,8 +77,9 @@ struct PlayerChildPresentations {
     var shareURL: URL?
     var menuPanel = false
     var posterExport = false
+    var videoCoverTrack: AudioTrack? = nil
     var isPresented: Bool {
-        queue || sleepTimer || audioEffects || subtitles || audioChapters != nil || workDetail != nil || shareURL != nil || menuPanel || posterExport
+        queue || sleepTimer || audioEffects || subtitles || audioChapters != nil || workDetail != nil || shareURL != nil || menuPanel || posterExport || videoCoverTrack != nil
     }
 }
 
@@ -261,6 +262,7 @@ struct FullScreenPlayerView: View {
     @State private var isScrubbingTimeline = false
     @State private var scrubbingPreviewRatio: Double?
     @State private var systemVolumeBridge = SystemVolumeBridge.shared
+    @State private var videoSwitchSeekSeconds: Double = 0
 
     private var activePlayerPages: [PlayerPageDescriptor] {
         PlayerPagePreferences.activeDescriptors(
@@ -302,10 +304,7 @@ struct FullScreenPlayerView: View {
            let loaded = backgroundImageLoader.image {
             return loaded
         }
-        if player.currentTrack?.mediaRoute.isLocal == true {
-            return UIImage(named: "NeiroLogo")
-        }
-        return ExternalFallbackArtwork.image(for: player.currentTrack?.sourceMount)
+        return player.currentTrack.flatMap { ExternalFallbackArtwork.image(for: $0) }
     }
 
     private var currentArtworkPalette: ArtworkPalette? {
@@ -472,6 +471,17 @@ struct FullScreenPlayerView: View {
                 })
                 .presentationBackground(NeiroTheme.background)
                 .presentationDetents([.medium, .large])
+            }
+            .background {
+                NeiroAudioToVideoPresentationBridge(
+                    track: $children.videoCoverTrack,
+                    initialSeekSeconds: videoSwitchSeekSeconds,
+                    onSwitchBackToAudioOnly: { time in
+                        player.seek(to: time)
+                        player.play()
+                    },
+                    onDismiss: childDidDismiss
+                )
             }
             .sheet(isPresented: Binding(
                 get: { children.shareURL != nil },
@@ -872,6 +882,23 @@ struct FullScreenPlayerView: View {
 
                 Spacer()
 
+                if let track = player.currentTrack, track.isVideoAudioTrack {
+                    Button {
+                        videoSwitchSeekSeconds = player.position
+                        player.pause()
+                        children.videoCoverTrack = track
+                    } label: {
+                        Image(systemName: "video")
+                            .symbolVariant(.none)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(playerControlTint)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切回视频")
+                }
+
                 NativePlayerMenuButton(
                     snapshot: menuSnapshot,
                     tint: playerControlTint,
@@ -915,7 +942,7 @@ struct FullScreenPlayerView: View {
             WorkArtworkImage(url: coverURL,
                              isExternal: isExternalTrack,
                              fallbackSourceMount: track?.sourceMount,
-                             fallbackImage: track.flatMap { ExternalFallbackArtwork.image(for: $0.sourceMount) })
+                             fallbackImage: track.flatMap { ExternalFallbackArtwork.image(for: $0) })
                 .environment(\.sourceRequestContext, currentImageContext)
         }
     }
@@ -1050,7 +1077,7 @@ struct FullScreenPlayerView: View {
         )
         let track = player.currentTrack
         let isExternalTrack = (track?.mediaRoute.isExternal == true) || (track?.sourceMount != nil)
-        let trackFallbackImage = track.flatMap { ExternalFallbackArtwork.image(for: $0.sourceMount) }
+        let trackFallbackImage = track.flatMap { ExternalFallbackArtwork.image(for: $0) }
         let artworkRenderIdentity = "\(track?.id ?? "")|\(isExternalTrack)|\(track?.sourceMount?.identityKey ?? "")"
         let isArtworkExpanded = player.showsPauseControl || !playerArtworkZoomEnabled
         let artworkScale: CGFloat = isArtworkExpanded ? 1.0 : 0.88
@@ -1073,6 +1100,7 @@ struct FullScreenPlayerView: View {
             })
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
+                guard player.currentTrack?.canOpenWorkDetail == true else { return }
                 presentCurrentWorkDetail()
             }
         }
@@ -1786,8 +1814,24 @@ struct FullScreenPlayerView: View {
 
     // 菜单快照不含秒进度，避免高频重建；详情字段仅取自当前作品。
     private var menuSnapshot: PlayerMenuSnapshot {
-        PlayerMenuSnapshot.current(track: player.currentTrack, work: currentWork,
-                                   detailLoadError: currentWorkError)
+        PlayerMenuSnapshot.current(
+            track: player.currentTrack,
+            work: currentWork,
+            detailLoadError: currentWorkError,
+            selfHostedBaseURL: resolvedSelfHostedBaseURL
+        )
+    }
+
+    private var resolvedSelfHostedBaseURL: URL? {
+        guard let track = player.currentTrack,
+              !track.mediaRoute.isLocal,
+              !track.mediaRoute.isExternal else { return nil }
+        let candidateURL = track.streamUrl.flatMap(URL.init(string:))
+            ?? track.artworkUrl.flatMap(URL.init(string:))
+        if let matched = SelfHostedServerStore.shared.routeOverride(forURL: candidateURL) {
+            return matched.baseURL
+        }
+        return track.mediaRoute.isSelfHosted ? SelfHostedServerStore.shared.activeServer?.baseURL : nil
     }
 
     private var sleepTimerActive: Bool {
@@ -1814,6 +1858,7 @@ struct FullScreenPlayerView: View {
     // 已呈现的详情持有独立快照，后续切轨不替换正在浏览的内容。
     private func presentCurrentWorkDetail() {
         guard children.workDetail == nil else { return }
+        if let track = player.currentTrack, !track.canOpenWorkDetail { return }
         guard let api else { return }
         if currentWorkRequest?.isExternalSource == true, currentWorkError != nil {
             workLoadRetryRevision &+= 1
@@ -2067,7 +2112,12 @@ private struct PlayerWorkDetailCover: View {
             WorkDetailView(work: work, api: api, externalSources: externalSources)
                 .environment(
                     \.sourceRequestContext,
-                    work.sourceMount == nil ? SelfHostedServerStore.shared.activeImageRequestContext : .external
+                    work.sourceMount == nil
+                        ? SelfHostedServerStore.shared.imageRequestContext(
+                            forURL: api.coverURL(workId: work.id, type: "main"),
+                            fallbackToActive: true
+                        )
+                        : .external
                 )
         }
         .modalMiniPlayer()

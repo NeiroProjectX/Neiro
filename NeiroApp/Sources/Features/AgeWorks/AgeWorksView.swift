@@ -140,7 +140,7 @@ struct AgeWorksView: View {
 
     @ViewBuilder
     private var content: some View {
-        NeiroSkeletonCrossfade(isLoading: vm.isLoading) {
+        NeiroSkeletonCrossfade(isLoading: vm.isLoading && vm.works.isEmpty) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 300, alignment: .top)
@@ -183,6 +183,7 @@ struct AgeWorksView: View {
                     .padding(.horizontal, 14)
                     .disabled(vm.isLoading)
                 }
+                .opacity(vm.isLoading ? 0.55 : 1.0)
             }
         }
     }

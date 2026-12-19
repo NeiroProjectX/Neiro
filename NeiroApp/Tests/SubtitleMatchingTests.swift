@@ -387,4 +387,50 @@ final class SubtitleMatchingTests: XCTestCase {
         )
         XCTAssertNil(SubtitleMatching.resolve(context: talkCtx, snapshot: snapshot).automaticCandidate)
     }
+
+    func testSameRJGroupsShareCandidatesAcrossEditionsLocalAndSelfHosted() {
+        let verifiedWork = SubtitleWorkReference(catalogueID: "asmr.one", workID: 910050, sourceID: "RJ00910050", title: "作品A")
+        var snapshot = SubtitleLibrarySnapshot(groups: [
+            .init(id: "g1", packageID: "p1", scopePath: "RJ00910050", detectedSourceID: "RJ00910050",
+                  recognitionIssue: nil, resolvedWork: verifiedWork, isManuallyAssociated: true)
+        ], verifiedWorks: [verifiedWork])
+        snapshot.entries = [
+            .init(id: "e1", packageID: "p1", groupID: "g1", assetID: "a1",
+                  originalPath: "RJ00910050/01_耳舐め.lrc", relativeTrackPath: "01_耳舐め.lrc"),
+            .init(id: "e2", packageID: "p1", groupID: "g1", assetID: "a2",
+                  originalPath: "RJ00910050/02_囁き.lrc", relativeTrackPath: "02_囁き.lrc")
+        ]
+        snapshot.assets = [
+            .init(id: "a1", relativeStoragePath: "Assets/a1.lrc", byteCount: 20, format: "lrc", isSynchronized: true),
+            .init(id: "a2", relativeStoragePath: "Assets/a2.lrc", byteCount: 20, format: "lrc", isSynchronized: true)
+        ]
+
+        // 同 RJ 的主站其他版本（不同 workID）、本地导入（负数 workID）与自建音源均应共享候选。
+        let anotherEdition = SubtitleTrackContext(catalogueID: "asmr.one", workID: 990050, sourceID: "RJ910050",
+                                                  relativePath: ["01_フリートーク.wav"], trackHash: "990050/1", duration: nil)
+        XCTAssertEqual(Set(SubtitleMatching.resolve(context: anotherEdition, snapshot: snapshot).candidates.map(\.assetID)), ["a1", "a2"])
+
+        let localTrack = SubtitleTrackContext(catalogueID: "local", workID: -101, sourceID: "RJ00910050",
+                                              relativePath: ["01_耳舐め.wav"], trackHash: "local/1", duration: nil)
+        let localMatch = SubtitleMatching.resolve(context: localTrack, snapshot: snapshot)
+        XCTAssertEqual(Set(localMatch.candidates.map(\.assetID)), ["a1", "a2"])
+        XCTAssertEqual(localMatch.automaticCandidate?.assetID, "a1")
+
+        let selfHostedTrack = SubtitleTrackContext(catalogueID: "selfhosted_nas", workID: 55, sourceID: "RJ910050",
+                                                   relativePath: ["02_囁き.mp3"], trackHash: "nas/2", duration: nil)
+        let selfHostedMatch = SubtitleMatching.resolve(context: selfHostedTrack, snapshot: snapshot)
+        XCTAssertEqual(Set(selfHostedMatch.candidates.map(\.assetID)), ["a1", "a2"])
+        XCTAssertEqual(selfHostedMatch.automaticCandidate?.assetID, "a2")
+
+        // 外源网站仍保持严格隔离。
+        let externalTrack = SubtitleTrackContext(catalogueID: "external:test", workID: 990050, sourceID: "RJ910050",
+                                                 relativePath: ["01_耳舐め.wav"], trackHash: nil, duration: nil)
+        XCTAssertTrue(SubtitleMatching.resolve(context: externalTrack, snapshot: snapshot).candidates.isEmpty)
+
+        let lookup = SubtitleMatchLookupIndex(snapshot: snapshot)
+        XCTAssertEqual(lookup.candidateGroups(for: anotherEdition).map(\.id), ["g1"])
+        XCTAssertEqual(lookup.candidateGroups(for: localTrack).map(\.id), ["g1"])
+        XCTAssertEqual(lookup.candidateGroups(for: selfHostedTrack).map(\.id), ["g1"])
+        XCTAssertTrue(lookup.candidateGroups(for: externalTrack).isEmpty)
+    }
 }

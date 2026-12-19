@@ -92,6 +92,10 @@ struct AudioStreamEndpointResolver: Sendable {
     static let `default` = AudioStreamEndpointResolver(
         candidateProvider: { EndpointID.allEndpoints })
 
+    /// 透传原始地址，不按主站镜像表改写域名，供自建服务器或独立源直连使用。
+    static let passthrough = AudioStreamEndpointResolver(
+        candidateProvider: { [] })
+
     init(candidateProvider: @escaping AudioEndpointCandidateProvider = { EndpointID.allEndpoints }) {
         self.candidateProvider = candidateProvider
     }
@@ -434,33 +438,75 @@ final class AudioRangeSingleFlight: @unchecked Sendable {
 
 // MARK: - HTTP 辅助
 
-/// 浏览器 UA / Referer 头常量，供请求与重定向复用。
+/// 分块加载请求上下文：区分主站、自建鉴权源与代理直连策略，避免向外部或自建服务器误送主站头信息。
+struct AudioResourceRequestContext: Sendable, Equatable {
+    let headers: [String: String]
+    let userAgent: String
+    let bypassProxy: Bool
+    let stripsAuthHeadersOnCrossHostRedirect: Bool
+
+    static let asmrOne = AudioResourceRequestContext(
+        headers: ["Referer": AudioCacheHTTPHeaders.referer],
+        userAgent: AudioCacheHTTPHeaders.userAgent,
+        bypassProxy: false,
+        stripsAuthHeadersOnCrossHostRedirect: false
+    )
+}
+
+/// 浏览器 UA / Referer 与自定义来源头注入工具，供请求与重定向复用。
 enum AudioCacheHTTPHeaders {
     static let userAgent = APIClient.browserUserAgent
     static let referer = "https://www.asmr.one/"
 
-    static func apply(to request: inout URLRequest) {
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(referer, forHTTPHeaderField: "Referer")
+    private static func isSensitiveAuthHeader(_ name: String) -> Bool {
+        name.caseInsensitiveCompare("Authorization") == .orderedSame
+            || name.caseInsensitiveCompare("Cookie") == .orderedSame
+    }
+
+    static func apply(to request: inout URLRequest,
+                      context: AudioResourceRequestContext = .asmrOne,
+                      includeSensitiveHeaders: Bool = true) {
+        request.setValue(context.userAgent, forHTTPHeaderField: "User-Agent")
+        for (name, value) in context.headers {
+            if name.caseInsensitiveCompare("User-Agent") == .orderedSame { continue }
+            if !includeSensitiveHeaders && isSensitiveAuthHeader(name) { continue }
+            request.setValue(value, forHTTPHeaderField: name)
+        }
     }
 }
 
-/// 修正重定向请求，保留源请求的 Range 与必要请求头。
+/// 修正重定向请求，保留 Range，并按同域/跨域策略决定是否继续携带鉴权头。
 enum AudioCacheRedirectPolicy {
     static func resolve(originalRequest: URLRequest,
                         response: HTTPURLResponse,
-                        newRequest: URLRequest) -> URLRequest {
+                        newRequest: URLRequest,
+                        context: AudioResourceRequestContext = .asmrOne) -> URLRequest {
         var redirected = newRequest
         if let originalRange = originalRequest.value(forHTTPHeaderField: "Range") {
             redirected.setValue(originalRange, forHTTPHeaderField: "Range")
         }
-        AudioCacheHTTPHeaders.apply(to: &redirected)
+        let isSameHost: Bool
+        if let oldHost = originalRequest.url?.host,
+           let newHost = newRequest.url?.host {
+            isSameHost = oldHost.caseInsensitiveCompare(newHost) == .orderedSame
+        } else {
+            isSameHost = false
+        }
+        let includeSensitive = isSameHost || !context.stripsAuthHeadersOnCrossHostRedirect
+        AudioCacheHTTPHeaders.apply(to: &redirected, context: context, includeSensitiveHeaders: includeSensitive)
         return redirected
     }
 }
 
-/// 重定向时从已有请求恢复 Range 和浏览器请求头。
+/// 重定向时从已有请求恢复 Range 与来源请求头。
 final class AudioCacheRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let requestContext: AudioResourceRequestContext
+
+    init(requestContext: AudioResourceRequestContext = .asmrOne) {
+        self.requestContext = requestContext
+        super.init()
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         AppProxyAuthentication.respond(session: session, to: challenge, completion: completionHandler)
@@ -474,7 +520,10 @@ final class AudioCacheRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
                     completionHandler: @escaping (URLRequest?) -> Void) {
         let original = task.currentRequest ?? request
         let resolved = AudioCacheRedirectPolicy.resolve(
-            originalRequest: original, response: response, newRequest: request)
+            originalRequest: original,
+            response: response,
+            newRequest: request,
+            context: requestContext)
         completionHandler(resolved)
     }
 }
@@ -499,11 +548,22 @@ func audioContentLength(from response: HTTPURLResponse) -> Int64? {
 }
 
 /// 由 MIME、调用方类型提示或 URL 扩展名推断 UTType identifier，供 contentInformationRequest。
+/// 反代/TG 节点常返回 `application/octet-stream` 等泛化二进制类型，此时退回扩展名提示以免 AVPlayer 误判为 `public.data`。
 func audioContentTypeIdentifier(mime: String?, url: URL, extensionHint: String? = nil) -> String {
     if let mime,
-       let type = mime.split(separator: ";", maxSplits: 1).first,
-       let identifier = UTType(mimeType: String(type).trimmingCharacters(in: .whitespacesAndNewlines))?.identifier {
-        return identifier
+       let rawType = mime.split(separator: ";", maxSplits: 1).first {
+        let normalizedMIME = String(rawType).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isGenericBinaryMIME = [
+            "",
+            "application/octet-stream",
+            "binary/octet-stream",
+            "application/x-unknown",
+            "*/*"
+        ].contains(normalizedMIME)
+        if !isGenericBinaryMIME,
+           let identifier = UTType(mimeType: normalizedMIME)?.identifier {
+            return identifier
+        }
     }
     if let extensionHint, !extensionHint.isEmpty,
        let identifier = UTType(filenameExtension: extensionHint)?.identifier {
@@ -512,22 +572,29 @@ func audioContentTypeIdentifier(mime: String?, url: URL, extensionHint: String? 
     return UTType(filenameExtension: url.pathExtension)?.identifier ?? "public.audio"
 }
 
-/// 发起携带 Range、UA 和 Referer 的 HTTP 请求并返回响应快照。
+/// 发起携带 Range 与来源请求头的 HTTP 请求并返回响应快照。
 struct AudioCacheHTTPClient: Sendable {
     let session: URLSession
+    let requestContext: AudioResourceRequestContext
+
+    init(session: URLSession, requestContext: AudioResourceRequestContext = .asmrOne) {
+        self.session = session
+        self.requestContext = requestContext
+    }
 
     func fetch(url: URL, range: ByteRange) async throws -> AudioHTTPResponse {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("bytes=\(range.lower)-\(range.upper)", forHTTPHeaderField: "Range")
-        AudioCacheHTTPHeaders.apply(to: &request)
+        AudioCacheHTTPHeaders.apply(to: &request, context: requestContext)
         request.setValue("*/*", forHTTPHeaderField: "Accept")
+        let activeSession = (try? AppNetworkSessions.shared.current(session, bypassProxy: requestContext.bypassProxy)) ?? session
         let transfer = AudioBoundedHTTPTransfer(
             maximumBytes: AudioCacheResourceLoader.maxAcceptableResponseBytes)
         return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                transfer.start(session: session, request: request, continuation: continuation)
+                transfer.start(session: activeSession, request: request, continuation: continuation)
             }
         }, onCancel: {
             transfer.cancel()
@@ -535,7 +602,7 @@ struct AudioCacheHTTPClient: Sendable {
     }
 }
 
-/// 仅为启用缓存且具有缓存键的 HTTP 音频创建加载器，避免无收益的探测延迟。
+/// 仅为启用缓存且具备缓存身份的 HTTP 音频创建加载器；按媒体路由区分主站白名单与自建直连。
 enum AudioPlaybackRouting {
     enum Route: Sendable, Equatable {
         case native
@@ -544,19 +611,27 @@ enum AudioPlaybackRouting {
 
     static func route(forStreamURL url: URL?,
                       cacheKey: AudioCacheKey?,
-                      cachingEnabled: Bool) -> Route {
+                      cachingEnabled: Bool,
+                      mediaRoute: AudioMediaRoute = .asmrOne) -> Route {
         guard cachingEnabled,
+              cacheKey != nil,
               let url,
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return .native
         }
-        // 非 asmr.one 端点的媒体不进自定义加载器：该链路会把 Host 改写成 asmr.one 镜像，
-        // 且会附带 asmr.one 的 Referer，二者对外部音源都是错误行为。
-        guard EndpointID.allEndpoints.contains(where: { $0.host == url.host }) else {
+        switch mediaRoute {
+        case .asmrOne:
+            // 默认或主站路由时严格拦截外部 CDN 主机，避免错误改写与送出 asmr.one Referer。
+            guard EndpointID.allEndpoints.contains(where: { $0.host == url.host }) else {
+                return .native
+            }
+            return .customLoader
+        case .selfHosted:
+            return .customLoader
+        case .local, .external:
             return .native
         }
-        return cacheKey != nil ? .customLoader : .native
     }
 }
 
@@ -630,6 +705,7 @@ final class AudioCacheResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
          generationGate: AudioResourceGenerationGate,
          cacheStore: any AudioRangeCacheStore = NoopAudioRangeCacheStore(),
          resolver: AudioStreamEndpointResolver = .default,
+         requestContext: AudioResourceRequestContext = .asmrOne,
          httpClient: AudioCacheHTTPClient? = nil,
          onNativeFallback: (@Sendable (Int, URL) -> Void)? = nil,
          contentTypeHint: String? = nil) {
@@ -653,10 +729,10 @@ final class AudioCacheResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
             configuration.timeoutIntervalForResource = 30
             configuration.httpMaximumConnectionsPerHost = 8
 
-            let delegate = AudioCacheRedirectDelegate()
+            let delegate = AudioCacheRedirectDelegate(requestContext: requestContext)
             self.redirectDelegate = delegate
             let session = AppNetworkSessions.shared.make(configuration: configuration, delegate: delegate)
-            self.httpClient = AudioCacheHTTPClient(session: session)
+            self.httpClient = AudioCacheHTTPClient(session: session, requestContext: requestContext)
             self.ownsSession = true
         }
         super.init()
@@ -687,6 +763,9 @@ final class AudioCacheResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @
             URLQueryItem(name: "generation", value: String(generation))
         ]
         if let key {
+            if let scope = key.scope {
+                items.append(URLQueryItem(name: "scope", value: scope))
+            }
             items.append(URLQueryItem(name: "workId", value: String(key.workId)))
             items.append(URLQueryItem(name: "hash", value: key.hash))
         }

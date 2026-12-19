@@ -202,51 +202,123 @@ enum AudioCacheRetention: Sendable, Equatable, Hashable, Codable {
 
 // MARK: - 缓存身份（跨镜像稳定）
 
-/// 由作品 ID 和修剪后非空 `hash` 组成的跨镜像稳定缓存身份（原样保留路径分隔符）。
-/// 镜像与签名 URL 不参与身份，避免同一资源重复占用磁盘。
+/// 由来源作用域、作品 ID 和修剪后非空 `hash` 组成的跨镜像稳定缓存身份。
+/// 主站省略 `scope` 以兼容既有清单；自建服务器与目录流通过起源域隔离，避免 `workId` 撞车或缺失时冲突。
 struct AudioCacheKey: Sendable, Equatable, Hashable, Codable {
+    /// 可选来源隔离作用域（主站为 nil，自建服务器形如 `"selfhosted:https://host:port"`）。
+    let scope: String?
     let workId: Int
-    /// 资源 hash（如 `"1614939/1895968"`），已 trim 首尾空白，非空。
+    /// 资源 hash（如 `"1614939/1895968"`）或自建流路径标识，已 trim 首尾空白，非空。
     let hash: String
 
-    /// workId > 0 且 hash trim 后非空才有效；否则 nil。
+    /// 主站缓存身份构造：要求 workId > 0 且 hash trim 后非空；否则返回 nil。
     init?(workId: Int, hash: String) {
         let trimmed = hash.trimmingCharacters(in: .whitespacesAndNewlines)
         guard workId > 0, !trimmed.isEmpty else { return nil }
+        self.scope = nil
         self.workId = workId
         self.hash = trimmed
     }
 
-    /// 从音轨的作品 ID 与 hash 建立缓存身份，仅支持具备区间缓存能力的音轨。
+    private init(validatedScope scope: String, workId: Int, hash: String) {
+        self.scope = scope
+        self.workId = workId
+        self.hash = hash
+    }
+
+    /// 非主站隔离作用域身份构造：兼容无整数作品 ID 的目录流（`workId == nil` 时记 `0`），并拒收负数本地 ID。
+    static func scoped(scope: String, workId: Int?, hash: String) -> AudioCacheKey? {
+        let trimmedScope = scope.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHash = hash.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedWorkId = workId ?? 0
+        guard !trimmedScope.isEmpty, !trimmedHash.isEmpty, resolvedWorkId >= 0 else { return nil }
+        return AudioCacheKey(validatedScope: trimmedScope, workId: resolvedWorkId, hash: trimmedHash)
+    }
+
+    /// 从音轨的作品 ID、流地址与 hash 建立缓存身份，仅支持具备区间缓存能力的音轨。
     init?(track: AudioTrack) {
-        guard track.mediaRoute.supportsByteRangeCache,
-              let workId = track.workId, workId > 0,
-              let rawHash = track.hash else { return nil }
-        self.init(workId: workId, hash: rawHash)
+        guard track.mediaRoute.supportsByteRangeCache else { return nil }
+        switch track.mediaRoute {
+        case .asmrOne, .external:
+            guard let workId = track.workId, workId > 0,
+                  let rawHash = track.hash else { return nil }
+            self.init(workId: workId, hash: rawHash)
+        case .selfHosted:
+            guard let streamString = track.streamUrl,
+                  let streamURL = URL(string: streamString),
+                  let scope = Self.selfHostedScope(for: streamURL),
+                  let identifier = Self.selfHostedIdentifier(for: track, streamURL: streamURL),
+                  let valid = Self.scoped(scope: scope, workId: track.workId, hash: identifier) else {
+                return nil
+            }
+            self = valid
+        case .local:
+            return nil
+        }
+    }
+
+    private static func selfHostedScope(for url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return "selfhosted:\(scheme)://\(host):\(port)"
+    }
+
+    private static func selfHostedIdentifier(for track: AudioTrack, streamURL: URL) -> String? {
+        if let rawHash = track.hash?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawHash.isEmpty {
+            return rawHash
+        }
+        let path = streamURL.path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+        if let query = streamURL.query, !query.isEmpty {
+            return "\(path)?\(query)"
+        }
+        return path
     }
 
     /// 用于比较与哈希的逻辑键，不能直接作为磁盘路径。
-    /// hash 可能包含路径分隔符，落盘前应使用 SHA-256 等稳定散列生成目录名。
-    var stableIdentifier: String { "\(workId)/\(hash)" }
+    /// hash 与作用域可能包含路径分隔符，落盘前须由 SHA-256 等稳定散列生成文件名。
+    var stableIdentifier: String {
+        guard let scope, !scope.isEmpty else {
+            return "\(workId)/\(hash)"
+        }
+        return "\(scope)/\(workId)/\(hash)"
+    }
 
     // MARK: - 编码与解码校验
 
-    private enum CodingKeys: String, CodingKey { case workId, hash }
+    private enum CodingKeys: String, CodingKey { case scope, workId, hash }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawScope = try c.decodeIfPresent(String.self, forKey: .scope)
         let wid = try c.decode(Int.self, forKey: .workId)
         let raw = try c.decode(String.self, forKey: .hash)
-        guard let valid = AudioCacheKey(workId: wid, hash: raw) else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .hash, in: c,
-                debugDescription: "AudioCacheKey 非法（workId<=0 或 hash 空白）：workId=\(wid)")
+        if let rawScope {
+            guard let valid = AudioCacheKey.scoped(scope: rawScope, workId: wid, hash: raw) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .scope, in: c,
+                    debugDescription: "AudioCacheKey 作用域身份非法：scope=\(rawScope) workId=\(wid)")
+            }
+            self = valid
+        } else {
+            guard let valid = AudioCacheKey(workId: wid, hash: raw) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .hash, in: c,
+                    debugDescription: "AudioCacheKey 非法（workId<=0 或 hash 空白）：workId=\(wid)")
+            }
+            self = valid
         }
-        self = valid
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(scope, forKey: .scope)
         try c.encode(workId, forKey: .workId)
         try c.encode(hash, forKey: .hash)
     }

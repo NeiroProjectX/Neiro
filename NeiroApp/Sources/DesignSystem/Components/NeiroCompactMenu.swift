@@ -6,6 +6,52 @@ enum NeiroMenuMetrics {
     static let workMinimumWidth: CGFloat = 230
 }
 
+/// 按横竖屏约束紧凑锚定菜单的最大尺寸比例，避免长列表铺满画面导致误触。
+struct NeiroMenuSizePolicy: Equatable {
+    var portraitMaxWidth: CGFloat? = nil
+    var portraitMaxWidthFraction: CGFloat? = nil
+    var portraitMaxHeight: CGFloat? = nil
+    var portraitMaxHeightFraction: CGFloat? = nil
+    var landscapeMaxWidth: CGFloat? = nil
+    var landscapeMaxWidthFraction: CGFloat? = nil
+    var landscapeMaxHeight: CGFloat? = nil
+    var landscapeMaxHeightFraction: CGFloat? = nil
+
+    static let `default` = NeiroMenuSizePolicy()
+
+    /// 全屏视频「选集」浮窗上限：竖屏约 70% 宽 × 42% 高（5~6 集），横屏约 38% 宽 × 68% 高（4~5 集）。
+    static let fullscreenEpisodes = NeiroMenuSizePolicy(
+        portraitMaxWidth: 260,
+        portraitMaxWidthFraction: 0.70,
+        portraitMaxHeight: 280,
+        portraitMaxHeightFraction: 0.42,
+        landscapeMaxWidth: 270,
+        landscapeMaxWidthFraction: 0.38,
+        landscapeMaxHeight: 220,
+        landscapeMaxHeightFraction: 0.68
+    )
+
+    func resolveMaximumWidth(available: CGSize) -> CGFloat {
+        let isLandscape = available.width > available.height
+        let cap = isLandscape ? landscapeMaxWidth : portraitMaxWidth
+        let fraction = isLandscape ? landscapeMaxWidthFraction : portraitMaxWidthFraction
+        var limit = available.width
+        if let cap { limit = min(limit, cap) }
+        if let fraction { limit = min(limit, available.width * fraction) }
+        return max(NeiroMenuMetrics.minimumWidth, min(available.width, limit))
+    }
+
+    func resolveMaximumHeight(available: CGSize, placementMaxHeight: CGFloat) -> CGFloat {
+        let isLandscape = available.width > available.height
+        let cap = isLandscape ? landscapeMaxHeight : portraitMaxHeight
+        let fraction = isLandscape ? landscapeMaxHeightFraction : portraitMaxHeightFraction
+        var limit = placementMaxHeight
+        if let cap { limit = min(limit, cap) }
+        if let fraction { limit = min(limit, available.height * fraction) }
+        return max(44, min(placementMaxHeight, limit))
+    }
+}
+
 /// 复制、屏蔽动作收紧内边距，所有动作组共用一块玻璃底板。
 enum NeiroMenuAppearance: Equatable {
     case standard
@@ -70,6 +116,9 @@ struct NeiroMenuPresentationState {
 struct NeiroCompactMenu<Label: View, Content: View>: View {
     private let minHitWidth: CGFloat
     private let minHitHeight: CGFloat
+    private let sizePolicy: NeiroMenuSizePolicy
+    private let initialScrollID: String?
+    private let onPresentedChange: ((Bool) -> Void)?
     @ViewBuilder let content: Content
     @ViewBuilder let label: Label
     @State private var isPresented = false
@@ -77,11 +126,17 @@ struct NeiroCompactMenu<Label: View, Content: View>: View {
     init(
         minHitWidth: CGFloat = 44,
         minHitHeight: CGFloat = 44,
+        sizePolicy: NeiroMenuSizePolicy = .default,
+        initialScrollID: String? = nil,
+        onPresentedChange: ((Bool) -> Void)? = nil,
         @ViewBuilder content: () -> Content,
         @ViewBuilder label: () -> Label
     ) {
         self.minHitWidth = minHitWidth
         self.minHitHeight = minHitHeight
+        self.sizePolicy = sizePolicy
+        self.initialScrollID = initialScrollID
+        self.onPresentedChange = onPresentedChange
         self.content = content()
         self.label = label()
     }
@@ -93,7 +148,17 @@ struct NeiroCompactMenu<Label: View, Content: View>: View {
                 .contentShape(Rectangle())
         }
             .buttonStyle(.plain)
-            .neiroCompactPopover(isPresented: $isPresented) { content }
+            .neiroCompactPopover(isPresented: $isPresented, sizePolicy: sizePolicy,
+                                 initialScrollID: initialScrollID) { content }
+            .onChange(of: isPresented) { _, presented in
+                onPresentedChange?(presented)
+            }
+            .onDisappear {
+                if isPresented {
+                    isPresented = false
+                    onPresentedChange?(false)
+                }
+            }
     }
 }
 
@@ -132,6 +197,7 @@ struct NeiroMenuButton: View {
     var isLoading = false
     var centersLabel = false
     var trailingImage = false
+    var singleLineTruncated = false
     let action: () -> Void
     @Environment(\.neiroMenuAction) private var performAction
     @Environment(\.isEnabled) private var isEnabled
@@ -140,21 +206,24 @@ struct NeiroMenuButton: View {
 
     init(_ title: LocalizedStringKey, systemImage: String? = nil, isSelected: Bool? = nil,
          role: ButtonRole? = nil, isLoading: Bool = false, centersLabel: Bool = false, trailingImage: Bool = false,
-         action: @escaping () -> Void) {
+         singleLineTruncated: Bool = false, action: @escaping () -> Void) {
         self.init(title: .key(title), systemImage: systemImage, isSelected: isSelected, role: role,
-                  isLoading: isLoading, centersLabel: centersLabel, trailingImage: trailingImage, action: action)
+                  isLoading: isLoading, centersLabel: centersLabel, trailingImage: trailingImage,
+                  singleLineTruncated: singleLineTruncated, action: action)
     }
 
     /// 原样显示标题文本，不进行本地化查表。
     init(verbatim title: String, systemImage: String? = nil, isSelected: Bool? = nil,
          role: ButtonRole? = nil, isLoading: Bool = false, centersLabel: Bool = false, trailingImage: Bool = false,
-         action: @escaping () -> Void) {
+         singleLineTruncated: Bool = false, action: @escaping () -> Void) {
         self.init(title: .verbatim(title), systemImage: systemImage, isSelected: isSelected, role: role,
-                  isLoading: isLoading, centersLabel: centersLabel, trailingImage: trailingImage, action: action)
+                  isLoading: isLoading, centersLabel: centersLabel, trailingImage: trailingImage,
+                  singleLineTruncated: singleLineTruncated, action: action)
     }
 
     private init(title: Title, systemImage: String?, isSelected: Bool?, role: ButtonRole?,
-                 isLoading: Bool, centersLabel: Bool, trailingImage: Bool, action: @escaping () -> Void) {
+                 isLoading: Bool, centersLabel: Bool, trailingImage: Bool, singleLineTruncated: Bool,
+                 action: @escaping () -> Void) {
         self.title = title
         self.systemImage = systemImage
         self.isSelected = isSelected
@@ -162,6 +231,7 @@ struct NeiroMenuButton: View {
         self.isLoading = isLoading
         self.centersLabel = centersLabel
         self.trailingImage = trailingImage
+        self.singleLineTruncated = singleLineTruncated
         self.action = action
     }
 
@@ -182,8 +252,14 @@ struct NeiroMenuButton: View {
                             .frame(width: iconWidth, height: iconWidth)
                             .accessibilityHidden(true)
                     }
-                    titleText
-                        .fixedSize(horizontal: false, vertical: true)
+                    if singleLineTruncated {
+                        titleText
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        titleText
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .frame(maxWidth: centersLabel || isSelected == nil ? .infinity : nil,
                        alignment: centersLabel ? .center : .leading)
@@ -338,6 +414,7 @@ struct NeiroCompactMenuContent<Content: View>: View {
     var maximumHeight: CGFloat = .infinity
     var minimumWidth: CGFloat = NeiroMenuMetrics.minimumWidth
     var verticalPadding: CGFloat = 6
+    var initialScrollID: String? = nil
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -345,11 +422,19 @@ struct NeiroCompactMenuContent<Content: View>: View {
                               minimumWidth: 44, minimumHeight: 44) {
             ViewThatFits(in: .vertical) {
                 menuRows
-                ScrollView(.vertical) {
-                    menuRows
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        menuRows
+                    }
+                    .scrollIndicators(.hidden)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .task(id: initialScrollID) {
+                        guard let targetID = initialScrollID else { return }
+                        try? await Task.sleep(for: .milliseconds(16))
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(targetID, anchor: .center)
+                    }
                 }
-                .scrollIndicators(.hidden)
-                .scrollBounceBehavior(.basedOnSize)
             }
         }
     }
@@ -366,6 +451,8 @@ private struct NeiroCompactPopoverModifier<MenuContent: View>: ViewModifier {
     var preview: AnyView? = nil
     var presentationStyle = NeiroMenuPresentationStyle.anchored
     var appearance = NeiroMenuAppearance.standard
+    var sizePolicy = NeiroMenuSizePolicy.default
+    var initialScrollID: String? = nil
     @ViewBuilder let menuContent: MenuContent
 
     func body(content: Content) -> some View {
@@ -374,7 +461,8 @@ private struct NeiroCompactPopoverModifier<MenuContent: View>: ViewModifier {
                 GeometryReader { proxy in
                     let source = anchor.map { proxy[$0] } ?? CGRect(origin: .zero, size: proxy.size)
                     NeiroAnchoredMenuPresenter(isPresented: $isPresented, preview: preview,
-                                               presentationStyle: presentationStyle, appearance: appearance) { menuContent }
+                                               presentationStyle: presentationStyle, appearance: appearance,
+                                               sizePolicy: sizePolicy, initialScrollID: initialScrollID) { menuContent }
                         .frame(width: source.width, height: source.height)
                         .position(x: source.midX, y: source.midY)
                 }
@@ -420,9 +508,13 @@ extension View {
                                            preview: AnyView? = nil,
                                            presentationStyle: NeiroMenuPresentationStyle = .anchored,
                                            appearance: NeiroMenuAppearance = .standard,
+                                           sizePolicy: NeiroMenuSizePolicy = .default,
+                                           initialScrollID: String? = nil,
                                            @ViewBuilder content: () -> Content) -> some View {
         modifier(NeiroCompactPopoverModifier(isPresented: isPresented, preview: preview,
-                                             presentationStyle: presentationStyle, appearance: appearance, menuContent: content))
+                                             presentationStyle: presentationStyle, appearance: appearance,
+                                             sizePolicy: sizePolicy, initialScrollID: initialScrollID,
+                                             menuContent: content))
     }
 
     func neiroCompactContextMenu<Content: View>(onOpen: (() -> Void)? = nil,

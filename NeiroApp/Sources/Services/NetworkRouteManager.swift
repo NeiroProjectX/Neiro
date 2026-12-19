@@ -84,6 +84,7 @@ final class NetworkRouteManager {
     private var externalSiteTasks: [String: Task<Void, Never>] = [:]
     private var externalSiteGenerations: [String: UInt64] = [:]
     private static let externalProbeByteLimit = 64 * 1024
+    private static let externalProbeSniffLimit = 32 * 1024
 
     func isMeasuringExternalSite(_ id: String) -> Bool {
         measuringExternalSiteIDs.contains(id)
@@ -92,6 +93,17 @@ final class NetworkRouteManager {
     func clearExternalLatencies() {
         cancelExternalMeasurement()
         externalLatencies = [:]
+    }
+
+    /// 站点完成人机验证后清理此前缓存的失败测速，并在非批测状态下自动复测单站延迟。
+    func refreshVerifiedSiteLatencyIfFailed(_ siteID: String) {
+        guard let existing = externalLatencies[siteID], !existing.isOK else { return }
+        externalLatencies.removeValue(forKey: siteID)
+        guard !isMeasuringExternal, !isPureOfflineMode,
+              let site = ExternalSourcePingItem.allSites.first(where: { $0.id == siteID }) else {
+            return
+        }
+        measureExternalSite(site)
     }
 
     func startExternalMeasurement() {
@@ -163,37 +175,87 @@ final class NetworkRouteManager {
         }
     }
 
-    private nonisolated static func probeExternalSite(
+    /// 探测外部音源站点的实际连通性与往返延迟。
+    nonisolated static func probeExternalSite(
         _ site: ExternalSourcePingItem,
-        session: URLSession
+        session: URLSession,
+        channelOverride: ExternalSiteProbeChannel? = nil
     ) async -> (latency: TimeInterval, isOK: Bool)? {
         guard !Task.isCancelled,
               !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
             return nil
         }
+        let channel = channelOverride ?? ExternalSiteProbeChannel.channel(for: site.id)
         let start = CFAbsoluteTimeGetCurrent()
-        do {
-            var request = try ExternalSourceRequestFactory.makeGET(site.checkURL, accept: "text/html,*/*")
-            request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-            request.timeoutInterval = 8
-            let (bytes, response) = try await AppNetworkSessions.shared.current(session).bytes(for: request)
+
+        if let channel,
+           let preferred = try? await channel.performOriginGETIfPreferred(site.checkURL) {
             let elapsed = CFAbsoluteTimeGetCurrent() - start
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let isOK = (200..<400).contains(status) || status == 206
-            if let length = (response as? HTTPURLResponse)?.expectedContentLength,
-               length > Int64(externalProbeByteLimit) {
-                return (elapsed, false)
-            }
-            var received = 0
-            for try await _ in bytes {
-                received += 1
-                if received >= externalProbeByteLimit { break }
-            }
             guard !Task.isCancelled,
                   !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
                 return nil
             }
-            return (elapsed, isOK)
+            if isChallengeResponse(data: preferred.0, response: preferred.1) {
+                await channel.invalidateFallback()
+                return (elapsed, false)
+            }
+            let status = (preferred.1 as? HTTPURLResponse)?.statusCode ?? 0
+            return (elapsed, isSuccessHTTPStatus(status))
+        }
+
+        do {
+            var request: URLRequest
+            if let channel {
+                request = try await channel.makeRequest(site.checkURL)
+            } else {
+                request = try ExternalSourceRequestFactory.makeGET(site.checkURL, accept: "text/html,*/*")
+            }
+            request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            request.timeoutInterval = 8
+
+            let liveSession = try AppNetworkSessions.shared.current(session)
+            let delegate = channel?.makeRedirectDelegate()
+            let (bytes, response) = try await liveSession.bytes(for: request, delegate: delegate)
+
+            var prefixData = Data()
+            prefixData.reserveCapacity(4_096)
+            var received = 0
+            for try await byte in bytes {
+                if prefixData.count < externalProbeSniffLimit {
+                    prefixData.append(byte)
+                }
+                received += 1
+                // 读取上限仅用于控制探测流量；命中后提前中止拉流而不把整页 HTML 判作失败。
+                if received >= externalProbeByteLimit { break }
+            }
+
+            guard !Task.isCancelled,
+                  !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
+                return nil
+            }
+
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let hasChallenge = isChallengeResponse(data: prefixData, response: response)
+            if let channel, hasChallenge || status == 403 {
+                // 仅当用户已在对应站点完成过盾且原生连接被 TLS 指纹拦截时，才复用同指纹通道复核。
+                let fallbackStart = CFAbsoluteTimeGetCurrent()
+                if let fallback = try await channel.performFallbackIfVerified(site.checkURL) {
+                    let fallbackElapsed = CFAbsoluteTimeGetCurrent() - fallbackStart
+                    guard !Task.isCancelled,
+                          !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
+                        return nil
+                    }
+                    if isChallengeResponse(data: fallback.0, response: fallback.1) {
+                        await channel.invalidateFallback()
+                        return (fallbackElapsed, false)
+                    }
+                    let fallbackStatus = (fallback.1 as? HTTPURLResponse)?.statusCode ?? 0
+                    return (fallbackElapsed, isSuccessHTTPStatus(fallbackStatus))
+                }
+            }
+
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            return (elapsed, !hasChallenge && isSuccessHTTPStatus(status))
         } catch {
             guard !Task.isCancelled,
                   !UserDefaults.standard.bool(forKey: APIClient.pureOfflineModeKey) else {
@@ -202,6 +264,16 @@ final class NetworkRouteManager {
             let elapsed = CFAbsoluteTimeGetCurrent() - start
             return (elapsed, false)
         }
+    }
+
+    private nonisolated static func isSuccessHTTPStatus(_ status: Int) -> Bool {
+        (200..<400).contains(status) || status == 206
+    }
+
+    private nonisolated static func isChallengeResponse(data: Data, response: URLResponse) -> Bool {
+        if CloudflareBrowserChallenge.isRequired(response: response) { return true }
+        guard !data.isEmpty, let html = String(data: data, encoding: .utf8) else { return false }
+        return CloudflareBrowserChallenge.isRequired(response: response, html: html)
     }
 
     func cancelExternalMeasurement() {
@@ -257,6 +329,55 @@ struct ExternalSourcePingItem: Identifiable, Sendable {
         ExternalSourcePingItem(id: "japanese-asmr", name: "JAPANESE-ASMR", badgeText: "JA", checkURL: URL(string: "https://japaneseasmr.com")!),
         ExternalSourcePingItem(id: "asmr-hentai", name: "ASMR-HENTAI", badgeText: "AH", checkURL: URL(string: "https://asmrhentai.net")!),
         ExternalSourcePingItem(id: "asmrmoon", name: "ASMRMOON", badgeText: "MN", checkURL: URL(string: "https://asmrmoon.com")!),
-        ExternalSourcePingItem(id: "asmrgay", name: "ASMRGAY", badgeText: "AG", checkURL: URL(string: "https://www.asmrgay.com")!)
+        ExternalSourcePingItem(id: "asmrgay", name: "ASMRGAY", badgeText: "AG", checkURL: URL(string: "https://www.asmrgay.com")!),
+        ExternalSourcePingItem(id: "rainyasmr", name: "RAINYASMR", badgeText: "RA", checkURL: URL(string: "https://www.rainyasmr.com")!)
     ]
+}
+
+/// 持盾外源站点的请求构造与已验证同指纹回退适配器。
+struct ExternalSiteProbeChannel: Sendable {
+    let makeRequest: @Sendable (URL) async throws -> URLRequest
+    let makeRedirectDelegate: @Sendable () -> (any URLSessionTaskDelegate & Sendable)?
+    let performOriginGETIfPreferred: @Sendable (URL) async throws -> (Data, URLResponse)?
+    let performFallbackIfVerified: @Sendable (URL) async throws -> (Data, URLResponse)?
+    let invalidateFallback: @Sendable () async -> Void
+
+    static func channel(for siteID: String) -> ExternalSiteProbeChannel? {
+        switch siteID {
+        case "hentai-asmr":
+            return ExternalSiteProbeChannel(
+                makeRequest: { url in
+                    try await HentaiAsmrVerificationSession.shared.request(for: url, accept: "text/html,*/*")
+                },
+                makeRedirectDelegate: { HentaiAsmrRedirectDelegate() },
+                performOriginGETIfPreferred: { url in
+                    try await HentaiAsmrVerificationSession.shared.performOriginGETIfPreferred(url: url, accept: "text/html")
+                },
+                performFallbackIfVerified: { url in
+                    try await HentaiAsmrVerificationSession.shared.performWebKitFallbackIfVerified(url: url, accept: "text/html")
+                },
+                invalidateFallback: {
+                    await HentaiAsmrVerificationSession.shared.invalidateWebKitFallback()
+                }
+            )
+        case "japanese-asmr":
+            return ExternalSiteProbeChannel(
+                makeRequest: { url in
+                    try await JapaneseAsmrVerificationSession.shared.request(for: url)
+                },
+                makeRedirectDelegate: { JapaneseAsmrHTMLRedirectDelegate() },
+                performOriginGETIfPreferred: { url in
+                    try await JapaneseAsmrVerificationSession.shared.performOriginGETIfPreferred(url: url, accept: "text/html")
+                },
+                performFallbackIfVerified: { url in
+                    try await JapaneseAsmrVerificationSession.shared.performWebKitFallbackIfVerified(url: url, accept: "text/html")
+                },
+                invalidateFallback: {
+                    await JapaneseAsmrVerificationSession.shared.invalidateWebKitFallback()
+                }
+            )
+        default:
+            return nil
+        }
+    }
 }

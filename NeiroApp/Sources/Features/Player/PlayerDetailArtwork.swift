@@ -1,15 +1,20 @@
 import SwiftUI
 import UIKit
 
-/// 统一无远端封面时的站内兜底图选择（ASMRGay 展示裁剪居中的站点图标，其余回退 NeiroLogo）。
+/// 统一无远端封面时的站内兜底图选择（ASMRGay 与 RainyASMR 展示裁剪居中的站点图标，其余回退 NeiroLogo）。
 enum ExternalFallbackArtwork {
     static func assetName(for mount: SourceMountIdentity?) -> String {
-        guard let mount,
-              mount.providerID == ExternalSourceID.alistProvider,
-              mount.instanceID == ExternalSourceID.alistGayInstance else {
+        guard let mount, mount.providerID == ExternalSourceID.alistProvider else {
             return "NeiroLogo"
         }
-        return "AsmrGayLogo"
+        switch mount.instanceID {
+        case ExternalSourceID.alistGayInstance:
+            return "AsmrGayLogo"
+        case ExternalSourceID.alistRainyAsmrInstance:
+            return "RainyAsmrLogo"
+        default:
+            return "NeiroLogo"
+        }
     }
 
     static func image(for mount: SourceMountIdentity?) -> UIImage? {
@@ -21,6 +26,16 @@ enum ExternalFallbackArtwork {
             return image(for: mount)
         }
         if work.isLocalImported {
+            return UIImage(named: "NeiroLogo")
+        }
+        return nil
+    }
+
+    static func image(for track: AudioTrack) -> UIImage? {
+        if let mount = track.sourceMount {
+            return image(for: mount)
+        }
+        if track.mediaRoute.isLocal {
             return UIImage(named: "NeiroLogo")
         }
         return nil

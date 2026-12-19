@@ -81,11 +81,21 @@ final class PlayerTransitionVisibilityTests: XCTestCase {
         }
     }
 
+    private func waitFor(_ expected: PlayerPresentationPhase, on coordinator: PlayerPresentationCoordinator,
+                         timeout: Duration = .seconds(3)) async throws {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while (coordinator.phase != expected || coordinator.isAnimating) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(coordinator.phase, expected)
+        XCTAssertFalse(coordinator.isAnimating)
+    }
+
     func testCancelledDragAndInterruptedBounceKeepTheSameIntermediateVisibility() async throws {
         let coordinator = PlayerPresentationCoordinator()
         coordinator.reduceMotion = true
         coordinator.expand()
-        try await Task.sleep(for: .milliseconds(250))
+        try await waitFor(.expanded, on: coordinator)
         coordinator.updateVerticalDrag(effectiveY: 560, screenHeight: 800)
         XCTAssertEqual(coordinator.cardProgress, 0.3, accuracy: 0.0001)
         let before = coordinator.miniPlayerOpacity(cardProgress: 0.3, horizontalProgress: 0)
@@ -165,7 +175,7 @@ final class PlayerTransitionVisibilityTests: XCTestCase {
         let coordinator = PlayerPresentationCoordinator()
         coordinator.reduceMotion = true
         coordinator.expand()
-        try await Task.sleep(for: .milliseconds(250))
+        try await waitFor(.expanded, on: coordinator)
         for modal in [false, true] {
             let expanded = try geometry(progress: 1, modal: modal)
             let travel = expanded.verticalTravelDistance

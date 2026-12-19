@@ -35,14 +35,33 @@ final class HomeViewModel {
     /// workId → 封面 URL，供 WorkGrid 直接取用，避免每帧重复构造。
     private(set) var coverURLs: [Int: URL] = [:]
 
-    let api: AsmrAPI
+    private struct FeedMemorySnapshot {
+        let works: [Work]
+        let coverURLs: [Int: URL]
+        let currentPage: Int
+        let totalCount: Int
+        let pageSize: Int
+        let order: WorkOrder
+        let sort: WorkSort
+        let subtitle: Bool
+        let randomSeed: Int
+        let lastRequestedRandomSeed: Int
+    }
 
+    let api: AsmrAPI
+    var snapshotAccountKey: String?
+    private let snapshotStore: CatalogSnapshotStore?
+
+    private var cachedOnlineFeeds: [HomeFeed: FeedMemorySnapshot] = [:]
     private var requestGeneration = 0
     private var randomSeed = 21
     private var lastRequestedRandomSeed = 21
 
-    init(api: AsmrAPI, defaults: UserDefaults = .standard) {
+    init(api: AsmrAPI,
+         defaults: UserDefaults = .standard,
+         snapshotStore: CatalogSnapshotStore? = .shared) {
         self.api = api
+        self.snapshotStore = snapshotStore
         let savedOrder = InteractionPreferences.defaultHomeOrder(defaults: defaults)
         self.feed = InteractionPreferences.defaultHomeFeed(defaults: defaults)
         self.order = savedOrder
@@ -61,17 +80,20 @@ final class HomeViewModel {
     // MARK: - 分页
 
     /// 显式刷新随机排序时换批；翻页与调整每页数量沿用已成功加载的批次。
-    func loadFirst() async {
+    func loadFirst(bypassSnapshot: Bool = false) async {
         if feed == .local {
             reloadLocalWorks(page: 1)
             return
+        }
+        if bypassSnapshot {
+            cachedOnlineFeeds.removeValue(forKey: feed)
         }
         var seed = randomSeed
         if feed == .latest && order == .random {
             seed = WorkRandomSeed.next(after: lastRequestedRandomSeed)
             lastRequestedRandomSeed = seed
         }
-        await loadPage(1, seed: seed)
+        await loadPage(1, seed: seed, bypassSnapshot: bypassSnapshot)
     }
 
     /// 替换为指定页。分页控件先更新绑定，因此页码相同仍须请求。
@@ -123,12 +145,31 @@ final class HomeViewModel {
         reloadLocalWorks(page: 1)
     }
 
-    private func loadPage(_ page: Int, seed: Int) async {
+    private func loadPage(_ page: Int, seed: Int, bypassSnapshot: Bool = false) async {
         requestGeneration += 1
         let gen = requestGeneration
         isLoading = true
         error = nil
         currentPage = page
+        let requestedFeed = feed
+        let requestedOrder = order
+        let requestedSort = sort
+        let requestedSubtitle = subtitle
+        let requestedPageSize = pageSize
+        let snapshotKey = snapshotKey(
+            feed: requestedFeed,
+            order: requestedOrder,
+            sort: requestedSort,
+            subtitle: requestedSubtitle,
+            page: page,
+            pageSize: requestedPageSize
+        )
+        if !bypassSnapshot,
+           let snapshotKey,
+           let cachedResponse = snapshotStore?.homeSnapshot(for: snapshotKey) {
+            applyResponse(cachedResponse, syncSelfHostedPageSize: false)
+            hasLoadedOnce = true
+        }
         defer {
             if gen == requestGeneration { isLoading = false }
         }
@@ -139,6 +180,21 @@ final class HomeViewModel {
             randomSeed = seed
             applyResponse(resp)
             hasLoadedOnce = true
+            if let snapshotKey {
+                snapshotStore?.saveHomeSnapshot(resp, for: snapshotKey)
+                if resp.pagination.pageSize > 0, resp.pagination.pageSize != requestedPageSize {
+                    let serverPageSizeKey = CatalogSnapshotStore.HomeFeedKey(
+                        scopeKey: snapshotKey.scopeKey,
+                        feedRawValue: snapshotKey.feedRawValue,
+                        orderRawValue: snapshotKey.orderRawValue,
+                        sortRawValue: snapshotKey.sortRawValue,
+                        subtitleOnly: snapshotKey.subtitleOnly,
+                        page: snapshotKey.page,
+                        pageSize: resp.pagination.pageSize
+                    )
+                    snapshotStore?.saveHomeSnapshot(resp, for: serverPageSizeKey)
+                }
+            }
         } catch {
             guard gen == requestGeneration, !Task.isCancelled, !(error is CancellationError) else { return }
             self.error = NetworkErrorText.message(for: error)
@@ -160,26 +216,81 @@ final class HomeViewModel {
         await loadPage(1, seed: randomSeed)
     }
 
-    /// 同步切换频道：本地频道立即刷新本地库，常规在线频道清空旧列表并切入加载骨架（个性化频道由独立服务驱动）。
-    func beginFeedSwitch(_ newFeed: HomeFeed) {
-        guard feed != newFeed else { return }
+    /// 同步切换频道：优先从会话内存或磁盘快照瞬时恢复已加载频道，避免切回已浏览页签时闪现骨架占位；返回是否已由内存命中无需立即重载。
+    @discardableResult
+    func beginFeedSwitch(_ newFeed: HomeFeed) -> Bool {
+        guard feed != newFeed else { return true }
+        if (feed == .latest || feed == .popular), !isLoading, hasLoadedOnce, error == nil, !works.isEmpty {
+            cachedOnlineFeeds[feed] = FeedMemorySnapshot(
+                works: works,
+                coverURLs: coverURLs,
+                currentPage: currentPage,
+                totalCount: totalCount,
+                pageSize: pageSize,
+                order: order,
+                sort: sort,
+                subtitle: subtitle,
+                randomSeed: randomSeed,
+                lastRequestedRandomSeed: lastRequestedRandomSeed
+            )
+        }
         requestGeneration += 1
         feed = newFeed
         if newFeed == .local {
             reloadLocalWorks(page: 1)
-            return
+            return true
+        }
+        if newFeed == .personalized {
+            works = []
+            coverURLs = [:]
+            currentPage = 1
+            totalCount = 0
+            error = nil
+            isLoading = false
+            return true
+        }
+        if let cached = cachedOnlineFeeds[newFeed], cached.subtitle == subtitle {
+            works = cached.works
+            coverURLs = cached.coverURLs
+            currentPage = cached.currentPage
+            totalCount = cached.totalCount
+            pageSize = cached.pageSize
+            if newFeed == .latest {
+                order = cached.order
+                sort = cached.sort
+                randomSeed = cached.randomSeed
+                lastRequestedRandomSeed = cached.lastRequestedRandomSeed
+            }
+            error = nil
+            isLoading = false
+            hasLoadedOnce = true
+            return true
+        }
+        if let key = snapshotKey(feed: newFeed, order: order, sort: sort, subtitle: subtitle, page: 1, pageSize: pageSize),
+           let diskCached = snapshotStore?.homeSnapshot(for: key) {
+            works = []
+            coverURLs = [:]
+            currentPage = 1
+            totalCount = 0
+            applyResponse(diskCached, syncSelfHostedPageSize: false)
+            error = nil
+            isLoading = true
+            hasLoadedOnce = true
+            return false
         }
         works = []
         coverURLs = [:]
         currentPage = 1
         totalCount = 0
         error = nil
-        isLoading = newFeed != .personalized
+        isLoading = true
+        hasLoadedOnce = false
+        return false
     }
 
     func changeFeed(_ newFeed: HomeFeed) async {
-        beginFeedSwitch(newFeed)
-        if newFeed != .local {
+        let didRestore = beginFeedSwitch(newFeed)
+        if newFeed != .local && newFeed != .personalized && !didRestore {
             await loadFirst()
         }
     }
@@ -214,6 +325,7 @@ final class HomeViewModel {
     /// 会话身份变化时使在途请求失效，并清除旧结果。
     func resetForAccountChange(isAuthenticated: Bool) {
         requestGeneration += 1
+        cachedOnlineFeeds.removeAll()
         works = []
         coverURLs = [:]
         currentPage = 1
@@ -237,13 +349,48 @@ final class HomeViewModel {
 
     // MARK: - 内部
 
-    private func applyResponse(_ resp: WorksResponse) {
+    private func applyResponse(_ resp: WorksResponse, syncSelfHostedPageSize: Bool = true) {
         works = resp.works
         totalCount = resp.pagination.totalCount
-        if api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
+        if syncSelfHostedPageSize, api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
             pageSize = resp.pagination.pageSize
         }
         cacheCovers(for: resp.works)
+        if (feed == .latest || feed == .popular), !resp.works.isEmpty {
+            cachedOnlineFeeds[feed] = FeedMemorySnapshot(
+                works: works,
+                coverURLs: coverURLs,
+                currentPage: currentPage,
+                totalCount: totalCount,
+                pageSize: pageSize,
+                order: order,
+                sort: sort,
+                subtitle: subtitle,
+                randomSeed: randomSeed,
+                lastRequestedRandomSeed: lastRequestedRandomSeed
+            )
+        }
+    }
+
+    private func snapshotKey(
+        feed: HomeFeed,
+        order: WorkOrder,
+        sort: WorkSort,
+        subtitle: Bool,
+        page: Int,
+        pageSize: Int
+    ) -> CatalogSnapshotStore.HomeFeedKey? {
+        guard feed != .local, feed != .personalized, order != .random else { return nil }
+        let scope = CatalogSnapshotStore.scopeKey(for: api.client, accountKey: snapshotAccountKey)
+        return CatalogSnapshotStore.HomeFeedKey(
+            scopeKey: scope,
+            feedRawValue: feed.rawValue,
+            orderRawValue: order.rawValue,
+            sortRawValue: sort.rawValue,
+            subtitleOnly: subtitle,
+            page: page,
+            pageSize: pageSize
+        )
     }
 
     // MARK: - 封面缓存

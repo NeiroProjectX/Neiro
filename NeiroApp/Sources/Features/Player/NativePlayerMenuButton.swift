@@ -14,13 +14,18 @@ struct ExternalWorkLinks {
     /// 外源身份独立于作品页地址；来源未提供链接时也不能回退站内路由。
     var sourcePageURL: URL? = nil
     var isExternalSource = false
+    var isSelfHostedSource = false
+    var selfHostedBaseURL: URL? = nil
 
     /// 虚拟 ID 起点；落在该区间的整数 ID 必然是外部音源分配，不得构造 asmr.one 链接。
     static let externalIDFloor = 1_000_000_000
 
-    /// 构造规范作品链接：外源返回其站点页；合法音声编号使用短路由；其余退回内部作品 ID。
+    /// 构造规范作品链接：外源返回其站点页，自建源使用自身服务器基址，其余使用 asmr.one 作品页。
     var canonicalURL: URL? {
         if isExternalSource { return Self.webURL(sourcePageURL) }
+        if isSelfHostedSource {
+            return Self.selfHostedWorkURL(baseURL: selfHostedBaseURL, workID: workID, sourcePageURL: sourcePageURL)
+        }
         guard permitsAsmrOneLink else { return nil }
         let did = displayID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let rj = ExternalRJPattern.normalized(did) {
@@ -33,6 +38,9 @@ struct ExternalWorkLinks {
     /// 按完整来源字段构造作品链接，字段不足时退回内部作品 ID。
     var canonicalURLFull: URL? {
         if isExternalSource { return Self.webURL(sourcePageURL) }
+        if isSelfHostedSource {
+            return Self.selfHostedWorkURL(baseURL: selfHostedBaseURL, workID: workID, sourcePageURL: sourcePageURL)
+        }
         guard permitsAsmrOneLink else { return nil }
         let did = displayID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let short = Self.normalizedSourceId(did) {
@@ -47,7 +55,18 @@ struct ExternalWorkLinks {
     }
 
     private var permitsAsmrOneLink: Bool {
-        !isExternalSource && (workID ?? 0) < Self.externalIDFloor
+        !isExternalSource && !isSelfHostedSource && (workID ?? 0) < Self.externalIDFloor
+    }
+
+    private static func selfHostedWorkURL(baseURL: URL?, workID: Int?, sourcePageURL: URL?) -> URL? {
+        if let explicit = webURL(sourcePageURL) {
+            return explicit
+        }
+        guard let base = webURL(baseURL) else { return nil }
+        if let wid = workID, wid > 0 {
+            return base.appendingPathComponent("work/\(wid)")
+        }
+        return base
     }
 
     private static func webURL(_ url: URL?) -> URL? {
@@ -79,7 +98,8 @@ struct ExternalWorkLinks {
            let url = Self.webURL(URL(string: value)) {
             return url
         }
-        guard isExternalSource, let code = ExternalRJPattern.normalizedCatalogCode(displayID ?? "") else { return nil }
+        guard isExternalSource || isSelfHostedSource,
+              let code = ExternalRJPattern.normalizedCatalogCode(displayID ?? "") else { return nil }
         let site: String
         switch code.prefix(2) {
         case "VJ": site = "pro"
@@ -102,6 +122,10 @@ struct PlayerMenuSnapshot: Equatable {
     var sourcePageURL: URL? = nil
     var isExternalSource = false
     var isLocalSource = false
+    var isSelfHostedSource = false
+    var selfHostedBaseURL: URL? = nil
+    var isFromDirectoryTree = false
+    var blocksWorkDetailNavigation = false
     var detailLoadError: String? = nil
     var hasAudioChapters = false
 
@@ -109,41 +133,71 @@ struct PlayerMenuSnapshot: Equatable {
         ExternalWorkLinks(workID: workID, displayID: displayID,
                           sourceURLString: sourceURLString,
                           sourcePageURL: sourcePageURL,
-                          isExternalSource: isExternalSource || isLocalSource)
+                          isExternalSource: isExternalSource || isLocalSource,
+                          isSelfHostedSource: isSelfHostedSource,
+                          selfHostedBaseURL: selfHostedBaseURL)
     }
     var canonicalURL: URL? { isLocalSource ? nil : links.canonicalURL }
     var dlsiteURL: URL? { links.dlsiteURL }
-    var canViewDetail: Bool { hasCurrentWork || (isExternalSource && detailLoadError != nil) }
+    var canViewDetail: Bool {
+        !isFromDirectoryTree && !blocksWorkDetailNavigation && (hasCurrentWork || (isExternalSource && detailLoadError != nil))
+    }
     var canCopy: Bool { canonicalURL != nil }
     var canShare: Bool { canonicalURL != nil }
     var canOpenDLSite: Bool { dlsiteURL != nil }
 
     /// 分享使用当前音轨已经确认的挂载信息，不依赖再次联网加载详情。
-    static func current(track: AudioTrack?, work: Work?, detailLoadError: String? = nil) -> Self {
+    static func current(
+        track: AudioTrack?,
+        work: Work?,
+        detailLoadError: String? = nil,
+        selfHostedBaseURL: URL? = nil
+    ) -> Self {
         let request = PlayerWorkRequest(track: track)
         let matchingWork = work.flatMap { request?.matches($0) == true ? $0 : nil }
+        let isDirectoryTrack = track?.isFromDirectoryTree == true
         if request?.isLocalSource == true {
             return Self(workID: track?.workId,
                         displayID: matchingWork?.sourceId ?? track?.sourceId,
                         sourceURLString: nil,
                         hasCurrentWork: matchingWork != nil,
                         isLocalSource: true,
+                        isFromDirectoryTree: isDirectoryTrack,
                         detailLoadError: detailLoadError)
         }
         if request?.isExternalSource == true {
             return Self(workID: track?.workId,
-                        displayID: track?.sourceMount?.catalogRJ,
-                        sourceURLString: nil,
+                        displayID: matchingWork?.sourceMount?.catalogRJ ?? track?.sourceMount?.catalogRJ ?? track?.sourceId,
+                        sourceURLString: matchingWork?.sourceUrl,
                         hasCurrentWork: matchingWork != nil,
-                        sourcePageURL: track?.sourceMount?.sourcePageURL,
+                        sourcePageURL: matchingWork?.sourceMount?.sourcePageURL ?? track?.sourceMount?.sourcePageURL,
                         isExternalSource: true,
+                        isFromDirectoryTree: isDirectoryTrack,
                         detailLoadError: detailLoadError,
                         hasAudioChapters: SourceAudioChaptersRequest(work: matchingWork, track: track) != nil)
         }
+        let isSelfHosted = (track?.mediaRoute.isSelfHosted == true) || (selfHostedBaseURL != nil)
+        let resolvedCatalogCode = matchingWork?.sourceId ?? track?.sourceId
+        let effectiveSelfHostedDisplayID: String? = {
+            if let sid = resolvedCatalogCode?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                return sid
+            }
+            if let wid = track?.workId, Work.isRealCatalogIdentity(workID: wid, sourceId: nil) {
+                return String(format: "RJ%08d", wid)
+            }
+            return nil
+        }()
+        let isCatalogSelfHosted = matchingWork?.hasRealRJ
+            ?? Work.isRealCatalogIdentity(workID: track?.workId, sourceId: resolvedCatalogCode)
+        let blocksDetail = isDirectoryTrack || (isSelfHosted && !isCatalogSelfHosted)
         return Self(workID: track?.workId,
-                    displayID: matchingWork?.displayId,
+                    displayID: matchingWork?.displayId ?? effectiveSelfHostedDisplayID ?? track?.sourceId,
                     sourceURLString: matchingWork?.sourceUrl,
-                    hasCurrentWork: matchingWork != nil)
+                    hasCurrentWork: matchingWork != nil,
+                    isSelfHostedSource: isSelfHosted,
+                    selfHostedBaseURL: selfHostedBaseURL,
+                    isFromDirectoryTree: isDirectoryTrack,
+                    blocksWorkDetailNavigation: blocksDetail)
     }
 
     var accessibilityValueString: String {
@@ -206,12 +260,14 @@ struct NativePlayerMenuButton: View {
             if let onManageSubtitles {
                 NeiroMenuButton("选择字幕", systemImage: "captions.bubble", action: onManageSubtitles)
             }
-            NeiroMenuButton(snapshot.detailLoadError == nil ? LocalizedStringKey("查看作品页面") : LocalizedStringKey("重试加载作品页面"),
-                            systemImage: "arrow.up.forward.app") {
-                onViewDetail()
+            if !snapshot.blocksWorkDetailNavigation && !snapshot.isFromDirectoryTree {
+                NeiroMenuButton(snapshot.detailLoadError == nil ? LocalizedStringKey("查看作品页面") : LocalizedStringKey("重试加载作品页面"),
+                                systemImage: "arrow.up.forward.app") {
+                    onViewDetail()
+                }
+                .disabled(!snapshot.canViewDetail)
             }
-            .disabled(!snapshot.canViewDetail)
-            if !snapshot.isExternalSource && snapshot.hasCurrentWork, let onExportPoster {
+            if !snapshot.isExternalSource && !snapshot.isFromDirectoryTree && !snapshot.blocksWorkDetailNavigation && snapshot.hasCurrentWork, let onExportPoster {
                 NeiroMenuButton("生成海报", systemImage: "photo.artframe") {
                     onExportPoster()
                 }

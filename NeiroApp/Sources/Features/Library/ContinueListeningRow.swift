@@ -18,6 +18,7 @@ struct ContinueListeningSection: View {
     @State private var menuLoader = SnapshotWorkMenuLoader()
     @State private var showLogin = false
     @State private var hasStartedPlaybackInScope = false
+    @State private var purgedStaleWorkIDs: Set<Int> = []
     @State private var blockError: String?
     private let player = AudioPlayerService.shared
 
@@ -64,7 +65,12 @@ struct ContinueListeningSection: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
             hasStartedPlaybackInScope = false
+            purgedStaleWorkIDs.removeAll()
             Task { await load() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .selfHostedCatalogRefreshed)) { _ in
+            guard SelfHostedServerStore.shared.isSelfHostedActive else { return }
+            Task { await load(revalidateRemoteWorks: true) }
         }
         .sheet(isPresented: $showLogin) {
             LoginView()
@@ -85,13 +91,30 @@ struct ContinueListeningSection: View {
 
     private var resolvedBlocklist: BlocklistStore { blocklist ?? .shared }
 
+    /// 判断一条历史记录是否有资格在当前模式下展示于「继续收听」：
+    /// 本地导入作品始终保留；自建模式下保留具备真实 RJ/VJ/BJ 番号或经典 Kikoeru 6~8 位作品 ID 的记录。
+    nonisolated static func isEligibleForContinueListening(
+        _ record: WorkPlaybackHistoryRecord,
+        isSelfHosted: Bool,
+        hasLocalRecord: Bool
+    ) -> Bool {
+        let isLocalSnapshot = record.workID < 0 || (record.lastTrackHash ?? "").hasPrefix("local/")
+        if isLocalSnapshot {
+            return hasLocalRecord
+        }
+        guard isSelfHosted else { return true }
+        return Work.isRealCatalogIdentity(workID: record.workID, sourceId: record.sourceID)
+    }
+
     private var visibleRecords: [WorkPlaybackHistoryRecord] {
+        let isSelfHosted = SelfHostedServerStore.shared.isSelfHostedActive
         let activeFiltered = records.filter { record in
-            let isLocalSnapshot = record.workID < 0 || (record.lastTrackHash ?? "").hasPrefix("local/")
-            if isLocalSnapshot && LocalAudioLibraryStore.shared.record(forWorkID: record.workID) == nil {
-                return false
-            }
-            return true
+            let hasLocal = LocalAudioLibraryStore.shared.record(forWorkID: record.workID) != nil
+            return Self.isEligibleForContinueListening(
+                record,
+                isSelfHosted: isSelfHosted,
+                hasLocalRecord: hasLocal
+            )
         }
         if resolvedBlocklist.temporarilyRevealsBlocked { return Array(activeFiltered.prefix(4)) }
         let filtered = activeFiltered.filter { record in
@@ -239,7 +262,7 @@ struct ContinueListeningSection: View {
 
     // MARK: - 加载
 
-    private func load() async {
+    private func load(revalidateRemoteWorks: Bool = false) async {
         if player.isPlaybackSessionActive {
             hasStartedPlaybackInScope = true
         }
@@ -265,12 +288,35 @@ struct ContinueListeningSection: View {
         switch result {
         case .success(let r):
             records = r
+            if SelfHostedServerStore.shared.isSelfHostedActive {
+                let staleWorkIDs = r.compactMap { record -> Int? in
+                    let isLocalSnapshot = record.workID < 0 || (record.lastTrackHash ?? "").hasPrefix("local/")
+                    guard !isLocalSnapshot,
+                          record.workID > 0,
+                          !Work.isRealCatalogIdentity(workID: record.workID, sourceId: record.sourceID),
+                          !purgedStaleWorkIDs.contains(record.workID) else { return nil }
+                    return record.workID
+                }
+                if !staleWorkIDs.isEmpty {
+                    purgedStaleWorkIDs.formUnion(staleWorkIDs)
+                    Task {
+                        for staleID in staleWorkIDs {
+                            _ = await AudioPlayerService.shared.privacyClearWork(workID: staleID)
+                        }
+                    }
+                }
+            }
             let visible = visibleRecords
             if visible.isEmpty {
                 status = .hiddenEmpty
             } else {
                 status = .content
-                menuLoader.prefetchWorks(visible, api: api, review: review)
+                menuLoader.prefetchWorks(
+                    visible,
+                    api: api,
+                    review: review,
+                    forceRevalidate: revalidateRemoteWorks || SelfHostedServerStore.shared.isSelfHostedActive
+                )
             }
         case .failure:
             status = .error
@@ -818,6 +864,9 @@ struct PlaybackHistoryWorkDestination: View {
             work = loaded
             status = .loaded
         } catch {
+            if error.isWorkNotFoundAPIError {
+                await AudioPlayerService.shared.purgeDeletedServerWork(workID: workID, api: api)
+            }
             guard Self.shouldApplyResult(generation: gen, currentGeneration: loadGeneration, isCancelled: Task.isCancelled) else { return }
             status = .error
         }
@@ -932,11 +981,12 @@ final class SnapshotWorkMenuLoader {
         coverReloadTokens[workID, default: 0]
     }
 
-    /// 预热续播栏完整作品缓存，确保长按预览优先命中共用卡片形态，离线或失败时保持静默。
+    /// 预热续播栏完整作品缓存，确保长按预览优先命中共用卡片形态；若服务端返回 404/410 则静默清理已删除作品的本机残留。
     func prefetchWorks(
         _ records: [WorkPlaybackHistoryRecord],
         api: AsmrAPI?,
-        review: UserReviewService?
+        review: UserReviewService?,
+        forceRevalidate: Bool = false
     ) {
         let activeIDs = Set(records.map(\.workID))
         for (id, task) in prefetchTasks where !activeIDs.contains(id) {
@@ -950,26 +1000,37 @@ final class SnapshotWorkMenuLoader {
                 continue
             }
             guard workID > 0 else { continue }
-            if workCache[workID] != nil { continue }
-            if let playerCached = playerCachedWork(workID) {
-                workCache[workID] = playerCached
-                recordSnapshotWork(playerCached)
-                review?.hydrate(from: playerCached)
-                continue
+            if !forceRevalidate {
+                if workCache[workID] != nil { continue }
+                if let playerCached = playerCachedWork(workID) {
+                    workCache[workID] = playerCached
+                    recordSnapshotWork(playerCached)
+                    review?.hydrate(from: playerCached)
+                    continue
+                }
             }
             guard let api, prefetchTasks[workID] == nil else { continue }
             prefetchTasks[workID] = Task { @MainActor [weak self] in
                 defer { self?.prefetchTasks.removeValue(forKey: workID) }
-                guard let work = try? await api.getWork(id: workID), !Task.isCancelled else { return }
-                self?.workCache[workID] = work
-                self?.cachePlayerWork(work)
-                self?.recordSnapshotWork(work)
-                review?.hydrate(from: work)
+                do {
+                    let work = try await api.getWork(id: workID)
+                    guard !Task.isCancelled else { return }
+                    self?.workCache[workID] = work
+                    self?.cachePlayerWork(work)
+                    self?.recordSnapshotWork(work)
+                    review?.hydrate(from: work)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if error.isWorkNotFoundAPIError {
+                        self?.workCache.removeValue(forKey: workID)
+                        await AudioPlayerService.shared.purgeDeletedServerWork(workID: workID, api: api)
+                    }
+                }
             }
         }
     }
 
-    /// 刷新续播作品封面磁盘缓存与完整详情；与主站作品卡片「刷新作品」保持一致。
+    /// 刷新续播作品封面磁盘缓存与完整详情；若服务端确认作品已移除（404/410），自动清理该作品本机记录。
     func refreshWork(
         record: WorkPlaybackHistoryRecord,
         api: AsmrAPI?,
@@ -1007,13 +1068,22 @@ final class SnapshotWorkMenuLoader {
             await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "main"), sourceContext: imageContext)
             await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: imageContext)
             let sessionRevision = auth.sessionRevision
-            if let fresh = try? await api.getWork(id: targetID), !Task.isCancelled {
+            do {
+                let fresh = try await api.getWork(id: targetID)
+                guard !Task.isCancelled else { return }
                 self?.workCache[targetID] = fresh
                 self?.cachePlayerWork(fresh)
                 if !auth.isSelfHostedCloudSession, auth.state == .authenticated, auth.sessionRevision == sessionRevision {
                     self?.recordSnapshotWork(fresh)
                 }
                 review?.hydrate(from: fresh)
+            } catch {
+                guard !Task.isCancelled else { return }
+                if error.isWorkNotFoundAPIError {
+                    self?.workCache.removeValue(forKey: targetID)
+                    await AudioPlayerService.shared.purgeDeletedServerWork(workID: targetID, api: api)
+                    return
+                }
             }
             if auth.isCloudAuthenticated, !Task.isCancelled {
                 await library.loadFavouriteStatus(workID: targetID)
