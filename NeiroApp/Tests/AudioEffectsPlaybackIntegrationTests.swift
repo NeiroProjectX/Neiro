@@ -171,6 +171,7 @@ final class AudioEffectsPlaybackIntegrationTests: XCTestCase {
         let replacement = try XCTUnwrap(harness.player.currentItem)
         XCTAssertFalse(replacement === fixture.item)
         XCTAssertEqual(harness.service.playbackGeneration, generation)
+        XCTAssertTrue(harness.player.seekTargets.isEmpty, "起播 0 秒回落原生流不应注入多余 zero seek")
         let replacementTask = try await preparationTask(in: harness, for: replacement)
         let replacementTracks = try await replacement.asset.loadTracks(withMediaType: .audio)
         let replacementTrack = try XCTUnwrap(replacementTracks.first)

@@ -51,6 +51,18 @@ struct SourceRequestContext: Hashable, Sendable {
     }
 }
 
+extension APIOriginRoute {
+    /// 生成与来源路由匹配的请求头上下文，避免跨站切源后携带错误的站点 Referer 或自建凭证。
+    var sourceRequestContext: SourceRequestContext {
+        switch self {
+        case .official:
+            return .asmrOne
+        case .selfHosted(let routeOverride):
+            return .selfHosted(headers: routeOverride.additionalHeaders)
+        }
+    }
+}
+
 /// 同一图片 URL 在不同来源上下文中必须重新加载，并使用各自的缓存。
 struct SourceImageRequest: Hashable, Sendable {
     let url: URL?

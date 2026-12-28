@@ -24,7 +24,6 @@ struct AudioTypePreferencesView: View {
     @State private var currentDragTranslationY: CGFloat = 0
     @State private var rowFrames: [String: CGRect] = [:]
     @State private var lastSwapTimestamp: TimeInterval = 0
-    @GestureState private var isReorderGestureActive = false
 
     private static let reorderCoordinateSpace = "neiro.audioFormat.reorderArea"
 
@@ -53,9 +52,6 @@ struct AudioTypePreferencesView: View {
         .scrollDisabled(draggedFormat != nil)
         .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
         .transparentHeader(.secondary, NeiroLocalization.string("音频偏好")) { dismiss() }
-        .onChange(of: isReorderGestureActive) { _, isActive in
-            if !isActive { resetDragState() }
-        }
         .onDisappear { resetDragState() }
     }
 
@@ -158,7 +154,19 @@ struct AudioTypePreferencesView: View {
             .zIndex(isDragging ? 100 : 0)
             .animation(.spring(response: 0.22, dampingFraction: 0.86), value: formats)
             .animation(.easeOut(duration: 0.16), value: isDragging)
-            .gesture(reorderGesture(for: format))
+            .scrollSafeLongPressReorder(
+                isEnabled: formats.count > 1,
+                minimumPressDuration: 0.22,
+                onDragBegan: {
+                    beginDragIfNeeded(for: format)
+                },
+                onDragChanged: { translationY in
+                    updateDragTranslation(translationY, for: format)
+                },
+                onDragEnded: {
+                    resetDragState()
+                }
+            )
     }
 
     private func formatRow(index: Int, format: String, isDragging: Bool) -> some View {
@@ -181,24 +189,6 @@ struct AudioTypePreferencesView: View {
                 .strokeBorder(isDragging ? NeiroTheme.accentCrimson.opacity(0.65) : NeiroTheme.hairline, lineWidth: isDragging ? 1 : 0.5)
         }
         .contentShape(Rectangle())
-    }
-
-    private func reorderGesture(for format: String) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.22)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.reorderCoordinateSpace)))
-            .updating($isReorderGestureActive) { _, active, _ in
-                active = true
-            }
-            .onChanged { value in
-                guard case .second(true, let dragValue) = value else { return }
-                beginDragIfNeeded(for: format)
-                if let dragValue {
-                    updateDragTranslation(dragValue.translation.height, for: format)
-                }
-            }
-            .onEnded { _ in
-                resetDragState()
-            }
     }
 
     private func beginDragIfNeeded(for format: String) {

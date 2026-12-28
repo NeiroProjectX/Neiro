@@ -56,24 +56,12 @@ struct LibraryView: View {
         ScrollView {
             VStack(spacing: 24) {
                 profileHeader
-                if !resolvedExternalSettings.isHomeExternalActive {
+                if isViewingExternalLibrary {
+                    ExternalContinueListeningSection()
+                    libraryHistoryCard
+                } else if selfHostedStore.activeServer != nil || !resolvedExternalSettings.isHomeExternalActive {
                     ContinueListeningSection()
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("收藏与历史")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(NeiroTheme.textSecondary)
-                            .padding(.horizontal, 4)
-                        VStack(spacing: 0) {
-                            favouritesRow
-                            Divider().padding(.leading, 54)
-                            myProgressRow
-                            Divider().padding(.leading, 54)
-                            playlistsRow
-                            Divider().padding(.leading, 54)
-                            statisticsRow
-                        }
-                        .neiroCardSurface(cornerRadius: 12)
-                    }
+                    libraryHistoryCard
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Text("播放设置")
@@ -157,13 +145,25 @@ struct LibraryView: View {
             avatarError = nil
         }
         .navigationDestination(isPresented: $showFavourites) {
-            FavouritesView()
+            if isViewingExternalLibrary {
+                ExternalFavouritesView()
+            } else {
+                FavouritesView()
+            }
         }
         .navigationDestination(isPresented: $showMyProgress) {
-            MyProgressView()
+            if isViewingExternalLibrary {
+                ExternalMyProgressView()
+            } else {
+                MyProgressView()
+            }
         }
         .navigationDestination(isPresented: $showPlaylists) {
-            PlaylistsView()
+            if isViewingExternalLibrary {
+                LocalPersonalPlaylistsView(scope: .external)
+            } else {
+                PlaylistsView()
+            }
         }
         .navigationDestination(isPresented: $showAbout) {
             AboutView()
@@ -172,7 +172,11 @@ struct LibraryView: View {
             RuntimeLogView()
         }
         .navigationDestination(isPresented: $showStatistics) {
-            ListeningStatisticsView()
+            if isViewingExternalLibrary {
+                ExternalListeningStatisticsView()
+            } else {
+                ListeningStatisticsView()
+            }
         }
         .navigationDestination(isPresented: $showPreferences) {
             PreferencesView()
@@ -189,6 +193,29 @@ struct LibraryView: View {
         }
     }
 
+
+    private var isViewingExternalLibrary: Bool {
+        selfHostedStore.activeServer == nil && resolvedExternalSettings.isHomeExternalActive
+    }
+
+    private var libraryHistoryCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("收藏与历史")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .padding(.horizontal, 4)
+            VStack(spacing: 0) {
+                favouritesRow
+                Divider().padding(.leading, 54)
+                myProgressRow
+                Divider().padding(.leading, 54)
+                playlistsRow
+                Divider().padding(.leading, 54)
+                statisticsRow
+            }
+            .neiroCardSurface(cornerRadius: 12)
+        }
+    }
 
     @ViewBuilder
     private var profileHeader: some View {
@@ -285,16 +312,13 @@ struct LibraryView: View {
 
     private func externalWebsiteHeader(_ providerID: String) -> some View {
         let _ = avatarStore.avatarRevision
+        let extStore = ExternalPersonalLibraryStore.shared
         let siteAvatar = avatarStore.exositeAvatar(preferredLegacyProviderID: providerID)
-        let siteName = ExternalSourceID.displayName(for: providerID)
-        let subtitleText: String = {
-            if let siteID = ExternalSourceID.pingSiteID(for: providerID),
-               let ping = NetworkRouteManager.shared.externalLatencies[siteID],
-               ping.isOK {
-                return "\(siteName) · \(EndpointSettingsPresentation.latencyText(ping.latency))"
-            }
-            return siteName
-        }()
+        let siteCode = ExternalSourceID.twoLetterCode(for: providerID)
+        let summaryText = AccountSummaryFormatter.compactSubtitle(
+            seconds: extStore.totalExternalListeningSeconds,
+            ownedPlaylistCount: extStore.playlists(for: .external).count
+        )
         return VStack(spacing: 8) {
             HStack(spacing: 14) {
                 Button {
@@ -329,7 +353,7 @@ struct LibraryView: View {
                         .font(.headline)
                         .foregroundStyle(NeiroTheme.textPrimary)
                         .lineLimit(1)
-                    Text(verbatim: subtitleText)
+                    Text(verbatim: "\(siteCode) · \(summaryText)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(NeiroTheme.textTertiary)
                         .lineLimit(1)
@@ -991,11 +1015,14 @@ struct LibraryView: View {
         .accessibilityLabel("收听统计")
     }
 
-    /// 仅在账户或自建服收藏入口就绪时允许进入，避免缺少标识时发起无效请求。
+    /// 仅在账户、自建服或本机外源入口就绪时允许进入，避免缺少标识时发起无效请求。
     private var favouritesRow: some View {
-        let enabled = auth.isCloudAuthenticated && (selfHostedStore.isSelfHostedActive || library.likedPlaylistId != nil)
+        let enabled = isViewingExternalLibrary
+            || (auth.isCloudAuthenticated && (selfHostedStore.isSelfHostedActive || library.likedPlaylistId != nil))
         return Button {
-            if auth.isCloudAuthenticated {
+            if isViewingExternalLibrary {
+                showFavourites = true
+            } else if auth.isCloudAuthenticated {
                 if !selfHostedStore.isSelfHostedActive && library.likedPlaylistId == nil {
                     Task { await library.ensureSynced() }
                 } else {
@@ -1031,9 +1058,9 @@ struct LibraryView: View {
         .accessibilityValue(NeiroLocalization.string(enabled ? "可进入" : "暂不可用"))
     }
 
-    /// 评价进度由云端或当前自建服务器同步，独立于本地播放位置。
+    /// 评价进度由本机外源、云端或当前自建服务器维护，独立于播放位置。
     private var myProgressRow: some View {
-        let enabled = auth.isCloudAuthenticated
+        let enabled = isViewingExternalLibrary || auth.isCloudAuthenticated
         return Button {
             if enabled {
                 showMyProgress = true
@@ -1069,7 +1096,7 @@ struct LibraryView: View {
     }
 
     private var playlistsRow: some View {
-        let enabled = auth.isCloudAuthenticated
+        let enabled = isViewingExternalLibrary || auth.isCloudAuthenticated
         return Button {
             if enabled {
                 showPlaylists = true

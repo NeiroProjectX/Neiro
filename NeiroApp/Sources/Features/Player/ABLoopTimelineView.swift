@@ -87,6 +87,7 @@ struct ABLoopTimelineView: View {
     @State private var draggingEndpoint: SliceLoopEndpoint?
     @State private var scrubbingTrack: Bool = false
     @State private var scrubSession = TimelineScrubSession()
+    @State private var smoothedProgress: Double = 0
 
     // MARK: - 布局常量
     private let idleTrackHeight: CGFloat = 5
@@ -118,7 +119,8 @@ struct ABLoopTimelineView: View {
     private let endpointAccessibilityHeight: CGFloat = 36
 
     private var currentProgress: Double {
-        let raw = min(max(0, dragRatio ?? progress), 1)
+        let base = dragRatio ?? smoothedProgress
+        let raw = min(max(0, base), 1)
         guard let sliceRatio else { return raw }
         return min(max(raw, sliceRatio.start), sliceRatio.end)
     }
@@ -153,15 +155,54 @@ struct ABLoopTimelineView: View {
         .frame(height: interactionHeight)
         // 外部状态切换（切轨/服务清空/looping→idle）取消当前手势时，统一释放本地 gesture state。
         // 同一 gesture 的 body 重算不会触发此 onChange，因此不会反复清理。
+        .onAppear {
+            snapSmoothedProgress(to: progress)
+        }
+        .onChange(of: progress) { _, newValue in
+            advanceSmoothedProgress(to: newValue)
+        }
+        .onChange(of: dragRatio) { _, newDrag in
+            guard let newDrag else { return }
+            snapSmoothedProgress(to: newDrag)
+        }
         .onChange(of: uiState) { _, _ in
             resetGestureState()
         }
         .onChange(of: gestureResetID) { _, _ in
             // 外部 service reset 即使不改变 uiState（例如 idle→idle）也必须清理内部手势状态。
             resetGestureState()
+            snapSmoothedProgress(to: progress)
         }
         .onDisappear {
             resetGestureState()
+        }
+    }
+
+    private func snapSmoothedProgress(to target: Double) {
+        let clamped = min(max(0, target), 1)
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            smoothedProgress = clamped
+        }
+    }
+
+    private func advanceSmoothedProgress(to target: Double) {
+        let clamped = min(max(0, target), 1)
+        if scrubbingTrack || draggingEndpoint != nil || dragRatio != nil {
+            snapSmoothedProgress(to: clamped)
+            return
+        }
+        if PillProgressTrackGeometry.isSmallContinuousAdvance(
+            from: smoothedProgress,
+            to: clamped,
+            duration: duration > 0 ? duration : nil
+        ) {
+            withAnimation(.linear(duration: 0.48)) {
+                smoothedProgress = clamped
+            }
+        } else {
+            snapSmoothedProgress(to: clamped)
         }
     }
 
@@ -409,12 +450,33 @@ struct ABLoopTimelineView: View {
     }
 }
 
-/// 使流线进度条在按下拖动与 A-B 循环切换时按帧插值加粗/收窄。
+/// 胶囊型细条进度几何与连续推进判定工具，消除极小进度在左圆弧端产生的锐利竖切边。
+enum PillProgressTrackGeometry {
+    static func clampedWidth(rawWidth: CGFloat, trackWidth: CGFloat, trackHeight: CGFloat) -> CGFloat {
+        guard trackWidth > 0, trackHeight > 0, rawWidth > 0 else { return 0 }
+        return min(trackWidth, max(trackHeight, rawWidth))
+    }
+
+    static func pillRect(rawWidth: CGFloat, trackWidth: CGFloat, trackHeight: CGFloat, midY: CGFloat) -> CGRect {
+        let width = clampedWidth(rawWidth: rawWidth, trackWidth: trackWidth, trackHeight: trackHeight)
+        guard width > 0 else { return .zero }
+        return CGRect(x: 0, y: midY - trackHeight / 2, width: width, height: trackHeight)
+    }
+
+    static func isSmallContinuousAdvance(from previous: Double, to current: Double, duration: Double?) -> Bool {
+        let delta = current - previous
+        guard delta > 0 else { return false }
+        let threshold = duration.map { max(0.02, 2.5 / max($0, 1)) } ?? 0.02
+        return delta <= threshold
+    }
+}
+
+/// 使流线进度条在按下拖动、A-B 循环切换与连续播放推进时按帧平滑插值。
 private struct TimelineAnimatableCanvas: View, Animatable {
     let trackWidth: CGFloat
     var trackHeight: CGFloat
     let loopHighlightHeight: CGFloat
-    let currentProgress: Double
+    var currentProgress: Double
     let bufferedProgress: Double
     let sliceRatio: (start: Double, end: Double)?
     let accentColor: Color
@@ -423,9 +485,12 @@ private struct TimelineAnimatableCanvas: View, Animatable {
     let playedGradient: Gradient?
     let isDark: Bool
 
-    var animatableData: CGFloat {
-        get { trackHeight }
-        set { trackHeight = newValue }
+    var animatableData: AnimatablePair<CGFloat, Double> {
+        get { AnimatablePair(trackHeight, currentProgress) }
+        set {
+            trackHeight = newValue.first
+            currentProgress = newValue.second
+        }
     }
 
     var body: some View {
@@ -433,20 +498,36 @@ private struct TimelineAnimatableCanvas: View, Animatable {
             let midY = size.height / 2
             let progressPx = min(max(currentProgress, 0), 1) * trackWidth
             let bufferedPx = max(progressPx, min(max(bufferedProgress, 0), 1) * trackWidth)
+            let outerRect = CGRect(x: 0, y: midY - trackHeight / 2, width: max(0, trackWidth), height: trackHeight)
+            let outerPath = Path(roundedRect: outerRect, cornerRadius: trackHeight / 2)
 
-            drawSegment(ctx: ctx, x: 0, width: trackWidth, midY: midY,
-                        color: trackColor.opacity(isDark ? 0.24 : 0.45))
-            if bufferedPx > 0 {
-                drawSegment(ctx: ctx, x: 0, width: bufferedPx, midY: midY, color: bufferColor)
+            if trackWidth > 0 {
+                ctx.fill(outerPath, with: .color(trackColor.opacity(isDark ? 0.24 : 0.45)))
             }
-            if progressPx > 0 {
-                let rect = CGRect(x: 0, y: midY - trackHeight / 2, width: progressPx, height: trackHeight)
-                let path = Path(roundedRect: rect, cornerRadius: trackHeight / 2)
-                if let playedGradient {
-                    ctx.fill(path, with: .linearGradient(playedGradient, startPoint: .zero,
-                                                         endPoint: CGPoint(x: progressPx, y: 0)))
-                } else {
-                    ctx.fill(path, with: .color(trackColor))
+            ctx.drawLayer { layer in
+                layer.clip(to: outerPath)
+                if bufferedPx > 0 {
+                    let bufferedRect = PillProgressTrackGeometry.pillRect(
+                        rawWidth: bufferedPx, trackWidth: trackWidth, trackHeight: trackHeight, midY: midY
+                    )
+                    if !bufferedRect.isEmpty {
+                        layer.fill(Path(roundedRect: bufferedRect, cornerRadius: trackHeight / 2),
+                                   with: .color(bufferColor))
+                    }
+                }
+                if progressPx > 0 {
+                    let playedRect = PillProgressTrackGeometry.pillRect(
+                        rawWidth: progressPx, trackWidth: trackWidth, trackHeight: trackHeight, midY: midY
+                    )
+                    if !playedRect.isEmpty {
+                        let path = Path(roundedRect: playedRect, cornerRadius: trackHeight / 2)
+                        if let playedGradient {
+                            layer.fill(path, with: .linearGradient(playedGradient, startPoint: .zero,
+                                                                   endPoint: CGPoint(x: playedRect.maxX, y: 0)))
+                        } else {
+                            layer.fill(path, with: .color(trackColor))
+                        }
+                    }
                 }
             }
 
@@ -464,11 +545,5 @@ private struct TimelineAnimatableCanvas: View, Animatable {
                 ctx.stroke(capsule, with: .color(accentColor.opacity(isDark ? 0.72 : 0.5)), lineWidth: 1)
             }
         }
-    }
-
-    private func drawSegment(ctx: GraphicsContext, x: CGFloat, width: CGFloat, midY: CGFloat, color: Color) {
-        guard width > 0 else { return }
-        let rect = CGRect(x: x, y: midY - trackHeight / 2, width: width, height: trackHeight)
-        ctx.fill(Path(roundedRect: rect, cornerRadius: trackHeight / 2), with: .color(color))
     }
 }

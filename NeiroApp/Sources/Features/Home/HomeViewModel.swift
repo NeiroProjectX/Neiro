@@ -8,6 +8,8 @@ import SwiftUI
 final class HomeViewModel {
     var works: [Work] = []
     var isLoading: Bool = false
+    /// 命中本地快照后在后台静默刷新的标记，避免已展示页面整块变暗闪烁。
+    private(set) var isRefreshingFromSnapshot = false
     var error: String?
 
     /// 区分尚未请求与请求结束后的空列表，失败也算已加载。
@@ -34,6 +36,13 @@ final class HomeViewModel {
 
     /// workId → 封面 URL，供 WorkGrid 直接取用，避免每帧重复构造。
     private(set) var coverURLs: [Int: URL] = [:]
+    /// 列表整页显式刷新代数，下传至每张卡片以穿透磁盘/内存缓存重拉封面。
+    private(set) var coverReloadToken: Int = 0
+    private var itemCoverReloadTokens: [Int: Int] = [:]
+
+    func coverReloadToken(for work: Work) -> Int {
+        coverReloadToken &+ (itemCoverReloadTokens[work.id] ?? 0)
+    }
 
     private struct FeedMemorySnapshot {
         let works: [Work]
@@ -41,6 +50,7 @@ final class HomeViewModel {
         let currentPage: Int
         let totalCount: Int
         let pageSize: Int
+        let serverForcedPageSize: Int?
         let order: WorkOrder
         let sort: WorkSort
         let subtitle: Bool
@@ -50,9 +60,13 @@ final class HomeViewModel {
 
     let api: AsmrAPI
     var snapshotAccountKey: String?
+    private let defaults: UserDefaults
     private let snapshotStore: CatalogSnapshotStore?
 
     private var cachedOnlineFeeds: [HomeFeed: FeedMemorySnapshot] = [:]
+    private var preferredPageSize: Int
+    private var lastServerForcedPageSize: Int?
+    private var lastCoverBaseURL: URL?
     private var requestGeneration = 0
     private var randomSeed = 21
     private var lastRequestedRandomSeed = 21
@@ -61,12 +75,15 @@ final class HomeViewModel {
          defaults: UserDefaults = .standard,
          snapshotStore: CatalogSnapshotStore? = .shared) {
         self.api = api
+        self.defaults = defaults
         self.snapshotStore = snapshotStore
         let savedOrder = InteractionPreferences.defaultHomeOrder(defaults: defaults)
+        let defaultSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
         self.feed = InteractionPreferences.defaultHomeFeed(defaults: defaults)
         self.order = savedOrder
         self.sort = InteractionPreferences.defaultHomeSort(for: savedOrder, defaults: defaults)
-        self.pageSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
+        self.pageSize = defaultSize
+        self.preferredPageSize = defaultSize
         self.subtitle = InteractionPreferences.defaultSubtitleOnly(defaults: defaults)
         self.density = InteractionPreferences.cardTagDensity(defaults: defaults)
     }
@@ -96,6 +113,26 @@ final class HomeViewModel {
         await loadPage(1, seed: seed, bypassSnapshot: bypassSnapshot)
     }
 
+    /// 翻页确认时同步置入加载骨架或本地快照，确保置顶与状态切换落在同一渲染事务，消除先闪出旧页顶部再跳骨架。
+    func beginPageTransition(to page: Int) {
+        let target = min(max(1, page), totalPages)
+        if feed == .local {
+            reloadLocalWorks(page: target)
+            return
+        }
+        error = nil
+        currentPage = target
+        isLoading = true
+        if let key = snapshotKey(feed: feed, order: order, sort: sort, subtitle: subtitle, page: target, pageSize: pageSize),
+           let cachedResponse = snapshotStore?.homeSnapshot(for: key) {
+            applyResponse(cachedResponse, syncSelfHostedPageSize: false)
+            isRefreshingFromSnapshot = true
+            hasLoadedOnce = true
+        } else {
+            isRefreshingFromSnapshot = false
+        }
+    }
+
     /// 替换为指定页。分页控件先更新绑定，因此页码相同仍须请求。
     func goToPage(_ page: Int) async {
         let target = min(max(1, page), totalPages)
@@ -106,9 +143,63 @@ final class HomeViewModel {
         await loadPage(target, seed: randomSeed)
     }
 
+    /// 显式刷新当前所在页（不跳回第一页）：穿透列表与单作品详情接口缓存，同时清理作用域快照与本页封面缓存。
+    func reloadCurrentPage(bypassSnapshot: Bool = true) async {
+        if feed == .local {
+            reloadLocalWorks(page: currentPage)
+            return
+        }
+        let targetPage = max(1, currentPage)
+        if bypassSnapshot {
+            cachedOnlineFeeds.removeValue(forKey: feed)
+            let scope = CatalogSnapshotStore.scopeKey(for: api.client, accountKey: snapshotAccountKey)
+            snapshotStore?.clearScope(scopeKey: scope)
+            await invalidateCoverCaches(for: works)
+            guard !Task.isCancelled else { return }
+            let nextTokenStep = (itemCoverReloadTokens.values.max() ?? 0) &+ 1
+            coverReloadToken &+= nextTokenStep
+            itemCoverReloadTokens.removeAll()
+        }
+        await loadPage(targetPage, seed: randomSeed, bypassSnapshot: bypassSnapshot)
+    }
+
+    /// 将详情页刚刚显式刷新过的完整元数据同步回当前列表卡片，保持返回列表后信息一致。
+    func applyRefreshedWork(_ updated: Work) {
+        itemCoverReloadTokens[updated.id, default: 0] &+= 1
+        if let index = works.firstIndex(where: { $0.id == updated.id }) {
+            works[index] = updated
+            coverURLs[updated.id] = api.coverURL(workId: updated.id, type: "main")
+        }
+        if let snapshot = cachedOnlineFeeds[feed],
+           let index = snapshot.works.firstIndex(where: { $0.id == updated.id }) {
+            var nextWorks = snapshot.works
+            nextWorks[index] = updated
+            cachedOnlineFeeds[feed] = FeedMemorySnapshot(
+                works: nextWorks,
+                coverURLs: snapshot.coverURLs,
+                currentPage: snapshot.currentPage,
+                totalCount: snapshot.totalCount,
+                pageSize: snapshot.pageSize,
+                serverForcedPageSize: snapshot.serverForcedPageSize,
+                order: snapshot.order,
+                sort: snapshot.sort,
+                subtitle: snapshot.subtitle,
+                randomSeed: snapshot.randomSeed,
+                lastRequestedRandomSeed: snapshot.lastRequestedRandomSeed
+            )
+        }
+    }
+
     /// 从本地作品库同步刷新列表与本地封面，不发起网络请求。
     func reloadLocalWorks(page: Int? = nil) {
         requestGeneration += 1
+        if let forced = lastServerForcedPageSize, pageSize == forced {
+            pageSize = preferredPageSize
+            lastServerForcedPageSize = nil
+        } else if pageSize > 0 {
+            preferredPageSize = pageSize
+            lastServerForcedPageSize = nil
+        }
         let items = LocalAudioLibraryStore.shared.sortedWorkItems(
             order: localOrder,
             sort: localSort,
@@ -149,8 +240,13 @@ final class HomeViewModel {
         requestGeneration += 1
         let gen = requestGeneration
         isLoading = true
+        isRefreshingFromSnapshot = false
         error = nil
         currentPage = page
+        if pageSize > 0, pageSize != lastServerForcedPageSize {
+            preferredPageSize = pageSize
+            lastServerForcedPageSize = nil
+        }
         let requestedFeed = feed
         let requestedOrder = order
         let requestedSort = sort
@@ -168,15 +264,30 @@ final class HomeViewModel {
            let snapshotKey,
            let cachedResponse = snapshotStore?.homeSnapshot(for: snapshotKey) {
             applyResponse(cachedResponse, syncSelfHostedPageSize: false)
+            isRefreshingFromSnapshot = true
             hasLoadedOnce = true
         }
         defer {
-            if gen == requestGeneration { isLoading = false }
+            if gen == requestGeneration {
+                isLoading = false
+                isRefreshingFromSnapshot = false
+            }
         }
         do {
-            let resp = try await fetchFeed(page: page, seed: seed)
+            var resp = try await fetchFeed(page: page, seed: seed, ignoresLocalCache: bypassSnapshot)
             guard gen == requestGeneration else { return }
             try Task.checkCancellation()
+            if bypassSnapshot && api.client.isSelfHostedActive && !resp.works.isEmpty {
+                let refreshedWorks = await refreshSelfHostedWorkDetails(in: resp.works)
+                guard gen == requestGeneration else { return }
+                try Task.checkCancellation()
+                resp = WorksResponse(works: refreshedWorks, pagination: resp.pagination)
+            }
+            if bypassSnapshot && !resp.works.isEmpty {
+                await invalidateCoverCaches(for: resp.works)
+                guard gen == requestGeneration else { return }
+                try Task.checkCancellation()
+            }
             randomSeed = seed
             applyResponse(resp)
             hasLoadedOnce = true
@@ -209,6 +320,8 @@ final class HomeViewModel {
     func changePageSize(_ size: Int) async {
         guard size > 0 else { return }
         pageSize = size
+        preferredPageSize = size
+        lastServerForcedPageSize = nil
         if feed == .local {
             reloadLocalWorks(page: 1)
             return
@@ -227,6 +340,7 @@ final class HomeViewModel {
                 currentPage: currentPage,
                 totalCount: totalCount,
                 pageSize: pageSize,
+                serverForcedPageSize: lastServerForcedPageSize,
                 order: order,
                 sort: sort,
                 subtitle: subtitle,
@@ -255,6 +369,7 @@ final class HomeViewModel {
             currentPage = cached.currentPage
             totalCount = cached.totalCount
             pageSize = cached.pageSize
+            lastServerForcedPageSize = cached.serverForcedPageSize
             if newFeed == .latest {
                 order = cached.order
                 sort = cached.sort
@@ -275,6 +390,7 @@ final class HomeViewModel {
             applyResponse(diskCached, syncSelfHostedPageSize: false)
             error = nil
             isLoading = true
+            isRefreshingFromSnapshot = true
             hasLoadedOnce = true
             return false
         }
@@ -284,6 +400,7 @@ final class HomeViewModel {
         totalCount = 0
         error = nil
         isLoading = true
+        isRefreshingFromSnapshot = false
         hasLoadedOnce = false
         return false
     }
@@ -295,14 +412,16 @@ final class HomeViewModel {
         }
     }
 
-    private func fetchFeed(page: Int, seed: Int) async throws -> WorksResponse {
+    private func fetchFeed(page: Int, seed: Int, ignoresLocalCache: Bool = false) async throws -> WorksResponse {
         let sub = subtitle ? 1 : 0
         switch feed {
         case .latest:
             return try await api.getWorks(page: page, pageSize: pageSize,
-                                          order: order, sort: sort, subtitle: sub, seed: seed)
+                                          order: order, sort: sort, subtitle: sub, seed: seed,
+                                          ignoresLocalCache: ignoresLocalCache)
         case .popular:
-            return try await api.getPopularWorks(page: page, pageSize: pageSize, subtitle: sub)
+            return try await api.getPopularWorks(page: page, pageSize: pageSize, subtitle: sub,
+                                                 ignoresLocalCache: ignoresLocalCache)
         case .personalized, .local:
             // 个性化与本地频道各自使用独立通道，此处不发起替代查询。
             return WorksResponse(works: [],
@@ -322,7 +441,7 @@ final class HomeViewModel {
         await changeSort(order: order, sort: order.sortOnSelection(from: sort))
     }
 
-    /// 会话身份变化时使在途请求失效，并清除旧结果。
+    /// 会话或数据源身份变化时使在途请求失效，清除旧结果并恢复默认每页条数，防止自建服分页上限污染其他源。
     func resetForAccountChange(isAuthenticated: Bool) {
         requestGeneration += 1
         cachedOnlineFeeds.removeAll()
@@ -330,8 +449,15 @@ final class HomeViewModel {
         coverURLs = [:]
         currentPage = 1
         totalCount = 0
+        let defaultSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
+        pageSize = defaultSize
+        preferredPageSize = defaultSize
+        lastServerForcedPageSize = nil
+        itemCoverReloadTokens.removeAll()
+        lastCoverBaseURL = nil
         error = nil
         isLoading = false
+        isRefreshingFromSnapshot = false
         hasLoadedOnce = false
         if order.requiresAccount && !isAuthenticated {
             order = .createdAt
@@ -350,12 +476,15 @@ final class HomeViewModel {
     // MARK: - 内部
 
     private func applyResponse(_ resp: WorksResponse, syncSelfHostedPageSize: Bool = true) {
+        let currentBaseURL = api.client.effectiveBaseURL
         works = resp.works
         totalCount = resp.pagination.totalCount
+        cacheCovers(for: resp.works)
+        lastCoverBaseURL = currentBaseURL
         if syncSelfHostedPageSize, api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
+            lastServerForcedPageSize = resp.pagination.pageSize
             pageSize = resp.pagination.pageSize
         }
-        cacheCovers(for: resp.works)
         if (feed == .latest || feed == .popular), !resp.works.isEmpty {
             cachedOnlineFeeds[feed] = FeedMemorySnapshot(
                 works: works,
@@ -363,6 +492,7 @@ final class HomeViewModel {
                 currentPage: currentPage,
                 totalCount: totalCount,
                 pageSize: pageSize,
+                serverForcedPageSize: lastServerForcedPageSize,
                 order: order,
                 sort: sort,
                 subtitle: subtitle,
@@ -395,10 +525,19 @@ final class HomeViewModel {
 
     // MARK: - 封面缓存
 
+    private func invalidateCoverCaches(for targets: [Work]) async {
+        await api.invalidateWorkCoverCaches(for: targets, existingCoverURLs: coverURLs)
+    }
+
+    private func refreshSelfHostedWorkDetails(in sourceWorks: [Work]) async -> [Work] {
+        await api.refreshSelfHostedWorkDetails(in: sourceWorks)
+    }
+
     private func cacheCovers(for works: [Work]) {
         for work in works {
-            if coverURLs[work.id] == nil {
-                coverURLs[work.id] = api.coverURL(workId: work.id, type: "main")
+            let url = api.coverURL(workId: work.id, type: "main")
+            if coverURLs[work.id] != url {
+                coverURLs[work.id] = url
             }
         }
     }

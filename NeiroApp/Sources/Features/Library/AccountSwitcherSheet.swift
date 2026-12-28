@@ -708,7 +708,12 @@ struct AccountSwitcherSheet: View {
         .compactMap { $0 }
         .first { ExternalSourceID.allProviderIDs.contains($0) }
         ?? ExternalSourceID.defaultProviderID
-        let siteDomain = ExternalSourceID.displayName(for: preferredProviderID)
+        let extStore = ExternalPersonalLibraryStore.shared
+        let siteCode = ExternalSourceID.twoLetterCode(for: preferredProviderID)
+        let summaryText = AccountSummaryFormatter.compactSubtitle(
+            seconds: extStore.totalExternalListeningSeconds,
+            ownedPlaylistCount: extStore.playlists(for: .external).count
+        )
         let isActive = resolvedExternalSettings.isHomeExternalActive
         let avatarImage = avatarStore.exositeAvatar(preferredLegacyProviderID: preferredProviderID)
 
@@ -747,8 +752,8 @@ struct AccountSwitcherSheet: View {
                     .font(.headline)
                     .foregroundStyle(NeiroTheme.textPrimary)
                     .lineLimit(1)
-                Text(String(format: NeiroLocalization.string("外部音源 · %@"), siteDomain))
-                    .font(.caption)
+                Text(verbatim: "\(siteCode) · \(summaryText)")
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(NeiroTheme.textSecondary)
                     .lineLimit(1)
             }

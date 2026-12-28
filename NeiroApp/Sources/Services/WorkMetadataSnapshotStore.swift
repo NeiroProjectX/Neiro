@@ -10,10 +10,10 @@ final class WorkMetadataSnapshotStore {
     /// 与播放数据清理通知对齐：全量清理时不带 `workID` 键。
     static let clearedNotification = Notification.Name("neiro.playbackDataCleared")
 
-    static let maximumEntries = 8_000
-    static let currentLineVersion = 1
-    static let maximumFileBytes = 32 * 1024 * 1024
-    static let maximumStaleDays = 180
+    nonisolated static let maximumEntries = 8_000
+    nonisolated static let currentLineVersion = 1
+    nonisolated static let maximumFileBytes = 32 * 1024 * 1024
+    nonisolated static let maximumStaleDays = 180
 
     private(set) var diagnostic: String?
 
@@ -87,14 +87,14 @@ final class WorkMetadataSnapshotStore {
 
     // MARK: - 读取
 
-    private struct ReadResult {
+    private struct ReadResult: Sendable {
         /// `nil` 表示文件存在但无法安全读取：调用方必须保持只读，**不得**用空表覆盖。
         let entries: [Int: WorkTasteMetadata]?
         let failure: String?
     }
 
     /// 逐行解析；坏行跳过并累计计数，不阻断其余条目。
-    private static func readEntries(at url: URL, decoder: JSONDecoder) -> ReadResult {
+    private nonisolated static func readEntries(at url: URL, decoder: JSONDecoder) -> ReadResult {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return ReadResult(entries: [:], failure: nil)
         }
@@ -116,12 +116,12 @@ final class WorkMetadataSnapshotStore {
     }
 
     /// 行信封包装类型，包含版本号与负载。
-    private struct LineEnvelope: Codable {
+    private struct LineEnvelope: Codable, Sendable {
         let v: Int
         let payload: WorkTasteMetadata
     }
 
-    private static func decodeLines(_ data: Data, decoder: JSONDecoder) -> [Int: WorkTasteMetadata] {
+    private nonisolated static func decodeLines(_ data: Data, decoder: JSONDecoder) -> [Int: WorkTasteMetadata] {
         var result: [Int: WorkTasteMetadata] = [:]
         for line in data.split(separator: 0x0A) where !line.isEmpty {
             let record: WorkTasteMetadata?
@@ -174,6 +174,10 @@ final class WorkMetadataSnapshotStore {
     }
 
     var count: Int { entries.count }
+
+    var allRecords: [WorkTasteMetadata] {
+        entries.values.sorted { $0.workID < $1.workID }
+    }
 
     func metadata(forWorkID workID: Int) -> WorkTasteMetadata? { entries[workID] }
 
@@ -234,6 +238,76 @@ final class WorkMetadataSnapshotStore {
         pruneIfNeeded(now: metadata.updatedAt)
         if shouldPersist { persist(at: metadata.updatedAt) }
         return true
+    }
+
+    /// 批量合入备份还原的作品画像元数据，仅刷新缺失或更新时间更晚的记录，全部合并后统一落盘一次。
+    @discardableResult
+    func mergeRestored(_ records: [WorkTasteMetadata], overwriteExisting: Bool = false) -> Int {
+        if overwriteExisting {
+            entries.removeAll()
+            isDirty = true
+        }
+        var inserted = 0
+        for record in records where record.hasTasteContent {
+            if let existing = entries[record.workID], existing.updatedAt >= record.updatedAt {
+                continue
+            }
+            entries[record.workID] = record
+            inserted += 1
+        }
+        if overwriteExisting || inserted > 0 {
+            let now = records.map(\.updatedAt).max() ?? Date()
+            pruneIfNeeded(now: now)
+            isDirty = true
+            persist(at: now)
+        }
+        return inserted
+    }
+
+    /// 跨作用域无损读写辅助：供全量备份与恢复在不切换全局单例的前提下导出或写入隔离目录的画像文件。
+    nonisolated static func readMetadataRecords(inDirectory directory: URL) -> [WorkTasteMetadata] {
+        let targetURL = directory.appendingPathComponent("work_metadata_v1.jsonl", isDirectory: false)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let loaded = readEntries(at: targetURL, decoder: decoder).entries else { return [] }
+        return loaded.values.sorted { $0.workID < $1.workID }
+    }
+
+    nonisolated static func writeMetadataRecords(
+        _ records: [WorkTasteMetadata],
+        toDirectory directory: URL,
+        overwriteExisting: Bool
+    ) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let targetURL = directory.appendingPathComponent("work_metadata_v1.jsonl", isDirectory: false)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var merged: [Int: WorkTasteMetadata] = overwriteExisting
+            ? [:]
+            : (readEntries(at: targetURL, decoder: decoder).entries ?? [:])
+        for record in records where record.hasTasteContent {
+            if let existing = merged[record.workID], existing.updatedAt >= record.updatedAt {
+                continue
+            }
+            merged[record.workID] = record
+        }
+        guard !merged.isEmpty || overwriteExisting else { return }
+        if merged.isEmpty {
+            try? fm.removeItem(at: targetURL)
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var payload = Data()
+        for record in merged.values.sorted(by: { $0.workID < $1.workID }) {
+            guard var line = try? encoder.encode(LineEnvelope(v: Self.currentLineVersion, payload: record)) else { continue }
+            line.append(0x0A)
+            payload.append(line)
+        }
+        guard payload.count <= Self.maximumFileBytes else { return }
+        try? payload.write(to: targetURL, options: .atomic)
     }
 
     /// 仅清除诊断提示，保留内存与磁盘画像缓存。

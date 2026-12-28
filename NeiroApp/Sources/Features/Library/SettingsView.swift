@@ -15,6 +15,21 @@ final class SettingsPresentation {
         request = session
     }
 
+    func presentExternalDirectory(_ jump: ExternalDirectoryJumpTarget) {
+        if presentedSession == nil {
+            let session = SettingsNavigationSession()
+            session.pendingExternalDirectoryJump = jump
+            presentedSession = session
+            request = session
+        } else {
+            presentedSession?.path = NavigationPath()
+            presentedSession?.pendingExternalDirectoryJump = nil
+            request?.pendingExternalDirectoryJump = nil
+            presentedSession?.pendingExternalDirectoryJump = jump
+            request?.pendingExternalDirectoryJump = jump
+        }
+    }
+
     func didDismiss() {
         presentedSession?.reset()
         presentedSession = nil
@@ -27,10 +42,12 @@ final class SettingsPresentation {
 final class SettingsNavigationSession: Identifiable {
     let id = UUID()
     var path = NavigationPath()
+    var pendingExternalDirectoryJump: ExternalDirectoryJumpTarget?
     let floatingPanel = FloatingPanelCoordinator()
 
     func reset() {
         path = NavigationPath()
+        pendingExternalDirectoryJump = nil
         floatingPanel.dismiss()
     }
 }
@@ -42,6 +59,10 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack(path: $session.path) {
             LibraryView(isPresentedInSheet: true)
+                .navigationDestination(item: $session.pendingExternalDirectoryJump) { jump in
+                    ExternalSourcesView(initialDirectoryJump: jump)
+                        .environment(\.sourceRequestContext, .external)
+                }
         }
         .tint(NeiroTheme.accentText)
         .modalMiniPlayer()

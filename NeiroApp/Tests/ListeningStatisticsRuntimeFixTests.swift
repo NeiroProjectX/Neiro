@@ -35,7 +35,8 @@ final class ListeningStatisticsRuntimeFixTests: XCTestCase {
         let snap = ListeningSummarySnapshot(
             durationSeconds: 3600, workCount: 5, trackCount: 42,
             activeDayCount: 3, coverURL: url,
-            featuredWorkID: 42, featuredTitle: "作品A", featuredCircle: "社团X")
+            featuredWorkID: 42, featuredTitle: "作品A", featuredCircle: "社团X",
+            fallbackSiteCode: "RA")
         XCTAssertEqual(snap.durationSeconds, 3600)
         XCTAssertEqual(snap.workCount, 5)
         XCTAssertEqual(snap.trackCount, 42)
@@ -44,13 +45,15 @@ final class ListeningStatisticsRuntimeFixTests: XCTestCase {
         XCTAssertEqual(snap.featuredWorkID, 42)
         XCTAssertEqual(snap.featuredTitle, "作品A")
         XCTAssertEqual(snap.featuredCircle, "社团X")
-        // 默认 coverURL/featured 全 nil（无记录态）
+        XCTAssertEqual(snap.fallbackSiteCode, "RA")
+        // 默认 coverURL/featured/fallbackSiteCode 全 nil（无记录态）
         let snapNoCover = ListeningSummarySnapshot(
             durationSeconds: 0, workCount: 0, trackCount: 0, activeDayCount: 0)
         XCTAssertNil(snapNoCover.coverURL)
         XCTAssertNil(snapNoCover.featuredWorkID)
         XCTAssertNil(snapNoCover.featuredTitle)
         XCTAssertNil(snapNoCover.featuredCircle)
+        XCTAssertNil(snapNoCover.fallbackSiteCode)
     }
 
     // MARK: - 独立紧凑删除命中
@@ -196,7 +199,7 @@ final class ListeningStatisticsRuntimeFixTests: XCTestCase {
             "RJ01474424"
         )
 
-        let noSource = ListeningSessionRecord(from: ListeningSession(
+        let smallSelfHosted = ListeningSessionRecord(from: ListeningSession(
             sessionID: "s2", workID: 16572, trackHash: nil, trackTitle: "",
             startedAt: now, endedAt: nil, listenSeconds: 60, isClosed: true,
             revision: 1, createdAt: now, updatedAt: now,
@@ -204,8 +207,20 @@ final class ListeningStatisticsRuntimeFixTests: XCTestCase {
             lastActiveAt: now, trackCount: 1, completed: false, statisticalDay: "2026-12-06", artworkURL: ""
         ))
         XCTAssertEqual(
-            SummaryFeaturedSelector.resolvedSourceCode(featuredWorkID: 16572, records: [noSource]),
-            "RJ016572"
+            SummaryFeaturedSelector.resolvedSourceCode(featuredWorkID: 16572, records: [smallSelfHosted]),
+            "#16572"
+        )
+
+        let noSourceCatalog = ListeningSessionRecord(from: ListeningSession(
+            sessionID: "s3", workID: 654321, trackHash: nil, trackTitle: "",
+            startedAt: now, endedAt: nil, listenSeconds: 60, isClosed: true,
+            revision: 1, createdAt: now, updatedAt: now,
+            workTitle: "Work3", circleName: "Circle", sourceID: "",
+            lastActiveAt: now, trackCount: 1, completed: false, statisticalDay: "2026-12-06", artworkURL: ""
+        ))
+        XCTAssertEqual(
+            SummaryFeaturedSelector.resolvedSourceCode(featuredWorkID: 654321, records: [noSourceCatalog]),
+            "RJ654321"
         )
         XCTAssertNil(SummaryFeaturedSelector.resolvedSourceCode(featuredWorkID: nil, records: [withSource]))
     }
@@ -939,12 +954,14 @@ final class ListeningStatisticsRuntimeFixTests: XCTestCase {
                       "statisticsRow 入口应保留")
     }
 
-    /// StatisticsView 含数据管理区 + 确认 message（源码守护）。
+    /// StatisticsView 含顶部橡皮擦清空入口 + 确认 message（源码守护）。
     func testStatisticsViewHasDataManagementAndConfirmMessage() throws {
         let source = try sourceFile(relativeToNeiroApp: "Sources/Features/Library/Statistics/ListeningStatisticsView.swift")
         let withoutComments = withoutComments(source)
-        XCTAssertTrue(withoutComments.contains("dataManagementSection"),
-                      "应有 dataManagementSection")
+        XCTAssertTrue(withoutComments.contains("Image(systemName: \"eraser\")"),
+                      "应有顶部橡皮擦清空入口")
+        XCTAssertTrue(withoutComments.contains("清空本机数据"),
+                      "应有清空本机数据无障碍标识")
         // 清空操作通过 AudioPlayerService.shared.privacyClearAll 执行。
         XCTAssertTrue(withoutComments.contains("privacyClearAll()"),
                       "应调用 AudioPlayerService.shared.privacyClearAll")

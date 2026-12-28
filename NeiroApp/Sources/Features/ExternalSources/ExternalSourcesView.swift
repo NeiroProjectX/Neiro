@@ -1,15 +1,71 @@
 import Foundation
 import SwiftUI
 
+/// 从外源收藏、进度或歌单点击文件树单首曲目时直达目标目录与定位轨。
+struct ExternalDirectoryJumpTarget: Equatable, Hashable, Sendable {
+    let combinedProviderID: String
+    let rawWorkKey: String
+    let highlightTrackKey: String?
+    let savedRecordID: String?
+
+    /// 遵循用户的外源展示位置设置：「主页」模式切回主页展开目录，「设置」模式留在当前设置栈推入。
+    @MainActor
+    static func navigate(
+        for track: LocalFileTreeTrackRecord,
+        settings: ExternalSourcesSettings = .shared,
+        presentInSettingsSheet: (ExternalDirectoryJumpTarget) -> Void
+    ) {
+        let jump = ExternalDirectoryJumpTarget(
+            combinedProviderID: "\(track.providerID)|\(track.instanceID)",
+            rawWorkKey: track.rawWorkKey,
+            highlightTrackKey: track.rawTrackKey,
+            savedRecordID: track.trackIdentityKey
+        )
+        if settings.isEnabled && settings.entryPlacement == .home {
+            NotificationCenter.default.post(name: .jumpToHomeExternalDirectory, object: jump)
+        } else {
+            presentInSettingsSheet(jump)
+        }
+    }
+}
+
+/// 从自建收藏、进度、播放列表或继续收听跳转到主页目录浏览器中的对应文件夹。
+struct SelfHostedDirectoryJumpTarget: Equatable, Hashable, Sendable {
+    let serverID: UUID
+    let rawWorkKey: String
+    let directoryPath: String
+    let highlightTrackKey: String?
+    let savedRecordID: String?
+
+    @MainActor
+    static func navigate(for track: LocalFileTreeTrackRecord, scope: ExternalLibraryScope) {
+        let serverID: UUID? = switch scope {
+        case .selfHosted(let id): id
+        case .external: nil
+        }
+        guard let serverID else { return }
+        let jump = SelfHostedDirectoryJumpTarget(
+            serverID: serverID,
+            rawWorkKey: track.rawWorkKey,
+            directoryPath: track.directoryPath,
+            highlightTrackKey: track.selfHostedTrackHash ?? track.rawTrackKey,
+            savedRecordID: track.trackIdentityKey
+        )
+        NotificationCenter.default.post(name: .jumpToHomeSelfHostedDirectory, object: jump)
+    }
+}
+
 /// 外源网站只读浏览页（设置半屏模式）：按当前来源浏览或检索，作品详情在本页导航栈内打开。
 /// 常规浏览复用会话内状态与列表缓存；按实体进入时使用独立视图模型以免污染主浏览状态。
 struct ExternalSourcesView: View {
     @Environment(ExternalSourceRegistry.self) private var registry
     @Environment(ExternalSourcesSettings.self) private var settings
     private let initialEntity: SourceEntityRef?
+    private let initialDirectoryJump: ExternalDirectoryJumpTarget?
 
-    init(initialEntity: SourceEntityRef? = nil) {
+    init(initialEntity: SourceEntityRef? = nil, initialDirectoryJump: ExternalDirectoryJumpTarget? = nil) {
         self.initialEntity = initialEntity
+        self.initialDirectoryJump = initialDirectoryJump
     }
 
     #if DEBUG
@@ -17,6 +73,7 @@ struct ExternalSourcesView: View {
 
     init(viewModel: ExternalSourcesViewModel) {
         initialEntity = nil
+        initialDirectoryJump = nil
         providedViewModel = viewModel
     }
     #endif
@@ -24,9 +81,11 @@ struct ExternalSourcesView: View {
     var body: some View {
         // 环境依赖在构造时才可读，因此把状态与内容交给承载视图建立。
         #if DEBUG
-        Content(registry: registry, settings: settings, initialEntity: initialEntity, viewModel: providedViewModel)
+        Content(registry: registry, settings: settings, initialEntity: initialEntity,
+                initialDirectoryJump: initialDirectoryJump, viewModel: providedViewModel)
         #else
-        Content(registry: registry, settings: settings, initialEntity: initialEntity)
+        Content(registry: registry, settings: settings, initialEntity: initialEntity,
+                initialDirectoryJump: initialDirectoryJump)
         #endif
     }
 
@@ -42,13 +101,22 @@ struct ExternalSourcesView: View {
         @State private var hideQuickButtonsTask: Task<Void, Never>?
         @State private var viewportController = NeiroScrollViewportController()
         @State private var allowsResumeBanner = true
+        @State private var showSettingsExternalLibrary = false
+        private let allowsSettingsLibraryShortcut: Bool
+        private let initialDirectoryJump: ExternalDirectoryJumpTarget?
+        @State private var didPerformInitialDirectoryJump = false
+        @AppStorage(FileBrowserPreferencesKeys.hideSubtitles) private var hideSubtitlesInFileBrowser = false
         @Environment(\.dismiss) private var dismiss
+        @Environment(\.colorScheme) private var colorScheme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(ExternalSourceRegistry.self) private var registry
         @Environment(ExternalSourcesSettings.self) private var settings
         @Environment(BlocklistStore.self) private var blocklist
 
-        init(registry: ExternalSourceRegistry, settings: ExternalSourcesSettings, initialEntity: SourceEntityRef?) {
+        init(registry: ExternalSourceRegistry, settings: ExternalSourcesSettings,
+             initialEntity: SourceEntityRef?, initialDirectoryJump: ExternalDirectoryJumpTarget? = nil) {
+            self.allowsSettingsLibraryShortcut = (initialEntity == nil && initialDirectoryJump == nil)
+            self.initialDirectoryJump = initialDirectoryJump
             let resolved: ExternalSourcesViewModel
             if let initialEntity {
                 resolved = ExternalSourcesViewModel(
@@ -56,6 +124,13 @@ struct ExternalSourcesView: View {
                     settings: settings,
                     initialProviderID: ExternalSourceID.defaultProviderID,
                     initialEntity: initialEntity
+                )
+            } else if let initialDirectoryJump {
+                resolved = ExternalSourcesViewModel(
+                    registry: registry,
+                    settings: settings,
+                    initialProviderID: initialDirectoryJump.combinedProviderID,
+                    initialEntity: nil
                 )
             } else {
                 resolved = registry.browsingViewModel(settings: settings)
@@ -65,7 +140,10 @@ struct ExternalSourcesView: View {
 
         #if DEBUG
         init(registry: ExternalSourceRegistry, settings: ExternalSourcesSettings,
-             initialEntity: SourceEntityRef?, viewModel: ExternalSourcesViewModel?) {
+             initialEntity: SourceEntityRef?, initialDirectoryJump: ExternalDirectoryJumpTarget? = nil,
+             viewModel: ExternalSourcesViewModel?) {
+            self.allowsSettingsLibraryShortcut = (initialEntity == nil && initialDirectoryJump == nil)
+            self.initialDirectoryJump = initialDirectoryJump
             let resolved: ExternalSourcesViewModel
             if let viewModel {
                 resolved = viewModel
@@ -75,6 +153,13 @@ struct ExternalSourcesView: View {
                     settings: settings,
                     initialProviderID: ExternalSourceID.defaultProviderID,
                     initialEntity: initialEntity
+                )
+            } else if let initialDirectoryJump {
+                resolved = ExternalSourcesViewModel(
+                    registry: registry,
+                    settings: settings,
+                    initialProviderID: initialDirectoryJump.combinedProviderID,
+                    initialEntity: nil
                 )
             } else {
                 resolved = registry.browsingViewModel(settings: settings)
@@ -140,8 +225,10 @@ struct ExternalSourcesView: View {
                                 horizontalPadding: 20,
                                 onBeforeOpenDetail: { allowsResumeBanner = false },
                                 onPageApplied: {
-                                    if !viewportController.scrollToTop(animated: true) {
-                                        withAnimation(.easeInOut(duration: 0.24)) {
+                                    if !viewportController.scrollToTop(animated: false) {
+                                        var transaction = Transaction()
+                                        transaction.disablesAnimations = true
+                                        withTransaction(transaction) {
                                             scrollProxy.scrollTo(scrollTopAnchor, anchor: .top)
                                         }
                                     }
@@ -191,24 +278,45 @@ struct ExternalSourcesView: View {
                         }
                     )
                 }
-                .transparentHeader(.secondary, NeiroLocalization.string("外源网站"), onBack: { dismiss() }) {
-                    Button {
-                        browseState.performNavigation(vm: vm, settings: settings) {
-                            await vm.refreshCurrentProvider()
-                            return nil
+                .transparentHeader(
+                    .secondary,
+                    NeiroLocalization.string("外源网站"),
+                    sideWidth: showsSettingsLibraryShortcut ? 100 : 56,
+                    onBack: { dismiss() }
+                ) {
+                    HStack(spacing: 0) {
+                        if showsSettingsLibraryShortcut {
+                            Button {
+                                showSettingsExternalLibrary = true
+                            } label: {
+                                Image(systemName: "clock")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(NeiroTheme.textPrimary)
+                                    .shadow(color: colorScheme == .dark ? .black.opacity(0.35) : .clear, radius: 3, y: 1)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("外源记录")
+                            .accessibilityHint("查看外源收藏、进度、播放列表与收听统计")
                         }
-                    } label: {
-                        Image(systemName: "arrow.2.circlepath")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(canSearch && !vm.isLoading ? NeiroTheme.textPrimary : NeiroTheme.textTertiary)
-                            .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion && (vm.isLoading || vm.isEnrichingMetadata))
-                            .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                        Button {
+                            browseState.performNavigation(vm: vm, settings: settings) {
+                                await vm.refreshCurrentProvider()
+                                return nil
+                            }
+                        } label: {
+                            Image(systemName: "arrow.2.circlepath")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(canSearch && !vm.isLoading ? NeiroTheme.textPrimary : NeiroTheme.textTertiary)
+                                .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion && (vm.isLoading || vm.isEnrichingMetadata))
+                                .shadow(color: colorScheme == .dark ? .black.opacity(0.35) : .clear, radius: 3, y: 1)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(!canSearch || vm.isLoading)
+                        .accessibilityLabel("刷新当前网站")
+                        .accessibilityHint("刷新当前选中的外源网站并重新加载未完成的标签信息")
                     }
-                    .disabled(!canSearch || vm.isLoading)
-                    .accessibilityLabel("刷新当前网站")
-                    .accessibilityHint("刷新当前选中的外源网站并重新加载未完成的标签信息")
                 } subbar: {
                     let sortOrders = ExternalSourceBrowseState.sortFilterOrders(for: vm.selectedProviderID)
                     NeiroDockedTransitionHost(
@@ -225,23 +333,47 @@ struct ExternalSourcesView: View {
                         }
                     }
                 }
-            }
-            .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
-            // 常规浏览若已有缓存列表则直接恢复，避免关闭重开反复撞击外源站点；首次为空或失败时触发加载。
-            .task {
-                if !browseState.hasStarted {
-                    browseState.hasStarted = true
-                    browseState.keyword = vm.keyword
-                }
-                if !settings.isEnabled {
-                    settings.setEnabled(true)
-                }
-                settings.setSelectedProviderID(vm.selectedProviderID)
-                guard !vm.isLoading else { return }
-                if vm.hasLoaded && (!vm.works.isEmpty || vm.visibleDirectoryWork != nil) && vm.error == nil {
-                    vm.resumeListMetadataEnrichment()
-                } else {
-                    await vm.loadInitialContent()
+                .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+                // 常规浏览若已有缓存列表则直接恢复，避免关闭重开反复撞击外源站点；首次为空或失败时触发加载。
+                .task {
+                    if !browseState.hasStarted {
+                        browseState.hasStarted = true
+                        browseState.keyword = vm.keyword
+                    }
+                    if !settings.isEnabled {
+                        settings.setEnabled(true)
+                    }
+                    settings.setSelectedProviderID(vm.selectedProviderID)
+                    if let jump = initialDirectoryJump, !didPerformInitialDirectoryJump {
+                        let matched = await vm.jumpToDirectory(
+                            jump,
+                            forceRefresh: true,
+                            hidingSubtitles: hideSubtitlesInFileBrowser
+                        )
+                        guard !Task.isCancelled else { return }
+                        if vm.hasLoadedDirectoryNodes {
+                            didPerformInitialDirectoryJump = true
+                            if let matched {
+                                await Task.yield()
+                                guard !Task.isCancelled else { return }
+                                let scrollID = matched.sourceTrackMount?.rawTrackKey ?? matched.id
+                                scrollProxy.scrollTo(scrollID, anchor: .center)
+                            }
+                        }
+                        return
+                    }
+                    guard !vm.isLoading else { return }
+                    if vm.hasLoaded && (!vm.works.isEmpty || vm.visibleDirectoryWork != nil) && vm.error == nil {
+                        vm.resumeListMetadataEnrichment()
+                        if vm.visibleDirectoryWork != nil
+                            && !vm.hasLoadedDirectoryNodes
+                            && !vm.isLoadingDirectoryNodes
+                            && vm.directoryNodesError == nil {
+                            await vm.awaitInlineDirectoryNodesLoad(forceRefresh: true)
+                        }
+                    } else {
+                        await vm.loadInitialContent()
+                    }
                 }
             }
             .onDisappear {
@@ -251,9 +383,16 @@ struct ExternalSourcesView: View {
             }
             .onChange(of: vm.keyword) { _, value in browseState.keyword = value }
             .modifier(ExternalBrowsePresentationModifier(vm: vm, state: browseState, settings: settings, registry: registry))
+            .navigationDestination(isPresented: $showSettingsExternalLibrary) {
+                ExternalSettingsLibraryHubView(providerID: vm.selectedProviderID)
+            }
             // 外源子树不带 asmr.one 的 Referer，避免跨源泄漏。
             .environment(\.sourceRequestContext, .external)
             .environment(blocklist)
+        }
+
+        private var showsSettingsLibraryShortcut: Bool {
+            allowsSettingsLibraryShortcut && settings.entryPlacement == .settings
         }
 
         private var canSearch: Bool { browseState.canSearch(settings: settings) }
@@ -475,6 +614,10 @@ struct ExternalSourcesView: View {
                         .fixedSize()
                 }
 
+                if !sortOrders.isEmpty {
+                    ExternalLayoutModeToggleButton(compact: true)
+                }
+
                 Button(action: onScrollToTop) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 14, weight: .medium))
@@ -573,7 +716,10 @@ final class ExternalSourceBrowseState {
         invalidateNavigation(vm: vm)
         let intent = navigationIntent
         Task {
-            guard intent == navigationIntent, settings.isEnabled else { return }
+            guard intent == navigationIntent, settings.isEnabled else {
+                if intent == navigationIntent { vm.cancelPendingNavigation() }
+                return
+            }
             let work = await operation()
             guard intent == navigationIntent, settings.isEnabled,
                   let work, vm.canOpen(work) else { return }
@@ -587,6 +733,9 @@ final class ExternalSourceBrowseState {
         performNavigation(vm: vm, settings: settings) {
             await vm.submit(keyword: trimmed)
             return nil
+        }
+        if settings.isEnabled {
+            vm.beginSearchTransition()
         }
     }
 
@@ -623,9 +772,13 @@ final class ExternalSourceBrowseState {
 
     func selectEntity(_ entity: SourceEntityRef, vm: ExternalSourcesViewModel, settings: ExternalSourcesSettings) {
         selectedWork = nil
-        keyword = ""
+        let targetProviderID = entity.descriptor.identityKey
+        let preservedKeyword = (targetProviderID == vm.selectedProviderID)
+            ? keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        keyword = preservedKeyword
         performNavigation(vm: vm, settings: settings) {
-            await vm.selectEntity(entity, keyword: "", preserveKeywordFilters: true)
+            await vm.selectEntity(entity, keyword: preservedKeyword, preserveKeywordFilters: true)
             return nil
         }
     }
@@ -634,10 +787,11 @@ final class ExternalSourceBrowseState {
         let trimmed = filter.term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         selectedWork = nil
-        keyword = ""
+        let preservedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        keyword = preservedKeyword
         let normalized = ExternalKeywordFilter(term: trimmed, kind: filter.kind)
         performNavigation(vm: vm, settings: settings) {
-            await vm.appendKeywordFilter(normalized, keyword: "", preserveEntity: true)
+            await vm.appendKeywordFilter(normalized, keyword: preservedKeyword, preserveEntity: true)
             return nil
         }
     }
@@ -857,44 +1011,47 @@ struct ExternalSortFilterBar: View {
 
             Spacer(minLength: 0)
 
-            if vm.showsAudienceFilter {
-                audienceFilterMenu
-            } else if vm.showsJapaneseAsmrFilters {
-                japaneseAsmrCategoryMenu
-            } else if vm.showsJasmrFilters {
-                Button {
-                    state.showsJasmrFilterSheet = true
-                } label: {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(
-                            vm.selectedJasmrFilters != .defaultFilter
-                                ? NeiroTheme.accentText
-                                : NeiroTheme.textSecondary
-                        )
-                        .frame(minWidth: 34, minHeight: 34)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("高级筛选")
-            } else if vm.selectedSortOrder.supportsSortDirection {
-                Button {
-                    let next: ExternalSourceSortDirection = vm.selectedSortDirection == .desc ? .asc : .desc
-                    let query = state.keyword
-                    state.performNavigation(vm: vm, settings: settings) {
-                        await vm.selectSortDirection(next, keyword: query)
-                        return nil
+            HStack(spacing: 0) {
+                if vm.showsAudienceFilter {
+                    audienceFilterMenu
+                } else if vm.showsJapaneseAsmrFilters {
+                    japaneseAsmrCategoryMenu
+                } else if vm.showsJasmrFilters {
+                    Button {
+                        state.showsJasmrFilterSheet = true
+                    } label: {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(
+                                vm.selectedJasmrFilters != .defaultFilter
+                                    ? NeiroTheme.accentText
+                                    : NeiroTheme.textSecondary
+                            )
+                            .frame(minWidth: 34, minHeight: 34)
+                            .contentShape(Rectangle())
                     }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(vm.selectedSortDirection == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("高级筛选")
+                } else if vm.selectedSortOrder.supportsSortDirection {
+                    Button {
+                        let next: ExternalSourceSortDirection = vm.selectedSortDirection == .desc ? .asc : .desc
+                        let query = state.keyword
+                        state.performNavigation(vm: vm, settings: settings) {
+                            await vm.selectSortDirection(next, keyword: query)
+                            return nil
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(vm.selectedSortDirection == .asc ? NeiroTheme.accentText : NeiroTheme.textSecondary)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(vm.selectedSortDirection == .desc ? "降序" : "升序")
+                    .accessibilityHint("点击切换排序方向")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(vm.selectedSortDirection == .desc ? "降序" : "升序")
-                .accessibilityHint("点击切换排序方向")
+                ExternalLayoutModeToggleButton(compact: false)
             }
         }
         .frame(minHeight: 32)
@@ -1007,6 +1164,9 @@ struct ExternalSourceResultsSection: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(PlayerPresentationCoordinator.self) private var playerCoordinator: PlayerPresentationCoordinator?
+    @Environment(AuthSession.self) private var auth: AuthSession?
+    @Environment(UserLibraryService.self) private var library: UserLibraryService?
+    @Environment(FloatingPanelCoordinator.self) private var floatingPanel
     private let player = AudioPlayerService.shared
 
     var body: some View {
@@ -1039,8 +1199,8 @@ struct ExternalSourceResultsSection: View {
 
     @ViewBuilder
     private var resultsContent: some View {
-        let showsInitialSkeleton = !state.hasStarted || (vm.isLoading && vm.works.isEmpty && vm.visibleDirectoryWork == nil)
-        NeiroSkeletonCrossfade(isLoading: showsInitialSkeleton) {
+        let showsReloadSkeleton = !state.hasStarted || (vm.isLoading && vm.error == nil)
+        NeiroSkeletonCrossfade(isLoading: showsReloadSkeleton) {
             if vm.isDirectorySource {
                 DirectoryRowsSkeleton(count: 6, horizontalPadding: 16)
                     .padding(.top, 10)
@@ -1065,10 +1225,8 @@ struct ExternalSourceResultsSection: View {
             } else {
                 VStack(spacing: 0) {
                     if !vm.works.isEmpty {
-                        if vm.works.allSatisfy(\.isSourceDirectory) {
+                        if vm.isDirectorySource || vm.works.allSatisfy(\.isSourceDirectory) {
                             directoryList
-                                .opacity(vm.isLoading ? 0.5 : 1.0)
-                                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: vm.isLoading)
                         } else {
                             // 作品沿用共享卡片；单源视角下不重复在卡片左上角拼接站点名。
                             MasonryWorkGrid(
@@ -1078,6 +1236,25 @@ struct ExternalSourceResultsSection: View {
                                     state.open(work, vm: vm, settings: settings, onBeforeOpenDetail: onBeforeOpenDetail)
                                 },
                                 onContextAction: handleContextAction,
+                                favouriteLabel: { work in
+                                    if work.sourceMount != nil {
+                                        return (WorkContextActionRouter.externalFavouriteTitle(for: work),
+                                                WorkContextActionRouter.externalFavouriteImage(for: work),
+                                                false)
+                                    }
+                                    guard let auth, let library else {
+                                        return ("收藏作品", "heart", false)
+                                    }
+                                    let router = WorkContextActionRouter(
+                                        auth: auth,
+                                        library: library,
+                                        floatingPanel: floatingPanel,
+                                        onLogin: {}
+                                    )
+                                    return (router.favouriteTitle(for: work),
+                                            router.favouriteImage(for: work),
+                                            false)
+                                },
                                 onRefreshWorkMetadata: { work in
                                     Task { await vm.refreshWorkMetadata(for: work) }
                                 },
@@ -1085,6 +1262,9 @@ struct ExternalSourceResultsSection: View {
                                 hidesUnenrichedExternalTags: vm.isEnrichingMetadata,
                                 hidesLegacyUpdatedDate: true,
                                 hidesSourceBadgeInCard: true,
+                                coverReloadTokenForWork: { work in
+                                    vm.coverReloadToken(for: work)
+                                },
                                 isExternalWorkPendingEnrichment: { work in
                                     vm.isPendingMetadataEnrichment(for: work)
                                 },
@@ -1099,8 +1279,6 @@ struct ExternalSourceResultsSection: View {
                                 }
                             )
                             .padding(.horizontal, horizontalPadding)
-                            .opacity(vm.isLoading ? 0.5 : 1.0)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: vm.isLoading)
                         }
                     }
                     if let directoryWork = vm.visibleDirectoryWork {
@@ -1116,16 +1294,19 @@ struct ExternalSourceResultsSection: View {
                         pageSize: $vm.pageSize,
                         totalCount: vm.effectivePaginationTotalCount(hidingSubtitles: hideSubtitlesInFileBrowser),
                         onApply: {
+                            guard settings.isEnabled else { return }
                             let requestedPage = vm.page
-                            onPageApplied?()
                             state.performNavigation(vm: vm, settings: settings) {
                                 await vm.load(page: requestedPage)
                                 return nil
                             }
+                            vm.beginPageTransition()
+                            onPageApplied?()
                         },
                         allowsPageSizeSelection: vm.effectiveAllowsPageSizeSelection()
                     )
                     .padding(.horizontal, horizontalPadding)
+                    .disabled(vm.isLoading)
                     .onChange(of: hideSubtitlesInFileBrowser) { _, hidden in
                         reconcileDirectoryPageIfNeeded(hidingSubtitles: hidden)
                     }
@@ -1143,29 +1324,27 @@ struct ExternalSourceResultsSection: View {
     }
 
     private func handleContextAction(_ work: Work, _ action: WorkContextAction) {
-        switch action {
-        case .copyTitle:
-            ClipboardFeedback.copy(work.title, message: "已复制标题")
-        case .copyRJ:
-            if let sid = work.sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !sid.isEmpty,
-               sid.range(of: #"^RJ\d{6,8}$"#, options: [.regularExpression, .caseInsensitive]) != nil {
-                ClipboardFeedback.copy(sid.uppercased(), message: "已复制 RJ 号")
-            }
-        case .favourite, .mark, .addToPlaylist:
-            break
+        if WorkContextActionRouter.handleStandalone(work, action, floatingPanel: floatingPanel) {
+            return
         }
+        guard let auth, let library else { return }
+        WorkContextActionRouter(
+            auth: auth,
+            library: library,
+            floatingPanel: floatingPanel,
+            onLogin: {}
+        ).handle(work, action)
     }
 
-    private func playInlineTrack(_ node: TrackNode) {
+    private func playInlineTrack(_ node: TrackNode, seekTo position: Double? = nil) {
         guard let queue = vm.inlinePlaybackQueue(for: node) else { return }
         player.cacheWork(queue.work)
-        player.playQueue(queue.tracks, from: queue.startIndex)
+        player.playQueue(queue.tracks, from: queue.startIndex, seekTo: position)
     }
 
-    private func openInlineFile(_ node: TrackNode) {
+    private func openInlineFile(_ node: TrackNode, seekTo position: Double? = nil) {
         if node.isAudio {
-            playInlineTrack(node)
+            playInlineTrack(node, seekTo: position)
         } else {
             state.previewFileItem = ExternalSourceBrowseState.DirectoryPreviewItem(node: node)
         }
@@ -1177,7 +1356,8 @@ struct ExternalSourceResultsSection: View {
             ? vm.inlineDirectoryFiles.filter { !$0.isSubtitleFile }
             : vm.inlineDirectoryFiles
         let files = vm.directoryFilesForCurrentPage(hidingSubtitles: hideSubtitlesInFileBrowser)
-        NeiroSkeletonCrossfade(isLoading: vm.isLoadingDirectoryNodes && allFiles.isEmpty) {
+        let showsDirectorySkeleton = (vm.isLoadingDirectoryNodes || (!vm.hasLoadedDirectoryNodes && vm.directoryNodesError == nil)) && allFiles.isEmpty
+        NeiroSkeletonCrossfade(isLoading: showsDirectorySkeleton) {
             DirectoryRowsSkeleton(count: 5, horizontalPadding: 16)
                 .padding(.top, 6)
         } content: {
@@ -1210,6 +1390,7 @@ struct ExternalSourceResultsSection: View {
                 LazyVStack(spacing: 5) {
                     ForEach(files) { node in
                         inlineDirectoryFileRow(node)
+                            .id(node.sourceTrackMount?.rawTrackKey ?? node.id)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -1228,6 +1409,10 @@ struct ExternalSourceResultsSection: View {
                     await vm.enrichVisibleDirectoryDurationsIfNeeded(for: files)
                 }
             }
+        }
+        .task(id: "\(directoryWork.sourceMount?.identityKey ?? "")|\(vm.hasLoadedDirectoryNodes)|\(vm.isLoadingDirectoryNodes)|\(vm.directoryNodesError != nil)") {
+            guard !vm.hasLoadedDirectoryNodes, !vm.isLoadingDirectoryNodes, vm.directoryNodesError == nil else { return }
+            await vm.awaitInlineDirectoryNodesLoad(forceRefresh: false)
         }
     }
 
@@ -1268,40 +1453,96 @@ struct ExternalSourceResultsSection: View {
             && node.sourceTrackMount?.rawTrackKey != nil
             && player.currentTrack?.hash == node.sourceTrackMount?.rawTrackKey
         let showsAudioButton = !isPlayingCurrent && node.isNativelyPlayableVideoFile
-        return HStack(spacing: 10) {
-            Button {
-                openInlineFile(node)
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: TrackNodeFileStyle.iconName(for: node))
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(isPlayingCurrent ? NeiroTheme.accentText : TrackNodeFileStyle.iconColor(for: node, colorScheme: colorScheme))
-                        .frame(width: 22)
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        Text(TrackNodeFileStyle.displayTitle(for: node))
-                            .font(.system(size: 12.5, weight: isPlayingCurrent ? .bold : .regular))
-                            .foregroundStyle(NeiroTheme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        let meta = inlineNodeMetaText(for: node)
+        let isPlayableMedia = node.isAudio || node.isNativelyPlayableVideoFile
+        let dirWork = vm.visibleDirectoryWork
+        let markingCtx: FileTreeTrackMarkingContext? = dirWork?.sourceMount.map { mount in
+            FileTreeTrackMarkingContext(
+                scope: .external,
+                providerID: mount.providerID,
+                instanceID: mount.instanceID,
+                twoLetterCode: ExternalSourceID.twoLetterCode(providerID: mount.providerID, instanceID: mount.instanceID),
+                directoryPath: mount.rawWorkKey,
+                rawWorkKey: mount.rawWorkKey,
+                selfHostedWorkID: nil,
+                artworkURLString: mount.coverURL?.absoluteString
+            )
+        }
+        let meta = inlineNodeMetaText(for: node)
+        let trackStatus = markingCtx?.statusSummary(for: node)
+        let listenedLabel = trackStatus?.listenedLabel
+        let resumePos = trackStatus?.resumePosition
+        let labelView = HStack(spacing: 10) {
+            Image(systemName: TrackNodeFileStyle.iconName(for: node))
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(isPlayingCurrent ? NeiroTheme.accentText : TrackNodeFileStyle.iconColor(for: node, colorScheme: colorScheme))
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(TrackNodeFileStyle.displayTitle(for: node))
+                    .font(.system(size: 12.5, weight: isPlayingCurrent ? .bold : .regular))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if !meta.isEmpty || trackStatus?.progress != nil || listenedLabel != nil {
+                    HStack(spacing: 4) {
                         if !meta.isEmpty {
                             Text(meta)
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundStyle(NeiroTheme.textTertiary)
                                 .lineLimit(1)
                         }
+                        if let listenedLabel {
+                            if !meta.isEmpty { Text("·").font(.system(size: 10)).foregroundStyle(NeiroTheme.textTertiary) }
+                            Text(verbatim: listenedLabel.text)
+                                .font(.system(size: 10, weight: listenedLabel.isCompleted ? .regular : .medium).monospacedDigit())
+                                .foregroundStyle(listenedLabel.isCompleted ? NeiroTheme.successText : NeiroTheme.listenedMinutesText)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        if let prog = trackStatus?.progress {
+                            if !meta.isEmpty || listenedLabel != nil { Text("·").font(.system(size: 10)).foregroundStyle(NeiroTheme.textTertiary) }
+                            Text(prog.localizedKey)
+                                .font(.system(size: 10))
+                                .foregroundStyle(prog.inlineStatusColor)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contentShape(Rectangle())
+
+        return HStack(spacing: 10) {
+            if isPlayableMedia, let markingCtx {
+                labelView
+                    .modifier(FileTreeTrackLongPressModifier(
+                        scope: markingCtx.scope,
+                        providerID: markingCtx.providerID,
+                        instanceID: markingCtx.instanceID,
+                        twoLetterCode: markingCtx.twoLetterCode,
+                        directoryPath: markingCtx.directoryPath,
+                        rawWorkKey: markingCtx.rawWorkKey,
+                        node: node,
+                        selfHostedWorkID: nil,
+                        subtitleLine: meta,
+                        artworkURLString: markingCtx.artworkURLString,
+                        onPrimaryTap: { openInlineFile(node, seekTo: resumePos) }
+                    ))
+            } else {
+                Button {
+                    openInlineFile(node, seekTo: resumePos)
+                } label: {
+                    labelView
+                }
+                .buttonStyle(.plain)
+            }
 
             if isPlayingCurrent {
                 NowPlayingWaveform(color: NeiroTheme.accentText, isPlaying: player.isPlaying)
             } else if showsAudioButton {
                 Button {
-                    playInlineVideoAudioOnly(node, seekTo: nil, expandFullScreen: false)
+                    playInlineVideoAudioOnly(node, seekTo: resumePos, expandFullScreen: false)
                 } label: {
                     Image(systemName: "headphones")
                         .font(.system(size: 14, weight: .semibold))
@@ -1356,9 +1597,19 @@ struct ExternalSourceResultsSection: View {
         return String(format: "%d:%02d", m, s)
     }
 
+    private static func directoryParentPathLabel(for work: Work) -> String? {
+        guard let rawKey = work.sourceMount?.rawWorkKey else { return nil }
+        let components = AListPaths.components(rawKey)
+        guard components.count > 1 else { return nil }
+        return components.dropLast().joined(separator: " / ")
+    }
+
     private var directoryList: some View {
         LazyVStack(spacing: 5) {
             ForEach(vm.works) { work in
+                let searchParentPath = !vm.isBrowsing
+                    ? (Self.directoryParentPathLabel(for: work) ?? NeiroLocalization.string("根目录"))
+                    : nil
                 Button {
                     state.open(work, vm: vm, settings: settings, onBeforeOpenDetail: onBeforeOpenDetail)
                 } label: {
@@ -1373,6 +1624,13 @@ struct ExternalSourceResultsSection: View {
                                 .foregroundStyle(NeiroTheme.textPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                            if let searchParentPath {
+                                Text(verbatim: searchParentPath)
+                                    .font(.system(size: 11, weight: .regular))
+                                    .foregroundStyle(NeiroTheme.textTertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
                             if let modifiedAt = work.externalMetadata?.sourceModifiedAt {
                                 ExternalSourceModificationTime(date: modifiedAt)
                             }
@@ -1978,5 +2236,32 @@ private struct ExternalFilterChipButton: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
+    }
+}
+
+/// 切换网格 / 列表作品布局，与主站筛选栏末尾按钮交互、图标及尺寸完全一致。
+struct ExternalLayoutModeToggleButton: View {
+    let compact: Bool
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+
+    private var activeLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
+
+    var body: some View {
+        Button {
+            storedLayoutModeRaw = activeLayoutMode == .list
+                ? WorkCardLayoutMode.grid.rawValue
+                : WorkCardLayoutMode.list.rawValue
+            NeiroHaptics.selectionChanged()
+        } label: {
+            Image(systemName: activeLayoutMode == .list ? "rectangle.grid.1x2" : "rectangle.grid.2x2")
+                .font(compact ? .system(size: 13, weight: .medium) : .subheadline)
+                .foregroundStyle(NeiroTheme.textSecondary)
+                .frame(width: compact ? 28 : 34, height: compact ? 28 : 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(NeiroLocalization.string(activeLayoutMode == .list ? "切换为卡片模式" : "切换为列表模式"))
     }
 }

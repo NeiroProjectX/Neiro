@@ -956,6 +956,65 @@ actor PlaybackPersistenceStore {
         }
     }
 
+    /// 统计含未入编目历史（如自建目录/无番号作品）在内的去重会话作品数；可按需排除目录虚拟负 ID 以避免重复计入。
+    func distinctSessionWorkCount(excludingNegativeIDs: Bool = false) -> Int {
+        guard let container else { return 0 }
+        let context = ModelContext(container)
+        let descriptor = FetchDescriptor<ListeningSession>()
+        do {
+            let sessions = try context.fetch(descriptor)
+            let projectedIDs = Set(
+                sessions
+                    .map { ListeningSessionRecord(from: $0) }
+                    .filter { (!excludingNegativeIDs || $0.workID > 0) && (ListeningStatistics.includeInProjection($0) || $0.listenSeconds >= 5) }
+                    .map(\.workID)
+            )
+            return projectedIDs.count
+        } catch {
+            return 0
+        }
+    }
+
+    /// 全量分页导出播放历史，避免大库受固定条数上限静默截断。
+    func fetchAllHistoriesForBackup(batchSize: Int = 2000) -> [WorkPlaybackHistoryRecord] {
+        guard let container, batchSize > 0 else { return [] }
+        let context = ModelContext(container)
+        var offset = 0
+        var all: [WorkPlaybackHistoryRecord] = []
+        while true {
+            var descriptor = FetchDescriptor<WorkPlaybackHistory>(
+                sortBy: [.init(\.lastPlayedAt, order: .reverse)]
+            )
+            descriptor.fetchOffset = offset
+            descriptor.fetchLimit = batchSize
+            guard let batch = try? context.fetch(descriptor), !batch.isEmpty else { break }
+            all.append(contentsOf: batch.map { WorkPlaybackHistoryRecord(from: $0) })
+            if batch.count < batchSize { break }
+            offset += batch.count
+        }
+        return all
+    }
+
+    /// 全量分页导出收听会话，避免大库受固定条数上限静默截断。
+    func fetchAllSessionsForBackup(batchSize: Int = 2000) -> [ListeningSessionRecord] {
+        guard let container, batchSize > 0 else { return [] }
+        let context = ModelContext(container)
+        var offset = 0
+        var all: [ListeningSessionRecord] = []
+        while true {
+            var descriptor = FetchDescriptor<ListeningSession>(
+                sortBy: [.init(\.startedAt, order: .reverse)]
+            )
+            descriptor.fetchOffset = offset
+            descriptor.fetchLimit = batchSize
+            guard let batch = try? context.fetch(descriptor), !batch.isEmpty else { break }
+            all.append(contentsOf: batch.map { ListeningSessionRecord(from: $0) })
+            if batch.count < batchSize { break }
+            offset += batch.count
+        }
+        return all
+    }
+
     /// Counts history records, distinguishing an empty store from unavailable storage or fetch failure.
     func countHistories() -> Result<Int, PlaybackPersistenceError> {
         guard let container else { return .failure(.unavailable) }
@@ -1283,16 +1342,22 @@ actor PlaybackPersistenceStore {
         }
     }
 
-    /// Returns the highest persisted session revision, or zero for missing data or query failure.
-    /// This does not replace the persistent allocator needed for process-local history and checkpoint gates.
+    /// Returns the highest persisted session/tombstone revision, or zero for missing data or query failure.
+    /// Ensures post-clear session allocations stay strictly above persisted deletion gates.
     func maxKnownSessionRevision() -> Int {
         guard let container else { return 0 }
         let context = ModelContext(container)
-        var descriptor = FetchDescriptor<ListeningSession>(
+        var sDesc = FetchDescriptor<ListeningSession>(
             sortBy: [.init(\.revision, order: .reverse)]
         )
-        descriptor.fetchLimit = 1
-        return (try? context.fetch(descriptor).first?.revision) ?? 0
+        sDesc.fetchLimit = 1
+        let maxSession = (try? context.fetch(sDesc).first?.revision) ?? 0
+        var tDesc = FetchDescriptor<PrivacyTombstone>(
+            sortBy: [.init(\.revision, order: .reverse)]
+        )
+        tDesc.fetchLimit = 1
+        let maxTombstone = (try? context.fetch(tDesc).first?.revision) ?? 0
+        return max(maxSession, maxTombstone)
     }
 
     /// 汇总当前容器中达到统计投影门槛（>= 120s）的收听会话总时长，保持个人页与统计页口径一致。
@@ -1842,6 +1907,55 @@ actor PlaybackPersistenceStore {
         return (histStatus, sessStatus, cpStatus, nil)
     }
 
+    /// 仅移除指定作品的继续收听历史与断点，保留已记录的收听会话统计。
+    func clearContinueListeningWork(workID: Int, revision: Int) async -> (history: PersistenceOpStatus, checkpoint: PersistenceOpStatus, diagnostics: String?) {
+        guard let container else {
+            return (.failed, .failed, "清理失败：持久化存储未初始化")
+        }
+        guard tombstonesReady else {
+            return (.failed, .failed, tombstoneLoadFailed ? "清理失败：tombstone 加载失败" : "清理失败：tombstone 未就绪")
+        }
+        guard revision >= 0 else {
+            return (.failed, .failed, "清理输入无效：revision 为负")
+        }
+        let context = ModelContext(container)
+        var histStatus: PersistenceOpStatus = .noop
+        var cpStatus: PersistenceOpStatus = .noop
+        do {
+            let histItems = try context.fetch(FetchDescriptor<WorkPlaybackHistory>(
+                predicate: #Predicate { $0.workID == workID }))
+            let cpItems = try context.fetch(FetchDescriptor<PlaybackCheckpoint>(
+                predicate: #Predicate { $0.workID == workID }))
+            if !histItems.isEmpty {
+                for item in histItems { context.delete(item) }
+                histStatus = .applied
+            }
+            if !cpItems.isEmpty {
+                for item in cpItems { context.delete(item) }
+                cpStatus = .applied
+            }
+            try upsertTombstone(in: context, scope: "history", workID: workID, revision: revision)
+            try upsertTombstone(in: context, scope: "checkpoint", workID: workID, revision: revision)
+            try context.save()
+        } catch {
+            context.rollback()
+            return (.failed, .failed, "清理保存失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))")
+        }
+        deltaLatestRevision.removeValue(forKey: workID)
+        snapshotLatestRevision.removeValue(forKey: workID)
+        historyTombstoneRevision.removeValue(forKey: workID)
+        let cpKeyPrefix = "\(workID)|"
+        for key in Array(checkpointLatestRevision.keys.filter { $0.hasPrefix(cpKeyPrefix) }) {
+            checkpointLatestRevision.removeValue(forKey: key)
+        }
+        for key in Array(checkpointKeyTombstone.keys.filter { $0.hasPrefix(cpKeyPrefix) }) {
+            checkpointKeyTombstone.removeValue(forKey: key)
+        }
+        historyWorkTombstone[workID] = max(historyWorkTombstone[workID] ?? 0, revision)
+        checkpointWorkTombstone[workID] = max(checkpointWorkTombstone[workID] ?? 0, revision)
+        return (histStatus, cpStatus, nil)
+    }
+
     /// 清理全部本机数据 + 三层全局 PrivacyTombstone，同事务，并回收已被全局墓碑覆盖的细粒度墓碑与空闲页。
     func clearAllData(revision: Int) async -> (history: PersistenceOpStatus, session: PersistenceOpStatus, checkpoint: PersistenceOpStatus, diagnostics: String?) {
         guard let container else {
@@ -2026,6 +2140,35 @@ actor PlaybackPersistenceStore {
         } catch {
             return []
         }
+    }
+
+    /// 全量分页导出播放断点，避免大库受 10,000 条上限截断。
+    func fetchAllCheckpointsForBackup(batchSize: Int = 2000) async -> [PlaybackCheckpointSnapshot] {
+        guard let container, batchSize > 0 else { return [] }
+        let context = ModelContext(container)
+        var offset = 0
+        var all: [PlaybackCheckpointSnapshot] = []
+        while true {
+            var desc = FetchDescriptor<PlaybackCheckpoint>(sortBy: [.init(\.updatedAt, order: .reverse)])
+            desc.fetchOffset = offset
+            desc.fetchLimit = batchSize
+            guard let list = try? context.fetch(desc), !list.isEmpty else { break }
+            all.append(contentsOf: list.map {
+                PlaybackCheckpointSnapshot(
+                    workID: $0.workID,
+                    trackHash: $0.trackHash,
+                    trackTitle: $0.trackTitle,
+                    position: $0.position,
+                    duration: $0.duration,
+                    queueIndex: $0.queueIndex,
+                    revision: 1,
+                    capturedAt: $0.updatedAt
+                )
+            })
+            if list.count < batchSize { break }
+            offset += list.count
+        }
+        return all
     }
 
     /// 清除精确断点并设置进程内逐键墓碑；比已写 revision 更旧的清理返回 noop。

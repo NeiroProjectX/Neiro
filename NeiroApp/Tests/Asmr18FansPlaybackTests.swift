@@ -8,8 +8,6 @@ import XCTest
 @MainActor
 final class Asmr18FansPlaybackTests: XCTestCase {
     func testHLSPlaysFromParsedChapterPausesAndSeeksThroughRegistry() async throws {
-        let mediaURL = try XCTUnwrap(URL(string:
-            "https://cdn3.cloudintech.net/file/RJ01708868/RJ01708868.m3u8"))
         let suite = "Asmr18FansPlaybackTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -74,10 +72,11 @@ final class Asmr18FansPlaybackTests: XCTestCase {
         host.view.layoutIfNeeded()
 
         var attachedItem: AVPlayerItem?
+        var resolvedAssetURL: URL?
         var snapshots: [String] = []
         defer {
             snapshots.append(snapshot(player: player, service: service, phase: "finished"))
-            record(url: mediaURL, item: attachedItem, player: player, service: service, snapshots: snapshots)
+            record(url: resolvedAssetURL, item: attachedItem, player: player, service: service, snapshots: snapshots)
             service.stopPlayback()
             attachedItem?.cancelPendingSeeks()
             attachedItem?.asset.cancelLoading()
@@ -100,7 +99,10 @@ final class Asmr18FansPlaybackTests: XCTestCase {
         let item = try XCTUnwrap(player.currentItem, service.error ?? "注册表未解析出原生播放项")
         attachedItem = item
         item.preferredForwardBufferDuration = 1
-        XCTAssertEqual((item.asset as? AVURLAsset)?.url, mediaURL)
+        let assetURL = try XCTUnwrap((item.asset as? AVURLAsset)?.url)
+        resolvedAssetURL = assetURL
+        XCTAssertTrue(["hls.asmr18.fans", "cdn3.cloudintech.net"].contains(assetURL.host?.lowercased() ?? ""))
+        XCTAssertEqual(assetURL.pathExtension.lowercased(), "m3u8")
         XCTAssertEqual(service.currentTrack?.validatedSourceTrackRef, reference)
         snapshots.append(snapshot(player: player, service: service, phase: "installed"))
         try await wait(item: item, player: player, service: service, deadline: deadline,
@@ -173,7 +175,7 @@ final class Asmr18FansPlaybackTests: XCTestCase {
             + "waiting=\(player.reasonForWaitingToPlay?.rawValue ?? "none") playing=\(service.isPlaying)"
     }
 
-    private func record(url: URL, item: AVPlayerItem?, player: AVQueuePlayer,
+    private func record(url: URL?, item: AVPlayerItem?, player: AVQueuePlayer,
                         service: AudioPlayerService, snapshots: [String]) {
         let errors = item?.errorLog()?.events.map {
             "domain=\($0.errorDomain) code=\($0.errorStatusCode) comment=\($0.errorComment ?? "none")"
@@ -181,7 +183,10 @@ final class Asmr18FansPlaybackTests: XCTestCase {
         let access = item?.accessLog()?.events.map {
             "bytes=\($0.numberOfBytesTransferred) stalls=\($0.numberOfStalls) bitrate=\($0.observedBitrate)"
         }.joined(separator: "\n") ?? "none"
-        let diagnostic = "ASMR18Fans HLS\nURL=\(url.absoluteString)"
+        let safeURLSummary = url.map { resolved in
+            "\(resolved.scheme ?? "https")://\(resolved.host ?? "")/.../\(resolved.lastPathComponent)"
+        } ?? "unresolved"
+        let diagnostic = "ASMR18Fans HLS\nURL=\(safeURLSummary)"
             + "\nruntime=\(ProcessInfo.processInfo.operatingSystemVersionString)\n"
             + snapshots.joined(separator: "\n")
             + "\nitemError=\(String(describing: item?.error))\nplayerError=\(String(describing: player.error))"

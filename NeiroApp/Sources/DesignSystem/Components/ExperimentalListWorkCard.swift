@@ -39,6 +39,7 @@ struct ExperimentalListWorkCardContent: View {
     @Environment(BlocklistStore.self) private var blocklist: BlocklistStore?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.workMenuArtworkTransition) private var artworkTransition
+    @Environment(\.isDetachedCrossSiteOrigin) private var isDetachedOrigin
     @AppStorage(InteractionPreferencesKeys.listCoverEffect) private var storedCoverEffectRaw = ListCoverEffect.standard.rawValue
 
     private var coverEffect: ListCoverEffect {
@@ -58,11 +59,21 @@ struct ExperimentalListWorkCardContent: View {
     }
 
     private var markedProgress: ReviewProgress? {
-        guard !work.isLocalImported, work.sourceMount == nil else { return nil }
+        guard !work.isLocalImported else { return nil }
+        if let mount = work.sourceMount {
+            guard !ExternalSourceID.isDirectoryProvider(providerID: mount.providerID) else { return nil }
+            return ExternalPersonalLibraryStore.shared.webWorkProgress(work)
+        }
+        guard !isDetachedOrigin else { return nil }
         if let snapshot = review?.snapshot(for: work.id) {
             return snapshot.progress
         }
         return work.progress.flatMap { ReviewProgress(rawValue: $0) }
+    }
+
+    private var isExternalSourceRemoved: Bool {
+        guard let mount = work.sourceMount else { return false }
+        return ExternalPersonalLibraryStore.shared.webWorkRecord(for: mount.identityKey)?.isSourceRemoved == true
     }
 
     private var isRevealedBlocked: Bool {
@@ -135,7 +146,7 @@ struct ExperimentalListWorkCardContent: View {
             reloadToken: coverReloadToken,
             fallbackImage: (suppressesRawExternalTags && coverURL == nil)
                 ? nil
-                : ExternalFallbackArtwork.image(for: work),
+                : ExternalFallbackArtwork.cardFallbackImage(for: work, isSourceRemoved: isExternalSourceRemoved),
             crossfadeDuration: 0.2,
             onLoadedImage: onLoadedCoverImage
         )
@@ -165,21 +176,10 @@ struct ExperimentalListWorkCardContent: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            let resolvedCornerSourceCode = cornerSourceCode?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let hasCornerSourceCode = !(resolvedCornerSourceCode ?? "").isEmpty
-            if artworkBottomLeading != nil || hasCornerSourceCode || isRevealedBlocked {
+            if artworkBottomLeading != nil || isRevealedBlocked {
                 HStack(spacing: 3) {
                     if let artworkBottomLeading {
                         artworkBottomLeading
-                    }
-                    if let code = resolvedCornerSourceCode, !code.isEmpty {
-                        Text(verbatim: code)
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(NeiroTheme.mediaPrimary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(NeiroTheme.mediaScrim, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                     }
                     if isRevealedBlocked {
                         Text("已屏蔽")
@@ -222,6 +222,12 @@ struct ExperimentalListWorkCardContent: View {
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(NeiroTheme.accentText)
                         .lineLimit(1)
+                    if let code = cornerSourceCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+                        Text(verbatim: code)
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                            .lineLimit(1)
+                    }
                     if work.hasSubtitle == true {
                         Image(systemName: "captions.bubble.fill")
                             .font(.system(size: 9.5))

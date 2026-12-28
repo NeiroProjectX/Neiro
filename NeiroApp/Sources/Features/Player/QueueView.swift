@@ -5,6 +5,7 @@ struct QueueView: View {
     private let player = AudioPlayerService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.asmrAPI) private var api
+    @Environment(ExternalSourceRegistry.self) private var externalSources: ExternalSourceRegistry?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isEditing = false
@@ -15,6 +16,7 @@ struct QueueView: View {
     @State private var dragRowStride: CGFloat = 56
     @State private var currentDragTranslationY: CGFloat = 0
     @State private var lastSwapTimestamp: TimeInterval = 0
+    @State private var didScrollToCurrentOnAppear = false
     @GestureState private var isReorderGestureActive = false
 
     private static let reorderCoordinateSpace = "neiro.queue.reorderArea"
@@ -74,8 +76,17 @@ struct QueueView: View {
         )
         .neiroSheetSurface()
         .task {
-            if player.queue.count <= 1, player.currentTrack?.workId != nil {
-                await player.hydrateQueueUsingTrackSelectionPolicy(api: api)
+            if player.queue.count <= 1, let track = player.currentTrack {
+                if track.isFromDirectoryTree || track.mediaRoute.isExternal || track.mediaRoute.isSelfHosted {
+                    await ExternalLibraryPlaybackHelper.hydrateDirectoryQueueIfNeeded(
+                        for: track,
+                        api: api,
+                        registry: externalSources
+                    )
+                }
+                if player.queue.count <= 1, track.workId != nil {
+                    await player.hydrateQueueUsingTrackSelectionPolicy(api: api)
+                }
             }
         }
         .onChange(of: isReorderGestureActive) { _, isActive in
@@ -302,24 +313,44 @@ struct QueueView: View {
 
     private var queueList: some View {
         let entries = queueEntries
-        return ScrollView {
-            VStack(spacing: 8) {
-                ForEach(entries) { entry in
-                    reorderableRow(entry, in: entries)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(entries) { entry in
+                        reorderableRow(entry, in: entries)
+                            .id(entry.id)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, NeiroLayout.pageBottomSpacing)
+                .coordinateSpace(name: Self.reorderCoordinateSpace)
+                .onPreferenceChange(QueueRowFramePreferenceKey.self) { frames in
+                    rowFrames.merge(frames) { _, new in new }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, NeiroLayout.pageBottomSpacing)
-            .coordinateSpace(name: Self.reorderCoordinateSpace)
-            .onPreferenceChange(QueueRowFramePreferenceKey.self) { frames in
-                rowFrames.merge(frames) { _, new in new }
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDisabled(draggingEntryID != nil)
+            .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+            .onAppear {
+                scrollToCurrentEntryIfNeeded(entries: entries, proxy: proxy)
+            }
+            .onChange(of: entries.count) { _, _ in
+                scrollToCurrentEntryIfNeeded(entries: entries, proxy: proxy)
             }
         }
-        .scrollIndicators(.hidden)
-        .scrollBounceBehavior(.basedOnSize)
-        .scrollDisabled(draggingEntryID != nil)
-        .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
+    }
+
+    private func scrollToCurrentEntryIfNeeded(entries: [QueueEntry], proxy: ScrollViewProxy) {
+        guard !didScrollToCurrentOnAppear,
+              entries.count > 1,
+              entries.indices.contains(player.currentIndex) else { return }
+        didScrollToCurrentOnAppear = true
+        let targetID = entries[player.currentIndex].id
+        DispatchQueue.main.async {
+            proxy.scrollTo(targetID, anchor: .center)
+        }
     }
 
     private func reorderableRow(_ entry: QueueEntry, in entries: [QueueEntry]) -> some View {
@@ -380,7 +411,20 @@ struct QueueView: View {
         .zIndex(isDragging ? 100 : 0)
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: entries.map(\.id))
         .animation(.easeOut(duration: 0.16), value: isDragging)
-        .gesture(longPressReorderGesture(for: entry.id))
+        // 使用 ScrollView 同级长按识别器，确保直接滑动曲目卡片可流畅滚动并触发半屏到大屏切换。
+        .scrollSafeLongPressReorder(
+            isEnabled: canReorder,
+            minimumPressDuration: 0.24,
+            onDragBegan: {
+                beginDragIfNeeded(for: entry.id)
+            },
+            onDragChanged: { translationY in
+                updateDragTranslation(translationY, for: entry.id)
+            },
+            onDragEnded: {
+                resetDragState()
+            }
+        )
     }
 
     private func queueCard(_ entry: QueueEntry, isCurrent: Bool, isDragging: Bool) -> some View {
@@ -442,24 +486,6 @@ struct QueueView: View {
     }
 
     // MARK: - 拖拽换位手势
-
-    private func longPressReorderGesture(for entryID: String) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.24)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.reorderCoordinateSpace)))
-            .updating($isReorderGestureActive) { _, active, _ in
-                active = true
-            }
-            .onChanged { value in
-                guard case .second(true, let dragValue) = value else { return }
-                beginDragIfNeeded(for: entryID)
-                if let dragValue {
-                    updateDragTranslation(dragValue.translation.height, for: entryID)
-                }
-            }
-            .onEnded { _ in
-                resetDragState()
-            }
-    }
 
     private func handleDragGesture(for entryID: String) -> some Gesture {
         DragGesture(minimumDistance: 2, coordinateSpace: .named(Self.reorderCoordinateSpace))

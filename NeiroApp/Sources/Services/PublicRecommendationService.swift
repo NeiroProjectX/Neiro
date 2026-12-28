@@ -60,6 +60,11 @@ final class PublicRecommendationService {
         await fetchNewBatch(candidateSeed: candidateSeed, subtitle: subtitle)
     }
 
+    /// 翻页确认时在置顶前同步置为加载态，消除滚回顶部时的旧页闪现。
+    func beginPageTransition() {
+        state = .loading
+    }
+
     /// 替换为指定页的结果，沿用当前 seed；失败时恢复页码并保留已展示作品。
     func goToPage(_ page: Int, subtitle: Int) async {
         let target = min(max(1, page), totalPages)
@@ -68,7 +73,10 @@ final class PublicRecommendationService {
 
     /// 更改每页条数并加载第一页；失败时恢复原页大小与页码。
     func changePageSize(_ size: Int, subtitle: Int) async {
-        guard size > 0 else { return }
+        guard size > 0 else {
+            if state == .loading { state = works.isEmpty ? .idle : .loaded }
+            return
+        }
         let previousPageSize = pageSize
         pageSize = size
         await fetch(page: 1, subtitle: subtitle, rollbackOnFail: true, rollbackPageSize: previousPageSize)

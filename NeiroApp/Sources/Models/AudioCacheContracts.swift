@@ -246,7 +246,7 @@ struct AudioCacheKey: Sendable, Equatable, Hashable, Codable {
         case .selfHosted:
             guard let streamString = track.streamUrl,
                   let streamURL = URL(string: streamString),
-                  let scope = Self.selfHostedScope(for: streamURL),
+                  let scope = Self.selfHostedScope(for: streamURL, serverID: track.selfHostedServerID),
                   let identifier = Self.selfHostedIdentifier(for: track, streamURL: streamURL),
                   let valid = Self.scoped(scope: scope, workId: track.workId, hash: identifier) else {
                 return nil
@@ -257,7 +257,7 @@ struct AudioCacheKey: Sendable, Equatable, Hashable, Codable {
         }
     }
 
-    private static func selfHostedScope(for url: URL) -> String? {
+    private static func selfHostedScope(for url: URL, serverID: UUID? = nil) -> String? {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               let host = url.host?.lowercased(),
@@ -265,6 +265,9 @@ struct AudioCacheKey: Sendable, Equatable, Hashable, Codable {
             return nil
         }
         let port = url.port ?? (scheme == "https" ? 443 : 80)
+        if let serverID {
+            return "selfhosted:\(serverID.uuidString.lowercased())|\(scheme)://\(host):\(port)"
+        }
         return "selfhosted:\(scheme)://\(host):\(port)"
     }
 

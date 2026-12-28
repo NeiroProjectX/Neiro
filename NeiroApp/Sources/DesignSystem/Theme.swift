@@ -35,6 +35,7 @@ enum NeiroTheme {
     static let textTertiary = adaptiveColor(light: 0x5E5963, dark: 0xB6B0BD)
     static let warningText = adaptiveColor(light: 0xAD5B05, dark: 0xF0B450)
     static let successText = adaptiveColor(light: 0x326243, dark: 0x98CCA9)
+    static let listenedMinutesText = adaptiveColor(light: 0x0F6E6E, dark: 0x67D1CC)
     static let infoText = adaptiveColor(light: 0x2E5C7F, dark: 0x82BADF)
     static let logDebugText = adaptiveColor(light: 0x624B9A, dark: 0xBCA6F8)
     static let dangerText = adaptiveColor(light: 0xBE4041, dark: 0xEF8283)

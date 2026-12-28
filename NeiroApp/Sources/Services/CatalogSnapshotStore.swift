@@ -117,6 +117,31 @@ final class CatalogSnapshotStore {
         return "official:\(accountSegment)|\(origin)"
     }
 
+    /// 按显式来源路由计算快照作用域，保证播放器跨站打开作品详情时不会复用错站点的缓存。
+    static func scopeKey(for client: APIClient, originRoute: APIOriginRoute?, accountKey: String? = nil) -> String {
+        switch originRoute {
+        case .selfHosted(let routeOverride):
+            let endpoint = routeOverride.baseURL
+            let scheme = endpoint.scheme?.lowercased() ?? "https"
+            let host = endpoint.host?.lowercased() ?? "unknown"
+            let port = endpoint.port ?? (scheme == "https" ? 443 : 80)
+            return "selfhosted:\(routeOverride.serverID.uuidString)|\(scheme)://\(host):\(port)"
+        case .official:
+            let endpoint = client.effectiveBaseURL(for: .official)
+            let scheme = endpoint.scheme?.lowercased() ?? "https"
+            let host = endpoint.host?.lowercased() ?? "unknown"
+            let port = endpoint.port ?? (scheme == "https" ? 443 : 80)
+            let isOfficialCluster = EndpointID.allEndpoints.contains {
+                $0.host?.caseInsensitiveCompare(host) == .orderedSame
+            }
+            let origin = isOfficialCluster ? "asmr-one-cluster" : "\(scheme)://\(host):\(port)"
+            let accountSegment = (accountKey?.isEmpty == false ? accountKey! : "guest")
+            return "official:\(accountSegment)|\(origin)"
+        case nil:
+            return scopeKey(for: client, accountKey: accountKey)
+        }
+    }
+
     // MARK: - 首页分页快照
 
     func homeSnapshot(for key: HomeFeedKey) -> WorksResponse? {
@@ -225,6 +250,27 @@ final class CatalogSnapshotStore {
             }
         }
 
+        if changed {
+            schedulePersist()
+        }
+    }
+
+    /// 清理指定作用域下的全部列表、目录与作品详情快照，供站点整页强制刷新使用。
+    func clearScope(scopeKey: String) {
+        loadIfNeeded()
+        var changed = false
+        for key in Array(homeByKey.keys) where key.scopeKey == scopeKey {
+            homeByKey.removeValue(forKey: key)
+            changed = true
+        }
+        for key in Array(directoryByKey.keys) where key.scopeKey == scopeKey {
+            directoryByKey.removeValue(forKey: key)
+            changed = true
+        }
+        for key in Array(detailByKey.keys) where key.scopeKey == scopeKey {
+            detailByKey.removeValue(forKey: key)
+            changed = true
+        }
         if changed {
             schedulePersist()
         }

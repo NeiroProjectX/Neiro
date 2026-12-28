@@ -212,13 +212,14 @@ struct NeiroInsetGradientArtworkLayer: View {
     var aspectLimitRatio: CGFloat = 1.44
     var isSkeleton: Bool = false
     var reloadToken: Int = 0
+    var fallbackImage: UIImage? = nil
 
     var body: some View {
         GeometryReader { proxy in
             let height = max(0, proxy.size.height - inset * 2)
             let width = min(proxy.size.width * widthRatio, max(1, height) * aspectLimitRatio, maxArtworkWidth)
             ZStack(alignment: .leading) {
-                if isSkeleton || url != nil {
+                if isSkeleton || url != nil || fallbackImage != nil {
                     Group {
                         if isSkeleton {
                             NeiroSkeletonBlock(cornerRadius: 0)
@@ -228,6 +229,7 @@ struct NeiroInsetGradientArtworkLayer: View {
                                 contentMode: .fill,
                                 targetPointSize: targetPointSize,
                                 reloadToken: reloadToken,
+                                fallbackImage: fallbackImage,
                                 showsFailureSymbol: false
                             )
                         }
@@ -315,6 +317,17 @@ final class ImageLoader: ObservableObject {
 
     static func clearRecentFailure(for request: SourceImageRequest) {
         recentFailures.removeValue(forKey: request)
+    }
+
+    /// 显式刷新前清理指定封面地址的内存与磁盘缓存，使重新挂载的图片视图绕过旧缓存从远端重拉封面。
+    static func invalidateCachedImages(for urls: [URL], sourceContext: SourceRequestContext) async {
+        let uniqueURLs = Array(Set(urls))
+        guard !uniqueURLs.isEmpty else { return }
+        for url in uniqueURLs {
+            clearRecentFailure(for: SourceImageRequest(url: url, context: sourceContext))
+            ImageMemoryCache.shared.removeImages(for: url)
+            await ImageDiskCache.shared.remove(url, sourceContext: sourceContext)
+        }
     }
 
     /// 独立限制图片请求并发，避免列表同时加载过多封面。

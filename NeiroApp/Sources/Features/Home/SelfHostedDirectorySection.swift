@@ -9,7 +9,13 @@ struct SelfHostedDirectorySection: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.playbackPersistenceStore) private var persistenceStore
+    @State private var completedSQLHashesByWorkID: [Int: Set<String>] = [:]
     private let player = AudioPlayerService.shared
+
+    private var directoryWorkIDsKey: [Int] {
+        Array(Set(vm.files.compactMap(\.workId).filter { $0 > 0 })).sorted()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,6 +30,39 @@ struct SelfHostedDirectorySection: View {
             }
             contentBody
         }
+        .task(id: directoryWorkIDsKey) {
+            await reloadCompletedSQLHashes()
+        }
+        .onChange(of: player.completedTrackRevision) { _, _ in
+            Task { await reloadCompletedSQLHashes() }
+        }
+        .onChange(of: player.currentTrack) { _, _ in
+            Task { await reloadCompletedSQLHashes() }
+        }
+        .onChange(of: player.isPlaying) { _, _ in
+            Task { await reloadCompletedSQLHashes() }
+        }
+    }
+
+    @MainActor
+    private func reloadCompletedSQLHashes() async {
+        let workIDs = directoryWorkIDsKey
+        guard !workIDs.isEmpty, let persistenceStore else {
+            completedSQLHashesByWorkID = [:]
+            return
+        }
+        await player.waitForPendingPersistence()
+        guard !Task.isCancelled, directoryWorkIDsKey == workIDs else { return }
+        var next: [Int: Set<String>] = [:]
+        for wid in workIDs {
+            guard !Task.isCancelled, directoryWorkIDsKey == workIDs else { return }
+            let hashes = await persistenceStore.fetchListenedTrackHashes(workID: wid)
+            if !hashes.isEmpty {
+                next[wid] = hashes
+            }
+        }
+        guard !Task.isCancelled, directoryWorkIDsKey == workIDs else { return }
+        completedSQLHashesByWorkID = next
     }
 
     private var breadcrumbBar: some View {
@@ -40,7 +79,7 @@ struct SelfHostedDirectorySection: View {
 
     @ViewBuilder
     private var contentBody: some View {
-        let isSkeleton = !vm.hasLoadedOnce || (vm.isLoading && vm.items.isEmpty)
+        let isSkeleton = !vm.hasLoadedOnce || (vm.isLoading && !vm.isRefreshingFromSnapshot)
         NeiroSkeletonCrossfade(isLoading: isSkeleton) {
             DirectoryRowsSkeleton(count: 6, horizontalPadding: 16)
                 .padding(.top, 10)
@@ -94,14 +133,14 @@ struct SelfHostedDirectorySection: View {
                         totalCount: vm.totalCount,
                         onApply: {
                             let requestedPage = vm.page
+                            vm.beginPageTransition(to: requestedPage)
                             Task { await vm.goToPage(requestedPage) }
                         }
                     )
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
+                    .disabled(vm.isLoading)
                 }
-                .opacity((vm.isLoading && !vm.isRefreshingFromSnapshot) ? 0.55 : 1.0)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: vm.isLoading && !vm.isRefreshingFromSnapshot)
             }
         }
     }
@@ -172,43 +211,115 @@ struct SelfHostedDirectorySection: View {
         let trackHash = entry.hash ?? entry.path
         let isPlayingCurrent = isAudioOrVideo && player.currentTrack?.hash == trackHash
         let showsAudioButton = !isPlayingCurrent && isPlayableVideo && onPlayAudioOnly != nil
-        return HStack(spacing: 10) {
-            Button {
-                onOpenTrack(entry)
-            } label: {
-                HStack(spacing: 10) {
-                    if let node {
-                        Image(systemName: TrackNodeFileStyle.iconName(for: node))
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(isPlayingCurrent ? NeiroTheme.accentText : TrackNodeFileStyle.iconColor(for: node, colorScheme: colorScheme))
-                            .frame(width: 22)
-                    } else {
-                        Image(systemName: "doc")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(NeiroTheme.textSecondary)
-                            .frame(width: 22)
-                    }
+        let activeServer = SelfHostedServerStore.shared.activeServer
+        let resolvedArtwork: String? = {
+            guard let raw = entry.artworkUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+                  let base = activeServer?.baseURL else {
+                return nil
+            }
+            return SelfHostedServerStore.resolveURLString(raw, against: base)?.absoluteString
+        }()
+        let markingCtx: FileTreeTrackMarkingContext? = activeServer.map {
+            FileTreeTrackMarkingContext(
+                scope: .selfHosted($0.id),
+                providerID: "selfhosted",
+                instanceID: $0.storageAccountKey,
+                twoLetterCode: "自建",
+                directoryPath: vm.navigationStack.map(\.name).joined(separator: " / "),
+                rawWorkKey: vm.navigationStack.last?.path ?? "root",
+                selfHostedWorkID: entry.workId,
+                artworkURLString: resolvedArtwork
+            )
+        }
+        let meta = trackMetaText(for: entry, node: node)
+        let trackStatus = (markingCtx != nil && node != nil) ? markingCtx!.statusSummary(for: node!) : nil
+        let listenedLabel = trackStatus?.listenedLabel
+        let isSQLCompleted = entry.workId.flatMap { wid in
+            completedSQLHashesByWorkID[wid]?.contains(trackHash) == true
+        } ?? false
 
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        Text(node.map { TrackNodeFileStyle.displayTitle(for: $0) } ?? entry.name)
-                            .font(.system(size: 12.5, weight: isPlayingCurrent ? .bold : .regular))
-                            .foregroundStyle(NeiroTheme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+        let labelContent = HStack(spacing: 10) {
+            if let node {
+                Image(systemName: TrackNodeFileStyle.iconName(for: node))
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(isPlayingCurrent ? NeiroTheme.accentText : TrackNodeFileStyle.iconColor(for: node, colorScheme: colorScheme))
+                    .frame(width: 22)
+            } else {
+                Image(systemName: "doc")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .frame(width: 22)
+            }
 
-                        let meta = trackMetaText(for: entry, node: node)
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(node.map { TrackNodeFileStyle.displayTitle(for: $0) } ?? entry.name)
+                    .font(.system(size: 12.5, weight: isPlayingCurrent ? .bold : .regular))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if !meta.isEmpty || trackStatus?.progress != nil || listenedLabel != nil || isSQLCompleted {
+                    HStack(spacing: 4) {
                         if !meta.isEmpty {
                             Text(meta)
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundStyle(NeiroTheme.textTertiary)
                                 .lineLimit(1)
                         }
+                        if let listenedLabel {
+                            if !meta.isEmpty { Text("·").font(.system(size: 10)).foregroundStyle(NeiroTheme.textTertiary) }
+                            Text(verbatim: listenedLabel.text)
+                                .font(.system(size: 10, weight: listenedLabel.isCompleted ? .regular : .medium).monospacedDigit())
+                                .foregroundStyle(listenedLabel.isCompleted ? NeiroTheme.successText : NeiroTheme.listenedMinutesText)
+                                .lineLimit(1)
+                                .fixedSize()
+                        } else if isSQLCompleted {
+                            if !meta.isEmpty { Text("·").font(.system(size: 10)).foregroundStyle(NeiroTheme.textTertiary) }
+                            Text(NeiroLocalization.string("已听完"))
+                                .font(.system(size: 10))
+                                .foregroundStyle(NeiroTheme.successText)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        if let prog = trackStatus?.progress {
+                            if !meta.isEmpty || listenedLabel != nil || isSQLCompleted { Text("·").font(.system(size: 10)).foregroundStyle(NeiroTheme.textTertiary) }
+                            Text(prog.localizedKey)
+                                .font(.system(size: 10))
+                                .foregroundStyle(prog.inlineStatusColor)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contentShape(Rectangle())
+
+        return HStack(spacing: 10) {
+            if isAudioOrVideo, let node, let markingCtx {
+                labelContent
+                    .modifier(FileTreeTrackLongPressModifier(
+                        scope: markingCtx.scope,
+                        providerID: markingCtx.providerID,
+                        instanceID: markingCtx.instanceID,
+                        twoLetterCode: markingCtx.twoLetterCode,
+                        directoryPath: markingCtx.directoryPath,
+                        rawWorkKey: markingCtx.rawWorkKey,
+                        node: node,
+                        selfHostedWorkID: markingCtx.selfHostedWorkID,
+                        subtitleLine: meta,
+                        artworkURLString: markingCtx.artworkURLString,
+                        onPrimaryTap: { onOpenTrack(entry) }
+                    ))
+            } else {
+                Button {
+                    onOpenTrack(entry)
+                } label: {
+                    labelContent
+                }
+                .buttonStyle(.plain)
+            }
 
             if isPlayingCurrent {
                 NowPlayingWaveform(color: NeiroTheme.accentText, isPlaying: player.isPlaying)

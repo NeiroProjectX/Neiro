@@ -151,6 +151,13 @@ struct TasteRadarView: View {
 
     private var weightedSeconds: [Int: Double] { profile.weightedSeconds }
 
+    private var hasRadarData: Bool {
+        dimensionScores.contains { $0.totalSeconds > 0 }
+            || !topVas.isEmpty
+            || !topCircles.isEmpty
+            || !topTags.isEmpty
+    }
+
     /// 新鲜度衰减的参照时刻；固定到「今天零点」，避免同一会话内的秒级漂移。
     private var referenceDate: Date {
         Calendar.current.startOfDay(for: Date())
@@ -290,16 +297,20 @@ struct TasteRadarView: View {
                     TasteRadarSkeleton(showsWaffle: chartMode == .waffle)
                 } content: {
                     if snapshot != nil {
-                        VStack(spacing: 24) {
-                            chartCard
+                        if hasRadarData {
+                            VStack(spacing: 24) {
+                                chartCard
 
-                            dimensionTopWorksSection
+                                dimensionTopWorksSection
 
-                            vaRankingSection
+                                vaRankingSection
 
-                            circleRankingSection
+                                circleRankingSection
 
-                            xpTagChipsSection
+                                xpTagChipsSection
+                            }
+                        } else {
+                            emptyRadarView
                         }
                     }
                 }
@@ -624,7 +635,7 @@ struct TasteRadarView: View {
                     let opacity: Double = isSelected ? 1.0 : 0.22
 
                     Circle()
-                        .stroke(colorScheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.04), lineWidth: trackW)
+                        .stroke(NeiroTheme.hairline.opacity(0.45), lineWidth: trackW)
                         .frame(width: r * 2, height: r * 2)
 
                     // 数据弧：展示各维度相对强度
@@ -758,16 +769,116 @@ struct TasteRadarView: View {
                         }
                     }
             )
-            .padding(10)
+            .padding(6)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+    }
+
+    private var emptyRadarView: some View {
+        VStack(spacing: 20) {
+            VStack(spacing: 16) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(chartMode == .arc ? NeiroLocalization.string("玉玦罗盘") : NeiroLocalization.string("华夫饼图"))
+                            .font(.headline)
+                            .foregroundStyle(NeiroTheme.textPrimary)
+                        Text(String(format: NeiroLocalization.string("已归类 %d/%d 维 · 覆盖 %d 部作品"),
+                                    0,
+                                    dimensionTotalCount,
+                                    0))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                    }
+                    Spacer()
+
+                    viewModeToggleCapsule
+                }
+
+                if chartMode == .arc {
+                    emptyArcCanvas
+                } else {
+                    emptyWaffleCanvas
+                }
+            }
+            .padding(16)
+            .neiroCardSurface(cornerRadius: 12)
+
+            VStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.title2.weight(.light))
+                    .foregroundStyle(NeiroTheme.textTertiary)
+
+                Text("暂无偏好画像")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+
+                Text("单部带标签作品累计收听满 5 分钟后将自动绘制")
+                    .font(.caption)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 20)
+            .neiroCardSurface(cornerRadius: 12)
+        }
+    }
+
+    private var emptyArcCanvas: some View {
+        ZStack {
+            ForEach(0..<dimensionTotalCount, id: \.self) { i in
+                let r: CGFloat = 32.0 + CGFloat(i) * (5.2 + 1.3)
+                Circle()
+                    .stroke(NeiroTheme.hairline.opacity(0.45), lineWidth: 5.2)
+                    .frame(width: r * 2, height: r * 2)
+            }
+
+            VStack(spacing: 2) {
+                Text("0%")
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(NeiroTheme.textTertiary)
+                Text("0m")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(NeiroTheme.textTertiary)
+            }
+            .frame(width: 56, height: 56)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(NeiroTheme.controlFill)
+                Circle()
+                    .fill(NeiroTheme.surface)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(NeiroTheme.hairline, lineWidth: 0.5)
+                        Circle()
+                            .strokeBorder(NeiroTheme.hairline, lineWidth: 1)
                     )
             )
         }
+        .frame(height: 310)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var emptyWaffleCanvas: some View {
+        let cols = Self.waffleColumnCount
+        let spacing: CGFloat = 2
+        let canvasSide: CGFloat = 240
+        return Canvas { context, size in
+            let side = min(size.width, size.height)
+            let tile = (side - spacing * CGFloat(cols - 1)) / CGFloat(cols)
+            let step = tile + spacing
+            let total = Self.waffleTotalBlocks
+            for idx in 0..<total {
+                let rect = CGRect(
+                    x: CGFloat(idx % cols) * step,
+                    y: CGFloat(idx / cols) * step,
+                    width: tile,
+                    height: tile
+                )
+                context.fill(
+                    Path(roundedRect: rect, cornerRadius: 2, style: .continuous),
+                    with: .color(NeiroTheme.controlFill)
+                )
+            }
+        }
+        .frame(width: canvasSide, height: canvasSide)
         .frame(maxWidth: .infinity)
         .padding(.vertical, 6)
     }

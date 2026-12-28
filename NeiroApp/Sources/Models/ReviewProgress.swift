@@ -36,6 +36,17 @@ enum ReviewProgress: String, CaseIterable, Identifiable, Codable, Equatable, Has
     /// 查表用的本地化键。
     var localizedKey: LocalizedStringKey { LocalizedStringKey(localizationKey) }
 
+    /// 作品长按菜单按当前进度显示对应动作文案（如「想听作品」「在听作品」）。
+    var workMenuLocalizationKey: String {
+        switch self {
+        case .marked:     return "想听作品"
+        case .listening:  return "在听作品"
+        case .listened:   return "听过作品"
+        case .replay:     return "重听作品"
+        case .postponed:  return "搁置作品"
+        }
+    }
+
     /// 已翻译的标签，供需要 `String` 的共享组件（如 `NeiroMenuButton`）使用。
     var localizedDisplayName: String { NeiroLocalization.string(localizationKey) }
 
@@ -49,8 +60,36 @@ enum ReviewProgress: String, CaseIterable, Identifiable, Codable, Equatable, Has
         }
     }
 
+    /// 目录与文件列表行内手动进度标记的语义配色，与自动收听态（「已听完」「已听 x 分」）保持明显视觉区分。
+    @MainActor
+    var inlineStatusColor: Color {
+        switch self {
+        case .marked:     return NeiroTheme.accentText
+        case .listening:  return NeiroTheme.warningText
+        case .listened:   return NeiroTheme.infoText
+        case .replay:     return NeiroTheme.logDebugText
+        case .postponed:  return NeiroTheme.textSecondary
+        }
+    }
+
     /// GET /api/review?filter= 使用的原始字符串。
     var filterValue: String { rawValue }
+}
+
+extension Work {
+    /// 读取作品在当前上下文（外源/主站/自建）的已标记进度，统一供卡片角标与长按菜单共用。
+    @MainActor
+    func resolvedMarkedProgress(review: UserReviewService?) -> ReviewProgress? {
+        guard !isLocalImported else { return nil }
+        if let mount = sourceMount {
+            guard !ExternalSourceID.isDirectoryProvider(providerID: mount.providerID) else { return nil }
+            return ExternalPersonalLibraryStore.shared.webWorkProgress(self)
+        }
+        if let snapshot = review?.snapshot(for: id) {
+            return snapshot.progress
+        }
+        return progress.flatMap { ReviewProgress(rawValue: $0) }
+    }
 }
 
 /// Review 列表的排序字段；年龄选项使用 nsfw 的两个排序方向，不过滤作品。

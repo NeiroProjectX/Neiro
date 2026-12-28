@@ -192,6 +192,7 @@ struct MasonryWorkGrid: View {
     var onRefreshWorkMetadata: ((Work) -> Void)? = nil
     var onRematchLocalWork: ((Work) -> Void)? = nil
     var onRemoveLocalWork: ((Work) -> Void)? = nil
+    var onRemoveFromPlaylist: ((Work) -> Void)? = nil
 
     var appliesBlocklist: Bool = true
     var showsBlockedNotice: Bool = true
@@ -200,6 +201,8 @@ struct MasonryWorkGrid: View {
     var hidesLegacyUpdatedDate: Bool = false
     var hidesSourceBadgeInCard: Bool = false
     var cornerSourceCodeForWork: ((Work) -> String?)? = nil
+    var coverReloadToken: Int = 0
+    var coverReloadTokenForWork: ((Work) -> Int)? = nil
     var isExternalWorkPendingEnrichment: ((Work) -> Bool)? = nil
     var viewportHeight: CGFloat = 0
     var viewportCoordinateSpaceName: String = "externalMasonryViewport"
@@ -297,7 +300,9 @@ struct MasonryWorkGrid: View {
             onRefreshMetadata: onRefreshWorkMetadata,
             onRematchLocalWork: onRematchLocalWork,
             onRemoveLocalWork: onRemoveLocalWork,
+            onRemoveFromPlaylist: onRemoveFromPlaylist,
             cornerSourceCode: cornerSourceCodeForWork?(work),
+            coverReloadToken: coverReloadToken &+ (coverReloadTokenForWork?(work) ?? 0),
             suppressesRawExternalTags: shouldSuppressRawTags,
             hidesLegacyUpdatedDate: hidesLegacyUpdatedDate,
             hidesSourceBadgeInCard: hidesSourceBadgeInCard,

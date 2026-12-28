@@ -13,16 +13,19 @@ struct TagWorksView: View {
     @State private var scrollTracker = NeiroScrollOffsetTracker()
 
     private let isSheetPresentation: Bool
+    private let originRoute: APIOriginRoute?
 
-    init(tag: Tag, api: AsmrAPI, isSheetPresentation: Bool = false) {
-        _vm = State(initialValue: TagWorksViewModel(tag: tag, api: api))
+    init(tag: Tag, api: AsmrAPI, isSheetPresentation: Bool = false, originRoute: APIOriginRoute? = nil) {
+        _vm = State(initialValue: TagWorksViewModel(tag: tag, api: api, originRoute: originRoute))
         self.isSheetPresentation = isSheetPresentation
+        self.originRoute = originRoute
     }
 
     var body: some View {
         applyHeader(to: pagedScroll)
+            .environment(\.isDetachedCrossSiteOrigin, isDetachedOrigin)
             .navigationDestination(item: $selectedWork) { work in
-                WorkDetailView(work: work, api: vm.api)
+                WorkDetailView(work: work, api: vm.api, originRoute: originRoute)
             }
             .task { if vm.works.isEmpty { await vm.loadFirst() } }
             .sheet(isPresented: $showLogin) { LoginView() }
@@ -134,6 +137,10 @@ struct TagWorksView: View {
 
     // MARK: - 长按上下文菜单（复用首页 WorkContextActionRouter）
 
+    private var isDetachedOrigin: Bool {
+        originRoute?.isDetachedFromActiveSite(auth: auth) ?? false
+    }
+
     /// 与首页同一状态机：copy 始终可用；favourite/mark/addToPlaylist 要求登录，
     /// 未登录经当前 FloatingPanelCoordinator 弹 LoginPromptFloatingCard，确认后本页 present LoginView。
     private var contextRouter: WorkContextActionRouter {
@@ -141,13 +148,14 @@ struct TagWorksView: View {
             auth: auth,
             library: library,
             floatingPanel: floatingPanel,
+            isDetachedOrigin: isDetachedOrigin,
             onLogin: { showLogin = true }
         )
     }
 
     /// favourite 动态文案/图标/禁用态（读 UserLibraryService 权威状态）。
     private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
-        let disabled = contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingCloudSession
+        let disabled = isDetachedOrigin || contextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingCloudSession
         return (contextRouter.favouriteTitle(for: work.id),
                 contextRouter.favouriteImage(for: work.id),
                 disabled)
@@ -155,7 +163,7 @@ struct TagWorksView: View {
 
     @ViewBuilder
     private var content: some View {
-        NeiroSkeletonCrossfade(isLoading: vm.isLoading && vm.works.isEmpty) {
+        NeiroSkeletonCrossfade(isLoading: vm.isLoading) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 300, alignment: .top)
@@ -183,11 +191,13 @@ struct TagWorksView: View {
                     onTapWork: { work in selectedWork = work },
                     onContextAction: contextRouter.handle,
                     favouriteLabel: favouriteLabel,
-                    onApply: { Task { await vm.goToPage(vm.currentPage) } },
+                    onApply: {
+                        vm.beginPageTransition()
+                        Task { await vm.goToPage(vm.currentPage) }
+                    },
                     showsEmptyState: false,
                     showsBlockedNotice: false
                 )
-                .opacity(vm.isLoading ? 0.55 : 1.0)
             }
         }
     }

@@ -40,6 +40,9 @@ struct StorageView: View {
     @State private var localAudioBytes: Int64 = 0
     @State private var localAudioWorksCount: Int = 0
     @State private var localAudioTracksCount: Int = 0
+    @State private var personalLibraryBytes: Int64 = 0
+    @State private var externalLibraryBytes: Int64 = 0
+    @State private var selfHostedFileTreeBytes: Int64 = 0
 
     @State private var isExportingBackup = false
     @State private var isRestoringBackup = false
@@ -148,6 +151,18 @@ struct StorageView: View {
         .onReceive(NotificationCenter.default.publisher(for: .localAudioLibraryDidChange)) { _ in
             Task { await loadLocalAudioMetrics() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .playbackDataCleared)) { _ in
+            Task {
+                await loadHistoryMetrics()
+                await loadPersonalLibraryBytes()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
+            Task {
+                await loadHistoryMetrics()
+                await loadPersonalLibraryBytes()
+            }
+        }
     }
 
     private var isShowingInitialSkeleton: Bool {
@@ -173,7 +188,7 @@ struct StorageView: View {
 
     private var totalLocalBytes: Int64 {
         [StorageCategory.swiftDataHistory, .avatarUserData, .subtitleUserData]
-            .reduce(bookmarkBytes + localAudioBytes) { acc, cat in
+            .reduce(bookmarkBytes + localAudioBytes + personalLibraryBytes) { acc, cat in
                 if let m = service.currentSnapshot?.measurements[cat], case .value(let b) = m {
                     return acc + b
                 }
@@ -244,7 +259,7 @@ struct StorageView: View {
             return NeiroLocalization.string("用量未知")
         case .clearing, .success, .partial:
             guard let snap else { return NeiroLocalization.string("用量未知") }
-            return ByteFormatter.humanReadable(snap.aggregate().knownBytes + bookmarkBytes + localAudioBytes)
+            return ByteFormatter.humanReadable(snap.aggregate().knownBytes + bookmarkBytes + localAudioBytes + personalLibraryBytes)
         }
     }
 
@@ -261,7 +276,7 @@ struct StorageView: View {
         let tempBytes = (snapshot?.measurements[.temporaryFiles]).flatMap { m -> Int64? in
             if case .value(let b) = m { return b } else { return nil }
         } ?? 0
-        let total = (snapshot?.aggregate().knownBytes ?? 0) + bookmarkBytes + localAudioBytes
+        let total = (snapshot?.aggregate().knownBytes ?? 0) + bookmarkBytes + localAudioBytes + personalLibraryBytes
 
         GeometryReader { geo in
             let spacing: CGFloat = 1.5
@@ -541,7 +556,7 @@ struct StorageView: View {
             localMetricRow(
                 title: "收听历史",
                 countText: String(format: NeiroLocalization.string("%lld 部"), Int64(historyWorkCount)),
-                valueText: StoragePresentation.localizedMeasurementText(service.currentSnapshot?.measurements[.swiftDataHistory]),
+                valueText: activeHistoryValueText,
                 isSkeleton: isShowingInitialSkeleton
             )
             Divider().padding(.horizontal, 16)
@@ -562,6 +577,24 @@ struct StorageView: View {
             backupActionsFooter
         }
         .neiroCardSurface(cornerRadius: 12)
+    }
+
+    private var activeHistoryValueText: String {
+        if ExternalSourcesSettings.shared.isHomeExternalActive {
+            return ByteFormatter.humanReadable(externalLibraryBytes)
+        }
+        let swiftDataMeasurement = service.currentSnapshot?.measurements[.swiftDataHistory]
+        if SelfHostedServerStore.shared.activeServer != nil {
+            switch swiftDataMeasurement {
+            case .value(let sqliteBytes):
+                return ByteFormatter.humanReadable(sqliteBytes + selfHostedFileTreeBytes)
+            case .missing:
+                return ByteFormatter.humanReadable(selfHostedFileTreeBytes)
+            default:
+                break
+            }
+        }
+        return StoragePresentation.localizedMeasurementText(swiftDataMeasurement)
     }
 
     private func localMetricRow(
@@ -730,9 +763,52 @@ struct StorageView: View {
     }
 
     private func loadHistoryMetrics() async {
-        guard let store = persistenceStore else { return }
-        let workCount = (try? await store.countHistories().get()) ?? 0
-        historyWorkCount = max(workCount, 0)
+        let extStore = ExternalPersonalLibraryStore.shared
+        let gen = activityGeneration
+        if ExternalSourcesSettings.shared.isHomeExternalActive {
+            let webPlayed = extStore.externalWebWorks.values.filter { $0.lastPlayedAt != nil }.count
+            let treePlayed = extStore.externalFileTreeTracks.values.filter { $0.lastPlayedAt != nil || $0.hasCompletedPlayback }.count
+            historyWorkCount = max(0, webPlayed + treePlayed)
+            let measuredExternal = await Task.detached(priority: .utility) {
+                StorageAccountingService.measureExternalPersonalLibraryBytes()
+            }.value
+            guard gen == activityGeneration else { return }
+            externalLibraryBytes = max(0, measuredExternal)
+            selfHostedFileTreeBytes = 0
+            return
+        }
+        let store = persistenceStore
+        let activeServer = SelfHostedServerStore.shared.activeServer
+        let isSelfHosted = activeServer != nil
+        let catalogCount = store != nil ? ((try? await store!.countHistories().get()) ?? 0) : 0
+        let sessionWorkCount = store != nil ? await store!.distinctSessionWorkCount(excludingNegativeIDs: isSelfHosted) : 0
+        let extraCount = activeServer.map {
+            extStore.allFileTreeTracks(scope: .selfHosted($0.id))
+                .filter { $0.lastPlayedAt != nil || $0.hasCompletedPlayback }
+                .count
+        } ?? 0
+        historyWorkCount = max(0, max(catalogCount, sessionWorkCount) + extraCount)
+        if let activeServer {
+            let serverID = activeServer.id
+            let measuredServerTree = await Task.detached(priority: .utility) {
+                StorageAccountingService.measureSelfHostedPersonalLibraryBytes(serverID: serverID)
+            }.value
+            guard gen == activityGeneration else { return }
+            selfHostedFileTreeBytes = max(0, measuredServerTree)
+            externalLibraryBytes = 0
+        } else {
+            selfHostedFileTreeBytes = 0
+            externalLibraryBytes = 0
+        }
+    }
+
+    private func loadPersonalLibraryBytes() async {
+        let gen = activityGeneration
+        let measured = await Task.detached(priority: .utility) {
+            StorageAccountingService.measurePersonalLibraryBytes()
+        }.value
+        guard gen == activityGeneration else { return }
+        personalLibraryBytes = max(0, measured)
     }
 
     // MARK: - 缓存策略
@@ -856,7 +932,8 @@ struct StorageView: View {
         async let audioDetail: Void = loadAudioCacheDetail()
         async let bookmarks: Void = loadBookmarkBytes()
         async let localAudio: Void = loadLocalAudioMetrics()
-        _ = await (scan, metrics, audioDetail, bookmarks, localAudio)
+        async let personalLib: Void = loadPersonalLibraryBytes()
+        _ = await (scan, metrics, audioDetail, bookmarks, localAudio, personalLib)
     }
 
     private func loadLocalAudioMetrics() async {

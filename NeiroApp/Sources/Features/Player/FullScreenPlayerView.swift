@@ -89,6 +89,9 @@ struct PlayerWorkRequest: Hashable {
     let sourceMount: SourceMountIdentity?
     let isExternalSource: Bool
     let isLocalSource: Bool
+    let isSelfHostedSource: Bool
+    let selfHostedServerID: UUID?
+    let originSelfHostedURLString: String?
     let retryRevision: UInt64
 
     init?(track: AudioTrack?, retryRevision: UInt64 = 0) {
@@ -97,7 +100,31 @@ struct PlayerWorkRequest: Hashable {
         self.sourceMount = track.sourceMount
         self.isExternalSource = track.mediaRoute.isExternal || track.sourceMount != nil
         self.isLocalSource = track.mediaRoute.isLocal
+        self.isSelfHostedSource = track.mediaRoute.isSelfHosted
+        self.selfHostedServerID = track.selfHostedServerID
+        if track.mediaRoute.isSelfHosted {
+            self.originSelfHostedURLString = track.streamUrl ?? track.artworkUrl
+        } else {
+            self.originSelfHostedURLString = nil
+        }
         self.retryRevision = retryRevision
+    }
+
+    @MainActor
+    func resolvedOriginRoute() -> APIOriginRoute? {
+        guard !isExternalSource, !isLocalSource else { return nil }
+        if isSelfHostedSource {
+            if let selfHostedServerID {
+                return SelfHostedServerStore.shared.routeOverride(forServerID: selfHostedServerID).map { .selfHosted($0) }
+            }
+            let url = originSelfHostedURLString.flatMap(URL.init(string:))
+            if let override = SelfHostedServerStore.shared.routeOverride(forURL: url)
+                ?? SelfHostedServerStore.shared.currentRouteOverride {
+                return .selfHosted(override)
+            }
+            return nil
+        }
+        return .official
     }
 
     func matches(_ work: Work) -> Bool {
@@ -144,7 +171,8 @@ struct PlayerWorkRequest: Hashable {
             return stamped
         }
         guard let api else { throw URLError(.resourceUnavailable) }
-        let loaded = try await api.getWork(id: workID)
+        let originRoute = resolvedOriginRoute()
+        let loaded = try await api.getWork(id: workID, originRoute: originRoute)
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
         guard matches(loaded) else { throw URLError(.cannotParseResponse) }
@@ -211,6 +239,7 @@ struct FullScreenPlayerView: View {
     @State private var currentWork: Work?
     @State private var workLoadFailure: (request: PlayerWorkRequest, message: String)?
     @State private var workLoadRetryRevision: UInt64 = 0
+    @State private var isLoadingCurrentWork = false
     /// 缓存当前副标题（社团 ｜ 声优），用于重载期间展示。
     @State private var stickySubtitle: String?
     @State private var subtitleTrackID: String?
@@ -236,6 +265,7 @@ struct FullScreenPlayerView: View {
 
     private enum PendingMenuSheetAction {
         case workDetail
+        case viewDirectory
         case audioChapters(SourceAudioChaptersRequest)
         case share(URL)
         case subtitles
@@ -541,8 +571,14 @@ struct FullScreenPlayerView: View {
                     if edgeState != .idle {
                         resetGestureOwners(restoreGeometry: phase == .mini)
                     }
-                } else if player.abLoopActive {
-                    syncABLoopUIWithService()
+                } else {
+                    if player.abLoopActive {
+                        syncABLoopUIWithService()
+                    }
+                    // 待机或后台期间若上次详情拉取失败，展开播放器时主动补发一次拉取，避免首次双击无响应。
+                    if resolvedCurrentWork == nil, currentWorkError != nil, !isLoadingCurrentWork {
+                        workLoadRetryRevision &+= 1
+                    }
                 }
             }
             .onChange(of: coordinator.isLyricsPresented) { _, presented in
@@ -615,6 +651,10 @@ struct FullScreenPlayerView: View {
                 pendingMenuSheetAction = .share(url)
                 children.menuPanel = false
             },
+            onViewDirectory: {
+                pendingMenuSheetAction = .viewDirectory
+                children.menuPanel = false
+            },
             // 无稳定音轨身份时选择页自动降级为提示与手动选择，入口保持可见。
             onManageSubtitles: player.currentTrack == nil
                 ? nil : {
@@ -636,6 +676,8 @@ struct FullScreenPlayerView: View {
             switch action {
             case .workDetail:
                 presentCurrentWorkDetail()
+            case .viewDirectory:
+                openCurrentWorkDirectory()
             case .audioChapters(let request):
                 children.audioChapters = request
             case .share(let url):
@@ -704,7 +746,16 @@ struct FullScreenPlayerView: View {
             currentWork = nil
         }
         workLoadFailure = nil
-        guard let request else { return }
+        guard let request else {
+            isLoadingCurrentWork = false
+            return
+        }
+        isLoadingCurrentWork = true
+        defer {
+            if currentWorkRequest == request {
+                isLoadingCurrentWork = false
+            }
+        }
         do {
             let loaded = try await request.load(api: api, externalSources: externalSources,
                                                 isCurrent: { currentWorkRequest == request })
@@ -908,6 +959,7 @@ struct FullScreenPlayerView: View {
                                                                            track: player.currentTrack)
                     },
                     onShare: { children.shareURL = $0 },
+                    onViewDirectory: { openCurrentWorkDirectory() },
                     onManageSubtitles: player.currentTrack == nil
                         ? nil : { children.subtitles = true },
                     onOpenHalfSheet: { children.menuPanel = true },
@@ -1816,7 +1868,7 @@ struct FullScreenPlayerView: View {
     private var menuSnapshot: PlayerMenuSnapshot {
         PlayerMenuSnapshot.current(
             track: player.currentTrack,
-            work: currentWork,
+            work: resolvedCurrentWork,
             detailLoadError: currentWorkError,
             selfHostedBaseURL: resolvedSelfHostedBaseURL
         )
@@ -1860,13 +1912,67 @@ struct FullScreenPlayerView: View {
         guard children.workDetail == nil else { return }
         if let track = player.currentTrack, !track.canOpenWorkDetail { return }
         guard let api else { return }
-        if currentWorkRequest?.isExternalSource == true, currentWorkError != nil {
-            workLoadRetryRevision &+= 1
+        if let work = resolvedCurrentWork {
+            children.workDetail = PlayerDetailRequest(
+                work: work,
+                artwork: detailArtworkSource.capture(workID: work.id, url: coverURL),
+                originRoute: currentWorkRequest?.resolvedOriginRoute()
+            )
             return
         }
-        guard let work = currentWork, currentWorkRequest?.matches(work) == true else { return }
-        children.workDetail = PlayerDetailRequest(
-            work: work, artwork: detailArtworkSource.capture(workID: work.id, url: coverURL))
+        guard currentWorkRequest != nil else { return }
+        if !isLoadingCurrentWork {
+            workLoadRetryRevision &+= 1
+        }
+        showToast(NeiroLocalization.string("正在加载作品详情…"), icon: "arrow.triangle.2.circlepath")
+    }
+
+    private func openCurrentWorkDirectory() {
+        guard let track = player.currentTrack, track.isFromDirectoryTree else { return }
+        if let mount = resolvedCurrentWork?.sourceMount ?? track.sourceMount {
+            let settings = ExternalSourcesSettings.shared
+            guard settings.isEnabled else { return }
+            let jump = ExternalDirectoryJumpTarget(
+                combinedProviderID: "\(mount.providerID)|\(mount.instanceID)",
+                rawWorkKey: mount.rawWorkKey,
+                highlightTrackKey: track.sourceTrackRef?.rawTrackKey ?? track.hash,
+                savedRecordID: nil
+            )
+            coordinator.dismissPlayer()
+            if settings.entryPlacement == .home {
+                NotificationCenter.default.post(name: .jumpToHomeExternalDirectory, object: jump)
+            } else {
+                NotificationCenter.default.post(name: .jumpToSettingsExternalDirectory, object: jump)
+            }
+            return
+        }
+        if track.mediaRoute.isSelfHosted {
+            let store = SelfHostedServerStore.shared
+            guard store.isEnabled else { return }
+            let serverID = track.selfHostedServerID
+                ?? (track.streamUrl.flatMap(URL.init(string:)).flatMap {
+                    store.routeOverride(forURL: $0)?.serverID
+                })
+                ?? store.activeServer?.id
+            guard let serverID else { return }
+            let rawWorkKey = track.selfHostedDirectoryKey
+                ?? (track.workId.flatMap { $0 > 0 ? String($0) : nil })
+                ?? "root"
+            let trimmedArtist = track.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let trimmedAlbum = track.album?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let dirPath = !trimmedArtist.isEmpty
+                ? trimmedArtist
+                : (!trimmedAlbum.isEmpty ? trimmedAlbum : rawWorkKey)
+            let jump = SelfHostedDirectoryJumpTarget(
+                serverID: serverID,
+                rawWorkKey: rawWorkKey,
+                directoryPath: dirPath,
+                highlightTrackKey: track.hash ?? track.sourceTrackRef?.rawTrackKey ?? track.streamUrl,
+                savedRecordID: nil
+            )
+            coordinator.dismissPlayer()
+            NotificationCenter.default.post(name: .jumpToHomeSelfHostedDirectory, object: jump)
+        }
     }
 }
 
@@ -2105,20 +2211,24 @@ private struct PlayerWorkDetailCover: View {
     let work: Work
     let api: AsmrAPI
     let externalSources: ExternalSourceRegistry
+    @Environment(\.playerOriginRoute) private var playerOriginRoute
     @State private var floatingPanel = FloatingPanelCoordinator()
+
+    private var requestContext: SourceRequestContext {
+        guard work.sourceMount == nil else { return .external }
+        if let playerOriginRoute {
+            return playerOriginRoute.sourceRequestContext
+        }
+        return SelfHostedServerStore.shared.imageRequestContext(
+            forURL: api.coverURL(workId: work.id, type: "main"),
+            fallbackToActive: true
+        )
+    }
 
     var body: some View {
         NavigationStack {
-            WorkDetailView(work: work, api: api, externalSources: externalSources)
-                .environment(
-                    \.sourceRequestContext,
-                    work.sourceMount == nil
-                        ? SelfHostedServerStore.shared.imageRequestContext(
-                            forURL: api.coverURL(workId: work.id, type: "main"),
-                            fallbackToActive: true
-                        )
-                        : .external
-                )
+            WorkDetailView(work: work, api: api, externalSources: externalSources, originRoute: playerOriginRoute)
+                .environment(\.sourceRequestContext, requestContext)
         }
         .modalMiniPlayer()
         .overlay { FloatingPanelHost() }

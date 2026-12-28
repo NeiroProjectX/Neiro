@@ -309,6 +309,37 @@ struct SelfHostedServerEditorSheet: View {
 
     // MARK: - 业务逻辑
 
+    /// 比较两个服务器地址是否指向同一协议/主机/端口与标准化根路径；跨端点改址须分配全新服务器 UUID 以彻底隔离存储。
+    nonisolated static func normalizedEndpointIdentity(_ url: URL) -> String {
+        let scheme = (url.scheme ?? "https").lowercased()
+        let host = (url.host ?? "").lowercased()
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        var path = url.path
+        while path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return "\(scheme)://\(host):\(port)\(path)"
+    }
+
+    nonisolated static func hasEndpointChanged(existingURL: URL?, updatedURL: URL) -> Bool {
+        guard let existingURL else { return false }
+        return normalizedEndpointIdentity(existingURL) != normalizedEndpointIdentity(updatedURL)
+    }
+
+    /// 校验同一自建服务器是否更换了登录用户名；更换账号后须隔离历史与凭据。
+    nonisolated static func hasAccountChanged(
+        existingUsername: String?,
+        existingRequiresAuth: Bool,
+        updatedUsername: String,
+        updatedRequiresAuth: Bool
+    ) -> Bool {
+        guard existingRequiresAuth && updatedRequiresAuth else { return false }
+        let oldUser = (existingUsername ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let newUser = updatedUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !oldUser.isEmpty, !newUser.isEmpty else { return false }
+        return oldUser != newUser
+    }
+
     private func testConnection() async {
         guard let url = parsedURL else {
             errorMessage = NeiroLocalization.string("请输入有效地址")
@@ -318,7 +349,15 @@ struct SelfHostedServerEditorSheet: View {
         isProbing = true
         defer { isProbing = false }
 
-        let existingToken = existingServer.flatMap { store.readToken(forServerID: $0.id) }
+        let endpointChanged = Self.hasEndpointChanged(existingURL: existingServer?.baseURL, updatedURL: url)
+        let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let accountChanged = Self.hasAccountChanged(
+            existingUsername: existingServer?.username,
+            existingRequiresAuth: existingServer?.requiresAuth ?? false,
+            updatedUsername: trimmedUsername,
+            updatedRequiresAuth: existingServer?.requiresAuth ?? false
+        )
+        let existingToken = (endpointChanged || accountChanged) ? nil : existingServer.flatMap { store.readToken(forServerID: $0.id) }
         let snap = await store.probeServer(baseURL: url, cookie: nil, bearerToken: existingToken)
         probeSnapshot = snap
         if snap.isReachable, let requiresAuth = snap.requiresAuth, requiresAuth {
@@ -337,8 +376,18 @@ struct SelfHostedServerEditorSheet: View {
         isSaving = true
         defer { isSaving = false }
 
+        let endpointChanged = Self.hasEndpointChanged(existingURL: existingServer?.baseURL, updatedURL: url)
         let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        var resolvedToken: String? = existingServer.flatMap { store.readToken(forServerID: $0.id) }
+        let preliminaryAuth = !trimmedUsername.isEmpty || !password.isEmpty || (existingServer?.requiresAuth ?? false)
+        let accountChanged = Self.hasAccountChanged(
+            existingUsername: existingServer?.username,
+            existingRequiresAuth: existingServer?.requiresAuth ?? false,
+            updatedUsername: trimmedUsername,
+            updatedRequiresAuth: preliminaryAuth
+        )
+        let identityChanged = endpointChanged || accountChanged
+        var resolvedToken: String? = identityChanged ? nil : existingServer.flatMap { store.readToken(forServerID: $0.id) }
+        let hadUsableExistingToken = !identityChanged && hasExistingToken
 
         if probeSnapshot == nil {
             let snap = await store.probeServer(baseURL: url, cookie: nil, bearerToken: resolvedToken)
@@ -347,7 +396,7 @@ struct SelfHostedServerEditorSheet: View {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     showsAuthFields = true
                 }
-                if trimmedUsername.isEmpty || (password.isEmpty && !hasExistingToken) {
+                if trimmedUsername.isEmpty || (password.isEmpty && !hadUsableExistingToken) {
                     errorMessage = NeiroLocalization.string("该服务器需登录后访问")
                     return
                 }
@@ -385,11 +434,11 @@ struct SelfHostedServerEditorSheet: View {
                     return
                 }
             } else if !trimmedUsername.isEmpty {
-                if !hasExistingToken {
+                if !hadUsableExistingToken {
                     errorMessage = NeiroLocalization.string("请输入密码")
                     return
                 }
-            } else if !hasExistingToken {
+            } else if !hadUsableExistingToken {
                 errorMessage = NeiroLocalization.string("请输入用户名和密码")
                 return
             }
@@ -398,21 +447,28 @@ struct SelfHostedServerEditorSheet: View {
         }
 
         let discoveredCaps = probeSnapshot?.capabilities ?? store.discoveredCapabilities(for: url)
-        let supportsDirectories = discoveredCaps?.directories ?? existingServer?.supportsDirectories ?? false
+        let supportsDirectories = discoveredCaps?.directories
+            ?? (endpointChanged ? false : (existingServer?.supportsDirectories ?? false))
         let trimmedDirLabel = discoveredCaps?.directoryLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedDirLabel = (trimmedDirLabel?.isEmpty == false)
             ? trimmedDirLabel
-            : existingServer?.directoryLabel
+            : (endpointChanged ? nil : existingServer?.directoryLabel)
+        let resolvedSearchNamespaces = discoveredCaps?.advancedSearchNamespaces
+            ?? (endpointChanged ? nil : existingServer?.supportedSearchNamespaces)
+        let resolvedSupportsExclude = discoveredCaps?.supportsExcludeSearch
+            ?? (endpointChanged ? false : (existingServer?.supportsExcludeSearch ?? false))
 
-        let profileID = existingServer?.id ?? UUID()
+        let profileID = (identityChanged ? nil : existingServer?.id) ?? UUID()
         let finalProfile = SelfHostedServerProfile(
             id: profileID,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             baseURLString: url.absoluteString,
-            username: requiresAuth ? (trimmedUsername.isEmpty ? existingServer?.username : trimmedUsername) : nil,
+            username: requiresAuth ? (trimmedUsername.isEmpty ? (identityChanged ? nil : existingServer?.username) : trimmedUsername) : nil,
             requiresAuth: requiresAuth,
             supportsDirectories: supportsDirectories,
-            directoryLabel: resolvedDirLabel
+            directoryLabel: resolvedDirLabel,
+            supportedSearchNamespaces: resolvedSearchNamespaces,
+            supportsExcludeSearch: resolvedSupportsExclude
         )
         store.upsertServer(
             finalProfile,
@@ -430,9 +486,17 @@ struct SelfHostedServerEditorSheet: View {
 @MainActor
 enum SelfHostedLoginPresenter {
     static func presentActiveServerEditor() {
-        let store = SelfHostedServerStore.shared
-        guard let server = store.activeServer,
-              let presenter = topmostViewController() else { return }
+        guard let server = SelfHostedServerStore.shared.activeServer else { return }
+        presentEditor(for: server)
+    }
+
+    static func presentServerEditor(serverID: UUID) {
+        guard let server = SelfHostedServerStore.shared.server(forID: serverID) else { return }
+        presentEditor(for: server)
+    }
+
+    private static func presentEditor(for server: SelfHostedServerProfile) {
+        guard let presenter = topmostViewController() else { return }
         let hosting = UIHostingController(rootView: SelfHostedServerEditorSheet(existingServer: server))
         if let sheet = hosting.sheetPresentationController {
             sheet.detents = [.medium(), .large()]

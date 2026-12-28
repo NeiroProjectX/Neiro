@@ -173,6 +173,8 @@ public struct PlaybackPlayerSnapshot: Sendable, Equatable {
     public let speed: Float
     /// 是否参与完整收听会话统计与日历/偏好雷达；本地作品为 `false`（仅写续听快照与断点）。
     public let persistsSession: Bool
+    /// 是否写入 `WorkPlaybackHistory` 与主站断点表；自建目录单曲为 `false`（只写会话统计，续播断点由目录库独立管理）。
+    public let persistsHistory: Bool
 
     public init(generation: Int,
                 workID: Int,
@@ -191,7 +193,8 @@ public struct PlaybackPlayerSnapshot: Sendable, Equatable {
                 queueIndex: Int = 0,
                 queueCount: Int = 0,
                 speed: Float = 1,
-                persistsSession: Bool = true) {
+                persistsSession: Bool = true,
+                persistsHistory: Bool = true) {
         self.generation = generation
         self.workID = workID
         self.trackID = trackID
@@ -210,6 +213,31 @@ public struct PlaybackPlayerSnapshot: Sendable, Equatable {
         self.queueCount = queueCount
         self.speed = speed
         self.persistsSession = persistsSession
+        self.persistsHistory = persistsHistory
+    }
+
+    func withGeneration(_ newGeneration: Int) -> PlaybackPlayerSnapshot {
+        PlaybackPlayerSnapshot(
+            generation: newGeneration,
+            workID: workID,
+            trackID: trackID,
+            trackHash: trackHash,
+            trackTitle: trackTitle,
+            workTitle: workTitle,
+            circleName: circleName,
+            sourceID: sourceID,
+            artworkURL: artworkURL,
+            isActuallyPlaying: isActuallyPlaying,
+            position: position,
+            duration: duration,
+            monotonicUptimeMs: monotonicUptimeMs,
+            wallDate: wallDate,
+            queueIndex: queueIndex,
+            queueCount: queueCount,
+            speed: speed,
+            persistsSession: persistsSession,
+            persistsHistory: persistsHistory
+        )
     }
 }
 
@@ -227,4 +255,21 @@ public enum PlaybackCoordinatorEvent: Sendable, Equatable {
     case background(PlaybackPlayerSnapshot)
     case interruption(PlaybackPlayerSnapshot)
     case routeChange(PlaybackPlayerSnapshot)
+
+    func withGeneration(_ newGeneration: Int) -> PlaybackCoordinatorEvent {
+        let updated = snapshot.withGeneration(newGeneration)
+        switch self {
+        case .prepared: return .prepared(updated)
+        case .started: return .started(updated)
+        case .tick: return .tick(updated)
+        case .seekCommitted: return .seekCommitted(updated)
+        case .paused: return .paused(updated)
+        case .stopped: return .stopped(updated)
+        case .trackWillChange: return .trackWillChange(updated)
+        case .trackEnded: return .trackEnded(updated)
+        case .background: return .background(updated)
+        case .interruption: return .interruption(updated)
+        case .routeChange: return .routeChange(updated)
+        }
+    }
 }

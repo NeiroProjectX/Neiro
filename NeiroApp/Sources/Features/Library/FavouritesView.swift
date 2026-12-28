@@ -12,12 +12,24 @@ struct FavouritesView: View {
 
     @State private var page: Int = 1
     @State private var pageSize: Int = 20
+    @State private var trackPage: Int = 1
+    @State private var trackPageSize: Int = 20
+    @State private var contentMode: LibraryContentMode = .works
+    @State private var didSelectInitialMode = false
     @State private var paginationContext = PaginationContext()
     @State private var selectedWork: Work?
 
+    private var selfHostedHasFavouriteTracks: Bool {
+        guard auth.isSelfHostedCloudSession,
+              let server = SelfHostedServerStore.shared.activeServer else { return false }
+        return !ExternalPersonalLibraryStore.shared.favouriteFileTreeTracks(scope: .selfHosted(server.id)).isEmpty
+    }
+
     var body: some View {
+        let hasTracks = selfHostedHasFavouriteTracks
+        let activeMode: LibraryContentMode = hasTracks ? contentMode : .works
         PagedScrollView(
-            page: [page, pageSize],
+            page: "\(activeMode.rawValue)|\(page)|\(pageSize)|\(trackPage)|\(trackPageSize)",
             showsQuickScrollButtons: true,
             topOverscrollPolicy: .bounded(maxDistance: 52)
         ) {
@@ -28,7 +40,11 @@ struct FavouritesView: View {
             .miniPlayerContentPadding()
         }
         .scrollIndicators(.hidden)
-        .transparentHeader(.secondary, NeiroLocalization.string("我的收藏")) { dismiss() }
+        .transparentHeader(.secondary, NeiroLocalization.string("我的收藏"), onBack: { dismiss() }) {
+            if hasTracks {
+                CatalogContentModeToggleButton(mode: $contentMode)
+            }
+        }
         .background(NeiroTheme.background)
         .navigationDestination(item: $selectedWork) { work in
             if let api { WorkDetailView(work: work, api: api) }
@@ -50,6 +66,29 @@ struct FavouritesView: View {
                 page = clamped
                 Task { await library.loadFavourites(page: clamped, pageSize: pageSize) }
             }
+        }
+        .onChange(of: library.favouritesState, initial: true) { _, newState in
+            guard !didSelectInitialMode, auth.isSelfHostedCloudSession,
+                  let server = SelfHostedServerStore.shared.activeServer else { return }
+            switch newState {
+            case .loaded:
+                didSelectInitialMode = true
+                if library.favouritesWorks.isEmpty,
+                   !ExternalPersonalLibraryStore.shared.favouriteFileTreeTracks(scope: .selfHosted(server.id)).isEmpty {
+                    contentMode = .tracks
+                }
+            case .error:
+                didSelectInitialMode = true
+                if !ExternalPersonalLibraryStore.shared.favouriteFileTreeTracks(scope: .selfHosted(server.id)).isEmpty {
+                    contentMode = .tracks
+                }
+            case .idle, .loading:
+                break
+            }
+        }
+        .onChange(of: auth.effectiveCloudSessionRevision) { _, _ in
+            contentMode = .works
+            didSelectInitialMode = false
         }
         .sheet(isPresented: $showLogin) { LoginView() }
     }
@@ -75,57 +114,122 @@ struct FavouritesView: View {
 
     @ViewBuilder
     private var contentBody: some View {
-        let coverURLs = buildCoverURLs()
         let s = library.favouritesState
         let isEmpty = library.favouritesWorks.isEmpty
-        let isLoadingSkeleton = auth.isCloudAuthenticated
+        let selfHostedScope: ExternalLibraryScope? = auth.isSelfHostedCloudSession
+            ? SelfHostedServerStore.shared.activeServer.map { .selfHosted($0.id) }
+            : nil
+        let shFileTreeTracks: [LocalFileTreeTrackRecord] = selfHostedScope.map {
+            ExternalPersonalLibraryStore.shared.favouriteFileTreeTracks(scope: $0)
+        } ?? []
+        let activeMode: LibraryContentMode = (selfHostedScope != nil && !shFileTreeTracks.isEmpty) ? contentMode : .works
+        let isLoadingCatalogWorks = auth.isCloudAuthenticated
             && library.discoverState != .notFound
             && { if case .error = library.discoverState { return false }; return true }()
-            && isEmpty
-            && (library.likedPlaylistId == nil || s == .loading || s == .idle)
-        NeiroSkeletonCrossfade(isLoading: isLoadingSkeleton) {
-            WorkGridSkeleton()
-                .padding(.horizontal, 16)
-                .frame(minHeight: 300, alignment: .top)
-        } content: {
-            if !auth.isCloudAuthenticated {
-                notAuthenticatedView
-            } else if library.discoverState == .notFound {
-                discoverUnavailableView(message: "未找到系统收藏列表")
-            } else if case .error(let msg) = library.discoverState {
-                discoverUnavailableView(message: msg, retryable: true)
-            } else if isEmpty, case .error(let msg) = s {
-                errorRetryView(message: msg)
-            } else if isEmpty, case .loaded = s {
-                emptyStateView
+            && (s == .loading || (isEmpty && (library.likedPlaylistId == nil || s == .idle)))
+
+        if !auth.isCloudAuthenticated {
+            notAuthenticatedView
+        } else if activeMode == .tracks, let selfHostedScope {
+            if shFileTreeTracks.isEmpty {
+                emptyTracksView
             } else {
-                PaginatedWorkListContent(
-                    works: library.favouritesWorks,
-                    coverURLs: coverURLs,
-                    page: $page,
-                    totalPages: library.favouritesTotalPages,
-                    pageSize: $pageSize,
-                    totalCount: library.favouritesTotalCount,
-                    onTapWork: { work in selectedWork = work },
-                    onContextAction: contextRouter.handle,
-                    favouriteLabel: favouriteLabel,
-                    onApply: { Task { await library.loadFavourites(page: page, pageSize: pageSize) } },
-                    showsEmptyState: false,
-                    appliesBlocklist: false
-                )
-                .opacity(s == .loading ? 0.55 : 1.0)
+                let slice = LibrarySingleKindSlice.slice(shFileTreeTracks, page: trackPage, pageSize: trackPageSize)
+                VStack(alignment: .leading, spacing: 16) {
+                    FileTreeTracksLibrarySection(
+                        scope: selfHostedScope,
+                        tracks: slice.items,
+                        showsSiteCode: false,
+                        onOpenDirectory: { track in
+                            SelfHostedDirectoryJumpTarget.navigate(for: track, scope: selfHostedScope)
+                        },
+                        onOpenTrack: { track in
+                            openSelfHostedTrack(track, scope: selfHostedScope)
+                        }
+                    )
+                    NumericPaginationBar(
+                        page: $trackPage,
+                        totalPages: slice.totalPages,
+                        pageSize: $trackPageSize,
+                        totalCount: slice.totalCount
+                    )
+                    .padding(.horizontal, 14)
+                    .onChange(of: slice.totalPages) { _, newTotal in
+                        let clamped = max(1, newTotal)
+                        if trackPage > clamped { trackPage = clamped }
+                    }
+                }
+                .id("sh-fav-tracks-\(trackPage)-\(trackPageSize)")
+            }
+        } else {
+            NeiroSkeletonCrossfade(isLoading: isLoadingCatalogWorks) {
+                WorkGridSkeleton()
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 300, alignment: .top)
+            } content: {
+                if library.discoverState == .notFound {
+                    discoverUnavailableView(message: "未找到系统收藏列表")
+                } else if case .error(let msg) = library.discoverState {
+                    discoverUnavailableView(message: msg, retryable: true)
+                } else if isEmpty, case .error(let msg) = s {
+                    errorRetryView(message: msg)
+                } else if isEmpty {
+                    emptyStateView
+                } else {
+                    let coverURLs = buildCoverURLs(for: library.favouritesWorks)
+                    PaginatedWorkListContent(
+                        works: library.favouritesWorks,
+                        coverURLs: coverURLs,
+                        page: $page,
+                        totalPages: library.favouritesTotalPages,
+                        pageSize: $pageSize,
+                        totalCount: library.favouritesTotalCount,
+                        onTapWork: { work in selectedWork = work },
+                        onContextAction: contextRouter.handle,
+                        favouriteLabel: favouriteLabel,
+                        onApply: {
+                            library.beginFavouritesPageTransition()
+                            Task { await library.loadFavourites(page: page, pageSize: pageSize) }
+                        },
+                        showsEmptyState: false,
+                        appliesBlocklist: false
+                    )
+                }
             }
         }
+    }
+
+    private func openSelfHostedTrack(_ track: LocalFileTreeTrackRecord, scope: ExternalLibraryScope) {
+        if track.isSourceRemoved {
+            ExternalRemovedRecordConfirmation.present(
+                title: track.trackTitle,
+                isWebWork: false,
+                floatingPanel: floatingPanel
+            ) {
+                ExternalPersonalLibraryStore.shared.removeFileTreeTrack(scope: scope, trackIdentityKey: track.trackIdentityKey)
+            }
+        } else {
+            _ = ExternalLibraryPlaybackHelper.playSelfHostedTrack(track, api: api)
+        }
+    }
+
+    private var emptyTracksView: some View {
+        EmptyStateView(
+            title: "暂无目录单曲",
+            systemImage: "music.note",
+            message: "收藏的目录单曲将汇总在这里"
+        )
+        .frame(minHeight: 320)
     }
 
     private var taskKey: String {
         "\(library.likedPlaylistId ?? "")|\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
     }
 
-    private func buildCoverURLs() -> [Int: URL] {
+    private func buildCoverURLs(for works: [Work]) -> [Int: URL] {
         guard let api else { return [:] }
         var urls: [Int: URL] = [:]
-        for work in library.favouritesWorks where urls[work.id] == nil {
+        for work in works where urls[work.id] == nil {
             urls[work.id] = api.coverURL(workId: work.id, type: "main")
         }
         return urls

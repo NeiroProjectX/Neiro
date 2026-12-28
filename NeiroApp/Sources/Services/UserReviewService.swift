@@ -57,6 +57,8 @@ final class UserReviewService {
     private(set) var mySort: WorkSort = .desc
     /// 列表是否过期（详情页写入后置 true，MyProgressView 返回时刷新）。
     private(set) var myListStale: Bool = false
+    /// 命中内存分页缓存后后台静默刷新的标记，避免命中缓存翻页或切回页签时重现骨架遮罩。
+    private(set) var isRefreshingFromCache: Bool = false
 
     private struct MyProgressCacheEntry {
         let works: [Work]
@@ -130,10 +132,12 @@ final class UserReviewService {
         isBatchUpdating = false
         myWorks.removeAll()
         myPage = 1
+        myPageSize = 20
         myTotalPages = 1
         myTotalCount = 0
         myListState = .idle
         myListStale = false
+        isRefreshingFromCache = false
         myFilter = nil
         myPageCache.removeAll()
         listGeneration += 1
@@ -595,23 +599,46 @@ final class UserReviewService {
 
     // MARK: - 我的进度分页
 
-    /// 分页加载当前用户符合指定进度筛选的作品。
-    func loadMyProgress(filter: ReviewProgress?, page: Int, pageSize: Int,
-                        order: ReviewOrder = .markedAt, sort: WorkSort = .desc) async {
-        guard auth.isCloudAuthenticated else {
-            myListState = .idle
-            return
-        }
+    /// 翻页确认时同步预备进度分页状态：命中内存缓存时静默切出内容（零骨架），未命中则同步进入骨架态。
+    func beginMyProgressPageTransition(filter: ReviewProgress?, page: Int, pageSize: Int,
+                                       order: ReviewOrder = .markedAt, sort: WorkSort = .desc) {
+        guard auth.isCloudAuthenticated else { return }
         let cacheKey = myProgressCacheKey(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort)
         if !myListStale, let cached = myPageCache[cacheKey] {
             myWorks = cached.works
             myPageSize = cached.pageSize
             myTotalPages = cached.totalPages
             myTotalCount = cached.totalCount
+            isRefreshingFromCache = true
+        } else {
+            isRefreshingFromCache = false
+        }
+        myListState = .loading
+    }
+
+    /// 分页加载当前用户符合指定进度筛选的作品。
+    func loadMyProgress(filter: ReviewProgress?, page: Int, pageSize: Int,
+                        order: ReviewOrder = .markedAt, sort: WorkSort = .desc) async {
+        guard auth.isCloudAuthenticated else {
+            isRefreshingFromCache = false
+            myListState = .idle
+            return
+        }
+        let cacheKey = myProgressCacheKey(filter: filter, page: page, pageSize: pageSize, order: order, sort: sort)
+        let cacheHit: Bool
+        if !myListStale, let cached = myPageCache[cacheKey] {
+            myWorks = cached.works
+            myPageSize = cached.pageSize
+            myTotalPages = cached.totalPages
+            myTotalCount = cached.totalCount
+            cacheHit = true
+        } else {
+            cacheHit = false
         }
         listGeneration += 1
         let gen = listGeneration
         let token = sessionGeneration
+        isRefreshingFromCache = cacheHit
         myListState = .loading
         myPage = page
         myPageSize = pageSize
@@ -637,6 +664,7 @@ final class UserReviewService {
                 totalPages: myTotalPages,
                 totalCount: myTotalCount
             )
+            isRefreshingFromCache = false
             myListState = .loaded
             for w in resp.works where !writingWorks.contains(w.id) {
                 let p = w.progress.flatMap { ReviewProgress(rawValue: $0) }
@@ -649,6 +677,7 @@ final class UserReviewService {
             }
         } catch {
             guard gen == listGeneration, isCurrentSession(token) else { return }
+            isRefreshingFromCache = false
             myListState = .error(friendlyError(error))
         }
     }

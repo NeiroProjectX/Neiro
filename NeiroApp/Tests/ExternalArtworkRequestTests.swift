@@ -198,9 +198,9 @@ final class ExternalArtworkRequestTests: XCTestCase {
             sourcePageURL: nil,
             coverURL: nil
         )
-        XCTAssertEqual(ExternalFallbackArtwork.assetName(for: moonMount), "NeiroLogo")
-        XCTAssertEqual(ExternalFallbackArtwork.assetName(for: gayMount), "AsmrGayLogo")
-        XCTAssertEqual(ExternalFallbackArtwork.assetName(for: rainyMount), "RainyAsmrLogo")
+        XCTAssertEqual(ExternalFallbackArtwork.assetName(forProviderID: moonMount.providerID, instanceID: moonMount.instanceID), "NeiroLogo")
+        XCTAssertEqual(ExternalFallbackArtwork.assetName(forProviderID: gayMount.providerID, instanceID: gayMount.instanceID), "AsmrGayLogo")
+        XCTAssertEqual(ExternalFallbackArtwork.assetName(forProviderID: rainyMount.providerID, instanceID: rainyMount.instanceID), "RainyAsmrLogo")
         XCTAssertNotNil(ExternalFallbackArtwork.image(for: moonMount))
         XCTAssertNotNil(ExternalFallbackArtwork.image(for: gayMount))
         XCTAssertNotNil(ExternalFallbackArtwork.image(for: rainyMount))

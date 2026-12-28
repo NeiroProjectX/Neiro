@@ -239,12 +239,28 @@ private struct ListeningTimelineRow: View {
             inset: 7,
             cornerRadius: 6,
             maxArtworkWidth: 96,
-            widthRatio: 0.44
+            widthRatio: 0.44,
+            fallbackImage: {
+                guard session.workID < 0 else { return nil }
+                if !session.sourceID.isEmpty {
+                    return ExternalFallbackArtwork.image(forSiteCode: session.sourceID)
+                }
+                return ExternalFallbackArtwork.selfHostedDirectoryFallbackImage(
+                    serverID: SelfHostedServerStore.shared.activeServer?.id
+                )
+            }()
         )
     }
 
     private var headerCoverURL: URL? {
-        session.coverURL ?? api?.coverURL(workId: session.workID, type: "240x240")
+        if let url = session.coverURL { return url }
+        guard session.workID > 0 else { return nil }
+        return api?.coverURL(workId: session.workID, type: "240x240")
+    }
+
+    private var externalSitePrefix: String {
+        guard session.workID < 0, !session.sourceID.isEmpty else { return "" }
+        return "\(session.sourceID) · "
     }
 
     /// 标题、音轨与底行摘要同处于卡片刚体容器内，由外层 `header` 统一分发点击与左划手势。
@@ -269,9 +285,7 @@ private struct ListeningTimelineRow: View {
 
             if session.isMerged {
                 HStack(spacing: 6) {
-                    Text(TimelineText.mergedSummary(trackCount: session.trackCount,
-                                                  sessionCount: session.sessionCount,
-                                                  seconds: session.listenSeconds))
+                    Text(verbatim: "\(externalSitePrefix)\(TimelineText.mergedSummary(trackCount: session.trackCount, sessionCount: session.sessionCount, seconds: session.listenSeconds))")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(NeiroTheme.accentText)
                         .lineLimit(1)
@@ -285,7 +299,7 @@ private struct ListeningTimelineRow: View {
                 .padding(.top, 2)
                 .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
             } else {
-                Text(TimelineText.duration(session.listenSeconds))
+                Text(verbatim: "\(externalSitePrefix)\(TimelineText.duration(session.listenSeconds))")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(NeiroTheme.accentText)
                     .padding(.leading, 72)

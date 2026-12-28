@@ -97,6 +97,7 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
          languageEditions: [WorkLanguageEdition]? = nil,
          otherLanguageEditions: [TranslationInfo]? = nil,
          circleName: String? = nil,
+         progress: String? = nil,
          sourceMount: SourceMountIdentity? = nil) throws {
         let validatedDuration = try Self.validateDuration(duration)
         self.id = id
@@ -115,7 +116,7 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.rateAverage2dp = nil
         self.hasSubtitle = nil
         self.duration = validatedDuration.map { Int($0.rounded(.towardZero)) }
-        self.progress = nil
+        self.progress = progress
         self.userRating = nil
         self.reviewText = nil
         self.updatedAt = nil
@@ -549,6 +550,81 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
         return trimmed.range(of: #"^(?:RJ|VJ|BJ)\d{6,8}$"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    /// 匹配标准 DMM 同人编号（`D_` + 5~8 位数字，不区分大小写）并返回规范化大写形式。
+    static func normalizedDMMDoujinCode(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.range(of: #"^(?:D|d)_\d{5,8}$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return "D_" + trimmed.dropFirst(2)
+    }
+
+    /// 构造 DMM 同人作品页面地址；非标准 `D_` 编号不拼接无效链接。
+    static func dmmDoujinURL(for raw: String?) -> URL? {
+        guard let code = normalizedDMMDoujinCode(raw) else { return nil }
+        return URL(string: "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=\(code.lowercased())/")
+    }
+
+    /// 匹配常见商业编号形态（2~5 位大写字母-4~7 位数字）；因易与自建或目录流水前缀碰撞，必须联合元数据信号判定。
+    static func isCommercialCatalogCodePattern(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              !trimmed.isEmpty else { return false }
+        return trimmed.range(of: #"^[A-Z]{2,5}-\d{4,7}$"#, options: .regularExpression) != nil
+    }
+
+    /// 匹配通用编目代号形态（2~32 位字母/数字/连字符/下划线/点，排除路径分隔符、空白与音视频文件名），仅结合元数据联合放行。
+    static func isGenericCatalogCodePattern(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$"#, options: .regularExpression) != nil else {
+            return false
+        }
+        let lower = trimmed.lowercased()
+        let mediaExtensions = [".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma",
+                               ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".flv", ".lrc", ".vtt", ".srt"]
+        return !mediaExtensions.contains { lower.hasSuffix($0) }
+    }
+
+    /// 判断作品是否携带真实可信的编目元数据，用于通用区分正式作品与无元数据文件树项。
+    var hasStructuredCatalogMetadata: Bool {
+        if !circleTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if let vas, !vas.isEmpty { return true }
+        if !visibleTags.isEmpty { return true }
+        if let release, !release.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if let sourceUrl,
+           let url = URL(string: sourceUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return true
+        }
+        return dlCount != nil
+            || price != nil
+            || rateAverage2dp != nil
+            || (rateCount ?? 0) > 0
+            || (reviewCount ?? 0) > 0
+    }
+
+    /// 校验正式可编目作品编号：DLsite (`RJ/VJ/BJ`)、DMM 同人 (`D_xxxxx`)，或带真实编目元数据的商业/通用档案馆编号。
+    static func isFormalCatalogCode(_ raw: String?, hasStructuredMetadata: Bool = false) -> Bool {
+        if isRealCatalogCode(raw) { return true }
+        if normalizedDMMDoujinCode(raw) != nil { return true }
+        guard hasStructuredMetadata else { return false }
+        return isCommercialCatalogCodePattern(raw) || isGenericCatalogCodePattern(raw)
+    }
+
+    /// 校验正式可编目作品身份（含经典 6~8 位 integer Kikoeru 主键及带编目元数据条目），用于详情页样式与历史持久化准入。
+    static func isFormalCatalogIdentity(workID: Int?, sourceId: String?, hasStructuredMetadata: Bool = false) -> Bool {
+        if let trimmed = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return isFormalCatalogCode(trimmed, hasStructuredMetadata: hasStructuredMetadata)
+        }
+        if isRealCatalogIdentity(workID: workID, sourceId: nil) {
+            return true
+        }
+        return hasStructuredMetadata && (workID ?? 0) > 0
+    }
+
     /// 识别真实 DLsite 作品身份：显式提供 `sourceId` 时严格校验番号格式，省略 `sourceId` 时兼容以 6~8 位 RJ 整数为主键的经典 Kikoeru。
     static func isRealCatalogIdentity(workID: Int?, sourceId: String?) -> Bool {
         if let trimmed = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -573,6 +649,58 @@ struct Work: Codable, Identifiable, Equatable, Hashable, Sendable {
             || rateAverage2dp != nil
             || (rateCount ?? 0) > 0
             || (reviewCount ?? 0) > 0
+    }
+
+    /// 是否属于可呈现正式作品详情与记录进度的编目作品（兼容 DLsite、DMM 同人与带元数据商业编号）。
+    var hasFormalCatalogIdentity: Bool {
+        if let trimmed = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return Self.isFormalCatalogCode(trimmed, hasStructuredMetadata: hasStructuredCatalogMetadata)
+        }
+        if let externalRJ = sourceMount?.catalogRJ?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !externalRJ.isEmpty,
+           Self.isRealCatalogCode(externalRJ) {
+            return true
+        }
+        if Self.isRealCatalogIdentity(workID: id, sourceId: nil) {
+            return true
+        }
+        return id > 0 && hasStructuredCatalogMetadata
+    }
+
+    /// 供复制菜单使用的正式作品编号；DLsite 保持大写的 `RJ/VJ/BJ`，非 DLsite 正式番号保留规范大写形式。
+    var copyableCatalogCode: String? {
+        guard hasFormalCatalogIdentity else { return nil }
+        if let trimmed = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            if let dmm = Self.normalizedDMMDoujinCode(trimmed) { return dmm }
+            return trimmed.uppercased()
+        }
+        if let externalRJ = sourceMount?.catalogRJ?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !externalRJ.isEmpty,
+           Self.isRealCatalogCode(externalRJ) {
+            return externalRJ.uppercased()
+        }
+        guard hasRealRJ else { return nil }
+        return displayId
+    }
+
+    /// 复制菜单文案：DLsite 番号沿用「复制 RJ 号」，其余正式编目作品显示「复制编号」。
+    var catalogCopyTitleKey: String {
+        catalogCodeUsesRJLabel ? "复制 RJ 号" : "复制编号"
+    }
+
+    var catalogCopiedToastKey: String {
+        catalogCodeUsesRJLabel ? "已复制 RJ 号" : "已复制编号"
+    }
+
+    private var catalogCodeUsesRJLabel: Bool {
+        if let trimmed = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            return Self.isRealCatalogCode(trimmed)
+        }
+        if let externalRJ = sourceMount?.catalogRJ?.trimmingCharacters(in: .whitespacesAndNewlines), !externalRJ.isEmpty {
+            return Self.isRealCatalogCode(externalRJ)
+        }
+        return hasRealRJ
     }
 
     /// 显示用番号：优先 sourceId；本地未绑定作品显示「本地作品」，外部音源显示来源短名，主站由 id 格式化 RJ 码。

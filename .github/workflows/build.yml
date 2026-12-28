@@ -219,7 +219,7 @@ jobs:
                           f"Tag '{release_tag}' already exists without a complete published IPA"
                       )
 
-          ipa_name = f"Neiro-v{version}-{build_number}.ipa"
+          ipa_name = f"Neiro-{release_tag}.ipa"
           print(f"Resolved: version={version}, build_number={build_number}, release_tag={release_tag}, ipa_name={ipa_name}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:

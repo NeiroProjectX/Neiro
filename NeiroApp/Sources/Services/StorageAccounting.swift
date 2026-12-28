@@ -905,6 +905,26 @@ final class StorageAccountingService: StorageAccounting {
         return total
     }
 
+    /// 统计外源及各自建服务器本地个人库账本（收藏、进度、歌单与目录曲目断点）实际占用字节。
+    nonisolated static func measurePersonalLibraryBytes() -> Int64 {
+        var total = measureExternalPersonalLibraryBytes()
+        total += measureMultiAccountFileBytes(fileName: ExternalPersonalLibraryStore.selfHostedFileTreeFileName)
+        return total
+    }
+
+    /// 统计外源统一隔离个人库的磁盘占用字节。
+    nonisolated static func measureExternalPersonalLibraryBytes() -> Int64 {
+        measureLocalUserFileBytes(at: ExternalPersonalLibraryStore.defaultExternalDirectory())
+    }
+
+    /// 统计指定自建服务器目录个人库账本的实际占用字节。
+    nonisolated static func measureSelfHostedPersonalLibraryBytes(serverID: UUID) -> Int64 {
+        let key = AccountStorageScope.selfHostedAccountKey(serverID: serverID)
+        guard let dir = AccountStorageScope.scopeDirectory(forAccountKey: key) else { return 0 }
+        let fileURL = dir.appendingPathComponent(ExternalPersonalLibraryStore.selfHostedFileTreeFileName, isDirectory: false)
+        return measureLocalUserFileBytes(at: fileURL)
+    }
+
     nonisolated private static func measureMultiAccountFileBytes(fileName: String) -> Int64 {
         guard let root = AccountStorageScope.accountsRootDirectory(),
               let contents = try? FileManager.default.contentsOfDirectory(

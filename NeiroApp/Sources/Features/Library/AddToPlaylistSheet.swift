@@ -5,11 +5,15 @@ import SwiftUI
 struct AddToPlaylistSheet: View {
     let workIDs: [Int]
     private let isBatch: Bool
+    var originRoute: APIOriginRoute? = nil
     var onCompleted: (([Int]) -> Void)? = nil
+    var onDetachedMembershipChanged: ((Int) -> Void)? = nil
 
-    init(workID: Int) {
+    init(workID: Int, originRoute: APIOriginRoute? = nil, onDetachedMembershipChanged: ((Int) -> Void)? = nil) {
         self.workIDs = [workID]
         self.isBatch = false
+        self.originRoute = originRoute
+        self.onDetachedMembershipChanged = onDetachedMembershipChanged
     }
 
     init(works: [Work], onCompleted: (([Int]) -> Void)? = nil) {
@@ -23,12 +27,65 @@ struct AddToPlaylistSheet: View {
     }
 
     private var workID: Int { workIDs.first ?? 0 }
-    private var membershipReady: Bool { !workIDs.isEmpty && workIDs.allSatisfy { membership.isLoaded($0) && membership.errors[$0] == nil } }
-    private var membershipError: String? { workIDs.compactMap { membership.errors[$0] }.first }
+    private var isDetachedMode: Bool { originRoute != nil }
+    private var liveOriginRoute: APIOriginRoute? {
+        guard let originRoute else { return nil }
+        if case .selfHosted(let override) = originRoute {
+            return .selfHosted(SelfHostedServerStore.shared.routeOverride(forServerID: override.serverID) ?? override)
+        }
+        return .official
+    }
+    private var isEffectiveAuthenticated: Bool {
+        switch originRoute {
+        case .official: return auth.state == .authenticated
+        case .selfHosted(let o): return SelfHostedServerStore.shared.isAuthenticated(forServerID: o.serverID)
+        case nil: return auth.isCloudAuthenticated
+        }
+    }
+    private var effectiveOwnerName: String {
+        switch originRoute {
+        case .official:
+            return auth.user?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        case .selfHosted(let o):
+            let raw = (SelfHostedServerStore.shared.server(forID: o.serverID)?.username ?? o.username ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw.isEmpty ? "admin" : raw
+        case nil:
+            return auth.effectiveCloudUserName
+        }
+    }
+    private var effectivePartition: PlaylistService.ListPartition {
+        if isDetachedMode {
+            return PlaylistService.ListPartition(
+                state: detachedState,
+                playlists: detachedPlaylists,
+                page: detachedPage,
+                pageSize: 100,
+                totalCount: detachedPlaylists.count,
+                totalPages: detachedTotalPages
+            )
+        }
+        return playlists.partition(for: .owned)
+    }
+    private func isWorkMembershipLoaded(_ id: Int) -> Bool {
+        isDetachedMode ? detachedMembership[id] != nil : membership.isLoaded(id)
+    }
+    private func workMembershipError(_ id: Int) -> String? {
+        isDetachedMode ? detachedMembershipErrors[id] : membership.errors[id]
+    }
+    private func isWorkMember(_ id: Int, in playlistID: String) -> Bool {
+        if isDetachedMode { return detachedMembership[id]?.contains(playlistID) == true }
+        return membership.isInPlaylist(workID: id, playlistID: playlistID) == true
+    }
+    private var membershipReady: Bool {
+        !workIDs.isEmpty && workIDs.allSatisfy { isWorkMembershipLoaded($0) && workMembershipError($0) == nil }
+    }
+    private var membershipError: String? { workIDs.compactMap { workMembershipError($0) }.first }
     @Environment(PlaylistService.self) private var playlists
     @Environment(AuthSession.self) private var auth
     @Environment(WorkPlaylistMembershipService.self) private var membership
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+    @Environment(\.asmrAPI) private var api
 
     /// 同一列表的加入和移除互斥，不同列表可并发。
     @State private var addingPlaylists: Set<String> = []
@@ -37,6 +94,13 @@ struct AddToPlaylistSheet: View {
     @State private var removeErrors: [String: String] = [:]
     @State private var operationGeneration: Int = 0
     @State private var presentationAccountKey: String?
+    @State private var detachedPlaylists: [PlaylistSummary] = []
+    @State private var detachedState: PlaylistService.ListPartition.State = .idle
+    @State private var detachedPage: Int = 1
+    @State private var detachedTotalPages: Int = 1
+    @State private var detachedMembership: [Int: Set<String>] = [:]
+    @State private var detachedNonSystem: [Int: Set<String>] = [:]
+    @State private var detachedMembershipErrors: [Int: String] = [:]
     private enum Mode { case list, create }
     @State private var mode: Mode = .list
 
@@ -46,14 +110,15 @@ struct AddToPlaylistSheet: View {
         if mode == .create {
             CreatePlaylistView(
                 autoAddWorkIDs: workIDs,
+                originRoute: originRoute,
                 onCreateSuccess: {
                     guard let presentationID,
                           floatingPanel.currentPresentationID == presentationID else { return }
                     mode = .list
                     onCompleted?(workIDs)
                     Task {
-                        await playlists.loadList(filter: .owned, page: 1, pageSize: 100)
-                        await loadMemberships()
+                        await loadOwnedPlaylists(page: 1)
+                        await loadMemberships(force: true)
                     }
                 },
                 leadingAccessory: AnyView(
@@ -73,7 +138,7 @@ struct AddToPlaylistSheet: View {
         } else {
             ScrollView {
                 Group {
-                    if !auth.isCloudAuthenticated {
+                    if !isEffectiveAuthenticated {
                         notAuthenticatedView
                     } else if let presentationAccountKey, presentationAccountKey != accountKey {
                         Text("账户已变化，请重新打开播放列表选择器")
@@ -105,21 +170,27 @@ struct AddToPlaylistSheet: View {
             removeErrors.removeAll()
             if presentationAccountKey == nil { presentationAccountKey = accountKey }
             guard presentationAccountKey == accountKey else { return }
-            await playlists.ensureSynced()
-            await membership.ensureSynced()
-            // 已有列表即时展示；错误保留数据并等待显式重试，避免失败后自动请求循环。
-            let partition = playlists.partition(for: .owned)
-            if partition.state == .idle {
-                await playlists.loadList(filter: .owned, page: 1, pageSize: 100)
+            if !isDetachedMode {
+                await playlists.ensureSynced()
+                await membership.ensureSynced()
             }
-            // 成员关系未知时仅禁用相关操作，不阻塞已有列表展示。
+            if effectivePartition.state == .idle {
+                await loadOwnedPlaylists(page: 1)
+            }
             await loadMemberships()
         }
     }
 
     /// 账户变化时重载列表并使在途操作失效，避免结果写入新账户。
     private var accountKey: String {
-        "\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
+        switch originRoute {
+        case .official:
+            return "official|\(auth.state)|\(auth.sessionRevision)"
+        case .selfHosted(let o):
+            return "selfhosted|\(o.serverID.uuidString)|\(SelfHostedServerStore.shared.tokenRevision)"
+        case nil:
+            return "\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
+        }
     }
 
     private var taskKey: String {
@@ -129,8 +200,8 @@ struct AddToPlaylistSheet: View {
     // MARK: - 列表
 
     private var listContent: some View {
-        let partition = playlists.partition(for: .owned)
-        let manageablePlaylists = partition.playlists.filter { $0.canManageWorks(by: auth.effectiveCloudUserName) }
+        let partition = effectivePartition
+        let manageablePlaylists = partition.playlists.filter { $0.canManageWorks(by: effectiveOwnerName) }
         return VStack(spacing: 12) {
             createRow
 
@@ -198,7 +269,7 @@ struct AddToPlaylistSheet: View {
                 .lineLimit(2)
             Spacer(minLength: 4)
             Button("重试") {
-                Task { await playlists.loadList(filter: .owned, page: 1, pageSize: 100) }
+                Task { await loadOwnedPlaylists(page: 1) }
             }
             .buttonStyle(NeiroTextActionStyle())
         }
@@ -218,7 +289,7 @@ struct AddToPlaylistSheet: View {
                 .foregroundStyle(FloatingPanelTheme.secondaryText)
                 .multilineTextAlignment(.center)
             Button("重试") {
-                Task { await playlists.loadList(filter: .owned, page: 1, pageSize: 100) }
+                Task { await loadOwnedPlaylists(page: 1) }
             }
             .buttonStyle(NeiroTextActionStyle())
         }
@@ -266,7 +337,7 @@ struct AddToPlaylistSheet: View {
 
     /// 同一列表的加入与移除操作互斥，成员关系未加载时禁止添加以防重复。
     private func row(_ playlist: PlaylistSummary) -> some View {
-        let isMember = !workIDs.isEmpty && workIDs.allSatisfy { membership.isInPlaylist(workID: $0, playlistID: playlist.id) == true }
+        let isMember = !workIDs.isEmpty && workIDs.allSatisfy { isWorkMember($0, in: playlist.id) }
         let isAdding = addingPlaylists.contains(playlist.id)
         let isRemoving = removingPlaylists.contains(playlist.id)
         let addError = addErrors[playlist.id]
@@ -285,7 +356,7 @@ struct AddToPlaylistSheet: View {
             }
         } label: {
             HStack(spacing: 12) {
-                PlaylistCover(playlist: playlist, cornerRadius: 8)
+                PlaylistCover(playlist: playlist, cornerRadius: 8, originRoute: liveOriginRoute)
                     .frame(width: 40, height: 40)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(playlist.displayName.neiroLocalized)
@@ -378,7 +449,35 @@ struct AddToPlaylistSheet: View {
             guard floatingPanel.currentPresentationID == presentationID,
                   gen == operationGeneration, identity == accountKey else { return }
             // 以服务返回结果判断成功；成员关系由服务统一更新，不能以“没有错误”推断写入成功。
-            let missing = workIDs.filter { membership.isInPlaylist(workID: $0, playlistID: playlistID) != true }
+            let missing = workIDs.filter { !isWorkMember($0, in: playlistID) }
+            if let liveRoute = liveOriginRoute {
+                guard let api, !missing.isEmpty else {
+                    if let presID = floatingPanel.currentPresentationID, presID == presentationID {
+                        addingPlaylists.remove(playlistID)
+                    }
+                    return
+                }
+                do {
+                    try await api.addWorksToPlaylist(playlistID: playlistID, works: missing, originRoute: liveRoute)
+                    guard floatingPanel.currentPresentationID == presentationID,
+                          gen == operationGeneration, identity == accountKey else { return }
+                    for id in missing {
+                        detachedMembership[id, default: []].insert(playlistID)
+                        let isSys = detachedPlaylists.first(where: { $0.id == playlistID })?.name.hasPrefix("__SYS_PLAYLIST_") == true
+                        if !isSys { detachedNonSystem[id, default: []].insert(playlistID) }
+                    }
+                    if !isBatch { onDetachedMembershipChanged?(detachedNonSystem[workID]?.count ?? 0) }
+                    addingPlaylists.remove(playlistID)
+                    addErrors.removeValue(forKey: playlistID)
+                    onCompleted?(workIDs)
+                } catch {
+                    guard floatingPanel.currentPresentationID == presentationID,
+                          gen == operationGeneration, identity == accountKey else { return }
+                    addingPlaylists.remove(playlistID)
+                    addErrors[playlistID] = error.localizedDescription
+                }
+                return
+            }
             let success = await playlists.addWorks(playlistID: playlistID, workIDs: missing)
             guard floatingPanel.currentPresentationID == presentationID,
                   gen == operationGeneration, identity == accountKey,
@@ -407,6 +506,30 @@ struct AddToPlaylistSheet: View {
         Task {
             guard floatingPanel.currentPresentationID == presentationID,
                   gen == operationGeneration, identity == accountKey else { return }
+            if let liveRoute = liveOriginRoute {
+                guard let api else {
+                    if let presID = floatingPanel.currentPresentationID, presID == presentationID {
+                        removingPlaylists.remove(playlistID)
+                    }
+                    return
+                }
+                do {
+                    try await api.removeWorksFromPlaylist(playlistID: playlistID, works: [workID], originRoute: liveRoute)
+                    guard floatingPanel.currentPresentationID == presentationID,
+                          gen == operationGeneration, identity == accountKey else { return }
+                    detachedMembership[workID, default: []].remove(playlistID)
+                    detachedNonSystem[workID, default: []].remove(playlistID)
+                    onDetachedMembershipChanged?(detachedNonSystem[workID]?.count ?? 0)
+                    removingPlaylists.remove(playlistID)
+                    removeErrors.removeValue(forKey: playlistID)
+                } catch {
+                    guard floatingPanel.currentPresentationID == presentationID,
+                          gen == operationGeneration, identity == accountKey else { return }
+                    removingPlaylists.remove(playlistID)
+                    removeErrors[playlistID] = error.localizedDescription
+                }
+                return
+            }
             let success = await playlists.removeWork(playlistID: playlistID, workID: workID)
             guard floatingPanel.currentPresentationID == presentationID,
                   gen == operationGeneration, identity == accountKey,
@@ -472,8 +595,64 @@ struct AddToPlaylistSheet: View {
         .frame(maxWidth: .infinity, minHeight: 180)
     }
 
+    private func loadOwnedPlaylists(page: Int) async {
+        guard let liveRoute = liveOriginRoute else {
+            await playlists.loadList(filter: .owned, page: page, pageSize: 100)
+            return
+        }
+        guard let api, isEffectiveAuthenticated else { return }
+        let identity = accountKey
+        detachedPage = page
+        detachedState = .loading
+        do {
+            let resp = try await api.getUserPlaylists(page: page, pageSize: 100, filterBy: "owned", originRoute: liveRoute)
+            guard identity == accountKey else { return }
+            detachedPlaylists = resp.playlists
+            detachedTotalPages = max(1, resp.pagination.totalPages)
+            detachedState = .loaded
+        } catch {
+            guard identity == accountKey else { return }
+            detachedState = .error(error.localizedDescription)
+        }
+    }
+
     private func loadMemberships(force: Bool = false) async {
         let identity = accountKey
+        if let liveRoute = liveOriginRoute {
+            guard let api, isEffectiveAuthenticated else { return }
+            for id in workIDs {
+                guard !Task.isCancelled, identity == accountKey else { return }
+                guard force || detachedMembership[id] == nil else { continue }
+                detachedMembershipErrors.removeValue(forKey: id)
+                do {
+                    var set = Set<String>()
+                    var nonSys = Set<String>()
+                    var page = 1
+                    var complete = false
+                    while page <= 10 {
+                        let resp = try await api.getWorkPlaylistMembership(workID: id, page: page, pageSize: 100, originRoute: liveRoute)
+                        guard !Task.isCancelled, identity == accountKey else { return }
+                        for entry in resp.playlists where entry.exist {
+                            set.insert(entry.id)
+                            if !entry.name.hasPrefix("__SYS_PLAYLIST_") { nonSys.insert(entry.id) }
+                        }
+                        if !resp.pagination.hasNextPage { complete = true; break }
+                        page += 1
+                    }
+                    if complete {
+                        detachedMembership[id] = set
+                        detachedNonSystem[id] = nonSys
+                        if !isBatch, id == workID { onDetachedMembershipChanged?(nonSys.count) }
+                    } else {
+                        detachedMembershipErrors[id] = "列表过多，无法完整加载状态"
+                    }
+                } catch {
+                    guard identity == accountKey else { return }
+                    detachedMembershipErrors[id] = error.localizedDescription
+                }
+            }
+            return
+        }
         for id in workIDs {
             guard !Task.isCancelled, identity == accountKey else { return }
             if force || !membership.isLoaded(id) { await membership.loadMembership(workID: id) }
@@ -481,8 +660,12 @@ struct AddToPlaylistSheet: View {
     }
 
     private func loadPickerPage(_ page: Int) {
-        let size = playlists.partition(for: .owned).pageSize
-        Task { await playlists.loadList(filter: .owned, page: page, pageSize: size) }
+        let size = effectivePartition.pageSize
+        if isDetachedMode {
+            Task { await loadOwnedPlaylists(page: page) }
+        } else {
+            Task { await playlists.loadList(filter: .owned, page: page, pageSize: size) }
+        }
     }
 }
 

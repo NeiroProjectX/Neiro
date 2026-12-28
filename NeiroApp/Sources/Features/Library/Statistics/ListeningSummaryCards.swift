@@ -27,13 +27,15 @@ struct ListeningSummarySnapshot: Sendable, Equatable {
     let featuredTitle: String?
     let featuredCircle: String?
     let featuredSourceID: String?
+    let fallbackSiteCode: String?
 
     init(durationSeconds: Double, workCount: Int, trackCount: Int,
                 activeDayCount: Int, coverURL: URL? = nil,
                 featuredWorkID: Int? = nil,
                 featuredTitle: String? = nil,
                 featuredCircle: String? = nil,
-                featuredSourceID: String? = nil) {
+                featuredSourceID: String? = nil,
+                fallbackSiteCode: String? = nil) {
         self.durationSeconds = durationSeconds
         self.workCount = workCount
         self.trackCount = trackCount
@@ -43,6 +45,7 @@ struct ListeningSummarySnapshot: Sendable, Equatable {
         self.featuredTitle = featuredTitle
         self.featuredCircle = featuredCircle
         self.featuredSourceID = featuredSourceID
+        self.fallbackSiteCode = fallbackSiteCode
     }
 }
 
@@ -375,6 +378,7 @@ struct ListeningSummaryCards: View {
                 url: snapshot.coverURL,
                 contentMode: .fill,
                 targetPointSize: HeroPanelLayout.coverTargetPointSize,
+                fallbackImage: featuredFallbackArtwork,
                 showsFailureSymbol: false
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -406,6 +410,7 @@ struct ListeningSummaryCards: View {
                 url: snapshot.coverURL,
                 contentMode: .fill,
                 targetPointSize: HeroPanelLayout.coverTargetPointSize,
+                fallbackImage: featuredFallbackArtwork,
                 showsFailureSymbol: false
             )
             .frame(maxWidth: .infinity)
@@ -463,7 +468,28 @@ struct ListeningSummaryCards: View {
             return raw
         }
         if let workID = snapshot.featuredWorkID {
-            return ContinueListeningSection.formattedSourceCode(workID: workID, sourceID: "")
+            if workID < 0 {
+                let title = snapshot.featuredTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return title.isEmpty ? nil : title
+            }
+            return ContinueListeningSection.formattedSourceCode(
+                workID: workID,
+                sourceID: "",
+                fallbackTitle: snapshot.featuredTitle ?? ""
+            )
+        }
+        return nil
+    }
+
+    private var featuredFallbackArtwork: UIImage? {
+        guard snapshot.coverURL == nil else { return nil }
+        if let siteCode = snapshot.fallbackSiteCode, !siteCode.isEmpty {
+            return ExternalFallbackArtwork.image(forSiteCode: siteCode)
+        }
+        if (snapshot.featuredWorkID ?? 0) < 0 {
+            return ExternalFallbackArtwork.selfHostedDirectoryFallbackImage(
+                serverID: SelfHostedServerStore.shared.activeServer?.id
+            )
         }
         return nil
     }

@@ -4,23 +4,29 @@ import SwiftUI
 struct PlaylistCover: View {
     let playlist: PlaylistSummary
     var cornerRadius: CGFloat = 10
+    var originRoute: APIOriginRoute? = nil
     @Environment(\.asmrAPI) private var api
 
     private var coverURL: URL? {
         guard playlist.worksCount != 0 else { return nil }
         if playlist.coverType == "custom", let api {
-            return api.playlistCustomCoverURL(id: playlist.id, version: playlist.coverVersion)
+            return api.playlistCustomCoverURL(id: playlist.id, version: playlist.coverVersion, originRoute: originRoute)
         }
         if let id = playlist.latestWorkID, id > 0 {
-            return api?.coverURL(workId: id, type: "main")
+            return api?.coverURL(workId: id, type: "main", originRoute: originRoute)
         }
-        return api?.playlistCoverURL(from: playlist.mainCoverUrl)
+        return api?.playlistCoverURL(from: playlist.mainCoverUrl, originRoute: originRoute)
     }
 
     var body: some View {
         Group {
             if let coverURL {
-                RemoteImage(url: coverURL, contentMode: .fill, targetPointSize: CGSize(width: 210, height: 210))
+                if let originRoute {
+                    RemoteImage(url: coverURL, contentMode: .fill, targetPointSize: CGSize(width: 210, height: 210))
+                        .environment(\.sourceRequestContext, originRoute.sourceRequestContext)
+                } else {
+                    RemoteImage(url: coverURL, contentMode: .fill, targetPointSize: CGSize(width: 210, height: 210))
+                }
             } else {
                 Image("NeiroLogo")
                     .resizable()

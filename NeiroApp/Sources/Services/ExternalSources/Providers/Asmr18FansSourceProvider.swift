@@ -14,6 +14,7 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
     init(session: URLSession? = nil) {
         var capabilities = SourceCapabilities.readOnlyExternal
         capabilities.supportsProgressiveDownload = false
+        capabilities.requiresPerPlaybackMediaResolution = true
         capabilities.canNavigateEntities = true
         descriptor = ExternalSourceDescriptor(
             providerID: ExternalSourceID.asmr18FansProvider,
@@ -158,7 +159,10 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
         for media in detail.playback.media {
             if let existing = media.duration, existing > 0 {
                 durationsByKey[media.rawTrackKey] = existing
-            } else if let fetched = await fetchHLSDuration(for: media.url, rawTrackKey: media.rawTrackKey) {
+            } else if let cached = await durationCache.duration(for: media.rawTrackKey) {
+                durationsByKey[media.rawTrackKey] = cached
+            } else if let resolved = await resolvePlaylistTarget(for: media),
+                      let fetched = await fetchHLSDuration(for: resolved.url, rawTrackKey: media.rawTrackKey, referer: resolved.referer) {
                 durationsByKey[media.rawTrackKey] = fetched
             }
         }
@@ -180,12 +184,37 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
         let postID = try validate(track.work)
         guard track.rawTrackKey.hasPrefix("post:\(postID)/media:") else { throw ExternalSourceError.mediaNotFound }
         let detail = try await client.detail(postID: postID)
-        guard let media = detail.playback.media.first(where: { $0.rawTrackKey == track.rawTrackKey }) else {
+        guard let media = Asmr18FansPageParser.compatibleMediaMatch(for: track.rawTrackKey, in: detail.playback.media) else {
             throw ExternalSourceError.mediaNotFound
         }
-        return ResolvedExternalMedia(url: media.url, headers: [:],
-                                     userAgent: ExternalSourceRequestFactory.userAgent, kind: .hls,
-                                     supportsByteRangeCache: false, supportsAudioEffects: false, expiresAt: nil)
+        switch media.source {
+        case .direct(let url):
+            return ResolvedExternalMedia(
+                url: url,
+                headers: [:],
+                userAgent: ExternalSourceRequestFactory.userAgent,
+                kind: .hls,
+                supportsByteRangeCache: false,
+                supportsAudioEffects: false,
+                expiresAt: nil
+            )
+        case .signedPlayAPI(let apiURL, let contentID, let filePath, let referer):
+            let resolved = try await client.resolveSignedMediaURL(
+                apiURL: apiURL,
+                contentID: contentID,
+                filePath: filePath,
+                referer: referer
+            )
+            return ResolvedExternalMedia(
+                url: resolved.url,
+                headers: ["Referer": referer.absoluteString],
+                userAgent: ExternalSourceRequestFactory.userAgent,
+                kind: .hls,
+                supportsByteRangeCache: false,
+                supportsAudioEffects: false,
+                expiresAt: resolved.expiresAt
+            )
+        }
     }
 
     func invalidateDirectoryCache() async {
@@ -338,24 +367,56 @@ struct Asmr18FansSourceProvider: ExternalSourceProvider {
     }
 
     private func resolvedTrackDurationSeconds(media: [Asmr18FansParsedMedia]) async -> Int? {
+        guard !media.isEmpty else { return nil }
         var total = 0.0
         for item in media {
+            let resolvedDuration: Double?
             if let existing = item.duration, existing > 0 {
-                total += existing
-            } else if let fetched = await fetchHLSDuration(for: item.url, rawTrackKey: item.rawTrackKey) {
-                total += fetched
+                resolvedDuration = existing
+            } else if let cached = await durationCache.duration(for: item.rawTrackKey), cached > 0 {
+                resolvedDuration = cached
+            } else if let resolved = await resolvePlaylistTarget(for: item),
+                      let fetched = await fetchHLSDuration(for: resolved.url, rawTrackKey: item.rawTrackKey, referer: resolved.referer),
+                      fetched > 0 {
+                resolvedDuration = fetched
+            } else {
+                resolvedDuration = nil
             }
+            guard let itemDuration = resolvedDuration else { return nil }
+            total += itemDuration
         }
         let rounded = Int(total.rounded())
         return rounded > 0 ? rounded : nil
     }
 
-    private func fetchHLSDuration(for url: URL, rawTrackKey: String) async -> Double? {
+    private func resolvePlaylistTarget(for item: Asmr18FansParsedMedia) async -> (url: URL, referer: URL?)? {
+        switch item.source {
+        case .direct(let url):
+            return (url, nil)
+        case .signedPlayAPI(let apiURL, let contentID, let filePath, let referer):
+            guard let resolved = try? await client.resolveSignedMediaURL(
+                apiURL: apiURL,
+                contentID: contentID,
+                filePath: filePath,
+                referer: referer
+            ) else {
+                return nil
+            }
+            return (resolved.url, referer)
+        }
+    }
+
+    private func fetchHLSDuration(for url: URL, rawTrackKey: String, referer: URL? = nil) async -> Double? {
         if let cached = await durationCache.duration(for: rawTrackKey) {
             return cached
         }
-        guard let request = try? ExternalSourceRequestFactory.makeGET(url),
-              let (data, response) = try? await AppNetworkSessions.shared.current(session).data(for: request),
+        guard var request = try? ExternalSourceRequestFactory.makeGET(url) else {
+            return nil
+        }
+        if let referer {
+            request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer")
+        }
+        guard let (data, response) = try? await AppNetworkSessions.shared.current(session).data(for: request),
               let status = ExternalHTTPValidator.statusCode(response),
               (200..<300).contains(status),
               data.count <= ExternalHTTPValidator.maximumBodyBytes,

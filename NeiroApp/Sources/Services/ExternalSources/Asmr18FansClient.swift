@@ -204,6 +204,29 @@ actor Asmr18FansClient {
             html: document, pageURL: post.link, postID: post.id))
     }
 
+    /// 按新版播放器契约向同源签名接口请求限时分片前缀，并拼接校验 `.m3u8` 播放清单地址。
+    func resolveSignedMediaURL(
+        apiURL: URL,
+        contentID: String,
+        filePath: String,
+        referer: URL
+    ) async throws -> (url: URL, expiresAt: Date?) {
+        guard var components = URLComponents(url: apiURL, resolvingAgainstBaseURL: false) else {
+            throw malformed("play.php", "request URL")
+        }
+        components.queryItems = [URLQueryItem(name: "v", value: contentID)]
+        guard let requestURL = components.url,
+              Asmr18FansPageParser.isSiteURL(apiURL) else {
+            throw malformed("play.php", "request URL")
+        }
+        let response = try await request(requestURL, contentType: "application/json", referer: referer)
+        let payload: Asmr18FansPlayResponse = try decode(response.data, endpoint: "play.php")
+        return try Asmr18FansPageParser.resolveSignedPlaylistURL(
+            baseURLString: payload.u,
+            filePath: filePath
+        )
+    }
+
     private func enrich(_ posts: [Asmr18FansPost]) async throws -> [Asmr18FansWorkInfo] {
         guard !posts.isEmpty else { return [] }
         async let audienceTerms = categories()
@@ -307,8 +330,11 @@ actor Asmr18FansClient {
         return try ExternalHTTPValidator.decodeText(response.data)
     }
 
-    private func request(_ url: URL, contentType: String) async throws -> (data: Data, response: URLResponse) {
-        let request = try ExternalSourceRequestFactory.makeGET(url, accept: contentType)
+    private func request(_ url: URL, contentType: String, referer: URL? = nil) async throws -> (data: Data, response: URLResponse) {
+        var request = try ExternalSourceRequestFactory.makeGET(url, accept: contentType)
+        if let referer {
+            request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer")
+        }
         let (bytes, response) = try await AppNetworkSessions.shared.current(session).bytes(for: request)
         try ExternalHTTPValidator.validate(response, expectedContentTypePrefix: contentType)
         guard ExternalHTTPValidator.statusCode(response) == 200, let finalURL = response.url,
@@ -430,4 +456,8 @@ struct Asmr18FansPostPage: Sendable {
 struct Asmr18FansDetail: Sendable {
     let work: Asmr18FansWorkInfo
     let playback: Asmr18FansParsedDetail
+}
+
+private struct Asmr18FansPlayResponse: Decodable {
+    let u: String
 }

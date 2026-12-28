@@ -171,7 +171,9 @@ struct SelfHostedDirectoryEntry: Codable, Identifiable, Equatable, Hashable, Sen
     func toAudioTrack(baseURL: URL,
                       mediaRoute: AudioMediaRoute,
                       directoryFolderName: String?,
-                      allowsPlayableVideo: Bool = false) -> AudioTrack? {
+                      directoryKey: String? = nil,
+                      allowsPlayableVideo: Bool = false,
+                      selfHostedServerID: UUID? = nil) -> AudioTrack? {
         guard let node = asTrackNode(), node.isAudio || (allowsPlayableVideo && node.isNativelyPlayableVideoFile) else {
             return nil
         }
@@ -198,7 +200,9 @@ struct SelfHostedDirectoryEntry: Codable, Identifiable, Equatable, Hashable, Sen
             voiceActors: resolvedActors,
             mediaRoute: mediaRoute,
             allowsPlayableVideo: allowsPlayableVideo,
-            isFromDirectoryTree: true
+            isFromDirectoryTree: true,
+            selfHostedDirectoryKey: directoryKey ?? (workId.flatMap { $0 > 0 ? String($0) : nil } ?? "root"),
+            selfHostedServerID: selfHostedServerID
         )
     }
 

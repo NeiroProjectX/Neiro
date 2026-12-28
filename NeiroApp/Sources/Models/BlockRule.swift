@@ -26,8 +26,47 @@ enum BlockKind: String, Codable, CaseIterable, Identifiable {
     var localizedDisplayName: String { NeiroLocalization.string(localizationKey) }
 }
 
-/// 实体规则优先使用 ID；只有手输或缺少有效 ID 的规则才使用精确名称。
-/// 作品可同时保留 API ID 和真实 RJ，两个标识任一命中即可。
+/// 屏蔽规则来源作用域；不同站点的自增数字主键相互独立，跨源时禁止直接按裸 ID 匹配。
+enum BlockRuleScope: Hashable, Sendable {
+    case official
+    case selfHosted(serverID: UUID)
+    case external(providerID: String)
+    case local
+
+    var rawKey: String {
+        switch self {
+        case .official:
+            return "official"
+        case .selfHosted(let serverID):
+            return "selfhosted:\(serverID.uuidString.lowercased())"
+        case .external(let providerID):
+            return "external:\(providerID)"
+        case .local:
+            return "local"
+        }
+    }
+
+    init?(rawKey: String) {
+        if rawKey == "official" {
+            self = .official
+        } else if rawKey == "local" {
+            self = .local
+        } else if rawKey.hasPrefix("selfhosted:") {
+            let uuidString = String(rawKey.dropFirst("selfhosted:".count))
+            guard let serverID = UUID(uuidString: uuidString) else { return nil }
+            self = .selfHosted(serverID: serverID)
+        } else if rawKey.hasPrefix("external:") {
+            let providerID = String(rawKey.dropFirst("external:".count))
+            guard !providerID.isEmpty else { return nil }
+            self = .external(providerID: providerID)
+        } else {
+            return nil
+        }
+    }
+}
+
+/// 实体规则在同源下优先匹配实体 ID，跨源时隔离裸数字主键并回落至规范化名称；
+/// 作品可同时保留站点 ID 与真实 RJ，其中真实 RJ 跨全源生效。
 struct BlockRule: Codable, Identifiable, Equatable {
     let id: UUID
     let kind: BlockKind
@@ -36,6 +75,27 @@ struct BlockRule: Codable, Identifiable, Equatable {
     let name: String?
     let displayName: String
     let addedAt: Date
+    let scopeKey: String?
+
+    init(
+        id: UUID,
+        kind: BlockKind,
+        entityID: String?,
+        sourceID: String?,
+        name: String?,
+        displayName: String,
+        addedAt: Date,
+        scopeKey: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.entityID = entityID
+        self.sourceID = sourceID
+        self.name = name
+        self.displayName = displayName
+        self.addedAt = addedAt
+        self.scopeKey = scopeKey
+    }
 
     static func normalizedName(_ value: String) -> String {
         value.precomposedStringWithCompatibilityMapping
@@ -54,6 +114,11 @@ struct BlockRule: Codable, Identifiable, Equatable {
               digits.utf8.allSatisfy({ (48...57).contains($0) }),
               let number = Int(digits), number > 0 else { return nil }
         return "RJ" + String(repeating: "0", count: 8 - digits.count) + String(digits)
+    }
+
+    /// 规范化屏蔽规则使用的正式番号：兼容 DLsite `RJ` 与 DMM 同人 `D_`。
+    static func normalizedCatalogCode(_ value: String?) -> String? {
+        normalizedRJ(value) ?? Work.normalizedDMMDoujinCode(value)
     }
 }
 

@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 import SwiftData
 @testable import Neiro
 
@@ -1276,5 +1277,565 @@ final class PlaybackPersistenceCoordinatorTests: XCTestCase {
         _ = await coordinator.apply(.trackEnded(ended))
         let cpAfterEnd = await cpStore.fetch(workID: localNegID, trackHash: hash)
         XCTAssertNil(cpAfterEnd, "曲末结束应正常清除本地断点")
+    }
+
+    /// 多次切站/切服后同步代次基准，首曲与重播种子事件不得被 coordinator 误判迟到丢弃。
+    @MainActor
+    func testAccountSwitchSyncsGenerationWithAudioPlayerService() async throws {
+        let (coordinator, store, _) = try await makeCoordinator()
+        let service = AudioPlayerService(
+            systemIntegrationEnabled: false,
+            itemFactory: { _ in
+                AVPlayerItem(url: URL(string: "https://example.invalid/mock.mp3")!)
+            }
+        )
+        service.blockSpeakerPlaybackOverride = false
+        service.persistenceCoordinator = coordinator
+
+        for _ in 0..<3 {
+            let nextGen = service.advancePersistenceGenerationForStorageSwitch()
+            let synced = await coordinator.resetForAccountSwitch(
+                initialSessionRevision: 0,
+                minimumGeneration: nextGen
+            )
+            service.alignPersistenceGeneration(atLeast: synced)
+        }
+
+        let track = AudioTrack(
+            id: "3785-3785/84490",
+            title: "#1_track.mp3",
+            streamUrl: "https://example.invalid/api/media/stream/3785/84490",
+            artist: "Circle",
+            album: "Work",
+            duration: 447,
+            workId: 3785,
+            sourceId: "RJ01781279",
+            hash: "3785/84490",
+            mediaRoute: .selfHosted(headers: [:]),
+            hasFormalCatalogMetadata: true
+        )
+        service.play(track: track)
+        service.handleTrackEnd()
+        await service.waitForPendingPersistence()
+
+        let listened = await store.fetchListenedTrackHashes(workID: 3785)
+        XCTAssertTrue(listened.contains("3785/84490"), "切站同步代次后首轨完播应写入已听完")
+        let sessions = await store.fetchRecentSessions(limit: 10)
+        XCTAssertEqual(sessions.count, 1)
+        XCTAssertEqual(sessions.first?.completed, true)
+    }
+
+    /// 自建作品在切换浏览至主站或外源期间继续播放与完播时，收听记录与已听完应写回该自建服务器自己的存储作用域。
+    @MainActor
+    func testCrossSiteSelfHostedPlaybackRoutesToOriginStore() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("neiro-cross-site-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let urlProvider: (String?) -> URL? = { scopeKey in
+            let folder = AudioPlayerService.normalizedScopeToken(scopeKey)
+            let dir = tempRoot.appendingPathComponent(folder, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir.appendingPathComponent("playback.sqlite", isDirectory: false)
+        }
+
+        let storeMgr = SelfHostedServerStore.shared
+        let prevEnabled = storeMgr.isEnabled
+        let prevActiveID = storeMgr.activeServerID
+        let serverID = UUID()
+        let profile = SelfHostedServerProfile(
+            id: serverID,
+            name: "TestRelay",
+            baseURLString: "https://relay-\(serverID.uuidString.lowercased()).example.invalid",
+            requiresAuth: false
+        )
+        storeMgr.setEnabled(true)
+        storeMgr.upsertServer(profile, token: nil, cookie: nil, activateImmediately: false)
+        defer {
+            storeMgr.removeServer(id: serverID)
+            storeMgr.selectServer(prevActiveID)
+            storeMgr.setEnabled(prevEnabled)
+        }
+
+        let guestBootstrap = PlaybackContainerBootstrap.make(url: urlProvider(nil))
+        let guestStore = PlaybackPersistenceStore(container: guestBootstrap.container)
+        let guestCP = PlaybackCheckpointStore(container: guestBootstrap.container, writer: guestStore)
+        let guestCoord = PlaybackPersistenceCoordinator(store: guestStore, checkpointStore: guestCP)
+
+        let service = AudioPlayerService(
+            systemIntegrationEnabled: false,
+            itemFactory: { _ in
+                AVPlayerItem(url: URL(string: "https://example.invalid/mock2.mp3")!)
+            }
+        )
+        service.blockSpeakerPlaybackOverride = false
+        service.scopeStoreURLProvider = urlProvider
+        service.persistenceCoordinator = guestCoord
+        service.updateMountedStorageScope(
+            nil,
+            officialAccountKey: nil,
+            persistenceStore: guestStore,
+            checkpointStore: guestCP
+        )
+
+        let shTrack = AudioTrack(
+            id: "3785-3785/84490",
+            title: "#1_track.mp3",
+            streamUrl: "\(profile.baseURLString)/api/media/stream/3785/84490",
+            artist: "桜色ピアノ",
+            album: "水泳部見学部へようこそ！",
+            duration: 447,
+            workId: 3785,
+            sourceId: "RJ01781279",
+            hash: "3785/84490",
+            mediaRoute: .selfHosted(headers: [:]),
+            hasFormalCatalogMetadata: true
+        )
+        service.play(track: shTrack)
+        service.handleTrackEnd()
+        await service.waitForPendingPersistence()
+
+        let guestSessions = await guestStore.fetchRecentSessions(limit: 10)
+        XCTAssertTrue(guestSessions.isEmpty, "主站/访客数据库不得混入自建服务器的收听记录")
+
+        let serverListened = await service.fetchListenedTrackHashes(
+            workID: 3785,
+            forScopeKey: profile.storageAccountKey
+        )
+        XCTAssertTrue(serverListened.contains("3785/84490"), "即使停留在主站，自建作品完播也应写回原自建服务器库")
+
+        await service.prepareForStorageScopeSwitch(
+            preservingActivePlayback: true,
+            releasingTarget: .scope(profile.storageAccountKey)
+        )
+        service.resumePersistenceAfterScopeSwitchIfNeeded()
+        XCTAssertFalse(service.hasOpenAuxiliaryPersistenceScope(profile.storageAccountKey),
+                       "切回目标自建作用域前应已释放后台持久化句柄")
+
+        // 验证反向切往「访客 (nil)」作用域时同样能释放后台 guest 句柄，且缓冲中的曲目重播种子不会被丢弃。
+        let guestTrack = AudioTrack(
+            id: "900001-900001/f1",
+            title: "01_guest.mp3",
+            streamUrl: "https://example.invalid/api/media/stream/900001/f1",
+            artist: "Official",
+            album: "Official Work",
+            duration: 240,
+            workId: 900001,
+            sourceId: "RJ0900001",
+            hash: "900001/f1",
+            mediaRoute: .asmrOne,
+            hasFormalCatalogMetadata: true
+        )
+        let shBootstrap = PlaybackContainerBootstrap.make(url: urlProvider(profile.storageAccountKey))
+        let shStore = PlaybackPersistenceStore(container: shBootstrap.container)
+        let shCP = PlaybackCheckpointStore(container: shBootstrap.container, writer: shStore)
+        let shCoord = PlaybackPersistenceCoordinator(store: shStore, checkpointStore: shCP)
+        service.persistenceCoordinator = shCoord
+        service.updateMountedStorageScope(
+            profile.storageAccountKey,
+            officialAccountKey: nil,
+            persistenceStore: shStore,
+            checkpointStore: shCP
+        )
+        service.play(track: guestTrack) // 处于 wantsToPlay == true, isPlaying == false 的缓冲态
+        service.seedPersistenceFromCurrentState()
+        service.handleTrackEnd()
+        await service.waitForPendingPersistence()
+
+        let guestAfterSeed = await service.fetchListenedTrackHashes(workID: 900001, forScopeKey: nil)
+        XCTAssertTrue(guestAfterSeed.contains("900001/f1"), "缓冲态跨站切服重播种子与完播应写回访客库")
+        await service.prepareForStorageScopeSwitch(
+            preservingActivePlayback: true,
+            releasingTarget: .scope(nil)
+        )
+        service.resumePersistenceAfterScopeSwitchIfNeeded()
+        XCTAssertFalse(service.hasOpenAuxiliaryPersistenceScope(nil),
+                       "切回访客(nil)作用域前也应释放后台 guest 句柄")
+
+        await shStore.switchContainer(nil, failureReason: nil)
+        await shCP.switchContainer(nil)
+        await guestStore.switchContainer(nil, failureReason: nil)
+        await guestCP.switchContainer(nil)
+    }
+
+    /// 跨站浏览切换（即使处于连续播放中间态）必须无缝接力同一监听会话，不得拆成两段导致时长跌破 120 秒门槛或播放次数翻倍。
+    @MainActor
+    func testCrossSiteSessionHandoffPreservesSingleSessionWithoutSplit() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("neiro-handoff-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dbURL = tempRoot.appendingPathComponent("selfhosted_a.sqlite", isDirectory: false)
+        let boot1 = PlaybackContainerBootstrap.make(url: dbURL)
+        let store1 = PlaybackPersistenceStore(container: boot1.container)
+        let cp1 = PlaybackCheckpointStore(container: boot1.container, writer: store1)
+        let coord1 = PlaybackPersistenceCoordinator(store: store1, checkpointStore: cp1)
+
+        let baseWall = Date(timeIntervalSince1970: 1_700_000_000)
+        let startSnap = PlaybackPlayerSnapshot(
+            generation: 1,
+            workID: 3785,
+            trackID: "3785-3785/0",
+            trackHash: "3785/0",
+            trackTitle: "01.mp3",
+            workTitle: "Work 3785",
+            circleName: "Circle",
+            sourceID: "TG-3785",
+            isActuallyPlaying: true,
+            position: 0,
+            duration: 600,
+            monotonicUptimeMs: 1_000,
+            wallDate: baseWall,
+            persistsSession: true,
+            persistsHistory: true
+        )
+        let startOutcome = await coord1.apply(.started(startSnap))
+        XCTAssertTrue(startOutcome.isAllStoresSuccessful)
+
+        // 播放 90 秒后切站：结算出 90 秒但不关闭会话，导出交接状态
+        let switchSnap = PlaybackPlayerSnapshot(
+            generation: 1,
+            workID: 3785,
+            trackID: "3785-3785/0",
+            trackHash: "3785/0",
+            trackTitle: "01.mp3",
+            workTitle: "Work 3785",
+            circleName: "Circle",
+            sourceID: "TG-3785",
+            isActuallyPlaying: true,
+            position: 90,
+            duration: 600,
+            monotonicUptimeMs: 91_000,
+            wallDate: baseWall.addingTimeInterval(90),
+            persistsSession: true,
+            persistsHistory: true
+        )
+        let bgOutcome = await coord1.apply(.background(switchSnap))
+        XCTAssertTrue(bgOutcome.isAllStoresSuccessful)
+        let handoff = await coord1.exportActiveSessionHandoff()
+        XCTAssertNotNil(handoff)
+
+        // 切站后在新辅助协调器导入同一活跃会话并继续播满另外 90 秒后完播
+        await coord1.resetForAccountSwitch(initialSessionRevision: 1, minimumGeneration: 2)
+        let coord2 = PlaybackPersistenceCoordinator(
+            store: store1,
+            checkpointStore: cp1,
+            initialHistoryRevision: 10,
+            initialSessionRevision: 10
+        )
+        if let handoff {
+            await coord2.importActiveSessionHandoff(handoff, minimumGeneration: 2)
+        }
+        let endSnap = PlaybackPlayerSnapshot(
+            generation: 2,
+            workID: 3785,
+            trackID: "3785-3785/0",
+            trackHash: "3785/0",
+            trackTitle: "01.mp3",
+            workTitle: "Work 3785",
+            circleName: "Circle",
+            sourceID: "TG-3785",
+            isActuallyPlaying: true,
+            position: 600,
+            duration: 600,
+            monotonicUptimeMs: 181_000,
+            wallDate: baseWall.addingTimeInterval(180),
+            persistsSession: true,
+            persistsHistory: true
+        )
+        let endOutcome = await coord2.apply(.trackEnded(endSnap))
+        XCTAssertTrue(endOutcome.isAllStoresSuccessful)
+
+        let sessions = await store1.fetchRecentSessions(limit: 10)
+        XCTAssertEqual(sessions.count, 1, "切站后继续播放不得拆分为多条会话")
+        XCTAssertEqual(sessions.first?.listenSeconds ?? 0, 180, accuracy: 0.1)
+        XCTAssertEqual(sessions.first?.completed, true)
+        let history = await store1.fetchHistory(workID: 3785)
+        XCTAssertEqual(history?.playCount, 1, "连续收听跨站不得重复计次")
+        await store1.switchContainer(nil, failureReason: nil)
+        await cp1.switchContainer(nil)
+    }
+
+    /// 即使自建音轨媒体地址位于第三方 CDN 且无专属封面，绑定 `selfHostedServerID` 后切至另一自建站仍精确写回原站。
+    @MainActor
+    func testSelfHostedTrackWithExternalCDNAndNoArtworkStillRoutesByExplicitServerID() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("neiro-serverid-attr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let urlProvider: (String?) -> URL? = { scopeKey in
+            let folder = AudioPlayerService.normalizedScopeToken(scopeKey)
+            let dir = tempRoot.appendingPathComponent(folder, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir.appendingPathComponent("playback.sqlite", isDirectory: false)
+        }
+
+        let storeMgr = SelfHostedServerStore.shared
+        let prevEnabled = storeMgr.isEnabled
+        let prevActiveID = storeMgr.activeServerID
+        let idA = UUID()
+        let idB = UUID()
+        let serverA = SelfHostedServerProfile(id: idA, name: "RelayA", baseURLString: "https://relay-a.example.invalid", requiresAuth: false)
+        let serverB = SelfHostedServerProfile(id: idB, name: "RelayB", baseURLString: "https://relay-b.example.invalid", requiresAuth: false)
+        storeMgr.setEnabled(true)
+        storeMgr.upsertServer(serverA, token: nil, cookie: nil, activateImmediately: false)
+        storeMgr.upsertServer(serverB, token: nil, cookie: nil, activateImmediately: true)
+        defer {
+            storeMgr.removeServer(id: idA)
+            storeMgr.removeServer(id: idB)
+            storeMgr.selectServer(prevActiveID)
+            storeMgr.setEnabled(prevEnabled)
+        }
+
+        let bootB = PlaybackContainerBootstrap.make(url: urlProvider(serverB.storageAccountKey))
+        let storeB = PlaybackPersistenceStore(container: bootB.container)
+        let cpB = PlaybackCheckpointStore(container: bootB.container, writer: storeB)
+        let coordB = PlaybackPersistenceCoordinator(store: storeB, checkpointStore: cpB)
+
+        let service = AudioPlayerService(
+            systemIntegrationEnabled: false,
+            itemFactory: { _ in
+                AVPlayerItem(url: URL(string: "https://cdn.example.invalid/mock.mp3")!)
+            }
+        )
+        service.blockSpeakerPlaybackOverride = false
+        service.scopeStoreURLProvider = urlProvider
+        service.persistenceCoordinator = coordB
+        service.updateMountedStorageScope(
+            serverB.storageAccountKey,
+            officialAccountKey: nil,
+            persistenceStore: storeB,
+            checkpointStore: cpB
+        )
+
+        let cdnTrack = AudioTrack(
+            id: "8801-8801/0",
+            title: "track01.mp3",
+            streamUrl: "https://cdn.example.invalid/media/8801/0.mp3",
+            artist: "Circle",
+            album: "Work 8801",
+            artworkUrl: nil,
+            duration: 320,
+            workId: 8801,
+            sourceId: "RJ0880100",
+            hash: "8801/0",
+            mediaRoute: .selfHosted(headers: [:]),
+            hasFormalCatalogMetadata: true,
+            selfHostedServerID: idA
+        )
+        let restored = StandbyTrackSnapshot(track: cdnTrack, position: 42).toAudioTrack()
+        XCTAssertEqual(restored.selfHostedServerID, idA)
+
+        service.play(track: cdnTrack)
+        service.handleTrackEnd()
+        await service.waitForPendingPersistence()
+
+        let listB = await storeB.fetchListenedTrackHashes(workID: 8801)
+        XCTAssertTrue(listB.isEmpty, "不得串写入当前浏览的 RelayB")
+        let listA = await service.fetchListenedTrackHashes(workID: 8801, forScopeKey: serverA.storageAccountKey)
+        XCTAssertTrue(listA.contains("8801/0"), "第三方 CDN 且无封面自建曲目须精确归属原 Server A")
+
+        await service.prepareForAccountSwitch()
+        await storeB.switchContainer(nil, failureReason: nil)
+        await cpB.switchContainer(nil)
+    }
+
+    /// 直接视频画中画在切站期间必须同步新持久化代次，避免被协调器视作过期代次丢弃或断记。
+    @MainActor
+    func testDirectVideoPiPAcrossStorageSwitchUpdatesGenerationAndCompletes() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("neiro-pip-switch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let urlProvider: (String?) -> URL? = { scopeKey in
+            let folder = AudioPlayerService.normalizedScopeToken(scopeKey)
+            let dir = tempRoot.appendingPathComponent(folder, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir.appendingPathComponent("playback.sqlite", isDirectory: false)
+        }
+
+        let storeMgr = SelfHostedServerStore.shared
+        let prevEnabled = storeMgr.isEnabled
+        let prevActiveID = storeMgr.activeServerID
+        let serverID = UUID()
+        let server = SelfHostedServerProfile(id: serverID, name: "PipRelay", baseURLString: "https://pip-\(serverID.uuidString.lowercased()).example.invalid", requiresAuth: false)
+        storeMgr.setEnabled(true)
+        storeMgr.upsertServer(server, token: nil, cookie: nil, activateImmediately: true)
+        defer {
+            storeMgr.removeServer(id: serverID)
+            storeMgr.selectServer(prevActiveID)
+            storeMgr.setEnabled(prevEnabled)
+        }
+
+        let bootSH = PlaybackContainerBootstrap.make(url: urlProvider(server.storageAccountKey))
+        let storeSH = PlaybackPersistenceStore(container: bootSH.container)
+        let cpSH = PlaybackCheckpointStore(container: bootSH.container, writer: storeSH)
+        let coordSH = PlaybackPersistenceCoordinator(store: storeSH, checkpointStore: cpSH)
+
+        let bootGuest = PlaybackContainerBootstrap.make(url: urlProvider(nil))
+        let storeGuest = PlaybackPersistenceStore(container: bootGuest.container)
+        let cpGuest = PlaybackCheckpointStore(container: bootGuest.container, writer: storeGuest)
+        let coordGuest = PlaybackPersistenceCoordinator(store: storeGuest, checkpointStore: cpGuest)
+
+        let service = AudioPlayerService(systemIntegrationEnabled: false)
+        service.scopeStoreURLProvider = urlProvider
+        service.persistenceCoordinator = coordSH
+        service.updateMountedStorageScope(
+            server.storageAccountKey,
+            officialAccountKey: nil,
+            persistenceStore: storeSH,
+            checkpointStore: cpSH
+        )
+
+        let videoTrack = AudioTrack(
+            id: "9102-9102/0",
+            title: "clip.mp4",
+            streamUrl: "\(server.baseURLString)/api/media/stream/9102/0",
+            artist: "Circle",
+            album: "Video 9102",
+            duration: 300,
+            workId: 9102,
+            sourceId: "RJ0910200",
+            hash: "9102/0",
+            mediaRoute: .selfHosted(headers: [:]),
+            isVideoAudioTrack: true,
+            hasFormalCatalogMetadata: true,
+            selfHostedServerID: serverID
+        )
+
+        service.beginDirectVideoPersistence(for: videoTrack, position: 10, duration: 300)
+        await service.prepareForStorageScopeSwitch(preservingActivePlayback: true, releasingTarget: .none)
+
+        service.persistenceCoordinator = coordGuest
+        service.updateMountedStorageScope(
+            nil,
+            officialAccountKey: nil,
+            persistenceStore: storeGuest,
+            checkpointStore: cpGuest,
+            keepsSwitchSuspensionUntilSeed: true
+        )
+        let syncGen = service.advancePersistenceGenerationForStorageSwitch()
+        let actualGen = await coordGuest.resetForAccountSwitch(initialSessionRevision: 0, minimumGeneration: syncGen)
+        service.alignPersistenceGeneration(atLeast: actualGen)
+        service.seedPersistenceFromCurrentState()
+
+        service.tickDirectVideoPersistence(for: videoTrack, position: 190, duration: 300)
+        service.endDirectVideoPersistence(for: videoTrack, wasPlaying: true, completed: true, position: 300, duration: 300)
+        await service.waitForPendingPersistence()
+
+        let listGuest = await storeGuest.fetchListenedTrackHashes(workID: 9102)
+        XCTAssertTrue(listGuest.isEmpty, "画中画切站后不应写入访客库")
+        let listSH = await service.fetchListenedTrackHashes(workID: 9102, forScopeKey: server.storageAccountKey)
+        XCTAssertTrue(listSH.contains("9102/0"), "画中画跨站切库后完播必须同步新代次并写回原自建服")
+
+        await service.prepareForAccountSwitch()
+        await storeSH.switchContainer(nil, failureReason: nil)
+        await cpSH.switchContainer(nil)
+        await storeGuest.switchContainer(nil, failureReason: nil)
+        await cpGuest.switchContainer(nil)
+    }
+
+    /// 修改自建服务器端点（主机/端口/路径变化）必须判定为新端点并隔离服务器身份。
+    func testSelfHostedServerEditorEndpointChangeDetection() {
+        let same = SelfHostedServerEditorSheet.hasEndpointChanged(
+            existingURL: URL(string: "https://Koe.Example.com:8443/sub/"),
+            updatedURL: URL(string: "https://koe.example.com:8443/sub")!
+        )
+        XCTAssertFalse(same)
+
+        let diffHost = SelfHostedServerEditorSheet.hasEndpointChanged(
+            existingURL: URL(string: "https://a.example.com/"),
+            updatedURL: URL(string: "https://b.example.com/")!
+        )
+        XCTAssertTrue(diffHost)
+    }
+
+    /// 跨站期间若已暂停旧会话，切站对其他辅助域发送 `.prepared` 不得覆写原会话的静默基准时间，且不匹配的 `trackEnded` 不得关闭新会话。
+    func testPreparedPreservesPausedSplitThresholdAndMismatchedTrackEndedIsIgnored() async throws {
+        let (coordinator, store, _) = try await makeCoordinator()
+        let t0 = baseDate
+        _ = await coordinator.apply(.started(snap(generation: 1, trackID: "t1", trackHash: "1/f1", uptime: 0, wallDate: t0)))
+        _ = await coordinator.apply(.paused(snap(generation: 1, trackID: "t1", trackHash: "1/f1", uptime: 90_000, wallDate: t0.addingTimeInterval(90))))
+        // 超过 30 分钟后收到重复 `.prepared` 不得刷新 `lastEventWallDate`
+        _ = await coordinator.apply(.prepared(snap(generation: 1, trackID: "t1", trackHash: "1/f1", uptime: 2_000_000, wallDate: t0.addingTimeInterval(2_000))))
+        // 收到迟到的旧曲目 `trackEnded` 不得关闭当前 t1 会话
+        _ = await coordinator.apply(.trackEnded(snap(generation: 1, trackID: "other", trackHash: "1/other", uptime: 2_000_000, wallDate: t0.addingTimeInterval(2_000))))
+        let activeSessions = await store.fetchActiveSessions()
+        XCTAssertEqual(activeSessions.count, 1)
+
+        // 超过静音阈值重新播放应拆出新会话而非合并回旧会话
+        _ = await coordinator.apply(.started(snap(generation: 1, trackID: "t1", trackHash: "1/f1", uptime: 2_001_000, wallDate: t0.addingTimeInterval(2_001))))
+        let sessionsAfterResume = await store.fetchRecentSessions(limit: 10)
+        XCTAssertEqual(sessionsAfterResume.count, 2)
+    }
+
+    func testSelfHostedServerEditorAccountChangeDetection() {
+        XCTAssertFalse(SelfHostedServerEditorSheet.hasAccountChanged(
+            existingUsername: "alice",
+            existingRequiresAuth: true,
+            updatedUsername: "alice",
+            updatedRequiresAuth: true
+        ))
+        XCTAssertTrue(SelfHostedServerEditorSheet.hasAccountChanged(
+            existingUsername: "alice",
+            existingRequiresAuth: true,
+            updatedUsername: "bob",
+            updatedRequiresAuth: true
+        ))
+        XCTAssertFalse(SelfHostedServerEditorSheet.hasAccountChanged(
+            existingUsername: "alice",
+            existingRequiresAuth: false,
+            updatedUsername: "bob",
+            updatedRequiresAuth: true
+        ))
+    }
+
+    @MainActor
+    func testDeletingDifferentWorkDoesNotDropDirectVideoPiPGeneration() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NeiroPipDeleteGen-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let storeURL = dir.appendingPathComponent("main.store")
+        let boot = PlaybackContainerBootstrap.make(url: storeURL)
+        let store = PlaybackPersistenceStore(container: boot.container)
+        let cp = PlaybackCheckpointStore(container: boot.container, writer: store)
+        let coord = PlaybackPersistenceCoordinator(store: store, checkpointStore: cp)
+
+        let service = AudioPlayerService(systemIntegrationEnabled: false)
+        service.persistenceCoordinator = coord
+        service.updateMountedStorageScope(nil, officialAccountKey: nil, persistenceStore: store, checkpointStore: cp)
+
+        let videoTrack = AudioTrack(
+            id: "9201-9201/0",
+            title: "clip.mp4",
+            streamUrl: "https://main.example.test/api/media/stream/9201/0",
+            artist: "Circle",
+            album: "Video 9201",
+            duration: 300,
+            workId: 9201,
+            sourceId: "RJ0920100",
+            hash: "9201/0",
+            mediaRoute: .asmrOne,
+            isVideoAudioTrack: true,
+            hasFormalCatalogMetadata: true
+        )
+        service.beginDirectVideoPersistence(for: videoTrack, position: 10, duration: 300)
+        _ = await service.privacyClearWork(workID: 8888)
+        service.tickDirectVideoPersistence(for: videoTrack, position: 190, duration: 300)
+        service.endDirectVideoPersistence(for: videoTrack, wasPlaying: true, completed: true, position: 300, duration: 300)
+        await service.waitForPendingPersistence()
+
+        let hashes = await store.fetchListenedTrackHashes(workID: 9201)
+        XCTAssertTrue(hashes.contains("9201/0"), "删除其他作品记录不得使正在播放的画中画视频世代失效")
+
+        await service.prepareForAccountSwitch()
+        await store.switchContainer(nil, failureReason: nil)
+        await cp.switchContainer(nil)
     }
 }

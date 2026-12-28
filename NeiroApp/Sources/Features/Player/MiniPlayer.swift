@@ -166,18 +166,52 @@ struct MiniPlayer: View {
 private struct ProgressLine: View {
     let position: Double
     let duration: Double
+    @State private var smoothedProgress: Double = 0
 
     var body: some View {
         GeometryReader { geo in
+            let height = max(geo.size.height, 2)
+            let fillWidth = PillProgressTrackGeometry.clampedWidth(
+                rawWidth: max(0, geo.size.width * smoothedProgress),
+                trackWidth: geo.size.width,
+                trackHeight: height
+            )
             ZStack(alignment: .leading) {
-                Capsule()
+                RoundedRectangle(cornerRadius: height / 2, style: .continuous)
                     .fill(NeiroTheme.textPrimary.opacity(0.18))
-                if duration > 0 {
-                    Capsule()
+                if duration > 0, fillWidth > 0 {
+                    RoundedRectangle(cornerRadius: height / 2, style: .continuous)
                         .fill(NeiroTheme.textPrimary)
-                        .frame(width: max(0, geo.size.width * progress))
+                        .frame(width: fillWidth)
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: height / 2, style: .continuous))
+        }
+        .onAppear {
+            snapSmoothedProgress(to: progress)
+        }
+        .onChange(of: progress) { _, newValue in
+            let clamped = min(max(0, newValue), 1)
+            if PillProgressTrackGeometry.isSmallContinuousAdvance(
+                from: smoothedProgress,
+                to: clamped,
+                duration: duration > 0 ? duration : nil
+            ) {
+                withAnimation(.linear(duration: 0.48)) {
+                    smoothedProgress = clamped
+                }
+            } else {
+                snapSmoothedProgress(to: clamped)
+            }
+        }
+    }
+
+    private func snapSmoothedProgress(to target: Double) {
+        let clamped = min(max(0, target), 1)
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            smoothedProgress = clamped
         }
     }
 

@@ -802,10 +802,13 @@ private struct VideoPreview: View {
             if let episodes, !episodes.isEmpty {
                 var patched = episodes
                 if patched.indices.contains(initialEpisodeIndex) {
-                    // 首集沿用 FilePreviewMediaState 已解析的媒体节点与上下文，避免重复请求。
+                    let existing = patched[initialEpisodeIndex]
+                    // 首集沿用 FilePreviewMediaState 已解析的媒体节点与上下文，同时保留解析器与追踪音轨。
                     patched[initialEpisodeIndex] = NeiroVideoEpisode(
                         node: node,
-                        sourcePageURL: patched[initialEpisodeIndex].sourcePageURL ?? sourcePageURL
+                        sourcePageURL: existing.sourcePageURL ?? sourcePageURL,
+                        resolveMedia: existing.resolveMedia,
+                        trackingTrack: existing.trackingTrack
                     )
                     resolvedIndex = initialEpisodeIndex
                 } else {
@@ -1116,10 +1119,16 @@ struct FilePreviewErrorView: View {
     let title: LocalizedStringKey
     let message: LocalizedStringKey?
     let onRetry: (() -> Void)?
+    var primaryActionTitle: LocalizedStringKey = "重试"
+    var onPrimaryAction: (() -> Void)? = nil
     var secondaryLinkTitle: LocalizedStringKey? = nil
     var secondaryLinkURL: URL? = nil
     var diagnostics: String = ""
     var systemImage: String = "exclamationmark.triangle"
+
+    private var effectivePrimaryAction: (() -> Void)? {
+        onPrimaryAction ?? onRetry
+    }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -1135,20 +1144,20 @@ struct FilePreviewErrorView: View {
                     Text(message)
                         .font(.subheadline)
                         .foregroundStyle(NeiroTheme.textSecondary)
-                        .lineLimit(2)
+                        .lineLimit(3)
                 }
             }
 
-            if onRetry != nil || (secondaryLinkTitle != nil && secondaryLinkURL != nil) {
+            if effectivePrimaryAction != nil || (secondaryLinkTitle != nil && secondaryLinkURL != nil) {
                 HStack(spacing: 24) {
-                    if let onRetry {
-                        Button("重试", action: onRetry)
+                    if let action = effectivePrimaryAction {
+                        Button(primaryActionTitle, action: action)
                             .buttonStyle(NeiroTextActionStyle())
                             .accessibilityIdentifier("file-preview-retry")
                     }
                     if let secondaryTitle = secondaryLinkTitle, let url = secondaryLinkURL {
                         Link(secondaryTitle, destination: url)
-                            .buttonStyle(NeiroTextActionStyle(tint: NeiroTheme.textSecondary))
+                            .buttonStyle(NeiroTextActionStyle(tint: effectivePrimaryAction == nil ? nil : NeiroTheme.textSecondary))
                     }
                 }
                 .padding(.top, 2)

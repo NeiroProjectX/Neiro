@@ -5,8 +5,20 @@ import SwiftUI
 @MainActor
 struct AdvancedSearchView: View {
     let searchVM: SearchViewModel
+    let allowedNamespaces: [AdvancedNamespace]
+    let allowsExclusion: Bool
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
     @Environment(\.verticalSizeClass) private var vSize
+
+    init(
+        searchVM: SearchViewModel,
+        allowedNamespaces: [AdvancedNamespace] = AdvancedNamespace.allCases,
+        allowsExclusion: Bool = true
+    ) {
+        self.searchVM = searchVM
+        self.allowedNamespaces = allowedNamespaces.isEmpty ? [.plain] : allowedNamespaces
+        self.allowsExclusion = allowsExclusion
+    }
 
     @State private var selectedNamespace: AdvancedNamespace? = nil
     @State private var negated: Bool = false
@@ -115,7 +127,7 @@ struct AdvancedSearchView: View {
     }
 
     private var typeGridRows: [[AdvancedNamespace]] {
-        let items = AdvancedNamespace.allCases
+        let items = allowedNamespaces
         let cols = typeGridColumnCount
         return stride(from: 0, to: items.count, by: cols).map { start in
             Array(items[start..<min(start + cols, items.count)])
@@ -277,8 +289,8 @@ struct AdvancedSearchView: View {
 
     @ViewBuilder
     private var matchModePicker: some View {
-        // rate、price、sell 没有排除语义，不提供排除选项。
-        if let ns = selectedNamespace, ns.supportsNegation {
+        // rate、price、sell 以及未声明排除检索能力的服务端不提供排除选项。
+        if let ns = selectedNamespace, ns.supportsNegation && allowsExclusion {
             HStack {
                 Text("匹配方式")
                     .font(.subheadline.weight(.semibold))
@@ -691,7 +703,7 @@ struct AdvancedSearchView: View {
         negatedPolarity: Bool? = nil,
         into base: [SearchToken]
     ) -> [SearchToken] {
-        let effectiveNegated = (negatedPolarity ?? negated) && ns.supportsNegation
+        let effectiveNegated = (negatedPolarity ?? negated) && ns.supportsNegation && allowsExclusion
         var updated = base
         switch ns.kind {
         case .plain:

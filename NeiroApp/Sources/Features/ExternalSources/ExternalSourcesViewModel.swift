@@ -94,6 +94,7 @@ final class ExternalSourcesViewModel {
     private(set) var isEnrichingMetadata = false
     private(set) var directoryNodes: [TrackNode] = []
     private(set) var isLoadingDirectoryNodes = false
+    private(set) var hasLoadedDirectoryNodes = false
     private(set) var directoryNodesError: String?
     /// 按当前外源站点隔离保存最后查看的作品，切换站点时不串显其他站点条目。
     var lastViewedWork: Work? {
@@ -213,6 +214,13 @@ final class ExternalSourcesViewModel {
     private var appearedWorkKeys: Set<String> = []
     private var attemptedRichWorkKeys: Set<String> = []
     private var refreshingWorkKeys: Set<String> = []
+    /// 整页刷新或单卡刷新代数，用于清掉封面缓存后强制 `RemoteImage` 重下最新封面。
+    private(set) var coverReloadToken: Int = 0
+    private var itemCoverReloadTokens: [String: Int] = [:]
+
+    func coverReloadToken(for work: Work) -> Int {
+        coverReloadToken &+ (work.sourceMount.flatMap { itemCoverReloadTokens[$0.identityKey] } ?? 0)
+    }
     private var metricsPrefetchedLocationKeys: Set<CacheKey> = []
     private static let metadataLogger = Logger(subsystem: "Neiro", category: "ExternalListMetadata")
     private static let metadataConcurrency = 3
@@ -652,12 +660,16 @@ final class ExternalSourcesViewModel {
     }
 
     /// 面包屑与网盘内联浏览共用路径跳转，始终在当前页面原地展开目录与文件。
-    func goToDirectory(_ rawWorkKey: String) async {
+    func goToDirectory(_ rawWorkKey: String, useCache: Bool = true, defersInlineDirectoryLoad: Bool = false) async {
         let location = PageLocation(providerID: selectedProviderID, keyword: "",
                                     directoryPath: Self.directoryHierarchy(for: rawWorkKey),
                                     category: nil, entity: nil, sortOrder: .latest, sortDirection: .desc,
                                     page: 1, pageSize: pageSize)
-        _ = await perform(PageOperation(location: location, opensContentDirectly: false), useCache: true)
+        _ = await perform(
+            PageOperation(location: location, opensContentDirectly: false),
+            useCache: useCache,
+            defersInlineDirectoryLoad: defersInlineDirectoryLoad
+        )
     }
 
     func openDirectoryInline(_ rawWorkKey: String) async {
@@ -676,6 +688,80 @@ final class ExternalSourcesViewModel {
 
     func reloadInlineDirectoryNodesIfNeeded() async {
         await loadInlineDirectoryNodes(forceRefresh: true)
+    }
+
+    /// 显式等待目录文件列表加载完成后再执行深链或移除校验，避免并发后台 Task 尚未置位时误判为缺失。
+    func awaitInlineDirectoryNodesLoad(forceRefresh: Bool) async {
+        directoryNodesTask?.cancel()
+        directoryNodesTask = nil
+        await loadInlineDirectoryNodes(forceRefresh: forceRefresh)
+    }
+
+    /// 跨设置页或主页跳转至目标外源目录并完整拉取文件树，定位到对应分页后核对移除状态。
+    @discardableResult
+    func jumpToDirectory(
+        _ jump: ExternalDirectoryJumpTarget,
+        forceRefresh: Bool = true,
+        hidingSubtitles: Bool = false
+    ) async -> TrackNode? {
+        if selectedProviderID != jump.combinedProviderID {
+            beginProviderSwitch(jump.combinedProviderID, keyword: "")
+        }
+        if forceRefresh {
+            let providerPrefix = jump.combinedProviderID + "::"
+            cache = cache.filter { $0.key.providerID != jump.combinedProviderID }
+            directoryNodeCache = directoryNodeCache.filter { !$0.key.hasPrefix(providerPrefix) }
+            attemptedDurationKeys = attemptedDurationKeys.filter { !$0.hasPrefix(providerPrefix) }
+            await registry.provider(forProviderID: jump.combinedProviderID)?.invalidateDirectoryCache()
+        }
+        await goToDirectory(jump.rawWorkKey, useCache: !forceRefresh, defersInlineDirectoryLoad: true)
+        await awaitInlineDirectoryNodesLoad(forceRefresh: forceRefresh)
+        guard !Task.isCancelled,
+              hasLoadedDirectoryNodes,
+              error == nil,
+              directoryNodesError == nil else {
+            return nil
+        }
+        guard let targetKey = jump.highlightTrackKey, !targetKey.isEmpty else {
+            return nil
+        }
+        let targetNorm = ExternalSourceIdentity.keyComponent(targetKey)
+        let matchedNode = inlineDirectoryFiles.first { node in
+            guard let raw = node.sourceTrackMount?.rawTrackKey else { return false }
+            return raw == targetKey || ExternalSourceIdentity.keyComponent(raw) == targetNorm
+        }
+        if let matchedNode {
+            if let recID = jump.savedRecordID {
+                ExternalPersonalLibraryStore.shared.clearFileTreeTrackRemoved(
+                    scope: .external,
+                    trackIdentityKey: recID
+                )
+            }
+            let visibleFiles = hidingSubtitles
+                ? inlineDirectoryFiles.filter { !$0.isSubtitleFile }
+                : inlineDirectoryFiles
+            if let fileIndex = visibleFiles.firstIndex(where: { $0.id == matchedNode.id }) {
+                let folderTotal = pagination.totalCount ?? works.count
+                let size = max(1, pageSize)
+                let targetPage = ((folderTotal + fileIndex) / size) + 1
+                let clamped = min(max(1, targetPage), max(1, effectiveTotalPages(hidingSubtitles: hidingSubtitles)))
+                if page != clamped {
+                    _ = await perform(
+                        PageOperation(location: currentLocation(page: clamped), opensContentDirectly: false),
+                        useCache: true
+                    )
+                    if !directoryNodeCache.isEmpty {
+                        await awaitInlineDirectoryNodesLoad(forceRefresh: false)
+                    }
+                }
+            }
+        } else if let recID = jump.savedRecordID {
+            ExternalPersonalLibraryStore.shared.markFileTreeTrackRemoved(
+                scope: .external,
+                trackIdentityKey: recID
+            )
+        }
+        return matchedNode
     }
 
     func inlinePlaybackQueue(for selectedNode: TrackNode) -> (work: Work, tracks: [AudioTrack], startIndex: Int)? {
@@ -732,15 +818,23 @@ final class ExternalSourcesViewModel {
     func inlineVideoEpisodes(for selectedNode: TrackNode) -> (episodes: [NeiroVideoEpisode], initialIndex: Int) {
         let videos = inlineDirectoryFiles.filter(\.isNativelyPlayableVideoFile)
         let pageURL = visibleDirectoryWork?.sourceMount?.sourcePageURL
+        let queueTracks = inlineVideoAudioOnlyQueue(for: selectedNode)?.tracks ?? []
+        let trackByHash = Dictionary(queueTracks.compactMap { tr -> (String, AudioTrack)? in
+            guard let hash = tr.hash, !hash.isEmpty else { return nil }
+            return (hash, tr)
+        }, uniquingKeysWith: { first, _ in first })
         guard !videos.isEmpty else {
             return ([NeiroVideoEpisode(node: selectedNode,
                                        sourcePageURL: pageURL,
-                                       resolveMedia: inlineMediaResolver(for: selectedNode))], 0)
+                                       resolveMedia: inlineMediaResolver(for: selectedNode),
+                                       trackingTrack: selectedNode.sourceTrackMount.flatMap { trackByHash[$0.rawTrackKey] })], 0)
         }
         let episodes = videos.map { candidate in
-            NeiroVideoEpisode(node: candidate,
-                              sourcePageURL: pageURL,
-                              resolveMedia: inlineMediaResolver(for: candidate))
+            let tracking = candidate.sourceTrackMount.flatMap { trackByHash[$0.rawTrackKey] }
+            return NeiroVideoEpisode(node: candidate,
+                                     sourcePageURL: pageURL,
+                                     resolveMedia: inlineMediaResolver(for: candidate),
+                                     trackingTrack: tracking)
         }
         let index = videos.firstIndex(where: { $0.id == selectedNode.id }) ?? 0
         return (episodes, index)
@@ -882,6 +976,15 @@ final class ExternalSourcesViewModel {
         if let rj = mount.catalogRJ {
             await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: [rj])
         }
+        var targetCoverURLs: [URL] = []
+        if let existing = coverURLs[work.id] { targetCoverURLs.append(existing) }
+        if let mountCover = mount.coverURL { targetCoverURLs.append(mountCover) }
+        if !targetCoverURLs.isEmpty {
+            await ImageLoader.invalidateCachedImages(for: targetCoverURLs, sourceContext: .external)
+        }
+        await provider.invalidateDirectoryCache()
+        guard generation == loadGeneration, !Task.isCancelled else { return }
+        itemCoverReloadTokens[key, default: 0] &+= 1
         let location = currentLocation(page: page)
         let reference = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: mount.rawWorkKey)
         if let freshDetail = try? await provider.fetchWork(ref: reference),
@@ -944,6 +1047,18 @@ final class ExternalSourcesViewModel {
             refreshCache: refreshCache)
     }
 
+    /// 翻页确认时在置顶前同步进入加载态，避免滚动回顶部先露出一帧旧页卡片。
+    func beginPageTransition() {
+        isLoading = true
+        failure = nil
+    }
+
+    /// 搜索或清空时同步切入骨架加载态，防止旧列表在异步任务启动前闪烁一帧。
+    func beginSearchTransition() {
+        isLoading = true
+        failure = nil
+    }
+
     func refresh() async {
         await load(page: 1, refreshCache: true)
     }
@@ -958,6 +1073,13 @@ final class ExternalSourcesViewModel {
         if !targetRJs.isEmpty {
             await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: targetRJs)
         }
+        let targetCoverURLs = Array(coverURLs.values) + works.compactMap { $0.sourceMount?.coverURL }
+        if !targetCoverURLs.isEmpty {
+            await ImageLoader.invalidateCachedImages(for: targetCoverURLs, sourceContext: .external)
+        }
+        let nextTokenStep = (itemCoverReloadTokens.values.max() ?? 0) &+ 1
+        coverReloadToken &+= nextTokenStep
+        itemCoverReloadTokens.removeAll()
         _ = await perform(
             PageOperation(location: currentLocation(page: page), opensContentDirectly: false),
             refreshCache: true
@@ -977,7 +1099,8 @@ final class ExternalSourcesViewModel {
     // MARK: - 共享请求与缓存
 
     private func perform(_ operation: PageOperation, useCache: Bool = false,
-                         refreshCache: Bool = false) async -> Work? {
+                         refreshCache: Bool = false,
+                         defersInlineDirectoryLoad: Bool = false) async -> Work? {
         metadataTask?.cancel()
         metadataTask = nil
         visibleEnrichDebounceTask?.cancel()
@@ -1006,7 +1129,9 @@ final class ExternalSourcesViewModel {
                 guard isCurrent(generation, provider: provider) else { return nil }
                 if detail == nil {
                     enrichListMetadata(cached, provider: provider, generation: generation)
-                    scheduleInlineDirectoryNodesLoadIfNeeded()
+                    if !defersInlineDirectoryLoad {
+                        scheduleInlineDirectoryNodesLoadIfNeeded()
+                    }
                 }
                 return detail
             } catch {
@@ -1069,7 +1194,9 @@ final class ExternalSourcesViewModel {
                 let detail = try consume(cached, opensContentDirectly: operation.opensContentDirectly)
                 if detail == nil {
                     enrichListMetadata(cached, provider: provider, generation: generation)
-                    scheduleInlineDirectoryNodesLoadIfNeeded()
+                    if !defersInlineDirectoryLoad {
+                        scheduleInlineDirectoryNodesLoadIfNeeded()
+                    }
                 }
                 return detail
             }
@@ -1081,18 +1208,27 @@ final class ExternalSourcesViewModel {
             let response = try await provider.list(location.request)
             guard isCurrent(generation, provider: provider) else { return nil }
             let cached = try mappedPage(response, location: location, descriptor: provider.descriptor)
-            if refreshCache && provider.requiresListMetadataEnrichment {
-                let refreshedRJs = Array(Set(cached.works.compactMap { $0.sourceMount?.catalogRJ }))
-                if !refreshedRJs.isEmpty {
-                    await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: refreshedRJs)
-                    guard isCurrent(generation, provider: provider) else { return nil }
+            if refreshCache {
+                if provider.requiresListMetadataEnrichment {
+                    let refreshedRJs = Array(Set(cached.works.compactMap { $0.sourceMount?.catalogRJ }))
+                    if !refreshedRJs.isEmpty {
+                        await ExternalDLsiteMetadataClient.shared.invalidateCache(forKeys: refreshedRJs)
+                        guard isCurrent(generation, provider: provider), !Task.isCancelled else { return nil }
+                    }
+                }
+                let postFetchCovers = cached.works.compactMap { $0.sourceMount?.coverURL }
+                if !postFetchCovers.isEmpty {
+                    await ImageLoader.invalidateCachedImages(for: postFetchCovers, sourceContext: .external)
+                    guard isCurrent(generation, provider: provider), !Task.isCancelled else { return nil }
                 }
             }
             let detail = try consume(cached, opensContentDirectly: operation.opensContentDirectly)
             cache[location.cacheKey] = cached
             if detail == nil {
                 enrichListMetadata(cached, provider: provider, generation: generation)
-                scheduleInlineDirectoryNodesLoadIfNeeded()
+                if !defersInlineDirectoryLoad {
+                    scheduleInlineDirectoryNodesLoadIfNeeded()
+                }
             }
             return detail
         } catch {
@@ -1446,6 +1582,7 @@ final class ExternalSourcesViewModel {
     }
 
     private func apply(_ cached: CachedPage) {
+        let previousWorkIdentity = currentDirectoryWork?.sourceMount?.identityKey
         applyLocation(cached.location)
         sourceLocations[cached.location.providerID] = cached.location
         failure = nil
@@ -1457,9 +1594,26 @@ final class ExternalSourcesViewModel {
         if visibleDirectoryWork == nil {
             directoryNodes = []
             directoryNodesError = nil
+            hasLoadedDirectoryNodes = false
             directoryDurationTask?.cancel()
             directoryDurationTask = nil
             isLoadingDirectoryNodes = false
+        } else if let work = visibleDirectoryWork, let mount = work.sourceMount {
+            let cacheKey = selectedProviderID + "::" + ExternalSourceIdentity.keyComponent(mount.rawWorkKey)
+            if mount.identityKey != previousWorkIdentity {
+                directoryDurationTask?.cancel()
+                directoryDurationTask = nil
+                directoryNodesError = nil
+                if let cachedNodes = directoryNodeCache[cacheKey] {
+                    directoryNodes = cachedNodes
+                    hasLoadedDirectoryNodes = true
+                    isLoadingDirectoryNodes = false
+                } else {
+                    directoryNodes = []
+                    hasLoadedDirectoryNodes = false
+                    isLoadingDirectoryNodes = true
+                }
+            }
         }
     }
 
@@ -1560,6 +1714,7 @@ final class ExternalSourcesViewModel {
               let provider = registry.provider(for: mount) else {
             directoryNodes = []
             directoryNodesError = nil
+            hasLoadedDirectoryNodes = false
             isLoadingDirectoryNodes = false
             return
         }
@@ -1572,7 +1727,9 @@ final class ExternalSourcesViewModel {
         } else if let cachedNodes = directoryNodeCache[cacheKey] {
             directoryNodes = cachedNodes
             directoryNodesError = nil
+            hasLoadedDirectoryNodes = true
             isLoadingDirectoryNodes = false
+            reconcileLoadedTracksPresence(nodes: cachedNodes, mount: mount)
             return
         }
         directoryLoadGeneration &+= 1
@@ -1580,6 +1737,7 @@ final class ExternalSourcesViewModel {
         let expectedIdentity = mount.identityKey
         directoryNodes = []
         directoryNodesError = nil
+        hasLoadedDirectoryNodes = false
         isLoadingDirectoryNodes = true
         defer {
             if directoryLoadGeneration == expectedGeneration {
@@ -1597,6 +1755,8 @@ final class ExternalSourcesViewModel {
             directoryNodeCache[cacheKey] = fetched
             directoryNodes = fetched
             directoryNodesError = nil
+            hasLoadedDirectoryNodes = true
+            reconcileLoadedTracksPresence(nodes: fetched, mount: mount)
         } catch is CancellationError {
             return
         } catch {
@@ -1606,7 +1766,24 @@ final class ExternalSourcesViewModel {
                 return
             }
             directoryNodes = []
+            hasLoadedDirectoryNodes = false
             directoryNodesError = NetworkErrorText.message(for: error, fallback: "加载失败")
+        }
+    }
+
+    /// 目录请求成功后，若当前目录内存在先前被误判“原站已移除”的曲目，自动撤销过期移除标记。
+    private func reconcileLoadedTracksPresence(nodes: [TrackNode], mount: SourceMountIdentity) {
+        let store = ExternalPersonalLibraryStore.shared
+        for node in nodes {
+            guard let rawTrackKey = node.sourceTrackMount?.rawTrackKey else { continue }
+            let key = store.trackIdentityKey(
+                scope: .external,
+                providerID: mount.providerID,
+                instanceID: mount.instanceID,
+                rawWorkKey: mount.rawWorkKey,
+                rawTrackKey: rawTrackKey
+            )
+            store.clearFileTreeTrackRemoved(scope: .external, trackIdentityKey: key)
         }
     }
 
@@ -1648,6 +1825,7 @@ final class ExternalSourcesViewModel {
         currentDirectoryWork = nil
         directoryNodes = []
         directoryNodesError = nil
+        hasLoadedDirectoryNodes = false
         isLoadingDirectoryNodes = false
         coverURLs = [:]
         pagination = .itemCount(0)

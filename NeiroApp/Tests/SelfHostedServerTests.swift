@@ -1117,6 +1117,125 @@ final class SelfHostedServerTests: XCTestCase {
         XCTAssertFalse(AsmrAPIError.rateLimited(retryAfter: nil).isWorkNotFound)
         XCTAssertFalse(AsmrAPIError.transport(URLError(.timedOut)).isWorkNotFound)
     }
+
+    @MainActor
+    func testNonRJFormalCatalogCodeAndOriginRouting() throws {
+        // DMM 同人编号应视为正式编目身份但不触发 DLsite 专属链接。
+        XCTAssertEqual(Work.normalizedDMMDoujinCode("d_123456"), "D_123456")
+        XCTAssertEqual(
+            Work.dmmDoujinURL(for: "D_123456")?.absoluteString,
+            "https://www.dmm.co.jp/dc/doujin/-/detail/=/cid=d_123456/"
+        )
+        let dmmWork = Work.seedPlaceholder(id: 801, title: "DMM Work", sourceId: "d_123456")
+        XCTAssertFalse(dmmWork.hasRealRJ)
+        XCTAssertTrue(dmmWork.hasFormalCatalogIdentity)
+        XCTAssertEqual(dmmWork.copyableCatalogCode, "D_123456")
+        XCTAssertEqual(dmmWork.catalogCopyTitleKey, "复制编号")
+        XCTAssertFalse(WorkDetailView.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: true, work: dmmWork))
+
+        let dmmLink = ExternalWorkLinks(
+            workID: 801,
+            displayID: "d_123456",
+            sourceURLString: nil,
+            isSelfHostedSource: true
+        ).dlsiteURL
+        XCTAssertEqual(dmmLink?.host, "www.dmm.co.jp")
+
+        // 商业编号在无元数据时按目录流水前缀兜底隔离（不硬编码 TG- 黑名单），有结构化编目元数据时放行正式详情。
+        let bareCommercial = Work.seedPlaceholder(id: 802, title: "Bare Folder", sourceId: "DIR-10001")
+        XCTAssertFalse(bareCommercial.hasFormalCatalogIdentity)
+        XCTAssertTrue(WorkDetailView.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: true, work: bareCommercial))
+
+        let richCommercialJSON = #"{"id":803,"source_id":"KICA-1234","title":"Commercial CD","circle":{"id":1,"name":"King Records"}}"#
+        let richCommercial = try JSONDecoder().decode(Work.self, from: Data(richCommercialJSON.utf8))
+        XCTAssertFalse(richCommercial.hasRealRJ)
+        XCTAssertTrue(richCommercial.hasFormalCatalogIdentity)
+        XCTAssertFalse(WorkDetailView.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: true, work: richCommercial))
+        XCTAssertNil(ExternalWorkLinks(workID: 803, displayID: "KICA-1234", sourceURLString: nil, isSelfHostedSource: true).dlsiteURL)
+
+        let commercialTrack = AudioTrack(
+            id: "sh-comm",
+            title: "01.flac",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/803/1",
+            artist: "King Records",
+            workId: 803,
+            sourceId: "KICA-1234",
+            hash: "803/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            hasFormalCatalogMetadata: true
+        )
+        XCTAssertTrue(commercialTrack.supportsResumeHistoryPersistence)
+        XCTAssertTrue(commercialTrack.canOpenWorkDetail)
+
+        let bareFolderTrack = AudioTrack(
+            id: "sh-dir-code",
+            title: "voice.mp3",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/804/1",
+            workId: 804,
+            sourceId: "BOT-1024",
+            hash: "804/1",
+            mediaRoute: .selfHosted(headers: [:])
+        )
+        XCTAssertFalse(bareFolderTrack.supportsResumeHistoryPersistence)
+        XCTAssertFalse(bareFolderTrack.canOpenWorkDetail)
+
+        // 显式 APIOriginRoute 跨站固定校验。
+        let client = APIClient(baseURL: URL(string: "https://api.asmr.one")!)
+        let overrideA = SelfHostedRouteOverride(
+            serverID: UUID(),
+            baseURL: URL(string: "https://sh-a.example.test")!,
+            displayName: "SH-A",
+            username: nil,
+            requiresAuth: false,
+            bearerToken: nil,
+            cookieHeader: nil
+        )
+        XCTAssertEqual(client.effectiveBaseURL(for: .official).host, "api.asmr.one")
+        XCTAssertEqual(client.effectiveBaseURL(for: .selfHosted(overrideA)).host, "sh-a.example.test")
+        XCTAssertTrue(CatalogSnapshotStore.scopeKey(for: client, originRoute: .official).hasPrefix("official:"))
+        XCTAssertTrue(CatalogSnapshotStore.scopeKey(for: client, originRoute: .selfHosted(overrideA)).contains(overrideA.serverID.uuidString))
+    }
+
+    func testGenericSearchCapabilitiesDecodePersistAndFallbackForStandardKikoeru() throws {
+        // 标准 Kikoeru 未返回扩展搜索字段时，仅启用通用内置筛选并禁用排除开关
+        let standardProfile = SelfHostedServerProfile(name: "Vanilla", baseURLString: "https://kikoeru.example.test")
+        XCTAssertEqual(standardProfile.resolvedSearchNamespaces, SelfHostedServerProfile.standardKikoeruSearchNamespaces)
+        XCTAssertFalse(standardProfile.supportsExtendedSearchDSL)
+
+        let payloadData = Data("""
+        {
+          "directories": true,
+          "directoryLabel": "声优",
+          "advancedSearchNamespaces": ["plain", "tag", "tagw", "circle", "va", "rate", "duration"],
+          "supportsExcludeSearch": true
+        }
+        """.utf8)
+        let payload = try JSONDecoder().decode(SelfHostedCapabilitiesPayload.self, from: payloadData)
+
+        let (defaults, suite) = makeDefaults("searchcaps")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SelfHostedServerStore(defaults: defaults, keychain: FakeKeychain())
+        store.setEnabled(true)
+        store.upsertServer(standardProfile, token: nil, cookie: nil, activateImmediately: true)
+        store.applyCapabilities(payload, forServerID: standardProfile.id)
+
+        let updated = try XCTUnwrap(store.server(forID: standardProfile.id))
+        XCTAssertTrue(updated.supportsDirectories)
+        XCTAssertEqual(updated.directoryLabel, "声优")
+        XCTAssertEqual(updated.resolvedSearchNamespaces, ["plain", "tag", "tagw", "circle", "va", "rate", "duration"])
+        XCTAssertTrue(updated.supportsExtendedSearchDSL)
+
+        let fallbackQuery = SearchViewModel.standardKikoeruFallbackQuery(
+            tokens: [
+                .plainText("耳舐め"),
+                .structured(namespace: .rate, value: "4.5", negated: false),
+                .structured(namespace: .tag, value: "纯爱", negated: false),
+                .excludeText("杂音")
+            ],
+            rawExpression: "耳舐め $rate:4.5$ $tag:纯爱$ -杂音"
+        )
+        XCTAssertEqual(fallbackQuery, "耳舐め 纯爱")
+    }
 }
 
 private final class MockSelfHostedURLProtocol: URLProtocol {

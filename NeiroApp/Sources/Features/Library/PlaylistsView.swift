@@ -118,6 +118,10 @@ struct PlaylistsView: View {
             await playlists.loadList(filter: effectiveFilter, page: page, pageSize: pageSize)
         }
         .onChange(of: partition.totalPages) { _, newTotal in
+            let shPlaylists: [LocalPersonalPlaylist] = auth.isSelfHostedCloudSession
+                ? SelfHostedServerStore.shared.activeServer.map { ExternalPersonalLibraryStore.shared.playlists(for: .selfHosted($0.id)) } ?? []
+                : []
+            guard shPlaylists.isEmpty else { return }
             let clamped = max(1, newTotal)
             if page > newTotal, page != clamped {
                 page = clamped
@@ -137,34 +141,81 @@ struct PlaylistsView: View {
     @ViewBuilder
     private var contentSection: some View {
         let p = partition
+        let shServer = auth.isSelfHostedCloudSession ? SelfHostedServerStore.shared.activeServer : nil
+        let shPlaylists: [LocalPersonalPlaylist] = shServer.map {
+            ExternalPersonalLibraryStore.shared.playlists(for: .selfHosted($0.id))
+        } ?? []
         let isPlaylistLoading: Bool = {
-            if case .loading = p.state, p.playlists.isEmpty { return true }
+            if case .loading = p.state, p.playlists.isEmpty, shPlaylists.isEmpty { return true }
             return false
         }()
         NeiroSkeletonCrossfade(isLoading: isPlaylistLoading) {
             PlaylistListSkeleton(count: 5, horizontalPadding: 20)
                 .frame(minHeight: 300, alignment: .top)
         } content: {
-            if case .error(let msg) = p.state, p.playlists.isEmpty {
+            if case .error(let msg) = p.state, p.playlists.isEmpty, shPlaylists.isEmpty {
                 errorRetryView(message: msg)
-            } else if p.playlists.isEmpty {
+            } else if p.playlists.isEmpty && shPlaylists.isEmpty {
                 emptyView
+            } else if let shServer, !shPlaylists.isEmpty {
+                let merged = SelfHostedUnifiedPlaylistItem.merge(local: shPlaylists, catalog: visiblePlaylists)
+                let totalCount = merged.count
+                let size = max(1, pageSize)
+                let totalPages = Pagination.pageCount(totalCount: totalCount, pageSize: size)
+                let clampedPage = min(max(1, page), totalPages)
+                let start = (clampedPage - 1) * size
+                let end = min(totalCount, start + size)
+                let pageItems = start < end ? Array(merged[start..<end]) : []
+
+                VStack(alignment: .leading, spacing: 12) {
+                    if case .loading = p.state, visiblePlaylists.isEmpty {
+                        PlaylistListSkeleton(count: 2, horizontalPadding: 20)
+                    }
+                    LazyVStack(spacing: 12) {
+                        ForEach(pageItems) { item in
+                            switch item {
+                            case .local(let pl):
+                                NavigationLink {
+                                    LocalPersonalPlaylistDetailView(playlistID: pl.id, scope: .selfHosted(shServer.id))
+                                } label: {
+                                    LocalPersonalPlaylistCardRow(playlist: pl, scope: .selfHosted(shServer.id), resolvedSiteCodes: [])
+                                }
+                                .buttonStyle(.plain)
+                            case .catalog(let summary):
+                                playlistCard(summary)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+
+                    NumericPaginationBar(
+                        page: $page,
+                        totalPages: totalPages,
+                        pageSize: $pageSize,
+                        totalCount: totalCount
+                    )
+                    .padding(.horizontal, 14)
+                    .onChange(of: totalPages) { _, newTotal in
+                        let clamped = max(1, newTotal)
+                        if page > clamped { page = clamped }
+                    }
+                }
             } else {
-                VStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 24) {
                     if visiblePlaylists.isEmpty {
                         emptyView
                     } else {
                         playlistGrid
-                    }
-                    if p.totalCount > 0 {
-                        NumericPaginationBar(
-                            page: $page,
-                            totalPages: p.totalPages,
-                            pageSize: $pageSize,
-                            totalCount: p.totalCount,
-                            onApply: { Task { await playlists.loadList(filter: effectiveFilter, page: page, pageSize: pageSize) } }
-                        )
-                        .padding(.horizontal, 14)
+                        if p.totalCount > 0 {
+                            NumericPaginationBar(
+                                page: $page,
+                                totalPages: p.totalPages,
+                                pageSize: $pageSize,
+                                totalCount: p.totalCount,
+                                onApply: { Task { await playlists.loadList(filter: effectiveFilter, page: page, pageSize: pageSize) } }
+                            )
+                            .padding(.horizontal, 14)
+                        }
                     }
                 }
             }
@@ -275,6 +326,14 @@ struct PlaylistsView: View {
                     PlaylistCover(playlist: playlist)
                         .frame(width: 70, height: 70)
 
+                    let roleLabel: String? = playlist.isSystemPlaylist
+                        ? "系统"
+                        : (playlist.isOwned(by: currentUserName) ? "我的" : nil)
+                    let metaLine = PlaylistMetadataText.catalogLine(
+                        worksCount: playlist.worksCount,
+                        roleLabel: roleLabel,
+                        privacy: playlist.privacy
+                    )
                     PlaylistRowTextLayout {
                         Text(playlist.displayName.neiroLocalized)
                             .font(.system(size: playlistTitleSize, weight: .semibold))
@@ -282,18 +341,11 @@ struct PlaylistsView: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: false, vertical: true)
                     } metadata: {
-                        FlowLayout(spacing: 6) {
-                            if let count = playlist.worksCount {
-                                NeiroMetadataChip(text: "\(count)", systemImage: "rectangle.stack")
-                            }
-                            if playlist.isSystemPlaylist {
-                                NeiroMetadataChip(text: "系统", systemImage: "tray.full")
-                            } else if playlist.isOwned(by: currentUserName) {
-                                NeiroMetadataChip(text: "我的", systemImage: "person.crop.square")
-                            }
-                            if let privacy = playlist.privacy {
-                                PlaylistPrivacyChip(privacy: privacy)
-                            }
+                        if !metaLine.isEmpty {
+                            Text(verbatim: metaLine)
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(NeiroTheme.textSecondary)
+                                .lineLimit(1)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -15,18 +15,12 @@ enum HomeRJSourceCode {
     ]
 
     static func sourceCode(forProviderID providerID: String) -> String? {
-        switch providerID {
-        case ExternalSourceID.jasmr: return "JM"
-        case ExternalSourceID.asmrHentai: return "AH"
-        case ExternalSourceID.asmr18Fans: return "AF"
-        case ExternalSourceID.hentaiAsmr: return "HA"
-        case ExternalSourceID.japaneseAsmr: return "JA"
-        default: return nil
-        }
+        guard isEligibleContentProvider(providerID) else { return nil }
+        return ExternalSourceID.twoLetterCode(for: providerID)
     }
 
     static func isEligibleContentProvider(_ providerID: String) -> Bool {
-        sourceCode(forProviderID: providerID) != nil
+        eligibleContentProviderIDs.contains(providerID)
     }
 
     static func orderedEligibleProviders(orderedProviderIDs: [String]) -> [String] {

@@ -64,6 +64,8 @@ struct HomeView: View {
     @State private var selfHostedSubTab: SelfHostedHomeSubTab = .works
     @State private var isRefreshingSelfHosted = false
     @State private var previewDirectoryNode: TrackNode?
+    @State private var pendingExternalDirectoryJump: ExternalDirectoryJumpTarget?
+    @State private var pendingSelfHostedDirectoryJump: SelfHostedDirectoryJumpTarget?
 
     private enum ExternalHomeSubTab: Hashable {
         case online
@@ -297,7 +299,6 @@ struct HomeView: View {
     private var homePagedScrollContent: some View {
         PagedScrollView(
             page: [
-                vm.feed.hashValue,
                 vm.currentPage,
                 vm.pageSize,
                 personalizedPage,
@@ -306,13 +307,8 @@ struct HomeView: View {
                 publicPageSize,
                 searchPage,
                 searchPageSize,
-                Int(truncatingIfNeeded: resolvedExternalSettings.switchRevision),
                 externalVM?.page ?? 1,
                 externalVM?.pageSize ?? 20,
-                externalVM?.directoryPath.hashValue ?? 0,
-                externalHomeSubTab.hashValue,
-                selfHostedSubTab.hashValue,
-                selfHostedDirectoryVM.currentPath.hashValue,
                 selfHostedDirectoryVM.page,
                 selfHostedDirectoryVM.pageSize
             ],
@@ -333,17 +329,7 @@ struct HomeView: View {
                     }
             }
         }
-        .scrollDismissesKeyboard(.immediately)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 6).onChanged { _ in
-                if candidatePanelPresented || externalHistoryPresented {
-                    candidatePanelPresented = false
-                    externalHistoryPresented = false
-                    searchFocused = false
-                }
-            },
-            including: (candidatePanelPresented || externalHistoryPresented || searchFocused) ? .all : .subviews
-        )
+        .scrollDismissesKeyboard(.interactively)
         // 用搜索框锚点定位覆盖层，避免候选面板挤压作品列表或随滚动坐标漂移。
         // 宽度按可用空间收缩，过窄时不渲染，防止过渡帧出现非法尺寸。
         .overlayPreferenceValue(SearchFieldBoundsKey.self) { anchor in
@@ -378,6 +364,7 @@ struct HomeView: View {
                 if isExternalHomeActive {
                     externalSearchSection
                         .anchorPreference(key: SearchFieldBoundsKey.self, value: .bounds) { $0 }
+                    clipboardBannerSection
                     if showLocalAudioEntryOnHome {
                         externalFeedSelector
                             .modifier(NeiroScrollFadeOutModifier(
@@ -434,6 +421,7 @@ struct HomeView: View {
                     }
                 } else if isSelfHostedDirectoryActive {
                     selfHostedDirectorySearchSection
+                    clipboardBannerSection
                     selfHostedFeedSelector
                         .modifier(NeiroScrollFadeOutModifier(
                             tracker: scrollTracker,
@@ -446,28 +434,15 @@ struct HomeView: View {
                         onOpenTrack: { entry in openSelfHostedDirectoryEntry(entry) },
                         onPlayAudioOnly: { entry in
                             if let node = entry.asTrackNode() {
-                                playSelfHostedDirectoryVideoAudioOnly(node: node, seekTo: nil, expandFullScreen: false)
+                                let resumePos = selfHostedDirectoryResumePosition(for: entry, node: node)
+                                playSelfHostedDirectoryVideoAudioOnly(node: node, seekTo: resumePos, expandFullScreen: false)
                             }
                         }
                     )
                 } else {
                     searchSection
                         .anchorPreference(key: SearchFieldBoundsKey.self, value: .bounds) { $0 }
-                    if clipboardCoordinator.isBannerVisible, let match = clipboardCoordinator.detectedMatch {
-                        RJClipboardBanner(rjCode: match.rjCode) {
-                            clipboardCoordinator.dismiss()
-                            if let work = clipboardCoordinator.detectedWork,
-                               work.id == match.id {
-                                if path.last != .work(work) { path.append(.work(work)) }
-                            } else if let stub = try? Work(id: match.id, title: match.rjCode, sourceId: match.rjCode) {
-                                if path.last != .work(stub) { path.append(.work(stub)) }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 6)
-                        .transition(.opacity)
-                    }
+                    clipboardBannerSection
                     if !searchVM.tokens.isEmpty {
                         chipsSection
                     }
@@ -564,10 +539,18 @@ struct HomeView: View {
     }
 
     private func applyHomeSourceAndAccountLifecycle(to content: some View) -> some View {
+        let withAccountAndTasks = applyHomeExternalAndFeedTasks(
+            to: applyHomeAccountAndServerLifecycle(to: content)
+        )
+        return applyHomeNotificationLifecycle(to: withAccountAndTasks)
+    }
+
+    private func applyHomeAccountAndServerLifecycle(to content: some View) -> some View {
         content
         .onChange(of: auth.sessionRevision) { _, _ in
             guard !selfHostedStore.isSelfHostedActive else { return }
             let isAuthenticated = auth.isCloudAuthenticated
+            rankingService.reset()
             vm.snapshotAccountKey = auth.user.flatMap { AccountStorageScope.accountKey(for: $0) }
             vm.resetForAccountChange(isAuthenticated: isAuthenticated)
             Task { await searchVM.resetForAccountChange(isAuthenticated: isAuthenticated) }
@@ -577,32 +560,14 @@ struct HomeView: View {
             }
         }
         .onChange(of: selfHostedStore.switchRevision) { _, _ in
-            candidatePanelPresented = false
-            externalHistoryPresented = false
-            searchFocused = false
-            rjCoordinator.reset()
-            selfHostedSubTab = .works
-            selfHostedDirectoryVM.reset()
-            let isAuthenticated = auth.isCloudAuthenticated
-            vm.snapshotAccountKey = auth.user.flatMap { AccountStorageScope.accountKey(for: $0) }
-            vm.resetForAccountChange(isAuthenticated: isAuthenticated)
-            if selfHostedStore.isSelfHostedActive && (vm.feed == .personalized || vm.feed == .popular || vm.feed == .local) {
-                vm.beginFeedSwitch(.latest)
-            }
-            Task { await searchVM.resetForSourceChange(isAuthenticated: isAuthenticated) }
-            Task { await recommendation.ensureSynced() }
-            searchVM.reloadHistoryFromScope()
-            if vm.feed != .personalized {
-                Task { await vm.loadFirst() }
-            }
-            if selfHostedStore.isSelfHostedActive {
-                Task { await selfHostedStore.refreshActiveServerCapabilities() }
-            }
+            handleSelfHostedServerSwitch()
         }
         .onChange(of: selfHostedStore.tokenRevision) { _, _ in
             guard selfHostedStore.isSelfHostedActive else { return }
             let isAuthenticated = auth.isCloudAuthenticated
             vm.resetForAccountChange(isAuthenticated: isAuthenticated)
+            searchVM.candidateIndex.clearCache()
+            searchVM.reset()
             Task { await searchVM.resetForSourceChange(isAuthenticated: isAuthenticated) }
             if isSelfHostedDirectoryActive {
                 Task { await selfHostedDirectoryVM.reload() }
@@ -612,7 +577,7 @@ struct HomeView: View {
             Task { await selfHostedStore.refreshActiveServerCapabilities() }
         }
         .onChange(of: searchVM.candidateIndex.tags, initial: true) { _, tags in
-            blocklist.registerTagAliases(tags)
+            blocklist.registerTagAliases(tags, scope: searchVM.candidateIndex.tagsScope)
         }
         .onChange(of: storedCardDensityRaw) { _, newValue in
             let nextDensity = CardDensity(rawValue: newValue) ?? .detail
@@ -620,6 +585,10 @@ struct HomeView: View {
                 vm.density = nextDensity
             }
         }
+    }
+
+    private func applyHomeExternalAndFeedTasks(to content: some View) -> some View {
+        content
         .task {
             searchVM.configurePlaylistStatus {
                 selfHostedStore.isSelfHostedActive ? [] : (recommendation.markedPlaylistId.map { [$0] } ?? [])
@@ -639,33 +608,13 @@ struct HomeView: View {
             AdvancedNamespaceSelfCheck.assertAll()
             #endif
         }
-        // 追加条件时保留已提交表达式，避免丢失原有普通文本或结构化筛选。
-        .onReceive(NotificationCenter.default.publisher(for: .searchAddTokens)) { note in
-            guard let tokens = note.object as? [SearchToken] else { return }
-            searchFocused = false
-            rjCoordinator.reset()
-            Task { await searchVM.addTokensToActiveSearch(tokens) }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .localAudioLibraryDidChange)) { _ in
-            if vm.feed == .local {
-                vm.reloadLocalWorks()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
-            searchVM.reloadHistoryFromScope()
-        }
         .onChange(of: showLocalAudioEntryOnHome) { _, isVisible in
-            if !isVisible {
-                if externalHomeSubTab == .local {
-                    externalHomeSubTab = .online
-                }
-                if selfHostedSubTab == .local {
-                    selfHostedSubTab = .works
-                }
-                if vm.feed == .local {
-                    vm.beginFeedSwitch(.latest)
-                    Task { await vm.loadFirst() }
-                }
+            guard !isVisible else { return }
+            if externalHomeSubTab == .local { externalHomeSubTab = .online }
+            if selfHostedSubTab == .local { selfHostedSubTab = .works }
+            if vm.feed == .local {
+                vm.beginFeedSwitch(.latest)
+                Task { await vm.loadFirst() }
             }
         }
         .task(id: resolvedExternalSettings.switchRevision) {
@@ -693,6 +642,201 @@ struct HomeView: View {
         }
     }
 
+    private func applyHomeNotificationLifecycle(to content: some View) -> some View {
+        content
+        // 追加条件时保留已提交表达式，避免丢失原有普通文本或结构化筛选。
+        .onReceive(NotificationCenter.default.publisher(for: .searchAddTokens)) { note in
+            guard let tokens = note.object as? [SearchToken] else { return }
+            searchFocused = false
+            rjCoordinator.reset()
+            Task { await searchVM.addTokensToActiveSearch(tokens) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .searchRJCode)) { note in
+            guard let rawRJ = note.object as? String,
+                  let rj = HomeRJSearchCoordinator.strictRJQuery(rawRJ) else { return }
+            handleHomeRJCodeSearch(rj)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jumpToHomeExternalDirectory)) { note in
+            guard let jump = note.object as? ExternalDirectoryJumpTarget else { return }
+            handleHomeExternalDirectoryJump(jump)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jumpToSettingsExternalDirectory)) { note in
+            showRanking = false
+            if let jump = note.object as? ExternalDirectoryJumpTarget {
+                settingsPresentation.presentExternalDirectory(jump)
+            } else {
+                settingsPresentation.present()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jumpToHomeSelfHostedDirectory)) { note in
+            guard let jump = note.object as? SelfHostedDirectoryJumpTarget else { return }
+            handleHomeSelfHostedDirectoryJump(jump)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .localAudioLibraryDidChange)) { _ in
+            if vm.feed == .local {
+                vm.reloadLocalWorks()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
+            searchVM.reloadHistoryFromScope()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .workDetailRefreshed)) { note in
+            if let updated = note.object as? Work {
+                vm.applyRefreshedWork(updated)
+                searchVM.applyRefreshedWork(updated)
+            }
+        }
+    }
+
+    @MainActor
+    private func handleSelfHostedServerSwitch() {
+        candidatePanelPresented = false
+        externalHistoryPresented = false
+        searchFocused = false
+        rjCoordinator.reset()
+        rankingService.reset()
+        let hasPendingDirJump = pendingSelfHostedDirectoryJump != nil
+        selfHostedSubTab = hasPendingDirJump ? .directory : .works
+        selfHostedDirectoryVM.reset()
+        let isAuthenticated = auth.isCloudAuthenticated
+        vm.snapshotAccountKey = auth.user.flatMap { AccountStorageScope.accountKey(for: $0) }
+        vm.resetForAccountChange(isAuthenticated: isAuthenticated)
+        if selfHostedStore.isSelfHostedActive && (vm.feed == .personalized || vm.feed == .popular || vm.feed == .local) {
+            vm.beginFeedSwitch(.latest)
+        }
+        searchVM.candidateIndex.clearCache()
+        searchVM.reset()
+        Task { await searchVM.resetForSourceChange(isAuthenticated: isAuthenticated) }
+        Task { await recommendation.ensureSynced() }
+        searchVM.reloadHistoryFromScope()
+        if hasPendingDirJump {
+            Task { await performPendingSelfHostedDirectoryJumpIfNeeded() }
+        } else if vm.feed != .personalized {
+            Task { await vm.loadFirst() }
+        }
+        if selfHostedStore.isSelfHostedActive {
+            Task { await selfHostedStore.refreshActiveServerCapabilities() }
+        }
+    }
+
+    @MainActor
+    private func prepareHomeForExternalNavigation() {
+        showRanking = false
+        settingsPresentation.didDismiss()
+        if !path.isEmpty {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                path.removeAll()
+            }
+        }
+        candidatePanelPresented = false
+        externalHistoryPresented = false
+        searchFocused = false
+        rjCoordinator.reset()
+    }
+
+    @ViewBuilder
+    private var clipboardBannerSection: some View {
+        if clipboardCoordinator.isBannerVisible, let match = clipboardCoordinator.detectedMatch {
+            let canCrossSite = !selfHostedStore.isSelfHostedActive
+                && resolvedExternalSettings.isHomeEntryAvailable
+                && HomeRJSearchCoordinator.strictRJQuery(match.rjCode) != nil
+            RJClipboardBanner(
+                rjCode: match.rjCode,
+                probeState: clipboardCoordinator.probeState,
+                canCrossSiteSearch: canCrossSite
+            ) {
+                let detected = clipboardCoordinator.detectedWork
+                let currentProbe = clipboardCoordinator.probeState
+                clipboardCoordinator.dismiss()
+                if let work = detected {
+                    if path.last != .work(work) { path.append(.work(work)) }
+                } else if currentProbe == .notIndexed && canCrossSite {
+                    triggerClipboardCrossSiteSearch(match.rjCode)
+                } else if let stub = try? Work(id: match.id, title: match.rjCode, sourceId: match.rjCode) {
+                    if path.last != .work(stub) { path.append(.work(stub)) }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+            .transition(.opacity)
+        }
+    }
+
+    @MainActor
+    private func triggerClipboardCrossSiteSearch(_ rj: String) {
+        guard let normalizedRJ = HomeRJSearchCoordinator.strictRJQuery(rj) else { return }
+        if isExternalHomeActive,
+           let providerID = resolvedExternalSettings.activeHomeProviderID,
+           let extVM = externalVM {
+            prepareHomeForExternalNavigation()
+            externalHomeSubTab = .online
+            externalBrowseState.keyword = normalizedRJ
+            externalBrowseState.invalidateNavigation(vm: extVM)
+            let playlistStatus = recommendation.markedPlaylistId.map { [$0] } ?? []
+            Task {
+                await rjCoordinator.search(
+                    rj: normalizedRJ,
+                    scope: .externalHome(providerID),
+                    api: api,
+                    registry: resolvedExternalRegistry,
+                    settings: resolvedExternalSettings,
+                    playlistStatus: playlistStatus
+                )
+            }
+            return
+        }
+        handleHomeRJCodeSearch(normalizedRJ)
+    }
+
+    @MainActor
+    private func handleHomeRJCodeSearch(_ rj: String) {
+        prepareHomeForExternalNavigation()
+        if isExternalHomeActive {
+            externalHomeSubTab = .online
+            externalBrowseState.keyword = rj
+            submitHomeExternalSearch()
+        } else {
+            selfHostedSubTab = .works
+            if vm.feed == .local {
+                vm.beginFeedSwitch(.latest)
+            }
+            searchVM.reset()
+            searchVM.draftText = rj
+            submitMainHomeSearch()
+        }
+    }
+
+    @MainActor
+    private func handleHomeExternalDirectoryJump(_ jump: ExternalDirectoryJumpTarget) {
+        prepareHomeForExternalNavigation()
+        selfHostedStore.selectOfficialCluster()
+        externalHomeSubTab = .online
+        externalBrowseState.keyword = ""
+        pendingExternalDirectoryJump = jump
+        if resolvedExternalSettings.isHomeExternalActive
+            && resolvedExternalSettings.activeHomeProviderID == jump.combinedProviderID {
+            Task { await performPendingExternalDirectoryJumpIfNeeded() }
+        } else {
+            resolvedExternalSettings.selectHomeProvider(jump.combinedProviderID)
+        }
+    }
+
+    @MainActor
+    private func handleHomeSelfHostedDirectoryJump(_ jump: SelfHostedDirectoryJumpTarget) {
+        prepareHomeForExternalNavigation()
+        resolvedExternalSettings.clearHomeSelection()
+        pendingSelfHostedDirectoryJump = jump
+        if selfHostedStore.activeServerID == jump.serverID {
+            selfHostedSubTab = .directory
+            Task { await performPendingSelfHostedDirectoryJumpIfNeeded() }
+        } else {
+            selfHostedStore.selectServer(jump.serverID)
+        }
+    }
+
     @MainActor
     private func syncExternalHomeSource() async {
         guard resolvedExternalSettings.isHomeExternalActive,
@@ -713,6 +857,10 @@ struct HomeView: View {
             externalBrowseState.hasStarted = true
             externalBrowseState.keyword = extVM.keyword
         }
+        if pendingExternalDirectoryJump != nil {
+            await performPendingExternalDirectoryJumpIfNeeded()
+            return
+        }
         if extVM.selectedProviderID != providerID {
             let query = externalBrowseState.keyword
             var transaction = Transaction()
@@ -728,6 +876,53 @@ struct HomeView: View {
                 await extVM.loadInitialContent()
             }
         }
+    }
+
+    @MainActor
+    private func performPendingExternalDirectoryJumpIfNeeded() async {
+        guard let jump = pendingExternalDirectoryJump else { return }
+        pendingExternalDirectoryJump = nil
+        guard resolvedExternalSettings.isHomeExternalActive else {
+            return
+        }
+        externalHomeSubTab = .online
+        let extVM = externalVM ?? resolvedExternalRegistry.browsingViewModel(settings: resolvedExternalSettings)
+        if externalVM !== extVM {
+            externalVM = extVM
+        }
+        externalBrowseState.invalidateNavigation(vm: extVM)
+        externalBrowseState.hasStarted = true
+        externalBrowseState.keyword = ""
+        let hidingSubtitles = UserDefaults.standard.bool(forKey: FileBrowserPreferencesKeys.hideSubtitles)
+        _ = await extVM.jumpToDirectory(jump, forceRefresh: true, hidingSubtitles: hidingSubtitles)
+        guard !Task.isCancelled else { return }
+        scrollTopTrigger += 1
+    }
+
+    @MainActor
+    private func performPendingSelfHostedDirectoryJumpIfNeeded() async {
+        guard let jump = pendingSelfHostedDirectoryJump else { return }
+        pendingSelfHostedDirectoryJump = nil
+        guard selfHostedStore.activeServerID == jump.serverID else {
+            return
+        }
+        selfHostedSubTab = .directory
+        await selfHostedDirectoryVM.navigateToDirectory(
+            rawWorkKey: jump.rawWorkKey,
+            directoryPath: jump.directoryPath,
+            forceRefresh: true
+        )
+        guard !Task.isCancelled else { return }
+        if let recID = jump.savedRecordID,
+           selfHostedDirectoryVM.error == nil,
+           let target = jump.highlightTrackKey,
+           selfHostedDirectoryVM.files.contains(where: { ($0.hash ?? $0.path) == target }) {
+            ExternalPersonalLibraryStore.shared.clearFileTreeTrackRemoved(
+                scope: .selfHosted(jump.serverID),
+                trackIdentityKey: recID
+            )
+        }
+        scrollTopTrigger += 1
     }
 
     private func applyHomePaginationObservers(to content: some View) -> some View {
@@ -982,9 +1177,9 @@ struct HomeView: View {
                 if isSelfHostedDirectoryActive {
                     await selfHostedDirectoryVM.reload()
                 } else if hasActiveSearch {
-                    await searchVM.reloadActive()
+                    await searchVM.reloadActive(bypassCache: true)
                 } else if vm.feed != .personalized {
-                    await vm.loadFirst(bypassSnapshot: true)
+                    await vm.reloadCurrentPage(bypassSnapshot: true)
                 }
                 NotificationCenter.default.post(name: .selfHostedCatalogRefreshed, object: nil)
             }
@@ -1150,13 +1345,18 @@ struct HomeView: View {
                     .lineLimit(1)
                     .fixedSize()
                     .padding(.trailing, 4)
-            } else if let extVM = externalVM, extVM.showsResultCountLabel, let totalCount = extVM.totalCount {
-                Text("\(totalCount) 部")
-                    .font(.system(size: 11.5).monospacedDigit())
-                    .foregroundStyle(NeiroTheme.textTertiary)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.trailing, 4)
+            } else if let extVM = externalVM {
+                if extVM.showsResultCountLabel, let totalCount = extVM.totalCount {
+                    Text("\(totalCount) 部")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(NeiroTheme.textTertiary)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.trailing, 4)
+                }
+                if !ExternalSourceBrowseState.sortFilterOrders(for: extVM.selectedProviderID).isEmpty {
+                    ExternalLayoutModeToggleButton(compact: true)
+                }
             }
             compactHeaderSearchAndAvatarButtons
         }
@@ -1463,7 +1663,26 @@ struct HomeView: View {
             }
             Button {
                 searchFocused = false
-                floatingPanel.presentSheet(AdvancedSearchView(searchVM: searchVM), detents: [.medium, .large])
+                let activeServer = selfHostedStore.activeServer
+                let allowedNamespaces: [AdvancedNamespace]
+                let allowsExclusion: Bool
+                if selfHostedStore.isSelfHostedActive {
+                    let rawNames = activeServer?.resolvedSearchNamespaces ?? SelfHostedServerProfile.standardKikoeruSearchNamespaces
+                    let mapped = rawNames.compactMap { AdvancedNamespace(rawValue: $0) }
+                    allowedNamespaces = mapped.isEmpty ? [.plain] : mapped
+                    allowsExclusion = activeServer?.supportsExcludeSearch ?? false
+                } else {
+                    allowedNamespaces = AdvancedNamespace.allCases
+                    allowsExclusion = true
+                }
+                floatingPanel.presentSheet(
+                    AdvancedSearchView(
+                        searchVM: searchVM,
+                        allowedNamespaces: allowedNamespaces,
+                        allowsExclusion: allowsExclusion
+                    ),
+                    detents: [.medium, .large]
+                )
             } label: {
                 HStack(spacing: 4) {
                     Text("高级")
@@ -1511,6 +1730,22 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空输入")
+            }
+            if isRJMultiSiteActiveOnExternal {
+                Button {
+                    externalBrowseState.keyword = ""
+                    externalHistoryPresented = false
+                    rjCoordinator.reset()
+                    submitHomeExternalSearch()
+                } label: {
+                    Text("退出搜索")
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NeiroTheme.accentText)
+                .frame(minHeight: 28)
+                .accessibilityLabel("退出搜索")
+                .accessibilityHint("清空所有搜索条件并返回首页推荐")
             }
             Button {
                 submitHomeExternalSearch()
@@ -1730,7 +1965,7 @@ struct HomeView: View {
             Text(tokenDisplayText(token))
             Button {
                 searchVM.removeToken(token)
-                Task { await searchVM.submit() }
+                submitMainHomeSearch()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .bold))
@@ -1744,7 +1979,7 @@ struct HomeView: View {
         .onTapGesture(count: 2) {
             if let toggled = searchVM.toggleToken(token) {
                 _ = toggled
-                Task { await searchVM.submit() }
+                submitMainHomeSearch()
             }
         }
     }
@@ -2118,11 +2353,29 @@ struct HomeView: View {
         }
     }
 
-    private func openSelfHostedDirectoryEntry(_ entry: SelfHostedDirectoryEntry) {
+    private func selfHostedDirectoryResumePosition(for entry: SelfHostedDirectoryEntry, node: TrackNode) -> Double? {
+        guard let server = selfHostedStore.activeServer else { return nil }
+        let scope: ExternalLibraryScope = .selfHosted(server.id)
+        let rawWorkKey = selfHostedDirectoryVM.navigationStack.last?.path ?? "root"
+        let ctx = FileTreeTrackMarkingContext(
+            scope: scope,
+            providerID: "selfhosted",
+            instanceID: server.storageAccountKey,
+            twoLetterCode: "自建",
+            directoryPath: selfHostedDirectoryVM.navigationStack.map(\.name).joined(separator: " / "),
+            rawWorkKey: rawWorkKey,
+            selfHostedWorkID: entry.workId,
+            artworkURLString: nil
+        )
+        return ctx.statusSummary(for: node).resumePosition
+    }
+
+    private func openSelfHostedDirectoryEntry(_ entry: SelfHostedDirectoryEntry, seekTo explicitPosition: Double? = nil) {
         guard let node = entry.asTrackNode() else { return }
         if node.isAudio, let queue = selfHostedDirectoryVM.playbackQueue(for: entry) {
+            let resumePosition = explicitPosition ?? selfHostedDirectoryResumePosition(for: entry, node: node)
             NeiroVideoPlaybackCoordinator.shared.stopAllPiP()
-            AudioPlayerService.shared.playQueue(queue.tracks, from: queue.startIndex)
+            AudioPlayerService.shared.playQueue(queue.tracks, from: queue.startIndex, seekTo: resumePosition)
         } else {
             previewDirectoryNode = node
         }
@@ -2437,7 +2690,7 @@ struct HomeView: View {
     // MARK: - 作品列表
 
     private var feedListSection: some View {
-        let isSkeleton = vm.feed != .local && (!vm.hasLoadedOnce || (vm.isLoading && vm.works.isEmpty))
+        let isSkeleton = vm.feed != .local && (!vm.hasLoadedOnce || (vm.isLoading && !vm.isRefreshingFromSnapshot))
         return NeiroSkeletonCrossfade(isLoading: isSkeleton) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
@@ -2456,38 +2709,45 @@ struct HomeView: View {
                     )
                     .frame(minHeight: 260)
                 } else {
-                    MasonryWorkGrid(
-                        works: vm.works,
-                        coverURLs: vm.coverURLs,
-                        density: vm.density,
-                        onTapWork: { work in path.append(.work(work)) },
-                        onContextAction: handleContextAction,
-                        favouriteLabel: favouriteLabel,
-                        onRefreshWorkMetadata: { work in
-                            guard work.isLocalImported else { return }
-                            Task { _ = await LocalAudioLibraryStore.shared.refreshWork(workID: work.id) }
-                        },
-                        onRematchLocalWork: { work in
-                            presentLocalRematchPanel(for: work)
-                        },
-                        onRemoveLocalWork: { work in
-                            presentLocalDeletePanel(for: work)
-                        },
-                        appliesBlocklist: vm.feed != .local,
-                        showsBlockedNotice: vm.feed != .local,
-                        blockedNoticeTotalCount: vm.totalCount
-                    )
-                    .padding(.horizontal, 16)
+                    VStack(spacing: 0) {
+                        MasonryWorkGrid(
+                            works: vm.works,
+                            coverURLs: vm.coverURLs,
+                            density: vm.density,
+                            onTapWork: { work in path.append(.work(work)) },
+                            onContextAction: handleContextAction,
+                            favouriteLabel: favouriteLabel,
+                            onRefreshWorkMetadata: { work in
+                                guard work.isLocalImported else { return }
+                                Task { _ = await LocalAudioLibraryStore.shared.refreshWork(workID: work.id) }
+                            },
+                            onRematchLocalWork: { work in
+                                presentLocalRematchPanel(for: work)
+                            },
+                            onRemoveLocalWork: { work in
+                                presentLocalDeletePanel(for: work)
+                            },
+                            appliesBlocklist: vm.feed != .local,
+                            showsBlockedNotice: vm.feed != .local,
+                            blockedNoticeTotalCount: vm.totalCount,
+                            coverReloadTokenForWork: { vm.coverReloadToken(for: $0) }
+                        )
+                        .padding(.horizontal, 16)
 
-                    NumericPaginationBar(
-                        page: $vm.currentPage,
-                        totalPages: vm.computedTotalPages,
-                        pageSize: $vm.pageSize,
-                        totalCount: vm.totalCount,
-                        onApply: { Task { await vm.goToPage(vm.currentPage) } }
-                    )
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
+                        NumericPaginationBar(
+                            page: $vm.currentPage,
+                            totalPages: vm.computedTotalPages,
+                            pageSize: $vm.pageSize,
+                            totalCount: vm.totalCount,
+                            onApply: {
+                                vm.beginPageTransition(to: vm.currentPage)
+                                Task { await vm.goToPage(vm.currentPage) }
+                            }
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .disabled(vm.feed != .local && vm.isLoading)
+                    }
                 }
             }
         }
@@ -2612,47 +2872,39 @@ struct HomeView: View {
     /// 加载中展示网格骨架占位；失败后在无旧作品时展示错误态并允许重试或切至公开推荐。
     private var personalizedListSection: some View {
         let sub = recommendSubtitle
-        let isSkeleton = (recommendation.state == .idle || recommendation.state == .loading) && recommendation.works.isEmpty
+        let isSkeleton = recommendation.state == .idle || recommendation.state == .loading
         return NeiroSkeletonCrossfade(isLoading: isSkeleton) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 260, alignment: .top)
         } content: {
             VStack(spacing: 0) {
-                switch recommendation.state {
-                case .idle, .loading:
-                    if recommendation.works.isEmpty {
+                if recommendation.works.isEmpty {
+                    switch recommendation.state {
+                    case .idle, .loading:
                         EmptyView()
-                    } else {
-                        personalizedWorksContent(sub: sub, errorBanner: nil)
-                            .opacity(recommendation.state == .loading ? 0.55 : 1.0)
-                    }
-                case .unavailable:
-                    EmptyStateView(
-                        title: "推荐不可用",
-                        systemImage: "sparkles",
-                        message: "登录后可查看为你推荐",
-                        actionTitle: "去登录",
-                        action: { settingsPresentation.present() }
-                    )
-                    .frame(minHeight: 260)
-                case .error(let msg):
-                    if recommendation.works.isEmpty {
+                    case .unavailable:
+                        EmptyStateView(
+                            title: "推荐不可用",
+                            systemImage: "sparkles",
+                            message: "登录后可查看为你推荐",
+                            actionTitle: "去登录",
+                            action: { settingsPresentation.present() }
+                        )
+                        .frame(minHeight: 260)
+                    case .error(let msg):
                         personalizedErrorView(msg, sub: sub)
-                    } else {
-                        personalizedWorksContent(sub: sub, errorBanner: msg)
-                    }
-                case .loaded:
-                    if recommendation.works.isEmpty {
+                    case .loaded:
                         EmptyStateView(
                             title: "暂无推荐",
                             systemImage: "sparkles",
                             message: "稍后再来看看"
                         )
                         .frame(minHeight: 260)
-                    } else {
-                        personalizedWorksContent(sub: sub, errorBanner: nil)
                     }
+                } else {
+                    let banner: String? = if case .error(let msg) = recommendation.state { msg } else { nil }
+                    personalizedWorksContent(sub: sub, errorBanner: banner)
                 }
             }
         }
@@ -2681,6 +2933,7 @@ struct HomeView: View {
                 pageSize: $personalizedPageSize,
                 totalCount: recommendation.totalCount,
                 onApply: {
+                    recommendation.beginPageTransition()
                     let s = recommendSubtitle
                     if personalizedPageSize != recommendation.pageSize {
                         Task { await recommendation.changePageSize(personalizedPageSize, subtitle: s) }
@@ -2689,6 +2942,7 @@ struct HomeView: View {
                     }
                 }
             )
+            .disabled(recommendation.state == .loading)
             .padding(.horizontal, 16)
             .padding(.top, 8)
         }
@@ -2750,38 +3004,30 @@ struct HomeView: View {
     /// 未登录或缺少推荐身份时的公开推荐内容，失败时提供重试。
     private var publicRecommendationListSection: some View {
         let sub = recommendSubtitle
-        let isSkeleton = (publicRecommendation.state == .idle || publicRecommendation.state == .loading) && publicRecommendation.works.isEmpty
+        let isSkeleton = publicRecommendation.state == .idle || publicRecommendation.state == .loading
         return NeiroSkeletonCrossfade(isLoading: isSkeleton) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 260, alignment: .top)
         } content: {
             VStack(spacing: 0) {
-                switch publicRecommendation.state {
-                case .idle, .loading:
-                    if publicRecommendation.works.isEmpty {
+                if publicRecommendation.works.isEmpty {
+                    switch publicRecommendation.state {
+                    case .idle, .loading:
                         EmptyView()
-                    } else {
-                        publicRecommendationWorksContent(sub: sub, errorBanner: nil)
-                            .opacity(publicRecommendation.state == .loading ? 0.55 : 1.0)
-                    }
-                case .error(let msg):
-                    if publicRecommendation.works.isEmpty {
+                    case .error(let msg):
                         publicRecommendationErrorView(msg, sub: sub)
-                    } else {
-                        publicRecommendationWorksContent(sub: sub, errorBanner: msg)
-                    }
-                case .loaded:
-                    if publicRecommendation.works.isEmpty {
+                    case .loaded:
                         EmptyStateView(
                             title: "暂无推荐",
                             systemImage: "sparkles",
                             message: "稍后再来看看"
                         )
                         .frame(minHeight: 260)
-                    } else {
-                        publicRecommendationWorksContent(sub: sub, errorBanner: nil)
                     }
+                } else {
+                    let banner: String? = if case .error(let msg) = publicRecommendation.state { msg } else { nil }
+                    publicRecommendationWorksContent(sub: sub, errorBanner: banner)
                 }
             }
         }
@@ -2810,6 +3056,7 @@ struct HomeView: View {
                 pageSize: $publicPageSize,
                 totalCount: publicRecommendation.totalCount,
                 onApply: {
+                    publicRecommendation.beginPageTransition()
                     let s = recommendSubtitle
                     if publicPageSize != publicRecommendation.pageSize {
                         Task { await publicRecommendation.changePageSize(publicPageSize, subtitle: s) }
@@ -2818,6 +3065,7 @@ struct HomeView: View {
                     }
                 }
             )
+            .disabled(publicRecommendation.state == .loading)
             .padding(.horizontal, 16)
             .padding(.top, 8)
         }
@@ -3126,62 +3374,66 @@ struct HomeView: View {
                     )
                     .frame(minHeight: 260)
                 } else {
-                    if let error = searchVM.error {
-                        HStack(spacing: 8) {
-                            Image(systemName: "wifi.exclamationmark")
-                                .font(.caption)
-                            Text(error)
-                                .font(.caption)
-                                .lineLimit(2)
-                            Spacer(minLength: 4)
-                            Button("重试") { Task { await searchVM.retry() } }
-                                .buttonStyle(NeiroCompactTextActionStyle(font: .caption.weight(.semibold)))
-                                .disabled(searchVM.isLoading)
+                    VStack(spacing: 0) {
+                        if let error = searchVM.error {
+                            HStack(spacing: 8) {
+                                Image(systemName: "wifi.exclamationmark")
+                                    .font(.caption)
+                                Text(error)
+                                    .font(.caption)
+                                    .lineLimit(2)
+                                Spacer(minLength: 4)
+                                Button("重试") { Task { await searchVM.retry() } }
+                                    .buttonStyle(NeiroCompactTextActionStyle(font: .caption.weight(.semibold)))
+                                    .disabled(searchVM.isLoading)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(NeiroTheme.controlFill)
+                            )
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(NeiroTheme.controlFill)
+                        MasonryWorkGrid(
+                            works: searchVM.results,
+                            coverURLs: searchVM.coverURLs,
+                            density: vm.density,
+                            onTapWork: { work in path.append(.work(work)) },
+                            onContextAction: handleContextAction,
+                            favouriteLabel: favouriteLabel,
+                            blockedNoticeTotalCount: searchVM.totalCount,
+                            coverReloadTokenForWork: { searchVM.coverReloadToken(for: $0) }
                         )
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                    }
-                    MasonryWorkGrid(
-                        works: searchVM.results,
-                        coverURLs: searchVM.coverURLs,
-                        density: vm.density,
-                        onTapWork: { work in path.append(.work(work)) },
-                        onContextAction: handleContextAction,
-                        favouriteLabel: favouriteLabel,
-                    blockedNoticeTotalCount: searchVM.totalCount
-                )
-                .padding(.horizontal, 16)
 
-                NumericPaginationBar(
-                    page: $searchPage,
-                    totalPages: searchVM.totalPages,
-                    pageSize: $searchPageSize,
-                    totalCount: searchVM.totalCount,
-                    onApply: {
-                        if searchPageSize != searchVM.pageSize {
-                            Task { await searchVM.changePageSize(searchPageSize) }
-                        } else {
-                            Task { await searchVM.goToPage(searchPage) }
+                        NumericPaginationBar(
+                            page: $searchPage,
+                            totalPages: searchVM.totalPages,
+                            pageSize: $searchPageSize,
+                            totalCount: searchVM.totalCount,
+                            onApply: {
+                                guard searchVM.beginPageTransition() else { return }
+                                if searchPageSize != searchVM.pageSize {
+                                    Task { await searchVM.changePageSize(searchPageSize, fromPreparedTransition: true) }
+                                } else {
+                                    Task { await searchVM.goToPage(searchPage, fromPreparedTransition: true) }
+                                }
+                            }
+                        )
+                        // 请求期间禁止重复分页，避免本地页码领先于服务结果。
+                        .disabled(searchVM.isLoading)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .onAppear {
+                            // 进入结果区时同步视图分页状态与搜索结果当前页。
+                            searchPage = searchVM.currentPage
+                            searchPageSize = searchVM.pageSize
                         }
+                        .onChange(of: searchVM.currentPage) { _, new in searchPage = new }
+                        .onChange(of: searchVM.pageSize) { _, new in searchPageSize = new }
                     }
-                )
-                // 请求期间禁止重复分页，避免本地页码领先于服务结果。
-                .disabled(searchVM.isLoading)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .onAppear {
-                    // 进入结果区时同步视图分页状态与搜索结果当前页。
-                    searchPage = searchVM.currentPage
-                    searchPageSize = searchVM.pageSize
-                }
-                    .onChange(of: searchVM.currentPage) { _, new in searchPage = new }
-                    .onChange(of: searchVM.pageSize) { _, new in searchPageSize = new }
                 }
             }
         }

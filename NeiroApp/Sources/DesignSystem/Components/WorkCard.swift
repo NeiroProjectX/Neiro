@@ -59,6 +59,7 @@ private struct WorkCardContextMenuModifier: ViewModifier {
     var onRefreshMainSiteWork: (() -> Void)? = nil
     var onRematchLocalWork: ((Work) -> Void)? = nil
     var onRemoveLocalWork: ((Work) -> Void)? = nil
+    var onRemoveFromPlaylist: ((Work) -> Void)? = nil
     var artworkBottomLeading: AnyView? = nil
     var artworkTopLeading: AnyView? = nil
     var cornerSourceCode: String? = nil
@@ -67,6 +68,9 @@ private struct WorkCardContextMenuModifier: ViewModifier {
     var hidesSourceBadgeInCard: Bool = false
     var appliesBlocklistBadge: Bool = false
     @Environment(BlocklistStore.self) private var blocklist
+    @Environment(UserReviewService.self) private var review: UserReviewService?
+    @Environment(WorkPlaylistMembershipService.self) private var playlistMembership: WorkPlaylistMembershipService?
+    @Environment(\.isDetachedCrossSiteOrigin) private var isDetachedOrigin
     @State private var blockError: String?
     @State private var isPresented = false
 
@@ -107,7 +111,16 @@ private struct WorkCardContextMenuModifier: ViewModifier {
     }
 
     private var availableActions: [WorkContextAction] {
-        work.sourceMount != nil ? [.copyTitle, .copyRJ] : WorkContextAction.allCases
+        if let mount = work.sourceMount {
+            if ExternalSourceID.isDirectoryProvider(providerID: mount.providerID) {
+                return [.copyTitle, .copyRJ]
+            }
+            return [.favourite, .mark, .addToPlaylist, .copyTitle, .copyRJ]
+        }
+        if isDetachedOrigin {
+            return [.copyTitle, .copyRJ]
+        }
+        return WorkContextAction.allCases
     }
 
     @ViewBuilder
@@ -116,9 +129,9 @@ private struct WorkCardContextMenuModifier: ViewModifier {
             NeiroMenuButton("复制标题", systemImage: "doc.on.doc", trailingImage: true) {
                 callback?(work, .copyTitle)
             }
-            if work.hasRealRJ {
+            if work.hasFormalCatalogIdentity {
                 Divider()
-                NeiroMenuButton("复制 RJ 号", systemImage: "number", trailingImage: true) {
+                NeiroMenuButton(LocalizedStringKey(work.catalogCopyTitleKey), systemImage: "number", trailingImage: true) {
                     callback?(work, .copyRJ)
                 }
             }
@@ -142,13 +155,34 @@ private struct WorkCardContextMenuModifier: ViewModifier {
             }
         } else {
             if let callback {
+                let currentProgress = work.resolvedMarkedProgress(review: review)
                 ForEach(availableActions, id: \.self) { action in
                     let favourite = action == .favourite ? favouriteLabel?(work) : nil
-                    NeiroMenuButton(LocalizedStringKey(favourite?.title ?? action.title),
-                                    systemImage: favourite?.image ?? action.systemImage, trailingImage: true) {
+                    let isJoinedPlaylist = (action == .addToPlaylist) && (onRemoveFromPlaylist != nil || isWorkInAnyPlaylist)
+                    let actionTitle: String = switch action {
+                    case .copyRJ:
+                        work.catalogCopyTitleKey
+                    case .addToPlaylist:
+                        isJoinedPlaylist ? "已加入播放列表" : action.title
+                    case .mark:
+                        currentProgress?.workMenuLocalizationKey ?? action.title
+                    case .favourite, .copyTitle:
+                        action.title
+                    }
+                    let actionImage: String = if isJoinedPlaylist {
+                        "rectangle.stack.fill"
+                    } else if let favourite {
+                        favourite.image
+                    } else if action == .mark, let currentProgress {
+                        currentProgress.iconName
+                    } else {
+                        action.systemImage
+                    }
+                    NeiroMenuButton(LocalizedStringKey(favourite?.title ?? actionTitle),
+                                    systemImage: actionImage, trailingImage: true) {
                         callback(work, action)
                     }
-                    .disabled((favourite?.disabled ?? false) || (action == .copyRJ && !work.hasRealRJ))
+                    .disabled((favourite?.disabled ?? false) || (action == .copyRJ && !work.hasFormalCatalogIdentity))
                     Divider()
                 }
             }
@@ -173,7 +207,25 @@ private struct WorkCardContextMenuModifier: ViewModifier {
                     blockError = NetworkErrorText.message(for: error)
                 }
             }
+            if let onRemoveFromPlaylist {
+                Divider()
+                NeiroMenuButton("从列表移除", systemImage: "trash", role: .destructive, trailingImage: true) {
+                    onRemoveFromPlaylist(work)
+                }
+            }
         }
+    }
+
+    private var isWorkInAnyPlaylist: Bool {
+        if let mount = work.sourceMount {
+            let entryKey = LocalPersonalPlaylistEntry(
+                kind: .webWork(identityKey: mount.identityKey),
+                addedAt: .distantPast
+            ).stableKey
+            return ExternalPersonalLibraryStore.shared.playlistMembershipCount(for: entryKey, scope: .external) > 0
+        }
+        guard !work.isLocalImported else { return false }
+        return (playlistMembership?.nonSystemMembershipCount(workID: work.id) ?? 0) > 0
     }
 }
 
@@ -265,6 +317,7 @@ struct WorkCardContent: View {
     @Environment(BlocklistStore.self) private var blocklist: BlocklistStore?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.workMenuArtworkTransition) private var artworkTransition
+    @Environment(\.isDetachedCrossSiteOrigin) private var isDetachedOrigin
 
     private var usesRichCatalogProvider: Bool {
         guard let providerID = work.sourceMount?.providerID else { return false }
@@ -327,7 +380,7 @@ struct WorkCardContent: View {
                             reloadToken: coverReloadToken,
                             fallbackImage: (suppressesRawExternalTags && coverURL == nil)
                                 ? nil
-                                : ExternalFallbackArtwork.image(for: work),
+                                : ExternalFallbackArtwork.cardFallbackImage(for: work, isSourceRemoved: isExternalSourceRemoved),
                             onLoadedImage: onLoadedCoverImage)
             }
     }
@@ -610,12 +663,16 @@ struct WorkCardContent: View {
 
     /// 优先读取已加载的权威标记快照，包括已确认无状态。
     /// 服务未注入或该作品尚未加载时使用作品自带进度，避免把服务存在误判为缓存就绪。
+    private var isExternalSourceRemoved: Bool {
+        guard let mount = work.sourceMount else { return false }
+        return ExternalPersonalLibraryStore.shared.webWorkRecord(for: mount.identityKey)?.isSourceRemoved == true
+    }
+
     private var markedProgress: ReviewProgress? {
-        guard !work.isLocalImported, work.sourceMount == nil else { return nil }
-        if let snapshot = review?.snapshot(for: work.id) {
-            return snapshot.progress
+        if work.sourceMount == nil && isDetachedOrigin {
+            return nil
         }
-        return work.progress.flatMap { ReviewProgress(rawValue: $0) }
+        return work.resolvedMarkedProgress(review: review)
     }
 
     private func formatDurationCompact(_ seconds: Int) -> String {
@@ -784,15 +841,18 @@ struct WorkCard: View {
     var onRefreshMetadata: ((Work) -> Void)? = nil
     var onRematchLocalWork: ((Work) -> Void)? = nil
     var onRemoveLocalWork: ((Work) -> Void)? = nil
+    var onRemoveFromPlaylist: ((Work) -> Void)? = nil
     var artworkBottomLeading: AnyView? = nil
     var artworkTopLeading: AnyView? = nil
     var cornerSourceCode: String? = nil
+    var coverReloadToken: Int = 0
     var suppressesRawExternalTags = false
     var hidesLegacyUpdatedDate = false
     var hidesSourceBadgeInCard = false
     var appliesBlocklistBadge = false
     @Environment(\.asmrAPI) private var api
     @Environment(\.sourceRequestContext) private var sourceRequestContext
+    @Environment(\.isDetachedCrossSiteOrigin) private var isDetachedOrigin
     @Environment(UserLibraryService.self) private var library: UserLibraryService?
     @Environment(UserReviewService.self) private var review: UserReviewService?
     @Environment(AuthSession.self) private var auth: AuthSession?
@@ -817,6 +877,10 @@ struct WorkCard: View {
         work.isLocalImported && LocalAudioLibraryStore.shared.refreshingWorkIDs.contains(work.id)
     }
 
+    private var effectiveCoverReloadToken: Int {
+        coverReloadToken &+ imageReloadToken
+    }
+
     var body: some View {
         Button(action: { onTap?() }) {
             Group {
@@ -829,7 +893,7 @@ struct WorkCard: View {
                         artworkTopLeading: artworkTopLeading,
                         cornerSourceCode: cornerSourceCode,
                         initialCoverImage: coverImage,
-                        coverReloadToken: imageReloadToken,
+                        coverReloadToken: effectiveCoverReloadToken,
                         onLoadedCoverImage: { url, image in
                             coverImage = RemoteImageSeed(url: url, image: image)
                         },
@@ -843,7 +907,7 @@ struct WorkCard: View {
                                     artworkBottomLeading: artworkBottomLeading, artworkTopLeading: artworkTopLeading,
                                     cornerSourceCode: cornerSourceCode,
                                     initialCoverImage: coverImage,
-                                    coverReloadToken: imageReloadToken,
+                                    coverReloadToken: effectiveCoverReloadToken,
                                     onLoadedCoverImage: { url, image in
                                         coverImage = RemoteImageSeed(url: url, image: image)
                                     },
@@ -864,18 +928,28 @@ struct WorkCard: View {
             callback: onContextAction,
             favouriteLabel: favouriteLabel,
             onRefreshMetadata: onRefreshMetadata,
-            onRefreshMainSiteWork: (work.sourceMount == nil && !work.isLocalImported) ? { refreshMainSiteWork() } : nil,
+            onRefreshMainSiteWork: (!isDetachedOrigin && work.sourceMount == nil && !work.isLocalImported) ? { refreshMainSiteWork() } : nil,
             onRematchLocalWork: onRematchLocalWork,
             onRemoveLocalWork: onRemoveLocalWork,
+            onRemoveFromPlaylist: onRemoveFromPlaylist,
             artworkBottomLeading: artworkBottomLeading,
             artworkTopLeading: artworkTopLeading,
             cornerSourceCode: cornerSourceCode,
             coverImage: coverImage,
-            coverReloadToken: imageReloadToken,
+            coverReloadToken: effectiveCoverReloadToken,
             hidesSourceBadgeInCard: hidesSourceBadgeInCard,
             appliesBlocklistBadge: appliesBlocklistBadge
         ))
         .environment(\.workMenuArtworkTransition, artworkTransition)
+        .onChange(of: coverReloadToken) { _, _ in
+            refreshedWork = nil
+            coverImage = nil
+        }
+        .onChange(of: work) { _, _ in
+            if refreshedWork?.id == work.id {
+                refreshedWork = nil
+            }
+        }
         .onChange(of: work.id) { _, _ in
             refreshTask?.cancel()
             refreshTask = nil
@@ -905,22 +979,24 @@ struct WorkCard: View {
             return
         }
         isRefreshingMainSite = true
+        let originRoute: APIOriginRoute = SelfHostedServerStore.shared.currentRouteOverride.map { .selfHosted($0) } ?? .official
         refreshTask = Task { @MainActor in
             defer {
                 if refreshGeneration == gen {
                     isRefreshingMainSite = false
                 }
             }
-            let imageContext = SelfHostedServerStore.shared.activeImageRequestContext
-            if let coverURL {
-                await ImageDiskCache.shared.remove(coverURL, sourceContext: imageContext)
-            }
-            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "main"), sourceContext: imageContext)
-            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: imageContext)
+            let imageContext = originRoute.sourceRequestContext
+            var targetURLs = [
+                api.coverURL(workId: targetID, type: "main", originRoute: originRoute),
+                api.coverURL(workId: targetID, type: "240x240", originRoute: originRoute)
+            ]
+            if let coverURL { targetURLs.append(coverURL) }
+            await ImageLoader.invalidateCachedImages(for: targetURLs, sourceContext: imageContext)
             guard !Task.isCancelled, refreshGeneration == gen else { return }
             imageReloadToken &+= 1
             do {
-                let fresh = try await api.getWork(id: targetID)
+                let fresh = try await api.getWork(id: targetID, originRoute: originRoute, ignoresLocalCache: true)
                 guard !Task.isCancelled, refreshGeneration == gen else { return }
                 refreshedWork = fresh
                 WorkMetadataSnapshotStore.shared.record(mainSiteWork: fresh)
@@ -928,7 +1004,11 @@ struct WorkCard: View {
             } catch {
                 guard !Task.isCancelled, refreshGeneration == gen else { return }
                 if error.isWorkNotFoundAPIError {
-                    await AudioPlayerService.shared.purgeDeletedServerWork(workID: targetID, api: api)
+                    await AudioPlayerService.shared.purgeDeletedServerWork(
+                        workID: targetID,
+                        api: api,
+                        originRoute: originRoute
+                    )
                     return
                 }
             }

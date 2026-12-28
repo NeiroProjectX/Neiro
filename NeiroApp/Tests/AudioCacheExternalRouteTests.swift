@@ -218,6 +218,31 @@ final class AudioCacheExternalRouteTests: XCTestCase {
         try cache.clearWorks(workIds: [1])
         XCTAssertNil(try cache.manifest(for: mainKey), "主站清理应移除 scope == nil 的同名作品")
         XCTAssertNotNil(try cache.manifest(for: selfHostedKey), "主站清理不得误删自建域的同 workId 缓存")
+
+        let serverAID = UUID(uuidString: "AAAAAAAA-1111-2222-3333-444444444444")!
+        let serverBID = UUID(uuidString: "BBBBBBBB-1111-2222-3333-444444444444")!
+        let sharedTrackA = AudioTrack(
+            id: "a-581/1",
+            title: "track.mp3",
+            streamUrl: "https://cdn.example.com/audio/581/1.mp3",
+            workId: 581,
+            hash: "581/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            selfHostedServerID: serverAID
+        )
+        let sharedTrackB = AudioTrack(
+            id: "b-581/1",
+            title: "track.mp3",
+            streamUrl: "https://cdn.example.com/audio/581/1.mp3",
+            workId: 581,
+            hash: "581/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            selfHostedServerID: serverBID
+        )
+        let sharedKeyA = try XCTUnwrap(AudioCacheKey(track: sharedTrackA))
+        let sharedKeyB = try XCTUnwrap(AudioCacheKey(track: sharedTrackB))
+        XCTAssertNotEqual(sharedKeyA.scope, sharedKeyB.scope)
+        XCTAssertNotEqual(sharedKeyA.stableIdentifier, sharedKeyB.stableIdentifier)
     }
 
     func testGenericBinaryMIMETypeFallsBackToExtensionHintForSelfHostedStreams() throws {

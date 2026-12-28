@@ -467,4 +467,158 @@ final class VideoAudioOnlyAndOrientationTests: XCTestCase {
         XCTAssertNil(coordinator.activePiPModel)
         XCTAssertTrue(model.isTornDown)
     }
+
+    func testVideoSeekGateFreezesStalePeriodicTimeAndHandlesSupersededSeeks() {
+        var gate = NeiroVideoSeekGate()
+        XCTAssertEqual(gate.resolvedPeriodicTime(1279, hostTime: 10), 1279)
+
+        let first = gate.beginSeek(target: 2518)
+        XCTAssertTrue(gate.isSeekInFlight)
+        XCTAssertNil(gate.resolvedPeriodicTime(1281, hostTime: 10.2))
+
+        // 连续第二次拖动覆盖未完成的首轮定位；旧定位被取消不得解开新门禁。
+        let second = gate.beginSeek(target: 2700)
+        XCTAssertEqual(gate.completeSeek(revision: first, finished: false), .ignoredStale)
+        XCTAssertTrue(gate.isSeekInFlight)
+        XCTAssertNil(gate.resolvedPeriodicTime(1282, hostTime: 10.4))
+
+        // 最新定位完成后解除门禁，恢复实时时间推进。
+        XCTAssertEqual(gate.completeSeek(revision: second, finished: true), .settled)
+        XCTAssertFalse(gate.isSeekInFlight)
+        XCTAssertEqual(gate.resolvedPeriodicTime(2700.5, hostTime: 11.0), 2700.5)
+
+        // 无更新定位接管且最新定位失败时返回 abortedLatest 并释放门禁。
+        let third = gate.beginSeek(target: 3100)
+        XCTAssertEqual(gate.completeSeek(revision: third, finished: false), .abortedLatest)
+        XCTAssertFalse(gate.isSeekInFlight)
+        XCTAssertEqual(gate.resolvedPeriodicTime(2705, hostTime: 12.0), 2705)
+    }
+
+    func testVideoSeekGateWatchdogReleaseProtectsTargetWithinLandingGraceWindow() {
+        var gate = NeiroVideoSeekGate()
+        let rev = gate.beginSeek(target: 2518)
+        XCTAssertTrue(gate.releaseByWatchdog(revision: rev, hostTime: 100))
+        XCTAssertFalse(gate.isSeekInFlight)
+
+        // 看门狗释放后的 5 秒宽限期内，尚未到达目标附近的旧时间仍被拦截。
+        XCTAssertNil(gate.resolvedPeriodicTime(1281, hostTime: 102))
+
+        // 一旦实际读数落入目标 5 秒容差内即立即放行并清除标记。
+        XCTAssertEqual(gate.resolvedPeriodicTime(2519.2, hostTime: 102.5), 2519.2)
+        XCTAssertEqual(gate.resolvedPeriodicTime(2520.0, hostTime: 102.7), 2520.0)
+
+        // 宽限期满后仍未落地时退回实况读数，避免进度条永久冻结。
+        let rev2 = gate.beginSeek(target: 2900)
+        XCTAssertTrue(gate.releaseByWatchdog(revision: rev2, hostTime: 200))
+        XCTAssertNil(gate.resolvedPeriodicTime(1281, hostTime: 204.9))
+        XCTAssertEqual(gate.resolvedPeriodicTime(1282, hostTime: 205.0), 1282)
+    }
+
+    func testVideoPlayerModelPinsCurrentTimeWhileSeekIsInFlight() throws {
+        let node = try TrackNode(type: .video, title: "seek_test.mp4", hash: "seek/1", duration: 3913)
+        let model = NeiroVideoPlayerModel(
+            episodes: [NeiroVideoEpisode(node: node)],
+            isExternalSource: false,
+            defaultContext: .asmrOne
+        )
+
+        let first = model.beginSeekGate(target: 2518)
+        XCTAssertEqual(model.currentTime, 2518, accuracy: 0.001)
+
+        // 模拟定位完成前 `addPeriodicTimeObserver` 上报的旧时间：禁止回弹到 21:21。
+        model.handlePeriodicTime(1281, hostTime: 10)
+        XCTAssertEqual(model.currentTime, 2518, accuracy: 0.001)
+
+        // 即使紧接着在缓冲期继续推进，新目标也应叠加在 2518 之上而不是旧值之上。
+        let second = model.beginSeekGate(target: model.currentTime + 10)
+        XCTAssertEqual(model.currentTime, 2528, accuracy: 0.001)
+        model.finishSeekGate(revision: first, finished: false, autoResumeOnSettle: false)
+        model.handlePeriodicTime(1282, hostTime: 10.2)
+        XCTAssertEqual(model.currentTime, 2528, accuracy: 0.001)
+
+        model.finishSeekGate(revision: second, finished: true, autoResumeOnSettle: false)
+        model.handlePeriodicTime(2528.4, hostTime: 11.0)
+        XCTAssertEqual(model.currentTime, 2528.4, accuracy: 0.001)
+    }
+
+    func testAudioServiceBufferedProgressTracksCoveringRangeInsteadOfTailChunk() {
+        let forwardTail = CMTimeRange(
+            start: CMTime(seconds: 1800, preferredTimescale: 1),
+            duration: CMTime(seconds: 300, preferredTimescale: 1)
+        )
+        let rewoundSegment = CMTimeRange(
+            start: CMTime(seconds: 100, preferredTimescale: 1),
+            duration: CMTime(seconds: 80, preferredTimescale: 1)
+        )
+
+        // 回退到 120s 时应取当前覆盖区间 [100..180]，而非旧的前方片段 [1800..2100]。
+        XCTAssertEqual(
+            AudioPlayerService.bufferedProgress(for: [rewoundSegment, forwardTail], currentTime: 120, duration: 3000),
+            180.0 / 3000.0,
+            accuracy: 0.0001
+        )
+        // 播放到完整缓冲结尾时仍返回满缓冲比例。
+        let fullRange = CMTimeRange(
+            start: .zero,
+            duration: CMTime(seconds: 3000, preferredTimescale: 1)
+        )
+        XCTAssertEqual(
+            AudioPlayerService.bufferedProgress(for: [fullRange], currentTime: 3000, duration: 3000),
+            1.0,
+            accuracy: 0.0001
+        )
+        // 回退到未缓存区间时返回 0，避免把后方残留分片误画成前方已缓冲。
+        XCTAssertEqual(
+            AudioPlayerService.bufferedProgress(for: [forwardTail], currentTime: 120, duration: 3000),
+            0
+        )
+    }
+
+    func testVideoTrackSupportPolicyAndFallbackStatePauseAndResolveActionURL() throws {
+        XCTAssertFalse(NeiroVideoTrackSupportPolicy.isDisplayUnsupported(hasVideoTrack: true, isPrimaryVideoPlayable: true))
+        XCTAssertTrue(NeiroVideoTrackSupportPolicy.isDisplayUnsupported(hasVideoTrack: true, isPrimaryVideoPlayable: false))
+        XCTAssertTrue(NeiroVideoTrackSupportPolicy.isDisplayUnsupported(hasVideoTrack: false, isPrimaryVideoPlayable: false))
+        XCTAssertFalse(NeiroVideoTrackSupportPolicy.isDisplayUnsupported(hasVideoTrack: false, isPrimaryVideoPlayable: false, isHLS: true))
+
+        let streamNode = try TrackNode(
+            type: .video,
+            title: "sample_hev1.mp4",
+            hash: "hev1/1",
+            mediaStreamUrl: "https://selfhosted.example.test/api/media/stream/123",
+            duration: 1800
+        )
+        let model = NeiroVideoPlayerModel(
+            episodes: [NeiroVideoEpisode(node: streamNode, sourcePageURL: URL(string: "https://selfhosted.example.test/work/1"))],
+            isExternalSource: false,
+            defaultContext: .asmrOne
+        )
+        model.beginSeekGate(target: 95)
+        model.markVideoDisplayUnsupported()
+        XCTAssertTrue(model.isVideoDisplayUnsupported)
+        XCTAssertFalse(model.wantsToPlay)
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertEqual(model.currentTime, 95, accuracy: 0.001)
+        XCTAssertEqual(
+            model.unsupportedFallbackActionURL?.absoluteString,
+            "https://selfhosted.example.test/api/media/stream/123"
+        )
+
+        // HLS 仅流清单不可当单文件下载，即使 mediaDownloadUrl 也回写成了 .m3u8 仍回退到源站详情链接。
+        let hlsNode = try TrackNode(
+            type: .video,
+            title: "stream.m3u8",
+            hash: "hls/1",
+            mediaStreamUrl: "https://external.example.test/master.m3u8",
+            mediaDownloadUrl: "https://external.example.test/master.m3u8"
+        )
+        let hlsModel = NeiroVideoPlayerModel(
+            episodes: [NeiroVideoEpisode(node: hlsNode, sourcePageURL: URL(string: "https://external.example.test/work/99"))],
+            isExternalSource: true,
+            defaultContext: .asmrOne
+        )
+        XCTAssertEqual(
+            hlsModel.unsupportedFallbackActionURL?.absoluteString,
+            "https://external.example.test/work/99"
+        )
+    }
 }

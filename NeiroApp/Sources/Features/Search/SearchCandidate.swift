@@ -143,6 +143,8 @@ final class SearchCandidateIndex {
     private(set) var tags: [SearchEntity] = []
     private(set) var vas: [SearchEntity] = []
     private(set) var circles: [SearchEntity] = []
+    /// 记录当前已加载标签索引所属的数据源作用域，避免切服后误将旧标签注册进新服别名表。
+    private(set) var tagsScope: BlockRuleScope = .official
 
     private(set) var tagsState: LoadState = .idle
     private(set) var vasState: LoadState = .idle
@@ -155,6 +157,7 @@ final class SearchCandidateIndex {
 
     init(api: AsmrAPI) {
         self.api = api
+        self.tagsScope = api.client.activeBlockRuleScope
     }
 
     // MARK: - 加载
@@ -166,10 +169,12 @@ final class SearchCandidateIndex {
         setState(.loading, for: kind)
         generations[kind, default: 0] += 1
         let gen = generations[kind, default: 0]
+        let fetchScope = api.client.activeBlockRuleScope
         do {
             let entities = try await fetchEntities(kind)
-            guard generations[kind, default: 0] == gen else { return }
-            applyEntities(entities, for: kind)
+            guard generations[kind, default: 0] == gen,
+                  fetchScope == api.client.activeBlockRuleScope else { return }
+            applyEntities(entities, for: kind, scope: fetchScope)
             setState(.loaded, for: kind)
             loadedKinds.insert(kind)
         } catch {
@@ -188,6 +193,7 @@ final class SearchCandidateIndex {
     /// 递增所有 generation 使进行中的迟到响应丢弃。
     func clearCache() {
         tags = []; vas = []; circles = []
+        tagsScope = api.client.activeBlockRuleScope
         tagsState = .idle; vasState = .idle; circlesState = .idle
         loadedKinds.removeAll()
         for kind in Kind.allCases { generations[kind, default: 0] += 1 }
@@ -232,10 +238,12 @@ final class SearchCandidateIndex {
         }
     }
 
-    private func applyEntities(_ entities: [SearchEntity], for kind: Kind) {
+    private func applyEntities(_ entities: [SearchEntity], for kind: Kind, scope: BlockRuleScope) {
         let sorted = entities.sorted { $0.count > $1.count }
         switch kind {
-        case .tag:    tags = sorted
+        case .tag:
+            tagsScope = scope
+            tags = sorted
         case .va:     vas = sorted
         case .circle: circles = sorted
         }

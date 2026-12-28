@@ -415,6 +415,23 @@ final class AListSourceProviderTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(search.items.first).isSourceDirectory)
     }
 
+    func testSearchNonRootFileHitCollapsesIntoDirectoryRowWithoutFileTimestamp() async throws {
+        let fixture = AListFixture(
+            directories: [:],
+            profile: .rainyAsmr,
+            searchEntries: [
+                AListFixtureEntry("250729.mp3", parent: "/RPLAY/2025-07/스즈_suzu", type: 3,
+                                  modified: "2026-10-01T12:00:00Z")
+            ]
+        )
+        defer { fixture.close() }
+        let search = try await fixture.provider.search(keyword: "250729", page: 1, pageSize: 20)
+        let first = try XCTUnwrap(search.items.first)
+        XCTAssertEqual(first.sourceMount?.rawWorkKey, "RPLAY/2025-07/스즈_suzu")
+        XCTAssertTrue(first.isSourceDirectory, "非根目录文件命中应折叠为目录条目展示")
+        XCTAssertNil(first.externalMetadata?.sourceModifiedAt, "文件时间戳不得冒充目录修改时间")
+    }
+
     func testReferencesCannotCrossInstancesOrDirectoryBoundaries() async throws {
         let fixture = AListFixture(directories: [:])
         defer { fixture.close() }

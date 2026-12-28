@@ -72,7 +72,7 @@ private struct PagedScrollQuickButtonsHost: View {
     }
 }
 
-/// 分页滚动视图，页码变化时即时重置视口到顶部，支持滚动偏移回调、防顶部拉空及右下角快速定位。
+/// 分页滚动视图，页码变化时无动画瞬间重置视口到顶部，支持滚动偏移回调、防顶部拉空及右下角快速定位。
 struct PagedScrollView<Page: Equatable, Content: View>: View {
     let page: Page
     var showsQuickScrollButtons: Bool = false
@@ -173,11 +173,26 @@ struct PagedScrollView<Page: Equatable, Content: View>: View {
         }
     }
 
-    /// 翻页后先打断在途惯性再把视口无动画归零，避免减速回调覆盖重置。
+    // 翻页或切源后先同步清零滚动追踪器，再无动画归零视口并在下一轮布局后二次校准，
+    // 防止高页跳到短页时内容先按旧 contentOffset 落入不可见区或顶部紧凑吸顶栏残留。
     private func resetToTop(_ proxy: ScrollViewProxy) {
-        if viewportController.scrollToTop(animated: false) { return }
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { proxy.scrollTo(topAnchor, anchor: .top) }
+        runtimeState.hideButtonsTask?.cancel()
+        quickButtonState.isVisible = false
+        quickButtonState.showsScrollToBottom = false
+        if runtimeState.throttledOffset != 0 {
+            runtimeState.throttledOffset = 0
+            onScrollOffsetChange?(0)
+        }
+        scrollTracker?.offset = 0
+        if !viewportController.scrollToTop(animated: false) {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { proxy.scrollTo(topAnchor, anchor: .top) }
+        }
+        Task { @MainActor in
+            await Task.yield()
+            _ = viewportController.scrollToTop(animated: false)
+            scrollTracker?.offset = 0
+        }
     }
 }

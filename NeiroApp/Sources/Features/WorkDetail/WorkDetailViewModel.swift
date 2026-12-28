@@ -70,6 +70,26 @@ final class WorkDetailViewModel {
 
     private var currentFailure: Error? { playbackFailure?.cause ?? loadFailure }
 
+    /// 服务端已返回完整作品详情负载（区分剪贴板等途径构造的空壳占位）。
+    private(set) var hasLoadedDetailPayload = false
+    /// 最近一次主详情加载确认 404/410 未收录的作品 ID（避免切换版本失败误伤原作品）。
+    private(set) var notFoundWorkID: Int?
+
+    /// 服务端确认当前音源不存在该作品（HTTP 404 / 410），且无可用文件树。
+    var isWorkNotFound: Bool {
+        !isLoading && tracks.isEmpty && notFoundWorkID == activeWorkID && (loadFailure?.isWorkNotFoundAPIError == true)
+    }
+
+    /// 尚未拿到任何文件树且发生加载失败（含网络异常与 404）。
+    var hasEmptyTreeLoadError: Bool {
+        !isLoading && tracks.isEmpty && loadFailure != nil
+    }
+
+    /// 最近一次主详情加载是否失败，用于详情刷新失败时避免用旧数据覆盖列表。
+    var hasLoadError: Bool {
+        loadFailure != nil
+    }
+
     private enum ErrorSource {
         case load
         case playback([Int])
@@ -104,6 +124,7 @@ final class WorkDetailViewModel {
     private let api: AsmrAPI
     private let externalSources: ExternalSourceRegistry?
     private let snapshotStore: CatalogSnapshotStore?
+    private let originRoute: APIOriginRoute?
     /// 富详情外部来源在首屏放行前等待音轨时长/体积补全的最大预算，超时后回退为后台补全。
     private let richEnrichmentTimeoutNanoseconds: UInt64
     /// 文件树路径与该路径对应的播放轨道。
@@ -120,6 +141,7 @@ final class WorkDetailViewModel {
     init(work: Work,
          api: AsmrAPI,
          externalSources: ExternalSourceRegistry? = nil,
+         originRoute: APIOriginRoute? = nil,
          richEnrichmentTimeoutNanoseconds: UInt64 = 2_500_000_000,
          snapshotStore: CatalogSnapshotStore? = .shared) {
         self.initialWork = work
@@ -129,6 +151,7 @@ final class WorkDetailViewModel {
             && SeriesTimelineExtractor.shouldLoadCircleCatalog(for: work.title)
         self.api = api
         self.externalSources = externalSources
+        self.originRoute = originRoute
         self.richEnrichmentTimeoutNanoseconds = richEnrichmentTimeoutNanoseconds
         self.snapshotStore = snapshotStore
         mergeKnownEditions(for: work, reset: true)
@@ -505,6 +528,7 @@ final class WorkDetailViewModel {
         isLoading = true
         loadFailure = nil
         playbackFailure = nil
+        notFoundWorkID = nil
         if (work ?? initialWork).isLocalImported {
             await loadLocalImportedWork(generation: generation, refreshSource: refreshSource)
             return
@@ -514,9 +538,9 @@ final class WorkDetailViewModel {
             return
         }
         let targetID = activeWorkID
-        let operationBaseURL = api.client.effectiveBaseURL
+        let operationBaseURL = api.client.effectiveBaseURL(for: originRoute)
         let detailSnapshotKey = CatalogSnapshotStore.WorkDetailKey(
-            scopeKey: CatalogSnapshotStore.scopeKey(for: api.client),
+            scopeKey: CatalogSnapshotStore.scopeKey(for: api.client, originRoute: originRoute),
             workID: targetID
         )
         if !refreshSource,
@@ -530,8 +554,8 @@ final class WorkDetailViewModel {
                 resetKnownEditions: false
             )
         }
-        async let workResp = api.getWork(id: targetID)
-        async let tracksResp = api.getTracks(id: targetID)
+        async let workResp = api.getWork(id: targetID, originRoute: originRoute, ignoresLocalCache: refreshSource)
+        async let tracksResp = api.getTracks(id: targetID, originRoute: originRoute, ignoresLocalCache: refreshSource)
         do {
             let (detailedWork, trackNodes) = try await (workResp, tracksResp)
             guard generation == loadGeneration, !Task.isCancelled else { return }
@@ -545,15 +569,20 @@ final class WorkDetailViewModel {
             snapshotStore?.saveWorkDetailSnapshot(work: detailedWork, tracks: trackNodes, for: detailSnapshotKey)
             launchEditionDiscoveryIfNeeded(generation: generation)
         } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             if error.isWorkNotFoundAPIError {
                 snapshotStore?.removeWorkSnapshots(workID: targetID, scopeKey: detailSnapshotKey.scopeKey)
                 let deletedAPI = api
+                let deletedRoute = originRoute
                 Task { @MainActor in
-                    await AudioPlayerService.shared.purgeDeletedServerWork(workID: targetID, api: deletedAPI)
+                    await AudioPlayerService.shared.purgeDeletedServerWork(
+                        workID: targetID,
+                        api: deletedAPI,
+                        originRoute: deletedRoute
+                    )
                 }
-            }
-            guard generation == loadGeneration, !Task.isCancelled else { return }
-            if error.isWorkNotFoundAPIError {
+                self.notFoundWorkID = targetID
+                self.hasLoadedDetailPayload = false
                 self.tracks = []
                 self.locatedAudioTracks = []
             }
@@ -682,7 +711,7 @@ final class WorkDetailViewModel {
         guard let hubID = candidateID else { return }
         expandedEditionHubIDs.insert(hubID)
         let generation = loadGeneration
-        guard let hubWork = try? await api.getWork(id: hubID),
+        guard let hubWork = try? await api.getWork(id: hubID, originRoute: originRoute),
               generation == loadGeneration,
               !Task.isCancelled else {
             return
@@ -719,13 +748,13 @@ final class WorkDetailViewModel {
         isLoading = true
         loadFailure = nil
         playbackFailure = nil
-        let operationBaseURL = api.client.effectiveBaseURL
+        let operationBaseURL = api.client.effectiveBaseURL(for: originRoute)
         let detailSnapshotKey = CatalogSnapshotStore.WorkDetailKey(
-            scopeKey: CatalogSnapshotStore.scopeKey(for: api.client),
+            scopeKey: CatalogSnapshotStore.scopeKey(for: api.client, originRoute: originRoute),
             workID: id
         )
-        async let workResp = api.getWork(id: id)
-        async let tracksResp = api.getTracks(id: id)
+        async let workResp = api.getWork(id: id, originRoute: originRoute, ignoresLocalCache: false)
+        async let tracksResp = api.getTracks(id: id, originRoute: originRoute, ignoresLocalCache: false)
         do {
             let (detailedWork, trackNodes) = try await (workResp, tracksResp)
             guard generation == loadGeneration, !Task.isCancelled else { return false }
@@ -746,14 +775,19 @@ final class WorkDetailViewModel {
             }
             return true
         } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return false }
             if error.isWorkNotFoundAPIError {
                 snapshotStore?.removeWorkSnapshots(workID: id, scopeKey: detailSnapshotKey.scopeKey)
                 let deletedAPI = api
+                let deletedRoute = originRoute
                 Task { @MainActor in
-                    await AudioPlayerService.shared.purgeDeletedServerWork(workID: id, api: deletedAPI)
+                    await AudioPlayerService.shared.purgeDeletedServerWork(
+                        workID: id,
+                        api: deletedAPI,
+                        originRoute: deletedRoute
+                    )
                 }
             }
-            guard generation == loadGeneration, !Task.isCancelled else { return false }
             reportError(error, from: .load)
             return false
         }
@@ -768,6 +802,8 @@ final class WorkDetailViewModel {
     ) {
         mergeKnownEditions(for: detailedWork, reset: resetKnownEditions)
         self.work = detailedWork
+        self.notFoundWorkID = nil
+        self.hasLoadedDetailPayload = true
         self.hasSeriesTitleSignal = SeriesTimelineExtractor.shouldLoadCircleCatalog(for: detailedWork.title)
         self.tracks = trackNodes
         self.loadsDirectoriesOnDemand = false
@@ -782,6 +818,8 @@ final class WorkDetailViewModel {
             ?? (fallbackWork?.circleTitle.isEmpty == false ? fallbackWork?.circleTitle : nil)
         let resolvedVoiceActors = AudioTrack.normalizedVoiceActors(from: detailedWork.vas)
             ?? AudioTrack.normalizedVoiceActors(from: fallbackWork?.vas)
+        let hasCatalogMetadata = detailedWork.hasStructuredCatalogMetadata
+            || (fallbackWork?.hasStructuredCatalogMetadata == true)
         self.locatedAudioTracks = buildAudioTracks(
             from: trackNodes,
             targetWorkID: targetID,
@@ -789,7 +827,8 @@ final class WorkDetailViewModel {
             workTitle: resolvedWorkTitle,
             circleName: resolvedCircleName,
             voiceActors: resolvedVoiceActors,
-            operationBaseURL: operationBaseURL
+            operationBaseURL: operationBaseURL,
+            hasFormalCatalogMetadata: hasCatalogMetadata
         )
     }
 
@@ -836,7 +875,13 @@ final class WorkDetailViewModel {
             loadedNodes = nodes
         } catch {
             guard isCurrentLoad(generation) else { return }
+            if let extErr = error as? ExternalSourceError, extErr == .workNotFound {
+                ExternalPersonalLibraryStore.shared.markWebWorkRemoved(identityKey: mount.identityKey)
+            }
             reportError(error, from: .load)
+            if browserVerificationURL != nil, let rj = mount.catalogRJ {
+                await enrichExternalWorkFromDLsite(rj: rj, mount: mount, generation: generation)
+            }
         }
         guard isCurrentLoad(generation) else { return }
         isLoading = false
@@ -848,6 +893,7 @@ final class WorkDetailViewModel {
             }
             let withDuration = Self.withSummedDuration(from: self.tracks, onto: stampedWork)
             self.work = Self.preservingResolvedChapters(from: self.work, into: withDuration)
+            ExternalPersonalLibraryStore.shared.clearWebWorkRemoved(identityKey: mount.identityKey, updatedWork: stampedWork)
         } catch {
             guard isCurrentLoad(generation) else { return }
             if loadFailure == nil {
@@ -920,15 +966,104 @@ final class WorkDetailViewModel {
             }
         } else {
             self.work = stampedWork
+            if fetchedWork != nil {
+                ExternalPersonalLibraryStore.shared.clearWebWorkRemoved(identityKey: mount.identityKey, updatedWork: stampedWork)
+            }
         }
 
         guard isCurrentLoad(generation) else { return }
         if let tracksError {
+            if let extErr = tracksError as? ExternalSourceError, extErr == .workNotFound {
+                ExternalPersonalLibraryStore.shared.markWebWorkRemoved(identityKey: mount.identityKey)
+            }
             reportError(tracksError, from: .load)
         } else if let workError, loadFailure == nil {
+            if let extErr = workError as? ExternalSourceError, extErr == .workNotFound {
+                ExternalPersonalLibraryStore.shared.markWebWorkRemoved(identityKey: mount.identityKey)
+            }
             reportError(workError, from: .load)
         }
+        if browserVerificationURL != nil, let rj = (self.work?.sourceMount?.catalogRJ ?? mount.catalogRJ) {
+            await enrichExternalWorkFromDLsite(rj: rj, mount: mount, generation: generation)
+        }
         isLoading = false
+    }
+
+    /// CF 未过盾时，若作品具备标准 RJ 号，安全通过 DLsite 补齐封面与核心资料并同步至本机外源账本（不改写源站归属）。
+    private func enrichExternalWorkFromDLsite(rj: String, mount: SourceMountIdentity, generation: UInt64) async {
+        guard let normalized = ExternalRJPattern.normalizedCatalogCode(rj) else { return }
+        guard let product = try? await ExternalDLsiteMetadataClient.shared.richProduct(for: normalized) else { return }
+        guard isCurrentLoad(generation), !Task.isCancelled else { return }
+        let base = self.work ?? initialWork
+        let enrichedCover = (mount.coverURL?.absoluteString ?? base.sourceMount?.coverURL?.absoluteString) ?? product.imageMainURL
+        let updatedMount = SourceMountIdentity(
+            providerID: mount.providerID,
+            instanceID: mount.instanceID,
+            rawWorkKey: mount.rawWorkKey,
+            catalogRJ: normalized,
+            sourcePageURL: base.sourceMount?.sourcePageURL ?? mount.sourcePageURL,
+            coverURL: enrichedCover.flatMap(URL.init(string:)),
+            displayTitle: (base.title.isEmpty || base.title == normalized) ? (product.workName ?? base.title) : base.title,
+            sourceBadge: mount.sourceBadge
+        )
+        let oldMeta = base.externalMetadata ?? ExternalWorkMetadata()
+        let vas = oldMeta.voiceActors.isEmpty
+            ? (product.creaters?.voiceBy?.compactMap(\.name).filter { !$0.isEmpty } ?? [])
+            : oldMeta.voiceActors
+        let genres = oldMeta.genres.isEmpty
+            ? (product.genres?.compactMap(\.name).filter { !$0.isEmpty } ?? [])
+            : oldMeta.genres
+        let circle = oldMeta.circleName ?? product.makerName
+        let rating = oldMeta.rating ?? product.rateAverage2dp ?? product.rateAverage
+        let age = oldMeta.ageRating ?? product.ageCategoryString
+        let releaseDate = oldMeta.releaseDate ?? product.registDate
+        let updatedMeta = ExternalWorkMetadata(
+            price: oldMeta.price ?? product.price,
+            officialPrice: oldMeta.officialPrice ?? product.officialPrice,
+            isOnSale: oldMeta.isOnSale || (product.isSale == true),
+            discountRate: oldMeta.discountRate ?? product.discountRate,
+            rating: rating,
+            ratingCount: oldMeta.ratingCount ?? product.rateCount,
+            reviewCount: oldMeta.reviewCount ?? product.reviewCount,
+            salesCount: oldMeta.salesCount ?? product.dlCount,
+            releaseDate: releaseDate,
+            publishedDate: oldMeta.publishedDate,
+            updatedDate: oldMeta.updatedDate,
+            sourceModifiedAt: oldMeta.sourceModifiedAt,
+            genres: genres,
+            audioChapters: oldMeta.audioChapters,
+            categories: oldMeta.categories,
+            creators: oldMeta.creators,
+            circleName: circle,
+            voiceActors: vas,
+            ageRating: age,
+            totalDurationSeconds: oldMeta.totalDurationSeconds,
+            hasCatalogEnrichment: true,
+            localizedVariants: oldMeta.localizedVariants
+        )
+        if var copied = try? Work(
+            id: base.id,
+            title: updatedMount.displayTitle ?? base.title,
+            sourceId: normalized,
+            sourceUrl: updatedMount.sourcePageURL?.absoluteString ?? base.sourceUrl,
+            circleName: circle ?? base.circleName,
+            sourceMount: updatedMount
+        ) {
+            copied.externalMetadata = updatedMeta
+            self.work = copied
+        }
+        ExternalPersonalLibraryStore.shared.applyDLsiteEnrichment(
+            identityKey: mount.identityKey,
+            coverURLString: product.imageMainURL,
+            title: product.workName,
+            circleName: product.makerName,
+            voiceActors: vas,
+            genres: genres,
+            rating: rating,
+            durationSeconds: oldMeta.totalDurationSeconds,
+            ageLabel: age,
+            releaseDate: releaseDate
+        )
     }
 
     private static func needsExternalTrackEnrichment(in nodes: [TrackNode]) -> Bool {
@@ -1006,6 +1141,7 @@ final class WorkDetailViewModel {
         let batch = buildExternalAudioTracks(from: nodes, work: baseWork, mount: mount, descriptor: descriptor)
         self.work = Self.withSummedDuration(from: nodes, onto: baseWork)
         self.tracks = nodes
+        ExternalPersonalLibraryStore.shared.clearWebWorkRemoved(identityKey: mount.identityKey, updatedWork: baseWork)
         // 只有"返回的树完全不带嵌套"才说明来源是按需展开的目录型来源：
         // 它把每个子目录建成 `children: []` 占位，等 `fillDirectory` 补齐。
         self.loadsDirectoriesOnDemand = !Self.containsNestedDirectory(nodes)
@@ -1314,14 +1450,29 @@ final class WorkDetailViewModel {
             return (built, start)
         }
 
-        let operationBaseURL = api.client.effectiveBaseURL
+        let operationBaseURL = api.client.effectiveBaseURL(for: originRoute)
         let coverURL = api.client.coverURL(workId: activeWorkID, type: "main", baseURL: operationBaseURL).absoluteString
-        let preferredRoute = api.client.preferredMediaRoute
+        let preferredRoute: AudioMediaRoute = switch originRoute {
+        case .official: .asmrOne
+        case .selfHosted(let routeOverride): .selfHosted(headers: routeOverride.additionalHeaders)
+        case nil: api.client.preferredMediaRoute
+        }
+        let selfHostedServerID: UUID? = switch originRoute {
+        case .official:
+            nil
+        case .selfHosted(let routeOverride):
+            routeOverride.serverID
+        case nil:
+            preferredRoute.isSelfHosted
+                ? (SelfHostedServerStore.shared.routeOverride(forURL: operationBaseURL)?.serverID ?? SelfHostedServerStore.shared.activeServer?.id)
+                : nil
+        }
         let resolvedSourceId = normalizeSourceId(currentWork.sourceId)
             ?? (currentWork.hasRealRJ ? currentWork.displayId : nil)
         let resolvedTitle = currentWork.title.isEmpty ? nil : currentWork.title
         let resolvedCircle = currentWork.circleTitle.isEmpty ? nil : currentWork.circleTitle
         let resolvedVAs = AudioTrack.normalizedVoiceActors(from: currentWork.vas)
+        let hasFormalCatalogMetadata = currentWork.hasStructuredCatalogMetadata
         let built = siblingGroup.nodes.compactMap { candidate in
             AudioTrack(
                 from: candidate,
@@ -1335,7 +1486,9 @@ final class WorkDetailViewModel {
                 subtitleContext: nil,
                 voiceActors: resolvedVAs,
                 mediaRoute: preferredRoute,
-                allowsPlayableVideo: true
+                allowsPlayableVideo: true,
+                hasFormalCatalogMetadata: hasFormalCatalogMetadata,
+                selfHostedServerID: selfHostedServerID
             )
         }
         guard !built.isEmpty else { return nil }
@@ -1575,7 +1728,8 @@ final class WorkDetailViewModel {
     private func buildAudioTracks(from nodes: [TrackNode], targetWorkID: Int, sourceId: String?,
                                   workTitle: String?, circleName: String?,
                                   voiceActors: [String]? = nil,
-                                  operationBaseURL: URL) -> [LocatedAudioTrack] {
+                                  operationBaseURL: URL,
+                                  hasFormalCatalogMetadata: Bool = false) -> [LocatedAudioTrack] {
         let coverURL = api.client.coverURL(workId: targetWorkID, type: "main",
                                             baseURL: operationBaseURL).absoluteString
         let leaves = locatedLeaves(in: nodes)
@@ -1590,10 +1744,31 @@ final class WorkDetailViewModel {
             let lyric = matchedID.flatMap { subtitleByID[$0] }.flatMap {
                 subtitleStreamURL(for: $0, operationBaseURL: operationBaseURL)
             }
-            let preferredRoute = api.client.preferredMediaRoute
-            let catalogueID = preferredRoute.isSelfHosted
-                ? (SelfHostedServerStore.shared.activeServer.map { "selfhosted_\($0.id)" } ?? "selfhosted")
-                : "asmr.one"
+            let preferredRoute: AudioMediaRoute = switch originRoute {
+            case .official: .asmrOne
+            case .selfHosted(let routeOverride): .selfHosted(headers: routeOverride.additionalHeaders)
+            case nil: api.client.preferredMediaRoute
+            }
+            let selfHostedServerID: UUID? = switch originRoute {
+            case .official:
+                nil
+            case .selfHosted(let routeOverride):
+                routeOverride.serverID
+            case nil:
+                preferredRoute.isSelfHosted
+                    ? (SelfHostedServerStore.shared.routeOverride(forURL: operationBaseURL)?.serverID ?? SelfHostedServerStore.shared.activeServer?.id)
+                    : nil
+            }
+            let catalogueID: String = switch originRoute {
+            case .official:
+                "asmr.one"
+            case .selfHosted(let routeOverride):
+                "selfhosted_\(routeOverride.serverID)"
+            case nil:
+                preferredRoute.isSelfHosted
+                    ? (SelfHostedServerStore.shared.activeServer.map { "selfhosted_\($0.id)" } ?? "selfhosted")
+                    : "asmr.one"
+            }
             let context = leaf.hasStableContext
                 ? SubtitleTrackContext(catalogueID: catalogueID, workID: targetWorkID, sourceID: sourceId,
                                        relativePath: leaf.names, trackHash: leaf.node.hash,
@@ -1605,7 +1780,9 @@ final class WorkDetailViewModel {
                                          workTitle: workTitle, circleName: circleName,
                                          subtitleContext: context,
                                          voiceActors: voiceActors,
-                                         mediaRoute: preferredRoute) else { return nil }
+                                         mediaRoute: preferredRoute,
+                                         hasFormalCatalogMetadata: hasFormalCatalogMetadata,
+                                         selfHostedServerID: selfHostedServerID) else { return nil }
             return LocatedAudioTrack(path: leaf.path, track: track)
         }
     }

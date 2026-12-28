@@ -27,13 +27,21 @@ final class VaWorksViewModel {
     private var loadGeneration: UInt64 = 0
 
     let api: AsmrAPI
+    let originRoute: APIOriginRoute?
 
-    init(va: Va, api: AsmrAPI) {
+    init(va: Va, api: AsmrAPI, originRoute: APIOriginRoute? = nil) {
         self.va = va
         self.api = api
+        self.originRoute = originRoute
     }
 
     func loadFirst() async { await loadPage(1) }
+
+    /// 翻页确认时同步置为加载态，避免回到顶部时先闪现旧页卡片。
+    func beginPageTransition() {
+        isLoading = true
+        error = nil
+    }
 
     /// 加载指定页；即使页码未变也会重新请求，以响应显式应用操作。
     func goToPage(_ page: Int) async {
@@ -52,11 +60,13 @@ final class VaWorksViewModel {
         do {
             let response = try await api.getWorksByVa(
                 vaId: va.id, page: page, pageSize: pageSize,
-                order: order, sort: sort, subtitle: subtitle ? 1 : 0)
+                order: order, sort: sort, subtitle: subtitle ? 1 : 0,
+                originRoute: originRoute)
             guard generation == loadGeneration, !Task.isCancelled else { return }
             works = response.works
             totalCount = response.pagination.totalCount
-            if api.client.isSelfHostedActive, response.pagination.pageSize > 0 {
+            let isSelfHostedTarget = originRoute?.isSelfHosted ?? api.client.isSelfHostedActive
+            if isSelfHostedTarget, response.pagination.pageSize > 0 {
                 pageSize = response.pagination.pageSize
             }
             cacheCovers(for: response.works)
@@ -75,7 +85,7 @@ final class VaWorksViewModel {
     private func cacheCovers(for works: [Work]) {
         for work in works {
             if coverURLs[work.id] == nil {
-                coverURLs[work.id] = api.coverURL(workId: work.id, type: "main")
+                coverURLs[work.id] = api.coverURL(workId: work.id, type: "main", originRoute: originRoute)
             }
         }
     }

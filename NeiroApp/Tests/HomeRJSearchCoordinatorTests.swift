@@ -228,4 +228,15 @@ final class HomeRJSearchCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.mergedWorks.map(\.title), ["AO Exact", "JM Exact", "HA Exact"])
         XCTAssertEqual(coordinator.mergedWorks.compactMap { coordinator.sourceCodesByWorkID[$0.id] }, ["AO", "JM", "HA"])
     }
+
+    @MainActor
+    func testCommitExternalHandledQueryPopulatesTokensAndClearsDraft() {
+        let vm = SearchViewModel(api: AsmrAPI(client: APIClient(baseURL: URL(string: "https://api.asmr.one")!)))
+        vm.draftText = "RJ01664189"
+        vm.commitExternalHandledQuery("RJ01664189")
+        XCTAssertEqual(vm.draftText, "")
+        XCTAssertEqual(vm.tokens, SearchExpression.parse("RJ01664189"))
+        XCTAssertTrue(vm.hasActiveQuery)
+        XCTAssertEqual(vm.activeExpression, "RJ01664189")
+    }
 }

@@ -117,23 +117,25 @@ final class PlayerTransitionVisibilityTests: XCTestCase {
 
     func testHorizontalAndUnavailableSourceFadeLeaveNoBackdropAfterHandoff() throws {
         for p in steps {
-            for horizontal in [CGFloat(0), 0.05, 0.08, 0.16, 0.24, 0.3, 0.32, 0.5, 0.68, 1] {
+            for horizontal in [CGFloat(0), 0.05, 0.14, 0.32, 0.5, 0.65, 0.78, 0.90, 1] {
                 let anchored = PlayerTransitionVisibility(cardProgress: p, horizontalProgress: horizontal)
                 let fading = PlayerTransitionVisibility(cardProgress: p, horizontalProgress: horizontal, mode: .fadeOnly)
-                // 底板 = p * 横向掩码；Mini 同步取纵向临底与横向淡入的较大值，消除横向退场后的空白等待。
-                let horizontalMask = 1 - PlayerCardTransitionHost.smoothstep(0, 0.32, horizontal)
+                // 底板 = p * 横向掩码；Mini 同步取纵向临底与横向淡入的较大值，平滑交接不留空白。
+                let horizontalMask = 1 - PlayerCardTransitionHost.smoothstep(0, 0.65, horizontal)
                 let verticalMini = 1 - PlayerCardTransitionHost.smoothstep(0.10, 0.40, p)
-                let horizontalMini = PlayerCardTransitionHost.smoothstep(0.08, 0.68, horizontal)
+                let horizontalMini = PlayerCardTransitionHost.smoothstep(0.14, 0.78, horizontal)
                 XCTAssertEqual(anchored.backdropOpacity, p * horizontalMask, accuracy: 0.0001)
                 XCTAssertEqual(anchored.miniOpacity, max(verticalMini, horizontalMini), accuracy: 0.0001)
                 XCTAssertEqual(fading.cardOpacity, fading.backdropOpacity)
-                if horizontal >= 0.32 {
-                    // 横扫卡片退场完成：底板与卡片全隐，根页与模态 Mini 上方不再留实色板。
+                if horizontal >= 0.65 {
                     XCTAssertEqual(anchored.backdropOpacity, 0)
-                    XCTAssertEqual(anchored.cardOpacity, 0)
-                    XCTAssertGreaterThan(anchored.miniOpacity, 0.3)
+                    XCTAssertGreaterThan(anchored.miniOpacity, 0.75)
                 }
-                if horizontal >= 0.68 {
+                if horizontal >= 0.90 {
+                    // 横扫卡片退场完成：底板与卡片全隐，根页与模态 Mini 上方不再留实色板。
+                    XCTAssertEqual(anchored.cardOpacity, 0)
+                }
+                if horizontal >= 0.78 {
                     XCTAssertEqual(anchored.miniOpacity, 1, accuracy: 0.0001)
                 }
             }
@@ -159,9 +161,9 @@ final class PlayerTransitionVisibilityTests: XCTestCase {
             XCTAssertLessThanOrEqual(lower.vis.miniOpacity, upper.vis.miniOpacity + 0.0001)
             XCTAssertEqual(upper.coordOpacity, upper.vis.miniOpacity, accuracy: 0.0001)
         }
-        let handoff = PlayerTransitionVisibility(cardProgress: 1, horizontalProgress: 0.32)
+        let handoff = PlayerTransitionVisibility(cardProgress: 1, horizontalProgress: 0.90)
         XCTAssertEqual(handoff.cardOpacity, 0, accuracy: 0.0001)
-        XCTAssertGreaterThan(handoff.miniOpacity, 0.3)
+        XCTAssertEqual(handoff.miniOpacity, 1, accuracy: 0.0001)
 
         // 右滑中途归零可柔和退回全屏态；归位 .mini（cardProgress = 0, horizontalProgress = 0）时无跳变。
         XCTAssertEqual(coordinator.miniPlayerOpacity(cardProgress: 1, horizontalProgress: 1),

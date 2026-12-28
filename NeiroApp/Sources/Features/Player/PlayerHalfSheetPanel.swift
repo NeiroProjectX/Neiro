@@ -10,6 +10,7 @@ struct PlayerHalfSheetPanel: View {
     let onViewDetail: () -> Void
     let onViewChapters: () -> Void
     let onShare: (URL) -> Void
+    var onViewDirectory: (() -> Void)? = nil
     var onManageSubtitles: (() -> Void)? = nil
     var onExportPoster: (() -> Void)? = nil
 
@@ -171,7 +172,16 @@ struct PlayerHalfSheetPanel: View {
                 )
             }
 
-            if !snapshot.blocksWorkDetailNavigation && !snapshot.isFromDirectoryTree {
+            if snapshot.canViewDirectory, let onViewDirectory {
+                panelRow(
+                    title: LocalizedStringKey("查看作品目录"),
+                    systemImage: "folder",
+                    action: {
+                        dismiss()
+                        onViewDirectory()
+                    }
+                )
+            } else if !snapshot.blocksWorkDetailNavigation && !snapshot.isFromDirectoryTree {
                 panelRow(
                     title: snapshot.detailLoadError == nil
                         ? LocalizedStringKey("查看作品页面")

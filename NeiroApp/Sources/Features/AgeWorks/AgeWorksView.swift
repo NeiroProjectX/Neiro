@@ -13,10 +13,16 @@ struct AgeWorksView: View {
     @State private var scrollTracker = NeiroScrollOffsetTracker()
 
     private let isSheetPresentation: Bool
+    private let originRoute: APIOriginRoute?
 
-    init(group: AgeWorksViewModel.Group, api: AsmrAPI, isSheetPresentation: Bool = false) {
-        _vm = State(initialValue: AgeWorksViewModel(group: group, api: api))
+    init(group: AgeWorksViewModel.Group, api: AsmrAPI, isSheetPresentation: Bool = false, originRoute: APIOriginRoute? = nil) {
+        _vm = State(initialValue: AgeWorksViewModel(group: group, api: api, originRoute: originRoute))
         self.isSheetPresentation = isSheetPresentation
+        self.originRoute = originRoute
+    }
+
+    private var isDetachedOrigin: Bool {
+        originRoute?.isDetachedFromActiveSite(auth: auth) ?? false
     }
 
     /// 复用统一作品操作路由，登录流程在当前页面内呈现。
@@ -25,13 +31,15 @@ struct AgeWorksView: View {
             auth: auth,
             library: library,
             floatingPanel: floatingPanel,
+            isDetachedOrigin: isDetachedOrigin,
             onLogin: { showLogin = true }
         )
     }
 
     /// 从收藏服务读取状态；未登录时仍可点击，以进入登录流程。
     private func favouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
-        let disabled = contextRouter.favouriteInProgress(for: work.id)
+        let disabled = isDetachedOrigin
+            || contextRouter.favouriteInProgress(for: work.id)
             || auth.isVerifyingCloudSession
         return (contextRouter.favouriteTitle(for: work.id),
                 contextRouter.favouriteImage(for: work.id),
@@ -44,8 +52,9 @@ struct AgeWorksView: View {
 
     var body: some View {
         applyHeader(to: pagedScroll)
+            .environment(\.isDetachedCrossSiteOrigin, isDetachedOrigin)
             .navigationDestination(item: $selectedWork) { work in
-                WorkDetailView(work: work, api: vm.api)
+                WorkDetailView(work: work, api: vm.api, originRoute: originRoute)
             }
             .sheet(isPresented: $showLogin) {
                 LoginView()
@@ -140,7 +149,7 @@ struct AgeWorksView: View {
 
     @ViewBuilder
     private var content: some View {
-        NeiroSkeletonCrossfade(isLoading: vm.isLoading && vm.works.isEmpty) {
+        NeiroSkeletonCrossfade(isLoading: vm.isLoading) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 300, alignment: .top)
@@ -178,12 +187,14 @@ struct AgeWorksView: View {
                         totalPages: vm.totalPages,
                         pageSize: $vm.pageSize,
                         totalCount: vm.totalCount,
-                        onApply: { Task { await vm.goToPage(vm.currentPage) } }
+                        onApply: {
+                            vm.beginPageTransition()
+                            Task { await vm.goToPage(vm.currentPage) }
+                        }
                     )
                     .padding(.horizontal, 14)
                     .disabled(vm.isLoading)
                 }
-                .opacity(vm.isLoading ? 0.55 : 1.0)
             }
         }
     }

@@ -5,16 +5,32 @@ import SwiftUI
 struct ReviewEditView: View {
     let workID: Int
     let workTitle: String
+    var detachedController: CrossSiteWorkAccountController? = nil
 
     @Environment(UserReviewService.self) private var review
     @Environment(AuthSession.self) private var auth
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+    @Environment(\.asmrAPI) private var api
 
     @State private var draft = ReviewEditorDraft()
     @State private var draftLoadGeneration: UInt64 = 0
 
+    private var isOriginAuthenticated: Bool {
+        if let detachedController {
+            return detachedController.isOriginAuthenticated(auth: auth)
+        }
+        return auth.isCloudAuthenticated
+    }
+
+    private var originSessionKey: String {
+        if let detachedController {
+            return detachedController.sessionIdentity(auth: auth)
+        }
+        return "\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)"
+    }
+
     var body: some View {
-        let canEdit = auth.isCloudAuthenticated && !isLoading && hasLoadedDraft
+        let canEdit = isOriginAuthenticated && !isLoading && hasLoadedDraft
             && snap?.completeness == .complete
         ScrollView {
             contentView
@@ -45,36 +61,61 @@ struct ReviewEditView: View {
         .task(id: taskKey) { await loadDraft(retry: false) }
     }
 
-    private var taskKey: String { "\(workID)|\(auth.effectiveCloudSessionRevision)|\(auth.isCloudAuthenticated)" }
-    private var hasLoadedDraft: Bool { draft.sessionRevision != nil }
+    private var taskKey: String { "\(workID)|\(originSessionKey)" }
+    private var hasLoadedDraft: Bool { draft.sessionKey != nil }
 
     /// 在登录或自建服会话仍有效时，用完整评价快照初始化草稿。
     private func loadDraft(retry: Bool) async {
         draftLoadGeneration &+= 1
         let generation = draftLoadGeneration
-        let revision = auth.effectiveCloudSessionRevision
+        let capturedKey = originSessionKey
         draft.reset()
-        guard auth.isCloudAuthenticated else { return }
-        if retry {
+        guard isOriginAuthenticated else { return }
+        if let detachedController {
+            guard let api else { return }
+            await detachedController.ensureCompleteReview(workID: workID, api: api, auth: auth, forceRefresh: retry)
+        } else if retry {
             await review.retryCompleteReview(for: workID)
         } else {
             await review.ensureCompleteReview(for: workID)
         }
         guard !Task.isCancelled, generation == draftLoadGeneration,
-              auth.isCloudAuthenticated, auth.effectiveCloudSessionRevision == revision else { return }
-        draft.load(snapshot: snap, sessionRevision: revision)
+              isOriginAuthenticated, originSessionKey == capturedKey else { return }
+        draft.load(snapshot: snap, sessionKey: capturedKey)
     }
 
-    private var snap: ReviewSnapshot? { review.snapshot(for: workID) }
-    private var isLoading: Bool { review.loadingWorks.contains(workID) }
-    private var isWriting: Bool { review.writingWorks.contains(workID) }
-    private var loadError: String? { review.errors[workID] }
+    private var snap: ReviewSnapshot? {
+        if let detachedController { return detachedController.reviewSnapshot }
+        return review.snapshot(for: workID)
+    }
+    private var isLoading: Bool {
+        if let detachedController { return detachedController.reviewLoading }
+        return review.loadingWorks.contains(workID)
+    }
+    private var isWriting: Bool {
+        if let detachedController { return detachedController.isWritingAnyReview }
+        return review.writingWorks.contains(workID)
+    }
+    private var loadError: String? {
+        if let detachedController { return detachedController.reviewError }
+        return review.errors[workID]
+    }
 
     // MARK: - 内容分支
 
     @ViewBuilder
     private var contentView: some View {
-        if auth.isSelfHostedCloudSession {
+        if let detachedController {
+            if detachedController.isOriginAuthenticated(auth: auth) {
+                authenticatedContent
+            } else if detachedController.isSelfHosted {
+                statusView("请登录当前自建服务器")
+            } else if detachedController.isVerifyingOrigin(auth: auth) {
+                statusView("验证中…")
+            } else {
+                statusView("登录后可评价")
+            }
+        } else if auth.isSelfHostedCloudSession {
             if auth.isCloudAuthenticated {
                 authenticatedContent
             } else {
@@ -179,19 +220,31 @@ struct ReviewEditView: View {
             guard let presentationID = floatingPanel.currentPresentationID else { return }
             Task {
                 guard floatingPanel.currentPresentationID == presentationID,
-                      let revision = draft.sessionRevision,
-                      auth.isCloudAuthenticated,
-                      revision == auth.effectiveCloudSessionRevision,
+                      let savedKey = draft.sessionKey,
+                      isOriginAuthenticated,
+                      savedKey == originSessionKey,
                       snap?.completeness == .complete else {
                     return
                 }
-                let ok = await review.saveReview(
-                    workID: workID,
-                    rating: snap?.rating ?? 0,
-                    reviewText: draft.reviewText,
-                    progress: snap?.progress
-                )
-                if ok, auth.isCloudAuthenticated, auth.effectiveCloudSessionRevision == revision {
+                let ok: Bool
+                if let detachedController, let api {
+                    ok = await detachedController.saveReview(
+                        workID: workID,
+                        rating: snap?.rating ?? 0,
+                        reviewText: draft.reviewText,
+                        progress: snap?.progress,
+                        api: api,
+                        auth: auth
+                    )
+                } else {
+                    ok = await review.saveReview(
+                        workID: workID,
+                        rating: snap?.rating ?? 0,
+                        reviewText: draft.reviewText,
+                        progress: snap?.progress
+                    )
+                }
+                if ok, isOriginAuthenticated, originSessionKey == savedKey {
                     floatingPanel.dismiss(ifCurrent: presentationID)
                 }
             }
@@ -210,19 +263,19 @@ struct ReviewEditView: View {
 /// 可编辑草稿只在完整快照与会话身份同时就绪时成立。
 struct ReviewEditorDraft {
     var reviewText = ""
-    private(set) var sessionRevision: UInt64?
+    private(set) var sessionKey: String?
 
-    mutating func load(snapshot: ReviewSnapshot?, sessionRevision: UInt64) {
+    mutating func load(snapshot: ReviewSnapshot?, sessionKey: String) {
         guard let snapshot, snapshot.completeness == .complete else {
             reset()
             return
         }
         reviewText = snapshot.reviewText ?? ""
-        self.sessionRevision = sessionRevision
+        self.sessionKey = sessionKey
     }
 
     mutating func reset() {
         reviewText = ""
-        sessionRevision = nil
+        sessionKey = nil
     }
 }

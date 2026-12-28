@@ -68,8 +68,8 @@ struct NumericPaginationBar: View {
 
     private func pageNumbers(spacing: CGFloat, ellipsisWidth: CGFloat) -> some View {
         HStack(spacing: spacing) {
-            ForEach(Array(Self.pageSlots(current: page, total: totalPages).enumerated()), id: \.offset) { _, slot in
-                switch slot {
+            ForEach(Self.indexedPageSlots(current: page, total: totalPages)) { item in
+                switch item.slot {
                 case .page(let p):
                     pageButton(p).id(p)
                 case .ellipsis:
@@ -240,6 +240,22 @@ struct NumericPaginationBar: View {
     enum PageSlot: Equatable {
         case page(Int)
         case ellipsis
+    }
+
+    struct IndexedPageSlot: Identifiable, Equatable {
+        let id: Int
+        let slot: PageSlot
+    }
+
+    /// 让数字页码按钮以自身页码作为跨翻页稳定标识，省略号按位次区分，避免高亮与宽度跳闪。
+    static func indexedPageSlots(current: Int, total: Int) -> [IndexedPageSlot] {
+        pageSlots(current: current, total: total).enumerated().map { offset, slot in
+            let id: Int = switch slot {
+            case .page(let p): p
+            case .ellipsis: -(offset + 1)
+            }
+            return IndexedPageSlot(id: id, slot: slot)
+        }
     }
 
     static func pageSlots(current: Int, total: Int) -> [PageSlot] {

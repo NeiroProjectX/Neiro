@@ -403,10 +403,12 @@ final class AListSourceProvider: ExternalSourceProvider {
                 ? try entry.fullPath(inside: nil)
                 : try AListPaths.checked(entry.parent ?? "")
             guard seen.insert(ExternalSourceIdentity.keyComponent(key)).inserted else { continue }
-            if entry.isDirectory {
-                works.append(try makeDirectoryWork(rawWorkKey: key,
-                                                   sourceModifiedAt: entry.sourceModifiedAt,
-                                                   baseURL: activeBaseURL))
+            if entry.isDirectory || (!key.isEmpty && key != "/") {
+                works.append(try makeDirectoryWork(
+                    rawWorkKey: key,
+                    sourceModifiedAt: entry.isDirectory ? entry.sourceModifiedAt : nil,
+                    baseURL: activeBaseURL
+                ))
             } else {
                 works.append(try makeWork(rawWorkKey: key, baseURL: activeBaseURL))
             }

@@ -43,17 +43,17 @@ final class UIHardeningTests: XCTestCase {
 
     func testReviewRetryCommitsTextAndSessionTogether() {
         var draft = ReviewEditorDraft()
-        draft.load(snapshot: nil, sessionRevision: 4)
-        XCTAssertNil(draft.sessionRevision)
+        draft.load(snapshot: nil, sessionKey: "true|4")
+        XCTAssertNil(draft.sessionKey)
         let snapshot = ReviewSnapshot(progress: nil, rating: 3, reviewText: "已有评论", completeness: .complete)
-        draft.load(snapshot: snapshot, sessionRevision: 4)
+        draft.load(snapshot: snapshot, sessionKey: "true|4")
         XCTAssertEqual(draft.reviewText, "已有评论")
-        XCTAssertEqual(draft.sessionRevision, 4, "重试成功必须具有可保存的会话身份")
+        XCTAssertEqual(draft.sessionKey, "true|4", "重试成功必须具有可保存的会话身份")
         draft.reset()
         XCTAssertEqual(draft.reviewText, "")
-        XCTAssertNil(draft.sessionRevision)
-        draft.load(snapshot: snapshot, sessionRevision: 6)
-        XCTAssertEqual(draft.sessionRevision, 6)
+        XCTAssertNil(draft.sessionKey)
+        draft.load(snapshot: snapshot, sessionKey: "true|6")
+        XCTAssertEqual(draft.sessionKey, "true|6")
     }
 
     func testPlayerShortContainerScrollsWithoutShrinkingControls() {

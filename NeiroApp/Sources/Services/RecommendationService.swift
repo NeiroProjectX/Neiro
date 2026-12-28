@@ -51,6 +51,7 @@ final class RecommendationService {
 
     private let api: AsmrAPI
     private let auth: AuthSession
+    private let defaults: UserDefaults
 
     private var accountKey: String?
     /// 单调递增会话代次（账户边界递增，永不重置）。
@@ -65,6 +66,7 @@ final class RecommendationService {
     init(api: AsmrAPI, auth: AuthSession, defaults: UserDefaults = .standard) {
         self.api = api
         self.auth = auth
+        self.defaults = defaults
         self.pageSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
     }
 
@@ -159,6 +161,13 @@ final class RecommendationService {
         }
     }
 
+    /// 翻页确认时在置顶前同步置为加载态，消除滚回顶部时的旧页闪现。
+    func beginPageTransition() {
+        syncAccountState()
+        guard !isAwaitingAuthentication, recommenderUuid != nil else { return }
+        state = .loading
+    }
+
     /// 替换为指定页；请求失败时恢复页码并保留已展示作品。
     func goToPage(_ page: Int, subtitle: Int) async {
         syncAccountState()
@@ -201,7 +210,10 @@ final class RecommendationService {
 
     /// 设置每页条数并重新加载第一页；忽略非正数。
     func changePageSize(_ size: Int, subtitle: Int) async {
-        guard size > 0 else { return }
+        guard size > 0 else {
+            if state == .loading { state = works.isEmpty ? .idle : .loaded }
+            return
+        }
         pageSize = size
         await loadFirst(subtitle: subtitle)
     }
@@ -269,6 +281,7 @@ final class RecommendationService {
         state = .idle
         loadedSubtitle = nil
         currentPage = 1
+        pageSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
         totalCount = 0
         coverURLs.removeAll()
         markedPlaylistId = nil

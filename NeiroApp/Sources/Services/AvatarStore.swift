@@ -85,6 +85,7 @@ final class AvatarStore {
         do {
             try writeAtomically(data, forKey: key)
             cachedAvatarsByKey[key] = processed
+            Self.staticAvatarCache[key] = processed
             if key == currentAccountKey {
                 currentAvatar = processed
             }
@@ -265,6 +266,39 @@ final class AvatarStore {
 
     // MARK: - 磁盘存储
 
+    private static var staticAvatarCache: [String: UIImage] = [:]
+
+    /// 供封面兜底逻辑按账户键静态读取本机自定义头像，避免未接入环境对象的播放器层丢失服务器图标。
+    static func savedAvatarImage(forAccountKey key: String) -> UIImage? {
+        guard !key.isEmpty else { return nil }
+        if let cached = staticAvatarCache[key] {
+            return cached
+        }
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Avatars", isDirectory: true) else { return nil }
+        let url = dir.appendingPathComponent("\(key).jpg")
+        guard let data = try? Data(contentsOf: url),
+              let image = UIImage(data: data) else { return nil }
+        staticAvatarCache[key] = image
+        return image
+    }
+
+    static func savedAvatarImage(forSelfHostedServerID id: UUID) -> UIImage? {
+        savedAvatarImage(forAccountKey: selfHostedAccountKey(serverID: id))
+    }
+
+    /// 按存储键直接清理本地持久化头像文件及静态缓存，供移除自建服务器时同步清理孤立资源。
+    static func deleteSavedAvatar(forAccountKey key: String) {
+        staticAvatarCache.removeValue(forKey: key)
+        guard let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask
+        ).first else { return }
+        let url = appSupport
+            .appendingPathComponent("Avatars", isDirectory: true)
+            .appendingPathComponent("\(key).jpg")
+        try? FileManager.default.removeItem(at: url)
+    }
+
     private func avatarsDirectory() -> URL? {
         guard let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
@@ -299,6 +333,7 @@ final class AvatarStore {
     }
 
     private func deleteFile(forKey key: String) -> DeleteResult {
+        Self.staticAvatarCache.removeValue(forKey: key)
         guard let url = avatarURL(forKey: key) else { return .failure }
         if !FileManager.default.fileExists(atPath: url.path) {
             return .notFound

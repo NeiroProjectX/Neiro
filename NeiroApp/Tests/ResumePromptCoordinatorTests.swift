@@ -124,6 +124,19 @@ final class ResumePromptCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.shouldPrompt(workID: 12, trackHash: "track", position: 120))
     }
 
+    func testDistinctScopeKeysIsolateResumeSuppressionForSameWorkID() async {
+        let coordinator = ResumePromptCoordinator()
+        await coordinator.requestPrompt(
+            scopeKey: "selfhosted_A",
+            workID: 12,
+            isEligible: { true },
+            fetchCheckpoint: { self.checkpoint() },
+            present: { _ in true }
+        )
+        XCTAssertFalse(coordinator.shouldPrompt(scopeKey: "selfhosted_A", workID: 12, trackHash: "track", position: 105))
+        XCTAssertTrue(coordinator.shouldPrompt(scopeKey: "selfhosted_B", workID: 12, trackHash: "track", position: 105))
+    }
+
     func testDismissingOwnedPromptDoesNotDismissReplacementPanel() {
         let panel = FloatingPanelCoordinator()
         panel.present(Text("resume"))

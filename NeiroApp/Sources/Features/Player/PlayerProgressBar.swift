@@ -15,6 +15,7 @@ struct PlayerProgressBar: View {
     @State private var dragProgress: Double?
     @State private var isScrubbing = false
     @State private var scrubSession = TimelineScrubSession()
+    @State private var smoothedProgress: Double = 0
 
     private let tapTolerance: CGFloat = 4
     private let verticalDismissTolerance: CGFloat = 12
@@ -33,7 +34,7 @@ struct PlayerProgressBar: View {
     }
 
     private var currentProgress: Double {
-        min(max(0, dragProgress ?? progress), 1)
+        min(max(0, dragProgress ?? smoothedProgress), 1)
     }
 
     /// 缓冲层颜色，固定采用独立中性灰。
@@ -48,33 +49,43 @@ struct PlayerProgressBar: View {
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
+            let barHeight: CGFloat = 4
             let fillWidth = max(0, w * currentProgress)
+            let pillFillWidth = PillProgressTrackGeometry.clampedWidth(
+                rawWidth: fillWidth, trackWidth: w, trackHeight: barHeight
+            )
             // 缓冲不会落后于已播放位置。
             let buffered = min(max(bufferedProgress, currentProgress), 1)
-            let bufferedWidth = max(0, w * buffered)
+            let pillBufferedWidth = PillProgressTrackGeometry.clampedWidth(
+                rawWidth: max(0, w * buffered), trackWidth: w, trackHeight: barHeight
+            )
             ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(NeiroTheme.mediaPrimary.opacity(colorScheme == .dark ? 0.24 : 0.45))
-                    .frame(height: 4)
-                // 缓冲层：介于底轨与已播放之间。
-                if bufferedWidth > fillWidth {
-                    Capsule()
-                        .fill(bufferColor)
-                        .frame(width: bufferedWidth, height: 4)
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: barHeight / 2, style: .continuous)
+                        .fill(NeiroTheme.mediaPrimary.opacity(colorScheme == .dark ? 0.24 : 0.45))
+                        .frame(height: barHeight)
+                    // 缓冲层：介于底轨与已播放之间。
+                    if pillBufferedWidth > pillFillWidth {
+                        RoundedRectangle(cornerRadius: barHeight / 2, style: .continuous)
+                            .fill(bufferColor)
+                            .frame(width: pillBufferedWidth, height: barHeight)
+                    }
+                    // 已播放层：整条宽度铺设渐变并按已播放进度裁切圆角端帽。
+                    if pillFillWidth > 0 {
+                        playedFill
+                            .frame(width: w, height: barHeight)
+                            .mask(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: barHeight / 2, style: .continuous)
+                                    .frame(width: pillFillWidth, height: barHeight)
+                            }
+                    }
                 }
-                // 已播放层：整条宽度铺设渐变并按已播放进度裁切遮罩。
-                if fillWidth > 0 {
-                    playedFill
-                        .frame(width: w, height: 4)
-                        .mask(alignment: .leading) {
-                            Capsule().frame(width: fillWidth, height: 4)
-                        }
-                }
+                .clipShape(RoundedRectangle(cornerRadius: barHeight / 2, style: .continuous))
                 Circle()
                     .fill(tint)
                     .overlay(Circle().strokeBorder(NeiroTheme.background, lineWidth: 1))
                     .frame(width: 12, height: 12)
-                    .offset(x: max(0, fillWidth - 6))
+                    .offset(x: min(max(0, w - 12), max(0, fillWidth - 6)))
             }
             .contentShape(Rectangle())
             // 捕获进度条水平拖拽与定位，支持垂直偏离轨道切入 0.5x / 0.25x 精细微调。
@@ -83,6 +94,25 @@ struct PlayerProgressBar: View {
                     .onChanged { value in handleDragChanged(value, width: w) }
                     .onEnded { value in handleDragEnded(value, width: w) }
             )
+            .onAppear {
+                snapSmoothedProgress(to: progress)
+            }
+            .onChange(of: progress) { _, newValue in
+                let clamped = min(max(0, newValue), 1)
+                if isScrubbing || dragProgress != nil {
+                    snapSmoothedProgress(to: clamped)
+                } else if PillProgressTrackGeometry.isSmallContinuousAdvance(from: smoothedProgress, to: clamped, duration: nil) {
+                    withAnimation(.linear(duration: 0.48)) {
+                        smoothedProgress = clamped
+                    }
+                } else {
+                    snapSmoothedProgress(to: clamped)
+                }
+            }
+            .onChange(of: dragProgress) { _, newDrag in
+                guard let newDrag else { return }
+                snapSmoothedProgress(to: newDrag)
+            }
             .onDisappear {
                 isScrubbing = false
                 dragProgress = nil
@@ -92,6 +122,15 @@ struct PlayerProgressBar: View {
         }
         // 限制 GeometryReader 的高度，避免其占用父 VStack 的全部剩余空间。
         .frame(height: 22)
+    }
+
+    private func snapSmoothedProgress(to target: Double) {
+        let clamped = min(max(0, target), 1)
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            smoothedProgress = clamped
+        }
     }
 
     private func handleDragChanged(_ value: DragGesture.Value, width: CGFloat) {

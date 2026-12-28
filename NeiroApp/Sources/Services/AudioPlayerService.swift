@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import Darwin
 import MediaPlayer
 import Observation
 import SwiftUI
@@ -286,22 +287,36 @@ final class AudioPlayerService {
         updateSystemPlaybackSnapshot()
     }
 
-    /// 由 `loadedTimeRanges` 取最后一段的终点，换算成进度比例供进度条画缓冲层。
-    /// 时长未知或没有可播放区间时归 0（界面据此不画缓冲层）。
+    /// 根据当前位置筛选匹配的 `loadedTimeRanges` 缓冲终点并归一化为进度比例；
+    /// 时长未知或目标位置尚未命中有效已缓冲区间时归 0。
+    static func bufferedProgress(for ranges: [CMTimeRange], currentTime: Double, duration: Double) -> Double {
+        guard duration.isFinite, duration > 0, currentTime.isFinite else { return 0 }
+        let valid = ranges.compactMap { range -> (start: Double, end: Double)? in
+            let start = range.start.seconds
+            let length = range.duration.seconds
+            guard start.isFinite, length.isFinite, length > 0 else { return nil }
+            return (start, start + length)
+        }
+        guard let covering = valid
+            .filter({ $0.start <= currentTime + 0.5 && $0.end >= currentTime })
+            .max(by: { $0.end < $1.end }) else {
+            return 0
+        }
+        return min(max(covering.end / duration, 0), 1)
+    }
+
+    /// 由当前正在播放/定位的目标位置所在区间刷新缓冲进度比例。
     private func updateBufferedProgress() {
         guard duration.isFinite, duration > 0,
-              let item = player.currentItem,
-              let last = item.loadedTimeRanges.last else {
+              let item = player.currentItem else {
             if bufferedProgress != 0 { bufferedProgress = 0 }
             return
         }
-        let buffered = last.timeRangeValue
-        let end = (buffered.start + buffered.duration).seconds
-        guard end.isFinite, end > 0 else {
-            if bufferedProgress != 0 { bufferedProgress = 0 }
-            return
-        }
-        let ratio = min(max(end / duration, 0), 1)
+        let ratio = Self.bufferedProgress(
+            for: item.loadedTimeRanges.map(\.timeRangeValue),
+            currentTime: position,
+            duration: duration
+        )
         if abs(ratio - bufferedProgress) > 0.001 { bufferedProgress = ratio }
     }
 
@@ -532,7 +547,7 @@ final class AudioPlayerService {
                 endMs: abLoopSlice?.endMs ?? -1,
                 active: abLoopActive),
               let slice = abLoopSlice else { return }
-        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        let nowMs = Self.continuousUptimeMs()
         let input = SliceLoopInput(
             sliceModeEnabled: true,
             userScrubbing: abLoopUserScrubbing,
@@ -549,7 +564,7 @@ final class AudioPlayerService {
     /// 在 seek 或拖动提交后校准循环，不依赖周期观察器；端点拖动使用播放器实时时间。
     private func calibrateABLoopAfterSeek(positionMs: Int64? = nil) {
         guard abLoopActive, !abLoopUserScrubbing, let slice = abLoopSlice else { return }
-        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        let nowMs = Self.continuousUptimeMs()
         let input = SliceLoopInput(
             sliceModeEnabled: true,
             userScrubbing: false,
@@ -747,10 +762,66 @@ final class AudioPlayerService {
     var checkpointStore: PlaybackCheckpointStore?
     /// 持久化协调器；未注入时不发送历史、session 或断点事件。播放器仅发送不可变快照。
     var persistenceCoordinator: PlaybackPersistenceCoordinator?
+    /// 持久化修订号分配器（供跨站隔离容器共享单调修订空间）。
+    @ObservationIgnored var persistenceRevisionAllocator: PersistentRevisionAllocator?
+    /// 测试可覆盖作用域数据库路径解析，默认使用 AccountStorageScope 标准目录。
+    @ObservationIgnored var scopeStoreURLProvider: (String?) -> URL? = { AccountStorageScope.playbackStoreURL(forAccountKey: $0) }
+    enum StorageSwitchReleaseTarget: Sendable, Equatable {
+        case none
+        case scope(String?)
+    }
+
+    private struct PendingScopeSwitchHandoff: Sendable {
+        let originScopeToken: String
+        let trackID: String
+        let subjectTrack: AudioTrack
+        let handoff: PlaybackPersistenceCoordinator.ActiveSessionHandoff
+    }
+
+    @ObservationIgnored private var didBindMountedStorageScope = false
+    @ObservationIgnored private var isSuspendingPersistenceForScopeSwitch = false
+    @ObservationIgnored private var mountedStorageScopeKey: String?
+    @ObservationIgnored private var mountedOfficialAccountKey: String?
+    @ObservationIgnored private var mountedPersistenceStore: PlaybackPersistenceStore?
+    @ObservationIgnored private var mountedCheckpointStore: PlaybackCheckpointStore?
+    @ObservationIgnored private var auxiliaryPersistenceEntries: [String: AuxiliaryPersistenceEntry] = [:]
+    @ObservationIgnored private var pendingScopeSwitchHandoff: PendingScopeSwitchHandoff?
+    @ObservationIgnored private var suspendedScopeSwitchEvents: [(event: PlaybackCoordinatorEvent, track: AudioTrack?)] = []
+
+    @MainActor
+    private final class AuxiliaryPersistenceEntry {
+        let scopeToken: String
+        let rawAccountKey: String?
+        let selfHostedServerID: UUID?
+        let store: PlaybackPersistenceStore
+        let checkpointStore: PlaybackCheckpointStore
+        let coordinator: PlaybackPersistenceCoordinator
+        var pendingTask: Task<Void, Never>?
+
+        init(
+            scopeToken: String,
+            rawAccountKey: String?,
+            selfHostedServerID: UUID?,
+            store: PlaybackPersistenceStore,
+            checkpointStore: PlaybackCheckpointStore,
+            coordinator: PlaybackPersistenceCoordinator
+        ) {
+            self.scopeToken = scopeToken
+            self.rawAccountKey = rawAccountKey
+            self.selfHostedServerID = selfHostedServerID
+            self.store = store
+            self.checkpointStore = checkpointStore
+            self.coordinator = coordinator
+        }
+    }
     /// 切轨时递增，丢弃旧 item 的异步回调。
     private(set) var playbackGeneration = 0
+    /// 曲目自然完播时递增，供详情与目录视图及时刷新「已听完」标记（含单曲循环）。
+    private(set) var completedTrackRevision = 0
     /// 隐私清理只隔离持久化事件，不作废正在准备/定位的音频 item。
     @ObservationIgnored private var persistenceGeneration = 0
+    /// 记录直接视频播放器当前接管的持久化会话，避免与后台暂停中的音频轨道互相覆盖。
+    @ObservationIgnored private var activeDirectVideoSession: (generation: Int, track: AudioTrack, position: Double, duration: Double, isPlaying: Bool)? = nil
     /// 切轨时递增，防止迟到的封面覆盖新曲。
     private var artworkGeneration = 0
     @ObservationIgnored private var artworkTask: Task<Void, Never>?
@@ -775,6 +846,16 @@ final class AudioPlayerService {
 #endif
     /// 基于单调时钟的周期 tick 节流基准，避免系统时间调整影响间隔。
     @ObservationIgnored private var lastPersistenceTickTimeMs: Int64 = 0
+    /// 外源与自建文件树本地收听追踪基准（与主站协调器完全隔离）。
+    @ObservationIgnored private var externalTrackingLastUptimeMs: Int64 = 0
+    @ObservationIgnored private var externalTrackedTrackID: String?
+    /// 跨过继续收听 5 秒门槛后已刷过一次即时入账的曲目 ID，避免前 15 秒等待导致列表漏同步。
+    @ObservationIgnored private var eligibilityFlushedTrackID: String?
+
+    /// 锁屏熄屏期间系统仍持续递增的单调时钟（毫秒），避免休眠期停表导致计时偏差。
+    private static func continuousUptimeMs() -> Int64 {
+        Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000)
+    }
     /// stop 后重播创建新 session；暂停恢复则复用当前 session 并重置基准。
     @ObservationIgnored private var persistenceNeedsRestartAfterStop = false
     /// 协调系统音频中断、路由变化和媒体服务重置；适配器弱引用本服务。
@@ -911,21 +992,25 @@ final class AudioPlayerService {
         ) { [weak self] time in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                guard self.player.currentItem != nil, !self.isPreparingExternalAudioEffects,
-                      self.pendingSeek == nil, self.mediaResetPendingSeek == nil,
-                      self.pendingPlaybackSeekRevision == nil else { return }
-                let seconds = time.seconds
-                // 看门狗刚释放门禁时播放器时间仍是定位前的旧值，不能用它覆盖 position。
-                guard let resolved = self.resolvedPeriodicTime(seconds) else { return }
-                self.updatePositionTracking(resolved)
-                self.updateBufferedProgress()
-                self.updateNowPlayingInfoProgress()
-                self.checkSleepDeadline()
-                self.updateSleepFadeout()
-                self.maybePeriodicCheckpoint()
-                self.maybeClearNearEndCheckpoint()
-                self.maybeTriggerGaplessPreload()
-                self.maybePeriodicPersistenceTick()
+                guard self.player.currentItem != nil else { return }
+                let allowPositionUpdate = !self.isPreparingExternalAudioEffects
+                    && self.pendingSeek == nil
+                    && self.mediaResetPendingSeek == nil
+                    && self.pendingPlaybackSeekRevision == nil
+                if allowPositionUpdate {
+                    let seconds = time.seconds
+                    // 看门狗刚释放门禁时播放器时间仍是定位前的旧值，不能用它覆盖 position。
+                    guard let resolved = self.resolvedPeriodicTime(seconds) else { return }
+                    self.updatePositionTracking(resolved)
+                    self.updateBufferedProgress()
+                    self.updateNowPlayingInfoProgress()
+                    self.checkSleepDeadline()
+                    self.updateSleepFadeout()
+                    self.maybePeriodicCheckpoint()
+                    self.maybeClearNearEndCheckpoint()
+                    self.maybeTriggerGaplessPreload()
+                }
+                self.maybePeriodicPersistenceTick(allowsEligibilityFlush: allowPositionUpdate)
             }
         }
 
@@ -1204,6 +1289,7 @@ final class AudioPlayerService {
         wantsToPlay = true
         let action = PersistenceResumeAction.resolve(isPlaying: isPlaying, wasStopped: persistenceNeedsRestartAfterStop)
         if action == .none { return true }
+        activeDirectVideoSession = nil
         // 仅自定义 loader 消费缓存，因此恢复流式播放时重新保护当前 key。
         if audioResourceLoader != nil {
             migrateAudioCacheProtection(to: currentTrack.flatMap { AudioCacheKey(track: $0) })
@@ -1225,7 +1311,7 @@ final class AudioPlayerService {
                 sendPersistenceEvent(.started(snap))
             }
             persistenceNeedsRestartAfterStop = false
-            lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+            lastPersistenceTickTimeMs = Self.continuousUptimeMs()
         case .baselineReset:
             // 真实 .playing 到达时重置基准，不能把异步音轨准备/缓冲时间计入收听。
             break
@@ -1244,6 +1330,7 @@ final class AudioPlayerService {
         saveCurrentCheckpointIfAny()
         saveStandbySnapshot()
         let wasPlaying = isPlaying
+        flushExternalOrFileTreePlayback(wasPlayingInterval: wasPlaying, willContinuePlaying: false)
         player.pause()
         isPlaying = false
         wantsToPlay = false
@@ -1292,8 +1379,13 @@ final class AudioPlayerService {
         let item = player.currentItem
         let sliceAtSeekStart = abLoopSlice
         // Seek 前结算当前播放时长，避免跳转丢失末段时间。
-        if isPlaying, let preSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
-            sendPersistenceEvent(.tick(preSnap))
+        if isPlaying {
+            if source != .restoration {
+                flushExternalOrFileTreePlayback(wasPlayingInterval: true, willContinuePlaying: true)
+            }
+            if let preSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+                sendPersistenceEvent(.tick(preSnap))
+            }
         }
         var clamped = max(0, min(target, duration.isFinite && duration > 0 ? duration : target))
         if let slice = abLoopSlice, abLoopActive {
@@ -1305,6 +1397,7 @@ final class AudioPlayerService {
             pendingSeek = clamped
         }
         updatePositionTracking(clamped)
+        updateBufferedProgress()
         // Seek 后边界观察器不会补发当前位置，因此显式通知监听器刷新歌词。
         notifyPiPLyricPositionListeners(clamped)
         let time = CMTime(seconds: clamped, preferredTimescale: 600)
@@ -1331,6 +1424,9 @@ final class AudioPlayerService {
             didClearNearEnd = false
             lastCheckpointPosition = clamped
             lastCheckpointTime = Date()
+        }
+        if clamped < ResumeEligibilityPolicy.minPosition {
+            eligibilityFlushedTrackID = nil
         }
         if duration <= 0 || (duration - clamped >= 20) {
             discardStandbyPreload()
@@ -1569,6 +1665,7 @@ final class AudioPlayerService {
 
     private func pauseForSpeakerGuard(triggerNotice: Bool) {
         let wasPlaying = isPlaying
+        flushExternalOrFileTreePlayback(wasPlayingInterval: wasPlaying, willContinuePlaying: false)
         cancelPendingRecovery(.reset)
         player.pause()
         isPlaying = false
@@ -1682,6 +1779,7 @@ final class AudioPlayerService {
         cancelPendingRecovery(.reset)
         saveCurrentCheckpointIfAny()
         let wasPlaying = isPlaying
+        flushExternalOrFileTreePlayback(wasPlayingInterval: wasPlaying, willContinuePlaying: false)
         // 在归零前捕获旧位置，结算停止前的末段时长。
         if let snap = makePersistenceSnapshot(isActuallyPlaying: wasPlaying) {
             sendPersistenceEvent(.stopped(snap))
@@ -1690,6 +1788,7 @@ final class AudioPlayerService {
         cancelSleepTimer()
         isPlaying = false
         wantsToPlay = false
+        eligibilityFlushedTrackID = nil
         updatePositionTracking(0)
         // stop 保留 item 和 loader，可能继续预缓冲，因此继续保护缓存；资源释放时才解除保护。
         notifyPiPLyricPositionListeners(0)
@@ -1729,7 +1828,9 @@ final class AudioPlayerService {
         stallRebuildCount = 0
         cancelPendingRecovery(.cancel)
         saveCurrentCheckpointIfAny()
-        let wasPlaying = isPlaying
+        let wasPlaying = self.isPlaying
+        activeDirectVideoSession = nil
+        flushExternalOrFileTreePlayback(wasPlayingInterval: wasPlaying, willContinuePlaying: false)
         // 清空当前曲目之前先捕获旧轨道状态。
         if !sentTerminalPersistenceEvent, let snap = makePersistenceSnapshot(isActuallyPlaying: wasPlaying) {
             sendPersistenceEvent(.stopped(snap))
@@ -1741,6 +1842,7 @@ final class AudioPlayerService {
         queue = []
         migrateAudioCacheProtection(to: nil)
         currentTrack = nil
+        eligibilityFlushedTrackID = nil
         NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
         currentIndex = 0
         duration = 0
@@ -1875,7 +1977,9 @@ final class AudioPlayerService {
             return false
         case .stop:
             if context == .naturalTrackEnd, let snapshot = makePersistenceSnapshot(isActuallyPlaying: true) {
+                flushExternalOrFileTreePlayback(wasPlayingInterval: true, willContinuePlaying: false, completed: true)
                 sendPersistenceEvent(.trackEnded(snapshot))
+                completedTrackRevision &+= 1
             }
             guard context == .playback else {
                 stopPlayback(sentTerminalPersistenceEvent: context != .playback)
@@ -1890,6 +1994,7 @@ final class AudioPlayerService {
     /// 发送 `.stopped` 关闭本次会话并置位 `persistenceNeedsRestartAfterStop`，确保下次恢复时
     /// 通过 `PersistenceResumeAction.resolve`（位于 `resumePlayback(fromInterruption:)`）重新发送 `.started`。
     private func pauseForSleepTimerExpiry() {
+        flushExternalOrFileTreePlayback(wasPlayingInterval: isPlaying, willContinuePlaying: false)
         saveCurrentCheckpointIfAny()
         let wasPlaying = isPlaying
         player.pause()
@@ -2000,37 +2105,607 @@ final class AudioPlayerService {
 
     // MARK: - 播放持久化事件
 
-    /// 在事件发生时构造不可变快照；单调时间用于计算播放时长，日历时间仅用于统计日期。
-    /// Flush 事件传入事件前的播放状态，以便结算末段时长。
-    private func makePersistenceSnapshot(isActuallyPlaying: Bool) -> PlaybackPlayerSnapshot? {
-        // 主站、本地导入作品以及具备真实 RJ/VJ/BJ 番号的自建作品写入断点续听；目录树轨与自建无番号条目不持久化。
-        guard let track = currentTrack,
-              track.supportsResumeHistoryPersistence,
-              let workID = track.workId else { return nil }
-        return PlaybackPlayerSnapshot(
-            generation: persistenceGeneration,
-            workID: workID,
-            trackID: track.id,
-            trackHash: track.hash,
-            trackTitle: track.title,
-            workTitle: track.album ?? "",
-            circleName: track.artist ?? "",
-            sourceID: track.sourceId ?? "",
-            artworkURL: track.artworkUrl ?? "",
-            isActuallyPlaying: isActuallyPlaying,
-            position: position,
-            duration: duration,
-            monotonicUptimeMs: Int64(ProcessInfo.processInfo.systemUptime * 1000),
-            wallDate: Date(),
-            queueIndex: currentIndex,
-            queueCount: queue.count,
-            speed: speed,
-            persistsSession: track.mediaRoute.persistsListeningHistory)
+    private func resolvedSelfHostedServerID(for track: AudioTrack) -> UUID? {
+        guard track.mediaRoute.isSelfHosted else { return nil }
+        if let explicitID = track.selfHostedServerID {
+            return explicitID
+        }
+        if let matched = track.streamUrl.flatMap(URL.init(string:)).flatMap({
+            SelfHostedServerStore.shared.routeOverride(forURL: $0)?.serverID
+        }) {
+            return matched
+        }
+        if let matchedArt = track.artworkUrl.flatMap(URL.init(string:)).flatMap({
+            SelfHostedServerStore.shared.routeOverride(forURL: $0)?.serverID
+        }) {
+            return matchedArt
+        }
+        if let cat = track.subtitleContext?.catalogueID,
+           cat.hasPrefix("selfhosted_"),
+           let uuid = UUID(uuidString: String(cat.dropFirst("selfhosted_".count))) {
+            return uuid
+        }
+        return SelfHostedServerStore.shared.activeServer?.id
     }
 
-    /// 按提交顺序串行发送事件，并固定使用入队时的协调器实例。
-    /// 固定实例可防止协调器替换后，旧事件误投给新实例；持久化失败不会阻塞播放。
-    private func sendPersistenceEvent(_ event: PlaybackCoordinatorEvent) {
+    private func resolvedSelfHostedDirectoryIdentity(for track: AudioTrack) -> (serverID: UUID, rawWorkKey: String, identityKey: String, groupWorkID: Int)? {
+        guard track.mediaRoute.isSelfHosted else { return nil }
+        guard let serverID = resolvedSelfHostedServerID(for: track) else { return nil }
+        let scope: ExternalLibraryScope = .selfHosted(serverID)
+        let rawWorkKey = track.selfHostedDirectoryKey
+            ?? track.workId.flatMap { $0 > 0 ? String($0) : nil }
+            ?? track.album.flatMap {
+                let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            ?? "root"
+        let rawTrackKey = track.sourceTrackRef?.rawTrackKey ?? track.hash ?? track.streamUrl ?? track.id
+        let identityKey = ExternalPersonalLibraryStore.shared.trackIdentityKey(
+            scope: scope,
+            providerID: "selfhosted",
+            instanceID: scope.scopeKey,
+            rawWorkKey: rawWorkKey,
+            rawTrackKey: rawTrackKey
+        )
+        let groupKey = "\(scope.scopeKey)|dirgroup|\(rawWorkKey)"
+        let groupWorkID = LocalExternalWebWorkRecord.virtualWorkID(for: groupKey)
+        return (serverID, rawWorkKey, identityKey, groupWorkID)
+    }
+
+    /// 在事件发生时构造不可变快照；单调时间用于计算播放时长，日历时间仅用于统计日期。
+    /// Flush 事件传入事件前的播放状态，以便结算末段时长。
+    private func makePersistenceSnapshot(
+        isActuallyPlaying: Bool,
+        for explicitTrack: AudioTrack? = nil,
+        generationOverride: Int? = nil,
+        positionOverride: Double? = nil,
+        durationOverride: Double? = nil,
+        queueIndexOverride: Int? = nil,
+        queueCountOverride: Int? = nil
+    ) -> PlaybackPlayerSnapshot? {
+        guard let track = explicitTrack ?? currentTrack else { return nil }
+        let effectiveGeneration = generationOverride ?? persistenceGeneration
+        let effectivePosition = positionOverride ?? position
+        let effectiveDuration = durationOverride ?? duration
+        let effectiveQueueIndex = queueIndexOverride ?? currentIndex
+        let effectiveQueueCount = queueCountOverride ?? queue.count
+        let trimmedArtist = track.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let selfHostedCircleFallback: String = {
+            if !trimmedArtist.isEmpty { return trimmedArtist }
+            guard track.mediaRoute.isSelfHosted, track.supportsResumeHistoryPersistence else { return "" }
+            let joinedVAs = (track.voiceActors ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " / ")
+            return joinedVAs
+        }()
+        if track.supportsResumeHistoryPersistence, let workID = track.workId {
+            return PlaybackPlayerSnapshot(
+                generation: effectiveGeneration,
+                workID: workID,
+                trackID: track.id,
+                trackHash: track.hash,
+                trackTitle: track.title,
+                workTitle: track.album ?? "",
+                circleName: selfHostedCircleFallback,
+                sourceID: track.sourceId ?? "",
+                artworkURL: track.artworkUrl ?? "",
+                isActuallyPlaying: isActuallyPlaying,
+                position: effectivePosition,
+                duration: effectiveDuration,
+                monotonicUptimeMs: Self.continuousUptimeMs(),
+                wallDate: Date(),
+                queueIndex: effectiveQueueIndex,
+                queueCount: effectiveQueueCount,
+                speed: speed,
+                persistsSession: track.mediaRoute.persistsListeningHistory,
+                persistsHistory: true
+            )
+        }
+        if track.mediaRoute.isSelfHosted,
+           track.mediaRoute.persistsListeningHistory,
+           let dirIdentity = resolvedSelfHostedDirectoryIdentity(for: track) {
+            // 自建目录单曲与无正式番号条目按所属目录共享虚拟作品 ID 写入收听会话，音轨级身份仍以 `trackHash` 区分。
+            return PlaybackPlayerSnapshot(
+                generation: effectiveGeneration,
+                workID: dirIdentity.groupWorkID,
+                trackID: track.id,
+                trackHash: dirIdentity.identityKey,
+                trackTitle: track.title,
+                workTitle: track.album.flatMap {
+                    let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return t.isEmpty ? nil : t
+                } ?? track.title,
+                circleName: trimmedArtist,
+                sourceID: "",
+                artworkURL: track.artworkUrl ?? "",
+                isActuallyPlaying: isActuallyPlaying,
+                position: effectivePosition,
+                duration: effectiveDuration,
+                monotonicUptimeMs: Self.continuousUptimeMs(),
+                wallDate: Date(),
+                queueIndex: effectiveQueueIndex,
+                queueCount: effectiveQueueCount,
+                speed: speed,
+                persistsSession: true,
+                persistsHistory: false
+            )
+        }
+        return nil
+    }
+
+    // MARK: - 直接视频播放收听统计同步
+
+    @MainActor
+    func beginDirectVideoPersistence(for track: AudioTrack, position: Double, duration: Double) {
+        let handedOffFromSameAudioTrack = (currentTrack?.id == track.id)
+        if currentTrack != nil {
+            // 直接视频接管并结束时会使协调器回到 idle，后续恢复已暂停音频需重建 session。
+            persistenceNeedsRestartAfterStop = true
+        }
+        persistenceGeneration += 1
+        let gen = persistenceGeneration
+        activeDirectVideoSession = (generation: gen, track: track, position: position, duration: duration, isPlaying: true)
+        flushExternalOrFileTreePlayback(
+            for: track,
+            wasPlayingInterval: false,
+            willContinuePlaying: true,
+            startedNow: true,
+            positionOverride: position,
+            durationOverride: duration
+        )
+        if let prepSnap = makePersistenceSnapshot(
+            isActuallyPlaying: false,
+            for: track,
+            generationOverride: gen,
+            positionOverride: position,
+            durationOverride: duration,
+            queueIndexOverride: 0,
+            queueCountOverride: 1
+        ) {
+            sendPersistenceEvent(.prepared(prepSnap), for: track)
+        }
+        if let startSnap = makePersistenceSnapshot(
+            isActuallyPlaying: true,
+            for: track,
+            generationOverride: gen,
+            positionOverride: position,
+            durationOverride: duration,
+            queueIndexOverride: 0,
+            queueCountOverride: 1
+        ) {
+            sendPersistenceEvent(.started(startSnap), for: track)
+            if handedOffFromSameAudioTrack {
+                // 只听音频转回视频若复用同一会话，需推进基准跳过缓冲空档。
+                sendPersistenceEvent(.seekCommitted(startSnap), for: track)
+            }
+        }
+    }
+
+    @MainActor
+    func resumeDirectVideoPersistence(for track: AudioTrack, position: Double, duration: Double) {
+        guard var session = activeDirectVideoSession, session.track.id == track.id else { return }
+        session.position = position
+        session.duration = duration
+        session.isPlaying = true
+        activeDirectVideoSession = session
+        flushExternalOrFileTreePlayback(
+            for: track,
+            wasPlayingInterval: false,
+            willContinuePlaying: true,
+            startedNow: true,
+            positionOverride: position,
+            durationOverride: duration
+        )
+        if let snap = makePersistenceSnapshot(
+            isActuallyPlaying: false,
+            for: track,
+            generationOverride: session.generation,
+            positionOverride: position,
+            durationOverride: duration,
+            queueIndexOverride: 0,
+            queueCountOverride: 1
+        ) {
+            sendPersistenceEvent(.seekCommitted(snap), for: track)
+        }
+    }
+
+    @MainActor
+    func tickDirectVideoPersistence(for track: AudioTrack, position: Double, duration: Double) {
+        guard var session = activeDirectVideoSession, session.track.id == track.id else { return }
+        session.position = position
+        session.duration = duration
+        session.isPlaying = true
+        activeDirectVideoSession = session
+        flushExternalOrFileTreePlayback(
+            for: track,
+            wasPlayingInterval: true,
+            willContinuePlaying: true,
+            positionOverride: position,
+            durationOverride: duration
+        )
+        if let snap = makePersistenceSnapshot(
+            isActuallyPlaying: true,
+            for: track,
+            generationOverride: session.generation,
+            positionOverride: position,
+            durationOverride: duration,
+            queueIndexOverride: 0,
+            queueCountOverride: 1
+        ) {
+            sendPersistenceEvent(.tick(snap), for: track)
+        }
+    }
+
+    @MainActor
+    func pauseDirectVideoPersistence(for track: AudioTrack, wasPlaying: Bool, position: Double, duration: Double) {
+        guard var session = activeDirectVideoSession, session.track.id == track.id else { return }
+        session.position = position
+        session.duration = duration
+        session.isPlaying = false
+        activeDirectVideoSession = session
+        flushExternalOrFileTreePlayback(
+            for: track,
+            wasPlayingInterval: wasPlaying,
+            willContinuePlaying: false,
+            positionOverride: position,
+            durationOverride: duration
+        )
+        if let snap = makePersistenceSnapshot(
+            isActuallyPlaying: wasPlaying,
+            for: track,
+            generationOverride: session.generation,
+            positionOverride: position,
+            durationOverride: duration,
+            queueIndexOverride: 0,
+            queueCountOverride: 1
+        ) {
+            sendPersistenceEvent(.paused(snap), for: track)
+        }
+    }
+
+    @MainActor
+    func endDirectVideoPersistence(for track: AudioTrack, wasPlaying: Bool, completed: Bool, position: Double, duration: Double) {
+        guard let session = activeDirectVideoSession, session.track.id == track.id else { return }
+        activeDirectVideoSession = nil
+        if currentTrack != nil {
+            persistenceNeedsRestartAfterStop = true
+        }
+        flushExternalOrFileTreePlayback(
+            for: track,
+            wasPlayingInterval: wasPlaying,
+            willContinuePlaying: false,
+            completed: completed,
+            resetTrackedTrack: true,
+            positionOverride: position,
+            durationOverride: duration
+        )
+        if let snap = makePersistenceSnapshot(
+            isActuallyPlaying: wasPlaying,
+            for: track,
+            generationOverride: session.generation,
+            positionOverride: position,
+            durationOverride: duration,
+            queueIndexOverride: 0,
+            queueCountOverride: 1
+        ) {
+            sendPersistenceEvent(completed ? .trackEnded(snap) : .stopped(snap), for: track)
+        }
+    }
+
+    @MainActor
+    private func handleDirectVideoSystemEvent(
+        continuesPlaying: Bool,
+        buildEvent: (PlaybackPlayerSnapshot) -> PlaybackCoordinatorEvent
+    ) -> Bool {
+        guard var session = activeDirectVideoSession else { return false }
+        let wasPlaying = session.isPlaying
+        if !continuesPlaying {
+            session.isPlaying = false
+            activeDirectVideoSession = session
+        }
+        flushExternalOrFileTreePlayback(
+            for: session.track,
+            wasPlayingInterval: wasPlaying,
+            willContinuePlaying: continuesPlaying,
+            positionOverride: session.position,
+            durationOverride: session.duration
+        )
+        if let snap = makePersistenceSnapshot(
+            isActuallyPlaying: wasPlaying,
+            for: session.track,
+            generationOverride: session.generation,
+            positionOverride: session.position,
+            durationOverride: session.duration,
+            queueIndexOverride: 0,
+            queueCountOverride: 1
+        ) {
+            sendPersistenceEvent(buildEvent(snap), for: session.track)
+        }
+        return true
+    }
+
+    var hasBoundMountedStorageScope: Bool { didBindMountedStorageScope }
+    var hasActiveDirectVideoSession: Bool { activeDirectVideoSession != nil }
+    var mountedStorageScopeToken: String { Self.normalizedScopeToken(mountedStorageScopeKey) }
+    var mountedOfficialAccountKeyForPersistence: String? { mountedOfficialAccountKey }
+
+    static func normalizedScopeToken(_ scopeKey: String?) -> String {
+        if let scopeKey, !scopeKey.isEmpty {
+            return scopeKey
+        }
+        return AccountStorageScope.guestFolderName
+    }
+
+    func updateMountedStorageScope(
+        _ scopeKey: String?,
+        officialAccountKey: String?,
+        persistenceStore: PlaybackPersistenceStore? = nil,
+        checkpointStore: PlaybackCheckpointStore? = nil,
+        keepsSwitchSuspensionUntilSeed: Bool = false
+    ) {
+        didBindMountedStorageScope = true
+        mountedStorageScopeKey = scopeKey
+        mountedOfficialAccountKey = officialAccountKey
+        if let persistenceStore {
+            mountedPersistenceStore = persistenceStore
+        }
+        if let checkpointStore {
+            mountedCheckpointStore = checkpointStore
+        }
+        if !keepsSwitchSuspensionUntilSeed {
+            isSuspendingPersistenceForScopeSwitch = false
+            replaySuspendedScopeSwitchEventsIfNeeded()
+        }
+    }
+
+    func resumePersistenceAfterScopeSwitchIfNeeded() {
+        isSuspendingPersistenceForScopeSwitch = false
+        replaySuspendedScopeSwitchEventsIfNeeded()
+    }
+
+    @discardableResult
+    func advancePersistenceGenerationForStorageSwitch() -> Int {
+        persistenceGeneration += 1
+        if var directSession = activeDirectVideoSession, directSession.generation < persistenceGeneration {
+            directSession.generation = persistenceGeneration
+            activeDirectVideoSession = directSession
+        }
+        return persistenceGeneration
+    }
+
+    func alignPersistenceGeneration(atLeast minimumGeneration: Int) {
+        if persistenceGeneration < minimumGeneration {
+            persistenceGeneration = minimumGeneration
+        }
+        if var directSession = activeDirectVideoSession, directSession.generation < persistenceGeneration {
+            directSession.generation = persistenceGeneration
+            activeDirectVideoSession = directSession
+        }
+    }
+
+    /// 备份覆盖/合并恢复完成后同步主协调器与后台作用域的会话修订号和活跃代次，防止后续打点被视作陈旧事件丢弃。
+    func resyncPersistenceAfterBackupRestore(maxSessionRevision: Int, didOverwrite: Bool) async {
+        await waitForPendingPersistence()
+        if didOverwrite {
+            pendingScopeSwitchHandoff = nil
+            suspendedScopeSwitchEvents.removeAll()
+            let syncGeneration = advancePersistenceGenerationForStorageSwitch()
+            if let coordinator = persistenceCoordinator {
+                let actualGeneration = await coordinator.resetForAccountSwitch(
+                    initialSessionRevision: maxSessionRevision,
+                    minimumGeneration: syncGeneration
+                )
+                alignPersistenceGeneration(atLeast: actualGeneration)
+            }
+            for entry in auxiliaryPersistenceEntries.values {
+                await entry.pendingTask?.value
+                let auxMaxRev = await entry.store.maxKnownSessionRevision()
+                let auxGen = await entry.coordinator.resetForAccountSwitch(
+                    initialSessionRevision: auxMaxRev,
+                    minimumGeneration: persistenceGeneration
+                )
+                alignPersistenceGeneration(atLeast: auxGen)
+            }
+            seedPersistenceFromCurrentState()
+            if systemIntegrationEnabled && currentTrack == nil && activeDirectVideoSession == nil {
+                standbyQueueNeedsHydration = false
+                restoreStandbyTrackIfNeeded()
+            }
+        } else {
+            if let coordinator = persistenceCoordinator {
+                await coordinator.syncInitialSessionRevision(maxSessionRevision)
+            }
+            for entry in auxiliaryPersistenceEntries.values {
+                await entry.pendingTask?.value
+                let auxMaxRev = await entry.store.maxKnownSessionRevision()
+                await entry.coordinator.syncInitialSessionRevision(auxMaxRev)
+            }
+        }
+    }
+
+    private func replaySuspendedScopeSwitchEventsIfNeeded() {
+        guard !isSuspendingPersistenceForScopeSwitch, !suspendedScopeSwitchEvents.isEmpty else { return }
+        let pending = suspendedScopeSwitchEvents
+        suspendedScopeSwitchEvents.removeAll()
+        let floorGen = persistenceGeneration
+        for item in pending {
+            let aligned = item.event.snapshot.generation < floorGen
+                ? item.event.withGeneration(floorGen)
+                : item.event
+            sendPersistenceEvent(aligned, for: item.track)
+        }
+    }
+
+    func hasOpenAuxiliaryPersistenceScope(_ scopeKey: String?) -> Bool {
+        auxiliaryPersistenceEntries[Self.normalizedScopeToken(scopeKey)] != nil
+    }
+
+    func releaseAuxiliaryPersistenceScope(_ scopeKey: String?, refreshTotals: Bool = true) async {
+        let token = Self.normalizedScopeToken(scopeKey)
+        guard let entry = auxiliaryPersistenceEntries.removeValue(forKey: token) else { return }
+        await entry.pendingTask?.value
+        if refreshTotals, let serverID = entry.selfHostedServerID {
+            let seconds = await entry.store.totalListeningSeconds()
+            SelfHostedServerStore.shared.updateListeningSeconds(seconds, forServerID: serverID)
+        }
+        await entry.store.switchContainer(nil, failureReason: nil)
+        await entry.checkpointStore.switchContainer(nil)
+    }
+
+    func releaseAllAuxiliaryPersistenceScopes(refreshTotals: Bool = true) async {
+        for key in Array(auxiliaryPersistenceEntries.keys) {
+            await releaseAuxiliaryPersistenceScope(key, refreshTotals: refreshTotals)
+        }
+    }
+
+    private func resolvedPersistenceOriginScope(for track: AudioTrack?) -> (rawKey: String?, serverID: UUID?)? {
+        guard didBindMountedStorageScope else {
+            return (mountedStorageScopeKey, nil)
+        }
+        guard let track else {
+            return (mountedStorageScopeKey, nil)
+        }
+        if track.mediaRoute.isExternal || track.mediaRoute.isLocal {
+            return (mountedStorageScopeKey, nil)
+        }
+        if track.mediaRoute.isSelfHosted {
+            guard let serverID = resolvedSelfHostedServerID(for: track),
+                  let server = SelfHostedServerStore.shared.server(forID: serverID) else {
+                return nil
+            }
+            return (server.storageAccountKey, serverID)
+        }
+        return (mountedOfficialAccountKey, nil)
+    }
+
+    private func obtainAuxiliaryPersistenceEntry(
+        rawAccountKey: String?,
+        selfHostedServerID: UUID?,
+        excludingSessionIDs: Set<String> = []
+    ) -> AuxiliaryPersistenceEntry? {
+        let token = Self.normalizedScopeToken(rawAccountKey)
+        if let existing = auxiliaryPersistenceEntries[token] {
+            return existing
+        }
+        guard let storeURL = scopeStoreURLProvider(rawAccountKey) else { return nil }
+        let bootstrap = PlaybackContainerBootstrap.make(url: storeURL)
+        let store = PlaybackPersistenceStore(container: bootstrap.container)
+        let failureDiagnostic = bootstrap.failureDiagnostic
+        let cpStore = PlaybackCheckpointStore(container: bootstrap.container, writer: store)
+        let allocator = persistenceRevisionAllocator ?? PersistentRevisionAllocator(suiteName: "neiro.p4b0.revision")
+        let coordinator = PlaybackPersistenceCoordinator(
+            store: store,
+            checkpointStore: cpStore,
+            revisionAllocator: allocator,
+            initialSessionRevision: 0
+        )
+        let entry = AuxiliaryPersistenceEntry(
+            scopeToken: token,
+            rawAccountKey: rawAccountKey,
+            selfHostedServerID: selfHostedServerID,
+            store: store,
+            checkpointStore: cpStore,
+            coordinator: coordinator
+        )
+        let protectedSessionIDs = excludingSessionIDs
+        entry.pendingTask = Task {
+            await store.reportContainerFailure(failureDiagnostic)
+            let maxRev = await store.maxKnownSessionRevision()
+            await coordinator.syncInitialSessionRevision(maxRev)
+            _ = await coordinator.recoverActiveSessions(now: Date(), excludingSessionIDs: protectedSessionIDs)
+        }
+        auxiliaryPersistenceEntries[token] = entry
+        return entry
+    }
+
+    private func enqueueImportActiveSessionHandoff(
+        _ handoff: PlaybackPersistenceCoordinator.ActiveSessionHandoff,
+        generation: Int,
+        for explicitTrack: AudioTrack,
+        excludingSessionIDs: Set<String>
+    ) -> Bool {
+        if didBindMountedStorageScope, let resolvedScope = resolvedPersistenceOriginScope(for: explicitTrack) {
+            let targetToken = Self.normalizedScopeToken(resolvedScope.rawKey)
+            let mountedToken = Self.normalizedScopeToken(mountedStorageScopeKey)
+            if targetToken != mountedToken {
+                guard let entry = obtainAuxiliaryPersistenceEntry(
+                    rawAccountKey: resolvedScope.rawKey,
+                    selfHostedServerID: resolvedScope.serverID,
+                    excludingSessionIDs: excludingSessionIDs
+                ) else { return false }
+                let prev = entry.pendingTask
+                let task = Task { [weak entry] in
+                    if let prev { _ = await prev.value }
+                    guard let entry else { return }
+                    await entry.coordinator.importActiveSessionHandoff(handoff, minimumGeneration: generation)
+                }
+                entry.pendingTask = task
+                return true
+            }
+        } else if didBindMountedStorageScope, explicitTrack.mediaRoute.isSelfHosted {
+            return false
+        }
+
+        guard let coordinator = persistenceCoordinator else { return false }
+        let prev = pendingPersistenceTask
+        let task = Task {
+            if let prev { _ = await prev.value }
+            await coordinator.importActiveSessionHandoff(handoff, minimumGeneration: generation)
+        }
+        pendingPersistenceTask = task
+        return true
+    }
+
+    private func shouldRefreshSelfHostedTotalSeconds(for event: PlaybackCoordinatorEvent) -> Bool {
+        switch event {
+        case .tick, .paused, .stopped, .trackWillChange, .trackEnded, .background, .interruption, .routeChange:
+            return true
+        case .prepared, .started, .seekCommitted:
+            return false
+        }
+    }
+
+    /// 按提交顺序串行发送事件，并按音轨所属来源自动路由至对应的持久化协调器，
+    /// 确保跨站浏览期间收听记录与完播标记仍准确落盘到作品原属网站的数据空间。
+    private func sendPersistenceEvent(_ event: PlaybackCoordinatorEvent, for explicitTrack: AudioTrack? = nil) {
+        if isSuspendingPersistenceForScopeSwitch {
+            suspendedScopeSwitchEvents.append((event: event, track: explicitTrack ?? currentTrack))
+            return
+        }
+        let targetTrack = explicitTrack ?? currentTrack
+        if didBindMountedStorageScope, let resolvedScope = resolvedPersistenceOriginScope(for: targetTrack) {
+            let targetToken = Self.normalizedScopeToken(resolvedScope.rawKey)
+            let mountedToken = Self.normalizedScopeToken(mountedStorageScopeKey)
+            if targetToken != mountedToken {
+                guard let entry = obtainAuxiliaryPersistenceEntry(
+                    rawAccountKey: resolvedScope.rawKey,
+                    selfHostedServerID: resolvedScope.serverID
+                ) else { return }
+#if DEBUG
+                persistenceEventObserver?(event)
+#endif
+                let refreshTotals = resolvedScope.serverID != nil && shouldRefreshSelfHostedTotalSeconds(for: event)
+                let prev = entry.pendingTask
+                let task = Task { [weak self, weak entry] in
+                    if let prev { _ = await prev.value }
+                    guard let entry else { return }
+                    let outcome = await entry.coordinator.apply(event)
+                    if refreshTotals, let serverID = entry.selfHostedServerID {
+                        let seconds = await entry.store.totalListeningSeconds()
+                        SelfHostedServerStore.shared.updateListeningSeconds(seconds, forServerID: serverID)
+                    }
+                    guard !outcome.dropped, !outcome.isAllStoresSuccessful else { return }
+                    self?.lastPersistenceFailure = outcome
+                    self?.persistenceFailureCount &+= 1
+                }
+                entry.pendingTask = task
+                return
+            }
+        } else if didBindMountedStorageScope, targetTrack?.mediaRoute.isSelfHosted == true {
+            return
+        }
+
         guard let coordinator = persistenceCoordinator else { return }
 #if DEBUG
         persistenceEventObserver?(event)
@@ -2049,14 +2724,184 @@ final class AudioPlayerService {
     /// 等待已提交的持久化事件，供应用生命周期收尾与集成验证使用。
     func waitForPendingPersistence() async {
         await pendingPersistenceTask?.value
+        for entry in auxiliaryPersistenceEntries.values {
+            await entry.pendingTask?.value
+        }
     }
 
-    /// 复用周期位置观察器，每 15 秒发送一次播放 tick；单调时钟避免系统时间调整影响节流与时长计算。
-    private func maybePeriodicPersistenceTick() {
-        guard isPlaying else { return }
-        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
-        guard nowMs - lastPersistenceTickTimeMs >= 15_000 else { return }
+    /// 查询指定隔离作用域中指定作品的「已听完」音轨集合（用于跨站回看作品详情）。
+    func fetchListenedTrackHashes(workID: Int, forScopeKey scopeKey: String?) async -> Set<String> {
+        let token = Self.normalizedScopeToken(scopeKey)
+        if didBindMountedStorageScope, token == mountedStorageScopeToken {
+            await pendingPersistenceTask?.value
+            if let mountedPersistenceStore {
+                return await mountedPersistenceStore.fetchListenedTrackHashes(workID: workID)
+            }
+            return []
+        }
+        if let entry = auxiliaryPersistenceEntries[token] {
+            await entry.pendingTask?.value
+            return await entry.store.fetchListenedTrackHashes(workID: workID)
+        }
+        guard let url = scopeStoreURLProvider(scopeKey) else { return [] }
+        let bootstrap = PlaybackContainerBootstrap.make(url: url)
+        let store = PlaybackPersistenceStore(container: bootstrap.container)
+        let result = await store.fetchListenedTrackHashes(workID: workID)
+        await store.switchContainer(nil, failureReason: nil)
+        return result
+    }
+
+    /// 查询指定隔离作用域中指定作品的最新断点（用于跨站回看作品详情的续播提示）。
+    func fetchLatestCheckpoint(workID: Int, forScopeKey scopeKey: String?) async -> PlaybackCheckpointRecord? {
+        let token = Self.normalizedScopeToken(scopeKey)
+        if didBindMountedStorageScope, token == mountedStorageScopeToken {
+            await pendingPersistenceTask?.value
+            let targetCP = mountedCheckpointStore ?? checkpointStore
+            return await targetCP?.fetchLatest(workID: workID)
+        }
+        if let entry = auxiliaryPersistenceEntries[token] {
+            await entry.pendingTask?.value
+            return await entry.checkpointStore.fetchLatest(workID: workID)
+        }
+        guard let url = scopeStoreURLProvider(scopeKey) else { return nil }
+        let bootstrap = PlaybackContainerBootstrap.make(url: url)
+        let store = PlaybackPersistenceStore(container: bootstrap.container)
+        let cpStore = PlaybackCheckpointStore(container: bootstrap.container, writer: store)
+        let result = await cpStore.fetchLatest(workID: workID)
+        await cpStore.switchContainer(nil)
+        await store.switchContainer(nil, failureReason: nil)
+        return result
+    }
+
+    /// 将外源与自建文件树单首曲目的播放位置、时长与完播标记落入各自独立的本地账本。
+    @MainActor
+    private func flushExternalOrFileTreePlayback(
+        for explicitTrack: AudioTrack? = nil,
+        wasPlayingInterval: Bool,
+        willContinuePlaying: Bool,
+        completed: Bool = false,
+        startedNow: Bool = false,
+        resetTrackedTrack: Bool = false,
+        positionOverride: Double? = nil,
+        durationOverride: Double? = nil
+    ) {
+        guard let track = explicitTrack ?? currentTrack else {
+            externalTrackingLastUptimeMs = 0
+            externalTrackedTrackID = nil
+            return
+        }
+        let nowMs = Self.continuousUptimeMs()
+        let isNewTrack = externalTrackedTrackID != track.id
+        // 新曲目尚未开始出声前的缓冲或暂停切换，不应提前建账或覆写既有断点。
+        guard !isNewTrack || startedNow || willContinuePlaying else {
+            externalTrackingLastUptimeMs = 0
+            return
+        }
+        var deltaSeconds = 0.0
+        if wasPlayingInterval && !isNewTrack && externalTrackingLastUptimeMs > 0 && nowMs > externalTrackingLastUptimeMs {
+            // 后台息屏连续播放期间主线程周期回调可能被系统节流，不再用 60 秒强截断，只约束合理上限。
+            deltaSeconds = min(43_200.0, Double(nowMs - externalTrackingLastUptimeMs) / 1000.0)
+        }
+        // 仅在后续仍在出声播放时维持/重设基准时钟；暂停、停止、中断、缓冲或完播时立即归零。
+        externalTrackingLastUptimeMs = (willContinuePlaying && !completed && !resetTrackedTrack) ? nowMs : 0
+        externalTrackedTrackID = (completed || resetTrackedTrack) ? nil : track.id
+
+        let effectivePosition = positionOverride ?? position
+        let effectiveDuration = durationOverride ?? duration
+        let store = ExternalPersonalLibraryStore.shared
+        // 待完成续播 seek 期间暂不落盘未定位完成的 0 秒位置，避免冲掉原有断点。
+        let shouldPersistCheckpoint = completed || positionOverride != nil || pendingSeek == nil
+        if track.mediaRoute.isExternal {
+            if deltaSeconds > 0 || (isNewTrack && (startedNow || willContinuePlaying)) {
+                store.recordExternalListeningDelta(
+                    seconds: deltaSeconds,
+                    track: track,
+                    isNewTrackPlay: isNewTrack
+                )
+            }
+            if shouldPersistCheckpoint {
+                if let mount = track.sourceMount, ExternalSourceID.isDirectoryProvider(providerID: mount.providerID) {
+                    store.recordFileTreeTrackPlayback(
+                        scope: .external,
+                        track: track,
+                        directoryPath: mount.rawWorkKey,
+                        position: effectivePosition,
+                        duration: effectiveDuration,
+                        completed: completed
+                    )
+                } else if let work = resolveExternalWorkForTracking(track: track) {
+                    store.recordExternalWebPlayback(
+                        work: work,
+                        trackKey: track.sourceTrackRef?.rawTrackKey ?? track.hash,
+                        trackTitle: track.title,
+                        position: effectivePosition,
+                        duration: effectiveDuration,
+                        completed: completed
+                    )
+                }
+            }
+        } else if track.mediaRoute.isSelfHosted && !track.canOpenWorkDetail, shouldPersistCheckpoint {
+            if let dirIdentity = resolvedSelfHostedDirectoryIdentity(for: track) {
+                let dirPath = track.album ?? ""
+                store.recordFileTreeTrackPlayback(
+                    scope: .selfHosted(dirIdentity.serverID),
+                    track: track,
+                    directoryPath: dirPath,
+                    rawWorkKey: dirIdentity.rawWorkKey,
+                    position: effectivePosition,
+                    duration: effectiveDuration,
+                    completed: completed
+                )
+            }
+        }
+    }
+
+    private func resolveExternalWorkForTracking(track: AudioTrack) -> Work? {
+        guard let mount = track.sourceMount else { return nil }
+        if let wid = track.workId,
+           let cached = workMetadataCache[wid],
+           cached.sourceMount?.identityKey == mount.identityKey {
+            return cached
+        }
+        let title = (track.album?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? mount.presentedTitle
+        return try? Work(
+            id: track.workId ?? LocalExternalWebWorkRecord.virtualWorkID(for: mount.identityKey),
+            title: title,
+            sourceId: mount.catalogRJ ?? track.sourceId,
+            sourceUrl: mount.sourcePageURL?.absoluteString,
+            circleName: track.artist,
+            sourceMount: mount
+        )
+    }
+
+    /// 清空外源收听统计时重置外源增量基线，避免清除瞬间后残留间隔倒灌进新账本。
+    func resetExternalListeningTracking() {
+        if currentTrack?.mediaRoute.isExternal == true {
+            externalTrackingLastUptimeMs = 0
+            externalTrackedTrackID = nil
+            eligibilityFlushedTrackID = nil
+        }
+        if let standby = standbyStore, let snap = try? standby.load() {
+            if snap.tracks.indices.contains(snap.currentIndex),
+               snap.tracks[snap.currentIndex].isExternal == true,
+               currentTrack?.mediaRoute.isExternal != true {
+                try? standby.clear()
+            }
+        }
+    }
+    private func maybePeriodicPersistenceTick(allowsEligibilityFlush: Bool = true) {
+        guard isPlaying, let track = currentTrack else { return }
+        let nowMs = Self.continuousUptimeMs()
+        let crossedEligibilityThreshold = allowsEligibilityFlush
+            && position >= ResumeEligibilityPolicy.minPosition
+            && eligibilityFlushedTrackID != track.id
+        guard crossedEligibilityThreshold || (nowMs - lastPersistenceTickTimeMs >= 15_000) else { return }
+        if allowsEligibilityFlush && position >= ResumeEligibilityPolicy.minPosition {
+            eligibilityFlushedTrackID = track.id
+        }
         lastPersistenceTickTimeMs = nowMs
+        flushExternalOrFileTreePlayback(wasPlayingInterval: true, willContinuePlaying: true)
         guard let snap = makePersistenceSnapshot(isActuallyPlaying: true) else { return }
         sendPersistenceEvent(.tick(snap))
     }
@@ -2064,6 +2909,11 @@ final class AudioPlayerService {
     /// 场景进入非活动或后台时提交快照，以结算末段时长并重置基准。
     func sendBackgroundPersistenceEvent() {
         saveStandbySnapshot()
+        if handleDirectVideoSystemEvent(continuesPlaying: activeDirectVideoSession?.isPlaying ?? false,
+                                        buildEvent: { .background($0) }) {
+            return
+        }
+        flushExternalOrFileTreePlayback(wasPlayingInterval: isPlaying, willContinuePlaying: isPlaying)
         guard let snap = makePersistenceSnapshot(isActuallyPlaying: isPlaying) else { return }
         sendPersistenceEvent(.background(snap))
     }
@@ -2134,7 +2984,7 @@ final class AudioPlayerService {
         generation += 1
         let context = PrivacyClearBarrierContext(
             generation: generation,
-            monotonicUptimeMs: Int64(ProcessInfo.processInfo.systemUptime * 1000),
+            monotonicUptimeMs: Self.continuousUptimeMs(),
             activeWorkID: activeWorkID)
         let operation = Task<ClearOutcome, Never> {
             if let capturedPrev { _ = await capturedPrev.value }
@@ -2154,7 +3004,7 @@ final class AudioPlayerService {
                                  diagnostics: "清理失败：持久化协调器未注入")
         }
         // 先清除恢复入口，再提交数据库屏障，避免进程中断后旧快照复活。
-        do { try clearStandbyForPrivacy(workID: workID) }
+        do { try clearStandbyForPrivacy(workID: workID, scopeKey: mountedStorageScopeKey) }
         catch {
             return ClearOutcome(historyStatus: .failed, sessionStatus: .failed, checkpointStatus: .failed,
                                 diagnostics: "待命快照清理失败：\(error.localizedDescription)")
@@ -2169,6 +3019,39 @@ final class AudioPlayerService {
             clear: { coord, ctx in
                 await coord.clearWorkAllData(workID: workID, barrierContext: ctx)
             })
+        if var direct = activeDirectVideoSession, direct.track.workId != workID {
+            direct.generation = max(direct.generation, persistenceGeneration)
+            activeDirectVideoSession = direct
+        }
+        pendingPersistenceTask = pair.tail
+        return await pair.operation.value
+    }
+
+    /// 仅从「继续收听」移除指定作品的历史记录与断点，不影响热力图与收听统计。
+    @MainActor
+    @discardableResult
+    func clearContinueListeningRecord(workID: Int) async -> ClearOutcome {
+        guard let coordinator = persistenceCoordinator else {
+            return ClearOutcome(historyStatus: .failed,
+                                 sessionStatus: .noop,
+                                 checkpointStatus: .failed,
+                                 diagnostics: "清理失败：持久化协调器未注入")
+        }
+        try? clearStandbyForPrivacy(workID: workID, scopeKey: mountedStorageScopeKey)
+        standbyPrivacyClearRequests += 1
+        defer { standbyPrivacyClearRequests -= 1 }
+        let pair = Self.makePrivacyClearBarrier(
+            coordinator: coordinator,
+            pendingTask: pendingPersistenceTask,
+            generation: &persistenceGeneration,
+            activeWorkID: currentTrack?.workId,
+            clear: { coord, ctx in
+                await coord.clearContinueListeningWork(workID: workID, barrierContext: ctx)
+            })
+        if var direct = activeDirectVideoSession, direct.track.workId != workID {
+            direct.generation = max(direct.generation, persistenceGeneration)
+            activeDirectVideoSession = direct
+        }
         pendingPersistenceTask = pair.tail
         return await pair.operation.value
     }
@@ -2195,20 +3078,28 @@ final class AudioPlayerService {
     }
 
     /// 当服务端明确返回 HTTP 404/410 时，安全清理已删除作品的续听历史、断点、画像快照与封面磁盘缓存。
+    /// 远端返回 404/410 时仅使本地目录与封面缓存失效；严禁自动删除用户的收听历史、会话统计与断点记录。
     @MainActor
-    func purgeDeletedServerWork(workID: Int, api: AsmrAPI?) async {
+    func purgeDeletedServerWork(workID: Int, api: AsmrAPI?, originRoute: APIOriginRoute? = nil) async {
         guard workID > 0 else { return }
-        if let api {
-            CatalogSnapshotStore.shared.removeWorkSnapshots(
-                workID: workID,
-                scopeKey: CatalogSnapshotStore.scopeKey(for: api.client)
-            )
-            let imageContext = SelfHostedServerStore.shared.activeImageRequestContext
-            await ImageDiskCache.shared.remove(api.coverURL(workId: workID, type: "main"), sourceContext: imageContext)
-            await ImageDiskCache.shared.remove(api.coverURL(workId: workID, type: "sam"), sourceContext: imageContext)
-            await ImageDiskCache.shared.remove(api.coverURL(workId: workID, type: "240x240"), sourceContext: imageContext)
-        }
-        _ = await privacyClearWork(workID: workID)
+        guard let api else { return }
+        CatalogSnapshotStore.shared.removeWorkSnapshots(
+            workID: workID,
+            scopeKey: CatalogSnapshotStore.scopeKey(for: api.client, originRoute: originRoute)
+        )
+        let imageContext = originRoute?.sourceRequestContext ?? SelfHostedServerStore.shared.activeImageRequestContext
+        await ImageDiskCache.shared.remove(
+            api.coverURL(workId: workID, type: "main", originRoute: originRoute),
+            sourceContext: imageContext
+        )
+        await ImageDiskCache.shared.remove(
+            api.coverURL(workId: workID, type: "sam", originRoute: originRoute),
+            sourceContext: imageContext
+        )
+        await ImageDiskCache.shared.remove(
+            api.coverURL(workId: workID, type: "240x240", originRoute: originRoute),
+            sourceContext: imageContext
+        )
     }
 
     /// 清理所有本机播放历史、session 和断点数据。
@@ -2240,22 +3131,113 @@ final class AudioPlayerService {
         return await pair.operation.value
     }
 
-    /// 将当前播放状态播种到新注入的协调器，使后续 tick 有有效 session。
-    /// 播放中的曲目创建 session；暂停曲目下次播放时创建 session，因为尚无可重置的基准。
+    /// 将当前播放状态（含直接视频画中画会话）无缝接力或重新播种到目标协调器，并在切站结束后按原序重放切换窗口期暂存事件。
     func seedPersistenceFromCurrentState() {
-        guard currentTrack != nil else { return }
-        if let prepSnap = makePersistenceSnapshot(isActuallyPlaying: false) {
-            sendPersistenceEvent(.prepared(prepSnap))
+        isSuspendingPersistenceForScopeSwitch = false
+        let consumedHandoff = pendingScopeSwitchHandoff
+        pendingScopeSwitchHandoff = nil
+        let bufferedEvents = suspendedScopeSwitchEvents
+        suspendedScopeSwitchEvents.removeAll()
+
+        var importedTrackID: String?
+        if let handoffEntry = consumedHandoff {
+            let handoffScopeKey = didBindMountedStorageScope
+                ? resolvedPersistenceOriginScope(for: handoffEntry.subjectTrack)?.rawKey
+                : mountedStorageScopeKey
+            let handoffTargetToken = Self.normalizedScopeToken(handoffScopeKey)
+            if handoffEntry.originScopeToken == handoffTargetToken {
+                var protectedIDs: Set<String> = []
+                if let sid = handoffEntry.handoff.sessionID {
+                    protectedIDs.insert(sid)
+                }
+                if enqueueImportActiveSessionHandoff(
+                    handoffEntry.handoff,
+                    generation: persistenceGeneration,
+                    for: handoffEntry.subjectTrack,
+                    excludingSessionIDs: protectedIDs
+                ) {
+                    importedTrackID = handoffEntry.trackID
+                }
+            }
         }
-        if isPlaying, let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
-            sendPersistenceEvent(.started(startSnap))
-            wantsToPlay = true
-            persistenceNeedsRestartAfterStop = false
-            lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
-        } else {
-            wantsToPlay = false
-            persistenceNeedsRestartAfterStop = true
+
+        let floorGen = persistenceGeneration
+        for item in bufferedEvents {
+            let aligned = item.event.snapshot.generation < floorGen
+                ? item.event.withGeneration(floorGen)
+                : item.event
+            sendPersistenceEvent(aligned, for: item.track)
         }
+
+        let directSession = activeDirectVideoSession
+        guard let subjectTrack = directSession?.track ?? currentTrack else { return }
+        let isDirectVideo = directSession != nil
+        let isSubjectPlaying = directSession?.isPlaying ?? isPlaying
+        let shouldBeActive = isSubjectPlaying || (!isDirectVideo && wantsToPlay)
+        let effectiveGen = directSession?.generation ?? persistenceGeneration
+        let effectivePos = directSession?.position ?? position
+        let effectiveDur = directSession?.duration ?? duration
+        let effectiveIndex = isDirectVideo ? 0 : currentIndex
+        let effectiveCount = isDirectVideo ? 1 : queue.count
+
+            if importedTrackID == subjectTrack.id
+                || bufferedEvents.contains(where: { $0.event.snapshot.trackID == subjectTrack.id }) {
+                if isDirectVideo {
+                    if currentTrack != nil {
+                        persistenceNeedsRestartAfterStop = true
+                    }
+                } else {
+                    persistenceNeedsRestartAfterStop = !shouldBeActive
+                }
+                if shouldBeActive {
+                    lastPersistenceTickTimeMs = Self.continuousUptimeMs()
+                }
+                return
+            }
+
+            let resolvedScopeKey = didBindMountedStorageScope
+                ? resolvedPersistenceOriginScope(for: subjectTrack)?.rawKey
+                : mountedStorageScopeKey
+            let targetToken = Self.normalizedScopeToken(resolvedScopeKey)
+            if didBindMountedStorageScope,
+               targetToken != mountedStorageScopeToken,
+               auxiliaryPersistenceEntries[targetToken] != nil,
+               !shouldBeActive {
+                persistenceNeedsRestartAfterStop = true
+                return
+            }
+
+            if let prepSnap = makePersistenceSnapshot(
+                isActuallyPlaying: false,
+                for: subjectTrack,
+                generationOverride: effectiveGen,
+                positionOverride: effectivePos,
+                durationOverride: effectiveDur,
+                queueIndexOverride: effectiveIndex,
+                queueCountOverride: effectiveCount
+            ) {
+                sendPersistenceEvent(.prepared(prepSnap), for: subjectTrack)
+            }
+            if shouldBeActive,
+               let startSnap = makePersistenceSnapshot(
+                   isActuallyPlaying: isSubjectPlaying,
+                   for: subjectTrack,
+                   generationOverride: effectiveGen,
+                   positionOverride: effectivePos,
+                   durationOverride: effectiveDur,
+                   queueIndexOverride: effectiveIndex,
+                   queueCountOverride: effectiveCount
+               ) {
+                sendPersistenceEvent(.started(startSnap), for: subjectTrack)
+                if isDirectVideo && currentTrack != nil {
+                    persistenceNeedsRestartAfterStop = true
+                } else {
+                    persistenceNeedsRestartAfterStop = false
+                }
+                lastPersistenceTickTimeMs = Self.continuousUptimeMs()
+            } else {
+                persistenceNeedsRestartAfterStop = true
+            }
     }
 
     // MARK: - 播放结束处理
@@ -2272,9 +3254,11 @@ final class AudioPlayerService {
         switch PersistenceTrackEndAction.resolve(
             stopAfterCurrentTrack: sleepTimerState.shouldStopAtTrackEnd(trackID: currentTrack.id)) {
         case .stopAfterTerminal:
+            flushExternalOrFileTreePlayback(wasPlayingInterval: true, willContinuePlaying: false, completed: true)
             if let endSnap = makePersistenceSnapshot(isActuallyPlaying: isPlaying) {
                 sendPersistenceEvent(.trackEnded(endSnap))
             }
+            completedTrackRevision &+= 1
             stopPlayback(sentTerminalPersistenceEvent: true)
             return
         case .continueLoop:
@@ -2287,9 +3271,11 @@ final class AudioPlayerService {
         }
         guard !queue.isEmpty else { return }
         // 先结束已完成的 session 并清除断点，再按循环模式继续或停止。
+        flushExternalOrFileTreePlayback(wasPlayingInterval: true, willContinuePlaying: false, completed: true)
         if let endSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
             sendPersistenceEvent(.trackEnded(endSnap))
         }
+        completedTrackRevision &+= 1
         switch loopMode {
         case .single:
             if currentTrack.needsExternalMediaResolution(at: externalMediaNow(), startingPlayback: true) {
@@ -2311,10 +3297,14 @@ final class AudioPlayerService {
             didTriggerGaplessPreload = false
             lastCheckpointPosition = 0
             lastCheckpointTime = Date()
-            lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+            eligibilityFlushedTrackID = nil
+            lastPersistenceTickTimeMs = Self.continuousUptimeMs()
             updateNowPlayingInfoProgress()
             // 每轮单曲循环创建新 session，并清除 stop 后重播标志。
             persistenceNeedsRestartAfterStop = false
+            if isPlaying {
+                flushExternalOrFileTreePlayback(wasPlayingInterval: false, willContinuePlaying: true, startedNow: true)
+            }
             if let snap = makePersistenceSnapshot(isActuallyPlaying: true) {
                 sendPersistenceEvent(.started(snap))
             }
@@ -2636,18 +3626,22 @@ final class AudioPlayerService {
             return
         }
         if sleepTimerState.isWaitingForTrackEnd {
+            flushExternalOrFileTreePlayback(wasPlayingInterval: true, willContinuePlaying: false, completed: true)
             if let endSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
                 sendPersistenceEvent(.trackEnded(endSnap))
             }
+            completedTrackRevision &+= 1
             audioEffects.retireAttachment(for: oldItem)
             stopPlayback(sentTerminalPersistenceEvent: true)
             return
         }
 
         triggerAudioCacheMaintenance(.playbackEnd)
+        flushExternalOrFileTreePlayback(wasPlayingInterval: true, willContinuePlaying: false, completed: true)
         if let endSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
             sendPersistenceEvent(.trackEnded(endSnap))
         }
+        completedTrackRevision &+= 1
 
         error = nil
         mediaResetPendingSeek = nil
@@ -2666,6 +3660,7 @@ final class AudioPlayerService {
 
         playbackGeneration += 1
         persistenceGeneration += 1
+        activeDirectVideoSession = nil
         audioResourceGenerationGate.advance(to: playbackGeneration)
         artworkGeneration += 1
         artworkTask?.cancel()
@@ -2689,6 +3684,7 @@ final class AudioPlayerService {
         currentIndex = standby.targetIndex
         let track = standby.track
         currentTrack = track
+        eligibilityFlushedTrackID = nil
         standbyQueueNeedsHydration = false
         standbySuppressed = false
         if let workID = track.workId { standbySuppressedWorks.remove(workID) }
@@ -2708,6 +3704,9 @@ final class AudioPlayerService {
         let speakerBlocked = enforceSpeakerPlaybackGuardBeforePlay()
         wantsToPlay = !speakerBlocked
         isPlaying = !speakerBlocked
+        if isPlaying {
+            flushExternalOrFileTreePlayback(wasPlayingInterval: false, willContinuePlaying: true, startedNow: true)
+        }
         migrateAudioCacheProtection(to: audioResourceLoader == nil ? nil : AudioCacheKey(track: track))
 
         audioEffects.retireAttachment(for: oldItem)
@@ -2735,7 +3734,7 @@ final class AudioPlayerService {
             sendPersistenceEvent(.started(startSnap))
         }
         persistenceNeedsRestartAfterStop = speakerBlocked
-        lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        lastPersistenceTickTimeMs = Self.continuousUptimeMs()
 
         if speakerBlocked {
             clearSystemNowPlayingForSpeakerGuard()
@@ -2845,6 +3844,7 @@ final class AudioPlayerService {
 
         playbackGeneration += 1
         persistenceGeneration += 1
+        activeDirectVideoSession = nil
         audioResourceGenerationGate.advance(to: playbackGeneration)
         artworkGeneration += 1
         artworkTask?.cancel()
@@ -2866,6 +3866,7 @@ final class AudioPlayerService {
         currentIndex = index
         let track = standby.track
         currentTrack = track
+        eligibilityFlushedTrackID = nil
         standbyQueueNeedsHydration = false
         standbySuppressed = false
         if let workID = track.workId { standbySuppressedWorks.remove(workID) }
@@ -2898,7 +3899,7 @@ final class AudioPlayerService {
             sendPersistenceEvent(.started(startSnap))
         }
         persistenceNeedsRestartAfterStop = speakerBlocked
-        lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        lastPersistenceTickTimeMs = Self.continuousUptimeMs()
 
         if speakerBlocked {
             clearSystemNowPlayingForSpeakerGuard()
@@ -2956,16 +3957,29 @@ final class AudioPlayerService {
         }
         cancelStallWatchdog()
         saveCurrentCheckpointIfAny()
-        // 替换 currentTrack 前发送旧轨快照，供协调器关闭 session 并保存最终断点。
-        if currentTrack != nil, let oldSnap = makePersistenceSnapshot(isActuallyPlaying: isPlaying) {
-            sendPersistenceEvent(.trackWillChange(oldSnap))
+        // 替换 currentTrack 前结算旧轨或重连前的已播片段；同曲断流重建保持原收听会话不断段。
+        if currentTrack != nil {
+            if isStallRebuild {
+                flushExternalOrFileTreePlayback(wasPlayingInterval: isPlaying, willContinuePlaying: true, resetTrackedTrack: false)
+                if isPlaying, let tickSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+                    sendPersistenceEvent(.tick(tickSnap))
+                }
+            } else {
+                flushExternalOrFileTreePlayback(wasPlayingInterval: isPlaying, willContinuePlaying: false, resetTrackedTrack: true)
+                if let oldSnap = makePersistenceSnapshot(isActuallyPlaying: isPlaying) {
+                    sendPersistenceEvent(.trackWillChange(oldSnap))
+                }
+            }
         }
         // 先取消旧资源 loader，再推进代次；旧请求即使迟到也不能响应新 asset。
         audioResourceLoader?.cancel()
         audioResourceLoader = nil
         // 构造新 item 后一次提交保护迁移，避免分步释放遗漏旧 key 的 unmark。
         playbackGeneration += 1
-        persistenceGeneration += 1
+        if !isStallRebuild {
+            persistenceGeneration += 1
+            activeDirectVideoSession = nil
+        }
         audioResourceGenerationGate.advance(to: playbackGeneration)
         artworkGeneration += 1
         artworkTask?.cancel()
@@ -2982,6 +3996,7 @@ final class AudioPlayerService {
         currentIndex = index
         let track = queue[index]
         currentTrack = track
+        eligibilityFlushedTrackID = nil
         NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
         syncABLoopMediaId(track.id)
         let resolvedTrackDuration = track.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -3005,6 +4020,7 @@ final class AudioPlayerService {
             try? AVAudioSession.sharedInstance().setActive(true)
         }
         wantsToPlay = !speakerBlocked
+        isPlaying = false
         guard loadPlayerItem(for: track, generation: gen, allowsAutomaticPlayback: !speakerBlocked) else {
             if let center = systemNowPlayingSession?.session.nowPlayingInfoCenter {
                 center.nowPlayingInfo = nil
@@ -3012,15 +4028,17 @@ final class AudioPlayerService {
             }
             return
         }
-        // 持久化事件反映播放意图，不依赖 item 是否已开始出声。
-        if let prepSnap = makePersistenceSnapshot(isActuallyPlaying: false) {
-            sendPersistenceEvent(.prepared(prepSnap))
-        }
-        if !speakerBlocked, let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
-            sendPersistenceEvent(.started(startSnap))
+        // 持久化事件反映播放意图，不依赖 item 是否已开始出声；断流重建沿用原会话，待出声时重置基准。
+        if !isStallRebuild {
+            if let prepSnap = makePersistenceSnapshot(isActuallyPlaying: false) {
+                sendPersistenceEvent(.prepared(prepSnap))
+            }
+            if !speakerBlocked, let startSnap = makePersistenceSnapshot(isActuallyPlaying: true) {
+                sendPersistenceEvent(.started(startSnap))
+            }
         }
         persistenceNeedsRestartAfterStop = speakerBlocked
-        lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        lastPersistenceTickTimeMs = Self.continuousUptimeMs()
 
         if speakerBlocked {
             clearSystemNowPlayingForSpeakerGuard()
@@ -3615,17 +4633,24 @@ final class AudioPlayerService {
         var headers = track.mediaRoute.headers
         var userAgent = track.mediaRoute.userAgent
         if !track.mediaRoute.isLocal && !track.mediaRoute.isExternal {
-            let candidateURL = track.streamUrl.flatMap(URL.init(string:)) ?? track.artworkUrl.flatMap(URL.init(string:))
-            if let matched = SelfHostedServerStore.shared.routeOverride(forURL: candidateURL) {
-                let matchedHeaders = matched.additionalHeaders
-                if !matchedHeaders.isEmpty || headers.isEmpty || !track.mediaRoute.isSelfHosted {
-                    headers = matchedHeaders
+            if track.mediaRoute.isSelfHosted, let serverID = track.selfHostedServerID {
+                if let matched = SelfHostedServerStore.shared.routeOverride(forServerID: serverID) {
+                    headers = matched.additionalHeaders
                 }
                 userAgent = "Neiro"
-            } else if track.mediaRoute.isSelfHosted,
-                      headers.isEmpty,
-                      let liveHeaders = SelfHostedServerStore.shared.currentRouteOverride?.additionalHeaders {
-                headers = liveHeaders
+            } else {
+                let candidateURL = track.streamUrl.flatMap(URL.init(string:)) ?? track.artworkUrl.flatMap(URL.init(string:))
+                if let matched = SelfHostedServerStore.shared.routeOverride(forURL: candidateURL) {
+                    let matchedHeaders = matched.additionalHeaders
+                    if !matchedHeaders.isEmpty || headers.isEmpty || !track.mediaRoute.isSelfHosted {
+                        headers = matchedHeaders
+                    }
+                    userAgent = "Neiro"
+                } else if track.mediaRoute.isSelfHosted,
+                          headers.isEmpty,
+                          let liveHeaders = SelfHostedServerStore.shared.currentRouteOverride?.additionalHeaders {
+                    headers = liveHeaders
+                }
             }
         }
         return (headers, userAgent)
@@ -3833,15 +4858,18 @@ final class AudioPlayerService {
                 guard self.player.currentItem != nil else { return }
                 let decision = PlaybackStateDecision.resolve(timeControlStatus: self.player.timeControlStatus)
                 let wasPlaying = self.isPlaying
-                if wasPlaying && !decision.isActuallyPlaying,
-                   let snap = self.makePersistenceSnapshot(isActuallyPlaying: true) {
-                    self.sendPersistenceEvent(.tick(snap))
+                if wasPlaying && !decision.isActuallyPlaying {
+                    self.flushExternalOrFileTreePlayback(wasPlayingInterval: true, willContinuePlaying: false)
+                    if let snap = self.makePersistenceSnapshot(isActuallyPlaying: true) {
+                        self.sendPersistenceEvent(.tick(snap))
+                    }
                 }
                 if !wasPlaying && decision.isActuallyPlaying {
+                    self.flushExternalOrFileTreePlayback(wasPlayingInterval: false, willContinuePlaying: true, startedNow: true)
                     if let snap = self.makePersistenceSnapshot(isActuallyPlaying: false) {
                         self.sendPersistenceEvent(.seekCommitted(snap))
                     }
-                    self.lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+                    self.lastPersistenceTickTimeMs = Self.continuousUptimeMs()
                 }
                 switch decision {
                 case .playing:
@@ -3874,7 +4902,9 @@ final class AudioPlayerService {
               let track = currentTrack, !track.mediaRoute.isLocal, track.sourcePath == nil,
               stallRebuildCount < Self.maxStallRebuilds else { return }
         stallWatchdogTask?.cancel()
-        let delay = stallWatchdogDelayNanoseconds
+        let delay = track.mediaRoute.isSelfHosted
+            ? max(stallWatchdogDelayNanoseconds, 12_000_000_000)
+            : stallWatchdogDelayNanoseconds
         let sleep = recoverySleep
         stallWatchdogTask = Task { [weak self] in
             do {
@@ -3921,14 +4951,20 @@ final class AudioPlayerService {
         // 原生降级替换 item 后，旧时间线的 A-B 观察器已失效，需清除区间。
         clearABLoopState()
         // item 切换时 timeControl 可能短暂非 playing；按用户意图决定是否续播。
+        // 刚从 0 秒起播就因 200 OK 不支持 Range 降级为原生流时，不得注入 0 秒待定位寻址，否则不支持 seek 的流会卡在定位门禁而跳过周期持久化。
         let liveSeconds = player.currentTime().seconds
-        let resumePosition = pendingSeek ?? mediaResetPendingSeek?.position
-            ?? (liveSeconds.isFinite ? liveSeconds : 0)
-        if mediaResetPendingSeek != nil {
-            mediaResetPendingSeek = (position: resumePosition, generation: generation)
-            pendingSeek = nil
+        let explicitPending = pendingSeek ?? mediaResetPendingSeek?.position
+        let resumePosition = explicitPending ?? ((liveSeconds.isFinite && liveSeconds > 0.5) ? liveSeconds : nil)
+        if let resumePosition {
+            if mediaResetPendingSeek != nil {
+                mediaResetPendingSeek = (position: resumePosition, generation: generation)
+                pendingSeek = nil
+            } else {
+                pendingSeek = resumePosition
+            }
         } else {
-            pendingSeek = resumePosition
+            pendingSeek = nil
+            mediaResetPendingSeek = nil
         }
         audioResourceLoader?.cancel()
         audioResourceLoader = nil
@@ -4200,7 +5236,7 @@ final class AudioPlayerService {
             return cached.image
         }
         guard (track.artworkUrl?.isEmpty ?? true),
-              track.mediaRoute.isExternal || track.sourceMount != nil else {
+              track.mediaRoute.isExternal || track.mediaRoute.isSelfHosted || track.sourceMount != nil else {
             return nil
         }
         return ExternalFallbackArtwork.image(for: track)
@@ -4442,6 +5478,7 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
         mediaResetPendingSeek = (position: savedPosition, generation: gen)
         pendingSeek = nil
         didClearNearEnd = false
+        isPlaying = false
 
         guard loadPlayerItem(for: track, generation: gen, allowsAutomaticPlayback: allowResume,
                              failureMessage: "媒体服务重置后重建播放失败") else { return }
@@ -4458,7 +5495,7 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
                 return
             }
             reconcilePlaybackIfReady()
-            lastPersistenceTickTimeMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+            lastPersistenceTickTimeMs = Self.continuousUptimeMs()
         } else if savedWants {
             player.pause()
             isPlaying = false
@@ -4473,18 +5510,30 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
 
     /// 发送中断事件；暂停前传入真实播放状态，恢复结束时以 `false` 重置基准。
     func sendInterruptionEvent(actual: Bool) {
+        if handleDirectVideoSystemEvent(continuesPlaying: false, buildEvent: { .interruption($0) }) {
+            return
+        }
+        flushExternalOrFileTreePlayback(wasPlayingInterval: actual, willContinuePlaying: false)
         guard let snap = makePersistenceSnapshot(isActuallyPlaying: actual) else { return }
         sendPersistenceEvent(.interruption(snap))
     }
 
     /// 发送路由变化事件，记录物理暂停前的实际播放状态。
     func sendRouteChangeEvent(actual: Bool) {
+        if handleDirectVideoSystemEvent(continuesPlaying: false, buildEvent: { .routeChange($0) }) {
+            return
+        }
+        flushExternalOrFileTreePlayback(wasPlayingInterval: actual, willContinuePlaying: false)
         guard let snap = makePersistenceSnapshot(isActuallyPlaying: actual) else { return }
         sendPersistenceEvent(.routeChange(snap))
     }
 
     /// 在重建前用旧播放快照结算末段时长并重置基准；重建后不重复 flush。
     func sendMediaServicesResetFlushEvent(actual: Bool) {
+        if handleDirectVideoSystemEvent(continuesPlaying: false, buildEvent: { .background($0) }) {
+            return
+        }
+        flushExternalOrFileTreePlayback(wasPlayingInterval: actual, willContinuePlaying: false)
         guard let snap = makePersistenceSnapshot(isActuallyPlaying: actual) else { return }
         sendPersistenceEvent(.background(snap))
     }
@@ -4532,7 +5581,10 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
                     isSelfHosted: item.element.mediaRoute.isSelfHosted,
                     isVideoAudioTrack: item.element.isVideoAudioTrack,
                     isFromDirectoryTree: item.element.isFromDirectoryTree,
-                    formatHint: item.element.formatHint
+                    formatHint: item.element.formatHint,
+                    hasFormalCatalogMetadata: item.element.hasFormalCatalogMetadata,
+                    selfHostedDirectoryKey: item.element.selfHostedDirectoryKey,
+                    selfHostedServerID: resolvedSelfHostedServerID(for: item.element) ?? item.element.selfHostedServerID
                 )
             },
             currentIndex: index, position: currentPosition, queueIsComplete: !standbyQueueNeedsHydration)
@@ -4557,6 +5609,32 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
         } catch {
             self.error = "恢复待命队列失败：\(NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试"))"
         }
+    }
+
+    var currentPlaybackGeneration: Int { playbackGeneration }
+
+    /// 在目录单曲从单轨起播或恢复后，原位补全同目录其余音频曲目，不打断当前正在播放的节点与已解析地址。
+    func applyHydratedDirectoryQueue(
+        _ hydratedTracks: [AudioTrack],
+        currentIndex matchIndex: Int,
+        expectedTrackID: String,
+        expectedGeneration: Int
+    ) {
+        guard !hydratedTracks.isEmpty,
+              hydratedTracks.indices.contains(matchIndex),
+              expectedGeneration == playbackGeneration,
+              let liveTrack = currentTrack,
+              liveTrack.id == expectedTrackID,
+              queue.count <= 1 else {
+            return
+        }
+        var updated = hydratedTracks
+        updated[matchIndex] = liveTrack
+        queue = updated
+        currentIndex = matchIndex
+        standbyQueueNeedsHydration = false
+        saveStandbySnapshot()
+        NotificationCenter.default.post(name: Self.currentTrackChangedNotification, object: nil)
     }
 
     /// 仅补齐旧版单轨快照；用户显式建立的单曲队列不会被后台扩张。
@@ -4615,7 +5693,16 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
         clearCurrentTrack()
     }
 
-    private func clearStandbyForPrivacy(workID: Int?) throws {
+    private func clearStandbyForPrivacy(workID: Int?, scopeKey: String? = nil) throws {
+        if let workID, let scopeKey, didBindMountedStorageScope,
+           let snap = try standbyStore?.load(),
+           snap.tracks.indices.contains(snap.currentIndex) {
+            let standbyTrack = snap.tracks[snap.currentIndex].toAudioTrack()
+            if let originKey = resolvedPersistenceOriginScope(for: standbyTrack)?.rawKey,
+               Self.normalizedScopeToken(originKey) != Self.normalizedScopeToken(scopeKey) {
+                return
+            }
+        }
         try standbyStore?.clear(workID: workID)
         if let workID {
             standbySuppressedWorks.insert(workID)
@@ -4651,21 +5738,83 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
         restoreStandbyTrackIfNeeded()
     }
 
-    /// 存储作用域切换前结算待写入持久化：云端换号时同时停播并清出队列；同账号切站浏览时保持当前曲目与迷你播放器不断播。
-    func prepareForStorageScopeSwitch(preservingActivePlayback: Bool) async {
+    /// 存储作用域切换前结算待写入持久化：云端换号时同时停播并清出队列；同账号切站浏览时保持当前曲目与迷你播放器不断播，并释放即将挂载目标库的后台句柄。
+    func prepareForStorageScopeSwitch(
+        preservingActivePlayback: Bool,
+        releasingTarget: StorageSwitchReleaseTarget = .none
+    ) async {
         guard preservingActivePlayback else {
             await prepareForAccountSwitch()
             return
         }
-        if currentTrack != nil {
+        if let directSession = activeDirectVideoSession {
+            flushExternalOrFileTreePlayback(
+                for: directSession.track,
+                wasPlayingInterval: directSession.isPlaying,
+                willContinuePlaying: directSession.isPlaying,
+                positionOverride: directSession.position,
+                durationOverride: directSession.duration
+            )
+            if let snap = makePersistenceSnapshot(
+                isActuallyPlaying: directSession.isPlaying,
+                for: directSession.track,
+                generationOverride: directSession.generation,
+                positionOverride: directSession.position,
+                durationOverride: directSession.duration,
+                queueIndexOverride: 0,
+                queueCountOverride: 1
+            ) {
+                sendPersistenceEvent(.background(snap), for: directSession.track)
+            }
+        } else if currentTrack != nil {
             if isPlaying, let snap = makePersistenceSnapshot(isActuallyPlaying: true) {
                 sendPersistenceEvent(.background(snap))
             }
             saveStandbySnapshot()
         }
+        // 在容器切换与协调器重建窗口期内暂存新事件并在接力后重放，避免丢弃停播/seek/完播状态。
+        isSuspendingPersistenceForScopeSwitch = true
         await waitForPendingPersistence()
-        workMetadataCache.removeAll()
-        workMetadataCacheOrder.removeAll()
+        pendingScopeSwitchHandoff = nil
+        if let subjectTrack = activeDirectVideoSession?.track ?? currentTrack {
+            let originScopeKey = didBindMountedStorageScope
+                ? resolvedPersistenceOriginScope(for: subjectTrack)?.rawKey
+                : mountedStorageScopeKey
+            let originToken = Self.normalizedScopeToken(originScopeKey)
+            if originToken == mountedStorageScopeToken, let coordinator = persistenceCoordinator {
+                if let handoff = await coordinator.exportActiveSessionHandoff() {
+                    pendingScopeSwitchHandoff = PendingScopeSwitchHandoff(
+                        originScopeToken: originToken,
+                        trackID: subjectTrack.id,
+                        subjectTrack: subjectTrack,
+                        handoff: handoff
+                    )
+                }
+            } else if case .scope(let releasedKey) = releasingTarget,
+                      Self.normalizedScopeToken(releasedKey) == originToken,
+                      let auxCoord = auxiliaryPersistenceEntries[originToken]?.coordinator {
+                if let handoff = await auxCoord.exportActiveSessionHandoff() {
+                    pendingScopeSwitchHandoff = PendingScopeSwitchHandoff(
+                        originScopeToken: originToken,
+                        trackID: subjectTrack.id,
+                        subjectTrack: subjectTrack,
+                        handoff: handoff
+                    )
+                }
+            }
+        }
+        if case .scope(let targetKey) = releasingTarget {
+            await releaseAuxiliaryPersistenceScope(targetKey)
+        }
+        // 同账号切站保留活跃曲目时，仅清旧站点缓存并保留正在播放作品的元数据，避免跨站双击详情重拉失败或串库。
+        let keptWorkID = activeDirectVideoSession?.track.workId ?? currentTrack?.workId
+        if let activeWorkID = keptWorkID, let keptWork = workMetadataCache[activeWorkID] {
+            workMetadataCache = [activeWorkID: keptWork]
+            workMetadataCacheOrder = [activeWorkID]
+        } else {
+            workMetadataCache.removeAll()
+            workMetadataCacheOrder.removeAll()
+        }
         standbySuppressed = false
         standbySuppressedWorks.removeAll()
         standbyPrivacyClearRequests = 0
@@ -4674,15 +5823,22 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
 
     /// 账号切换前结算当前播放：保存旧账号断点与待命队列、暂停并清出内存队列，等待所有挂起持久化写盘。
     func prepareForAccountSwitch() async {
+        pendingScopeSwitchHandoff = nil
+        suspendedScopeSwitchEvents.removeAll()
         if currentTrack != nil {
             saveStandbySnapshot()
             stopPlayback(sentTerminalPersistenceEvent: false)
         } else {
+            activeDirectVideoSession = nil
             cancelSleepTimer()
             isPlaying = false
             wantsToPlay = false
         }
+        isSuspendingPersistenceForScopeSwitch = true
         await waitForPendingPersistence()
+        for key in Array(auxiliaryPersistenceEntries.keys) {
+            await releaseAuxiliaryPersistenceScope(key)
+        }
         workMetadataCache.removeAll()
         workMetadataCacheOrder.removeAll()
         standbySuppressed = false
@@ -4694,6 +5850,8 @@ extension AudioPlayerService: SystemMediaPlayerAdapter {
 
     /// 在新账号 SwiftData 容器与各隔离存储就绪后，更新待命目录；若同账号切站时保留了活跃曲目，则不覆盖当前迷你播放器。
     func finishStorageScopeSwitch(toDirectory directory: URL?, preservingActivePlayback: Bool) {
+        isSuspendingPersistenceForScopeSwitch = false
+        replaySuspendedScopeSwitchEventsIfNeeded()
         guard systemIntegrationEnabled else { return }
         standbyStore = directory.map {
             StandbyQueueStore.production(directory: $0, enableLegacyFallback: false)
@@ -4860,6 +6018,12 @@ struct StandbyTrackSnapshot: Codable, Sendable {
     var isFromDirectoryTree: Bool? = false
     /// 来自节点元数据的格式提示；旧快照缺省为 nil。
     var formatHint: String? = nil
+    /// 所属作品是否携带真实结构化编目元数据；旧快照缺省按 false 解码。
+    var hasFormalCatalogMetadata: Bool? = false
+    /// 自建目录单曲在来源作用域内的目录主键；旧快照缺省为 nil。
+    var selfHostedDirectoryKey: String? = nil
+    /// 绑定的自建服务器 UUID；旧快照缺省为 nil。
+    var selfHostedServerID: UUID? = nil
 
     func toAudioTrack() -> AudioTrack {
         let route: AudioMediaRoute
@@ -4898,7 +6062,10 @@ struct StandbyTrackSnapshot: Codable, Sendable {
             voiceActors: voiceActors,
             formatHint: formatHint,
             isVideoAudioTrack: isVideoAudioTrack ?? false,
-            isFromDirectoryTree: isFromDirectoryTree ?? false
+            isFromDirectoryTree: isFromDirectoryTree ?? false,
+            hasFormalCatalogMetadata: hasFormalCatalogMetadata ?? false,
+            selfHostedDirectoryKey: selfHostedDirectoryKey,
+            selfHostedServerID: selfHostedServerID
         )
     }
 }
@@ -4925,7 +6092,10 @@ extension StandbyTrackSnapshot {
                   isSelfHosted: track.mediaRoute.isSelfHosted,
                   isVideoAudioTrack: track.isVideoAudioTrack,
                   isFromDirectoryTree: track.isFromDirectoryTree,
-                  formatHint: track.formatHint)
+                  formatHint: track.formatHint,
+                  hasFormalCatalogMetadata: track.hasFormalCatalogMetadata,
+                  selfHostedDirectoryKey: track.selfHostedDirectoryKey,
+                  selfHostedServerID: track.selfHostedServerID)
     }
 }
 

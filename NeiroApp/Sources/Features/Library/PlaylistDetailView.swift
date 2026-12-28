@@ -178,17 +178,18 @@ struct PlaylistDetailView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 32)
             }
-            HStack(spacing: 8) {
-                if let count = effectiveSummary.worksCount {
-                    NeiroMetadataChip(text: "\(count)", systemImage: "rectangle.stack")
-                }
-                // 系统列表不使用用户列表的隐私语义。
-                if !effectiveSummary.isSystemPlaylist, let p = effectiveSummary.privacy {
-                    PlaylistPrivacyChip(privacy: p)
-                }
-                if let playCount = effectiveSummary.playbackCount, playCount > 0 {
-                    NeiroMetadataChip(text: "\(playCount) 次播放", systemImage: "play.circle")
-                }
+            let detailMetaLine = PlaylistMetadataText.catalogLine(
+                worksCount: effectiveSummary.worksCount,
+                roleLabel: nil,
+                privacy: effectiveSummary.isSystemPlaylist ? nil : effectiveSummary.privacy,
+                playbackCount: effectiveSummary.playbackCount
+            )
+            if !detailMetaLine.isEmpty {
+                Text(verbatim: detailMetaLine)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
             }
             actionsRow
             if let warning = detail.metadataWarning {
@@ -362,7 +363,7 @@ struct PlaylistDetailView: View {
             if case .loading = detail.state { return true }
             return false
         }()
-        NeiroSkeletonCrossfade(isLoading: isDetailLoading && detail.works.isEmpty) {
+        NeiroSkeletonCrossfade(isLoading: isDetailLoading) {
             WorkGridSkeleton()
                 .padding(.horizontal, 16)
                 .frame(minHeight: 260, alignment: .top)
@@ -387,11 +388,14 @@ struct PlaylistDetailView: View {
                     onTapWork: { work in selectedWork = work },
                     onContextAction: contextRouter.handle,
                     favouriteLabel: favouriteLabel,
-                    onApply: { Task { await playlists.loadDetail(playlistID: playlist.id, page: page, pageSize: pageSize) } },
+                    onRemoveFromPlaylist: canManageWorks ? { work in removeWorkID = work.id } : nil,
+                    onApply: {
+                        playlists.beginDetailPageTransition(playlistID: playlist.id)
+                        Task { await playlists.loadDetail(playlistID: playlist.id, page: page, pageSize: pageSize) }
+                    },
                     showsEmptyState: false,
                     appliesBlocklist: false
                 )
-                .opacity(isDetailLoading ? 0.55 : 1.0)
             }
         }
     }
@@ -435,8 +439,11 @@ struct PlaylistDetailView: View {
                     ProgressView().frame(width: 22, height: 22)
                 } else {
                     Image(systemName: "minus.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(NeiroTheme.accentText)
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, NeiroTheme.destructiveAccent)
+                        .font(.system(size: 19))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
             }
             .buttonStyle(.plain)
@@ -476,7 +483,7 @@ struct PlaylistDetailView: View {
 }
 
 /// 歌单操作按钮，使用主题主色并区分当前操作状态。
-private struct PlaylistActionStyle: ButtonStyle {
+struct PlaylistActionStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var isActive = false

@@ -1,10 +1,30 @@
 import Foundation
 
+enum Asmr18FansMediaSource: Sendable, Equatable {
+    case direct(URL)
+    case signedPlayAPI(apiURL: URL, contentID: String, filePath: String, referer: URL)
+}
+
 struct Asmr18FansParsedMedia: Sendable {
     let rawTrackKey: String
     let title: String
     let url: URL
+    let source: Asmr18FansMediaSource
     let duration: Double?
+
+    init(
+        rawTrackKey: String,
+        title: String,
+        url: URL,
+        source: Asmr18FansMediaSource? = nil,
+        duration: Double?
+    ) {
+        self.rawTrackKey = rawTrackKey
+        self.title = title
+        self.url = url
+        self.source = source ?? .direct(url)
+        self.duration = duration
+    }
 }
 
 struct Asmr18FansParsedDetail: Sendable {
@@ -13,10 +33,12 @@ struct Asmr18FansParsedDetail: Sendable {
     let chapters: [ExternalAudioChapter]
 }
 
-/// 只读取本作品的播放器声明；公开 packer 采用有界字符串替换，不执行远端脚本。
+/// 只读取本作品的播放器声明；支持传统直链/packer 与 2026-12-26 新版 `data-hls`/`data-file`/`api/play.php` 协议。
 enum Asmr18FansPageParser {
     static let siteHost = "asmr18.fans"
-    private static let mediaHost = "cdn3.cloudintech.net"
+    static let signedMediaHost = "hls.asmr18.fans"
+    private static let allowedMediaHosts: Set<String> = ["cdn3.cloudintech.net", "hls.asmr18.fans"]
+    private static let defaultSignedPlayAPIPath = "/wp-content/themes/ASMR18/api/play.php"
     private static let maximumScriptBytes = 128 * 1024
     private static let maximumUnpackedBytes = 256 * 1024
     private static let literalPattern = #"(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")"#
@@ -74,6 +96,7 @@ enum Asmr18FansPageParser {
         var playerKeys: [String: String] = [:]
         var chapterPlayers: [String: String] = [:]
         var coverURL: URL?
+        var resolvedSignedAPIURL: URL?
 
         for tab in tabs {
             guard let tabID = tab.attributes["id"], tabID.hasSuffix("_content") else {
@@ -101,17 +124,81 @@ enum Asmr18FansPageParser {
                     chapterPlayers[chapterID] = playerID
                 }
             }
-            guard !declaredURLs.isEmpty else { throw ExternalSourceError.mediaNotFound }
-            guard declaredURLs.count == 1, let url = declaredURLs.first else {
-                throw malformed("ambiguous player media")
-            }
-            let key = try trackKey(postID: postID, url: url)
-            playerKeys[playerID] = key
             let duration = try player.attributes["data-duration"].map { try seconds($0, field: "media duration") }
-            if let existing = media.first(where: { $0.rawTrackKey == key }) {
-                guard existing.url == url, existing.duration == duration else { throw malformed("duplicate media") }
+            let rawHLS = player.attributes["data-hls"]
+            let rawFile = player.attributes["data-file"]
+            let key: String
+            let canonicalURL: URL
+            let mediaSource: Asmr18FansMediaSource
+
+            if rawHLS != nil || rawFile != nil {
+                guard let encodedHLS = rawHLS, let encodedFile = rawFile, declaredURLs.isEmpty else {
+                    throw malformed("signed player tokens")
+                }
+                let contentID = try validatedSignedContentID(decodeReversedBase64Token(encodedHLS))
+                let filePath = try validatedSignedMediaPath(decodeReversedBase64Token(encodedFile))
+                let apiURL: URL
+                if let existingAPI = resolvedSignedAPIURL {
+                    apiURL = existingAPI
+                } else {
+                    apiURL = try extractSignedAPIURL(in: content, pageURL: pageURL)
+                    resolvedSignedAPIURL = apiURL
+                }
+                var canonicalComponents = URLComponents()
+                canonicalComponents.scheme = "https"
+                canonicalComponents.host = signedMediaHost
+                canonicalComponents.path = "/\(contentID)/\(filePath)"
+                guard let placeholderURL = canonicalComponents.url,
+                      isHTTPSURL(placeholderURL) else {
+                    throw malformed("signed player URL")
+                }
+                canonicalURL = placeholderURL
+                key = "post:\(postID)/media:\(signedMediaHost)/\(contentID)/\(filePath)"
+                mediaSource = .signedPlayAPI(
+                    apiURL: apiURL,
+                    contentID: contentID,
+                    filePath: filePath,
+                    referer: pageURL
+                )
+                if player.attributes["data-chapters"] == "1" {
+                    let targetName = String(tabID.dropLast(8))
+                    let chapterKey: String
+                    if targetName.hasPrefix("file") {
+                        let suffix = String(targetName.dropFirst(4))
+                        chapterKey = (suffix.isEmpty || suffix == "1") ? "chapter" : "chapter\(suffix)"
+                    } else {
+                        chapterKey = "chapter"
+                    }
+                    guard chapterPlayers[chapterKey].map({ $0 == playerID }) ?? true else {
+                        throw malformed("ambiguous chapter player")
+                    }
+                    chapterPlayers[chapterKey] = playerID
+                }
             } else {
-                media.append(Asmr18FansParsedMedia(rawTrackKey: key, title: title, url: url, duration: duration))
+                guard !declaredURLs.isEmpty else { throw ExternalSourceError.mediaNotFound }
+                guard declaredURLs.count == 1, let url = declaredURLs.first else {
+                    throw malformed("ambiguous player media")
+                }
+                canonicalURL = url
+                key = try trackKey(postID: postID, url: url)
+                mediaSource = .direct(url)
+            }
+
+            playerKeys[playerID] = key
+            if let existing = media.first(where: { $0.rawTrackKey == key }) {
+                guard existing.url == canonicalURL,
+                      existing.source == mediaSource,
+                      existing.duration == duration else {
+                    throw malformed("duplicate media")
+                }
+            } else {
+                media.append(Asmr18FansParsedMedia(
+                    rawTrackKey: key,
+                    title: title,
+                    url: canonicalURL,
+                    source: mediaSource,
+                    duration: duration
+                ))
             }
             if coverURL == nil, let poster = player.attributes["poster"] {
                 guard let url = URL(string: poster), isHTTPSURL(url), url.host?.lowercased() == "img.dlsite.jp" else {
@@ -132,6 +219,50 @@ enum Asmr18FansPageParser {
         return "post:\(postID)/media:\(host.lowercased())\(components.percentEncodedPath)"
     }
 
+    /// 兼容 2026-12-26 新旧媒体协议迁移的轨道身份比对：
+    /// 先精确比对；若旧身份来自 `cdn3.cloudintech.net` 等直链或改换子域名，按 `post:<id>/media:` 同名文件名比对。
+    static func isCompatibleTrackKey(_ candidateKey: String, withRequestedKey requestedKey: String) -> Bool {
+        if candidateKey == requestedKey { return true }
+        guard let candidatePrefix = postPrefix(of: candidateKey),
+              let requestedPrefix = postPrefix(of: requestedKey),
+              candidatePrefix == requestedPrefix else {
+            return false
+        }
+        guard let candidateFile = normalizedMediaFilename(of: candidateKey),
+              let requestedFile = normalizedMediaFilename(of: requestedKey) else {
+            return false
+        }
+        return candidateFile == requestedFile
+    }
+
+    static func compatibleMediaMatch(for requestedKey: String, in media: [Asmr18FansParsedMedia]) -> Asmr18FansParsedMedia? {
+        if let exact = media.first(where: { $0.rawTrackKey == requestedKey }) {
+            return exact
+        }
+        let filenameMatches = media.filter { isCompatibleTrackKey($0.rawTrackKey, withRequestedKey: requestedKey) }
+        if filenameMatches.count == 1 {
+            return filenameMatches[0]
+        }
+        if media.count == 1,
+           let requestedPrefix = postPrefix(of: requestedKey),
+           postPrefix(of: media[0].rawTrackKey) == requestedPrefix {
+            return media[0]
+        }
+        return nil
+    }
+
+    private static func postPrefix(of key: String) -> Substring? {
+        guard key.hasPrefix("post:"), let range = key.range(of: "/media:") else { return nil }
+        return key[..<range.upperBound]
+    }
+
+    private static func normalizedMediaFilename(of key: String) -> String? {
+        guard let range = key.range(of: "/media:") else { return nil }
+        let suffix = String(key[range.upperBound...])
+        let last = suffix.split(separator: "/").last.map(String.init)?.lowercased() ?? ""
+        return last.hasSuffix(".m3u8") ? last : nil
+    }
+
     static func isSiteURL(_ url: URL) -> Bool {
         isHTTPSURL(url) && url.host?.lowercased() == siteHost && url.query == nil && url.fragment == nil
     }
@@ -142,13 +273,135 @@ enum Asmr18FansPageParser {
     }
 
     private static func mediaURL(_ raw: String) throws -> URL {
-        guard let url = URL(string: raw), isHTTPSURL(url), url.host?.lowercased() == mediaHost,
+        guard let url = URL(string: raw), isHTTPSURL(url),
+              let host = url.host?.lowercased(), allowedMediaHosts.contains(host),
               url.fragment == nil, !url.path.contains("\\"),
               !url.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else {
             throw malformed("media URL")
         }
         guard url.pathExtension.lowercased() == "m3u8" else { throw ExternalSourceError.unsupportedMedia }
         return url
+    }
+
+    static func decodeReversedBase64Token(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 256 else {
+            throw malformed("signed player token")
+        }
+        var normalized = trimmed
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = normalized.count % 4
+        if remainder == 1 {
+            throw malformed("signed player token")
+        }
+        if remainder > 0 {
+            normalized.append(String(repeating: "=", count: 4 - remainder))
+        }
+        guard let data = Data(base64Encoded: normalized),
+              let decoded = String(data: data, encoding: .utf8) else {
+            throw malformed("signed player token")
+        }
+        let reversed = String(decoded.reversed())
+        guard !reversed.isEmpty,
+              reversed.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw malformed("signed player token")
+        }
+        return reversed
+    }
+
+    static func resolveSignedPlaylistURL(baseURLString: String, filePath: String) throws -> (url: URL, expiresAt: Date?) {
+        let trimmedBase = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBase.isEmpty,
+              let parsedBase = URL(string: trimmedBase),
+              isHTTPSURL(parsedBase),
+              let baseHost = parsedBase.host?.lowercased(),
+              allowedMediaHosts.contains(baseHost),
+              parsedBase.fragment == nil,
+              !parsedBase.path.contains("\\"),
+              var combinedComponents = URLComponents(url: parsedBase, resolvingAgainstBaseURL: false) else {
+            throw malformed("signed base URL")
+        }
+        let safeFile = try validatedSignedMediaPath(filePath)
+        var basePath = combinedComponents.path
+        if !basePath.hasSuffix("/") {
+            basePath += "/"
+        }
+        combinedComponents.path = basePath + safeFile
+        guard let finalURL = combinedComponents.url,
+              isHTTPSURL(finalURL),
+              finalURL.host?.lowercased() == baseHost,
+              finalURL.fragment == nil,
+              !finalURL.path.contains("\\"),
+              !finalURL.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              finalURL.pathExtension.lowercased() == "m3u8" else {
+            throw malformed("signed playlist URL")
+        }
+        let expiresAt: Date? = {
+            let comps = finalURL.pathComponents
+            guard let sIdx = comps.firstIndex(of: "s"), comps.indices.contains(sIdx + 2),
+                  let rawEpoch = TimeInterval(comps[sIdx + 2]), rawEpoch > 1_600_000_000 else {
+                return nil
+            }
+            let rawDate = Date(timeIntervalSince1970: rawEpoch)
+            let safeDate = rawDate.addingTimeInterval(-60)
+            return safeDate > Date() ? safeDate : rawDate
+        }()
+        return (finalURL, expiresAt)
+    }
+
+    private static func validatedSignedContentID(_ rawID: String) throws -> String {
+        let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 128,
+              !trimmed.contains("/"), !trimmed.contains("\\"),
+              !trimmed.contains("?"), !trimmed.contains("#"),
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw malformed("signed content identity")
+        }
+        return trimmed
+    }
+
+    private static func validatedSignedMediaPath(_ rawPath: String) throws -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let components = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 256,
+              !trimmed.hasPrefix("/"),
+              !trimmed.contains("\\"), !trimmed.contains("?"), !trimmed.contains("#"),
+              !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+              trimmed.lowercased().hasSuffix(".m3u8") else {
+            throw malformed("signed media file path")
+        }
+        return trimmed
+    }
+
+    private static func extractSignedAPIURL(in html: String, pageURL: URL) throws -> URL {
+        for script in try scripts(in: html) {
+            if let attr = script.attributes["data-api"] {
+                let trimmedAttr = attr.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedAttr.isEmpty,
+                      let resolved = URL(string: trimmedAttr, relativeTo: pageURL)?.absoluteURL,
+                      isSiteURL(resolved) else {
+                    throw malformed("signed player api")
+                }
+                return resolved
+            }
+            let pattern = #"setAttribute\(\s*(['"])data-api\1\s*,\s*("# + literalPattern + #")\s*\)"#
+            if let match = try matches(pattern, in: script.body).first {
+                let rawAPI = try decodeLiteral(capture(match, 2, in: script.body))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawAPI.isEmpty,
+                      let resolved = URL(string: rawAPI, relativeTo: pageURL)?.absoluteURL,
+                      isSiteURL(resolved) else {
+                    throw malformed("signed player api")
+                }
+                return resolved
+            }
+        }
+        guard let fallback = URL(string: defaultSignedPlayAPIPath, relativeTo: pageURL)?.absoluteURL,
+              isSiteURL(fallback) else {
+            throw malformed("signed player api")
+        }
+        return fallback
     }
 
     private static func isHTTPSURL(_ url: URL) -> Bool {

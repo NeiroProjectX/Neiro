@@ -88,10 +88,21 @@ final class ExternalSourcePresentationTests: XCTestCase {
                 await vm.selectProvider(id)
                 let name = ExternalSourceID.displayName(for: id).uppercased().filter { $0.isLetter || $0.isNumber }
                 let providerID = String(id.split(separator: "|").first ?? "")
+                let isDirectory = providerID == ExternalSourceID.alistProvider
                 let isRich = ExternalSourceID.usesRichCatalogPresentation(providerID: providerID)
-                let expected = isRich ? ["SOURCEWORK", "ASMR", "261008"] : ["SOURCEWORK", "ASMR", "20261009"]
+                let expected: [String]
+                if isDirectory {
+                    expected = ["SOURCEWORK"]
+                } else if isRich {
+                    expected = ["SOURCEWORK", "ASMR", "261008"]
+                } else {
+                    expected = ["SOURCEWORK", "ASMR", "20261009"]
+                }
                 let snapshot = try await capture(window, containing: expected)
-                if isRich {
+                if isDirectory {
+                    XCTAssertFalse(snapshot.text.contains("20261009"))
+                    XCTAssertFalse(snapshot.text.contains("20261008") || snapshot.text.contains("261008"))
+                } else if isRich {
                     XCTAssertFalse(snapshot.text.contains("20261009"), "富信息来源卡片仅保留角标短日期，不再重复显示更新时间")
                 } else {
                     XCTAssertFalse(snapshot.text.contains("20261008") || snapshot.text.contains("261008"),

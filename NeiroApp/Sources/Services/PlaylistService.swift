@@ -219,6 +219,14 @@ final class PlaylistService {
 
     // MARK: - 详情加载
 
+    /// 翻页确认时同步置为加载态，避免回到顶部时先闪现旧页卡片。
+    func beginDetailPageTransition(playlistID: String) {
+        guard auth.isCloudAuthenticated, isCurrentIdentity(accountKey) else { return }
+        var detail = detailPartitions[playlistID] ?? DetailPartition()
+        detail.state = .loading
+        detailPartitions[playlistID] = detail
+    }
+
     /// 并行加载列表元数据与指定页作品；作品失败会阻断详情，元数据失败仅产生警告。
     func loadDetail(playlistID: String, page: Int, pageSize: Int) async {
         guard auth.isCloudAuthenticated else { return }

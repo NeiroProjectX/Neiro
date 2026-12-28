@@ -58,15 +58,17 @@ final class AgeWorksViewModel {
     private(set) var coverURLs: [Int: URL] = [:]
 
     let api: AsmrAPI
+    let originRoute: APIOriginRoute?
 
     /// generation 防迟到：每次加载递增，响应提交前校验代次，过期响应丢弃。
     private var generation: Int = 0
 
     private var successBaseline = PaginationSuccessBaseline(page: 1, pageSize: 20)
 
-    init(group: Group, api: AsmrAPI) {
+    init(group: Group, api: AsmrAPI, originRoute: APIOriginRoute? = nil) {
         self.group = group
         self.api = api
+        self.originRoute = originRoute
     }
 
     var expression: String {
@@ -82,17 +84,18 @@ final class AgeWorksViewModel {
         sort: WorkSort,
         subtitle: Int
     ) async throws -> WorksResponse {
-        if api.client.isSelfHostedActive {
+        let isSelfHostedTarget = originRoute?.isSelfHosted ?? api.client.isSelfHostedActive
+        if isSelfHostedTarget {
             switch group {
             case .general:
                 return try await api.getWorks(
                     page: page, pageSize: pageSize, order: order, sort: sort,
-                    subtitle: subtitle, nsfw: 1
+                    subtitle: subtitle, nsfw: 1, originRoute: originRoute
                 )
             case .adult:
                 return try await api.getWorks(
                     page: page, pageSize: pageSize, order: order, sort: sort,
-                    subtitle: subtitle, nsfw: 2
+                    subtitle: subtitle, nsfw: 2, originRoute: originRoute
                 )
             case .r15:
                 return WorksResponse(
@@ -105,7 +108,8 @@ final class AgeWorksViewModel {
             expression: expression,
             page: page, pageSize: pageSize,
             order: order, sort: sort,
-            subtitle: subtitle
+            subtitle: subtitle,
+            originRoute: originRoute
         )
     }
 
@@ -149,7 +153,8 @@ final class AgeWorksViewModel {
         if succeeded, let resp {
             works = resp.works
             totalCount = resp.pagination.totalCount
-            if api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
+            let isSelfHostedTarget = originRoute?.isSelfHosted ?? api.client.isSelfHostedActive
+            if isSelfHostedTarget, resp.pagination.pageSize > 0 {
                 effectivePageSize = resp.pagination.pageSize
             }
             cacheCovers(for: resp.works)
@@ -175,6 +180,12 @@ final class AgeWorksViewModel {
         subtitle = d.displaySubtitle
         successBaseline = resolvedBaseline
         isLoading = false
+    }
+
+    /// 翻页确认时同步置为加载态，避免回到顶部时先闪现旧页卡片。
+    func beginPageTransition() {
+        isLoading = true
+        error = nil
     }
 
     /// 替换为指定页；失败恢复成功基线。分页控件先更新绑定，因此页码相同仍须请求。
@@ -218,7 +229,8 @@ final class AgeWorksViewModel {
         if succeeded, let resp {
             works = resp.works
             totalCount = resp.pagination.totalCount
-            if api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
+            let isSelfHostedTarget = originRoute?.isSelfHosted ?? api.client.isSelfHostedActive
+            if isSelfHostedTarget, resp.pagination.pageSize > 0 {
                 effectivePageSize = resp.pagination.pageSize
             }
             cacheCovers(for: resp.works)
@@ -250,7 +262,7 @@ final class AgeWorksViewModel {
 
     private func cacheCovers(for works: [Work]) {
         for work in works where coverURLs[work.id] == nil {
-            coverURLs[work.id] = api.coverURL(workId: work.id, type: "main")
+            coverURLs[work.id] = api.coverURL(workId: work.id, type: "main", originRoute: originRoute)
         }
     }
 }

@@ -144,24 +144,31 @@ struct NeiroVideoEpisode: Identifiable, Hashable {
     let node: TrackNode
     let sourcePageURL: URL?
     let resolveMedia: (@MainActor () async throws -> ResolvedExternalMedia)?
+    let trackingTrack: AudioTrack?
 
     init(node: TrackNode,
          sourcePageURL: URL? = nil,
-         resolveMedia: (@MainActor () async throws -> ResolvedExternalMedia)? = nil) {
+         resolveMedia: (@MainActor () async throws -> ResolvedExternalMedia)? = nil,
+         trackingTrack: AudioTrack? = nil) {
         self.id = node.id
         self.node = node
         self.sourcePageURL = sourcePageURL
         self.resolveMedia = resolveMedia
+        self.trackingTrack = trackingTrack
     }
 
     static func == (lhs: NeiroVideoEpisode, rhs: NeiroVideoEpisode) -> Bool {
-        lhs.id == rhs.id && lhs.node == rhs.node && lhs.sourcePageURL == rhs.sourcePageURL
+        lhs.id == rhs.id
+            && lhs.node == rhs.node
+            && lhs.sourcePageURL == rhs.sourcePageURL
+            && lhs.trackingTrack == rhs.trackingTrack
     }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
         hasher.combine(node)
         hasher.combine(sourcePageURL)
+        hasher.combine(trackingTrack)
     }
 }
 
@@ -204,6 +211,105 @@ enum NeiroVideoBufferPolicy: Sendable {
     }
 }
 
+/// 根据视频轨检查结果判断原生播放器是否无法呈现画面，避免 `hev1` 等不兼容编码一直锁死加载骨架。
+enum NeiroVideoTrackSupportPolicy: Sendable {
+    static let firstFrameWatchdogNanoseconds: UInt64 = 2_500_000_000
+
+    static func isDisplayUnsupported(
+        hasVideoTrack: Bool,
+        isPrimaryVideoPlayable: Bool,
+        isHLS: Bool = false
+    ) -> Bool {
+        if !hasVideoTrack {
+            // HLS 清单在起播选流前 `asset.load(.tracks)` 常返回空列表，交由首帧超时兜底。
+            return !isHLS
+        }
+        return !isPrimaryVideoPlayable
+    }
+}
+
+/// 视频定位在途门禁：异步 `AVPlayer.seek` 完成前冻结旧周期时间回写，并在看门狗超时释放后保护目标位置不被未到位的旧读数覆写。
+struct NeiroVideoSeekGate: Equatable, Sendable {
+    enum CompletionOutcome: Equatable, Sendable {
+        case settled
+        case abortedLatest
+        case ignoredStale
+    }
+
+    static let watchdogBudgetNanoseconds: UInt64 = 15_000_000_000
+    static let landingTolerance: Double = 5.0
+    static let watchdogGraceSeconds: Double = 5.0
+
+    private(set) var revision: UInt64 = 0
+    private(set) var pendingRevision: UInt64?
+    private(set) var watchdogReleasedRevision: UInt64?
+    private(set) var watchdogReleasedAt: Double?
+    private(set) var targetTime: Double = 0
+
+    var isSeekInFlight: Bool { pendingRevision != nil }
+
+    mutating func beginSeek(target: Double) -> UInt64 {
+        revision &+= 1
+        pendingRevision = revision
+        watchdogReleasedRevision = nil
+        watchdogReleasedAt = nil
+        targetTime = max(0, target.isFinite ? target : 0)
+        return revision
+    }
+
+    mutating func completeSeek(revision completedRevision: UInt64, finished: Bool) -> CompletionOutcome {
+        if pendingRevision == completedRevision {
+            pendingRevision = nil
+            watchdogReleasedRevision = nil
+            watchdogReleasedAt = nil
+            return finished ? .settled : .abortedLatest
+        }
+        if finished, watchdogReleasedRevision == completedRevision {
+            watchdogReleasedRevision = nil
+            watchdogReleasedAt = nil
+            return .settled
+        }
+        return .ignoredStale
+    }
+
+    @discardableResult
+    mutating func releaseByWatchdog(revision targetRevision: UInt64, hostTime: Double) -> Bool {
+        guard pendingRevision == targetRevision else { return false }
+        pendingRevision = nil
+        watchdogReleasedRevision = targetRevision
+        watchdogReleasedAt = hostTime
+        return true
+    }
+
+    mutating func reset() {
+        revision &+= 1
+        pendingRevision = nil
+        watchdogReleasedRevision = nil
+        watchdogReleasedAt = nil
+        targetTime = 0
+    }
+
+    mutating func resolvedPeriodicTime(_ live: Double, hostTime: Double) -> Double? {
+        guard pendingRevision == nil else { return nil }
+        guard watchdogReleasedRevision != nil else {
+            return (live.isFinite && live >= 0) ? live : nil
+        }
+        let elapsed = watchdogReleasedAt.map { hostTime - $0 } ?? Double.infinity
+        guard live.isFinite, live >= 0 else {
+            if elapsed >= Self.watchdogGraceSeconds {
+                watchdogReleasedRevision = nil
+                watchdogReleasedAt = nil
+            }
+            return nil
+        }
+        let landed = abs(live - targetTime) <= Self.landingTolerance
+        guard landed || elapsed >= Self.watchdogGraceSeconds else { return nil }
+        watchdogReleasedRevision = nil
+        watchdogReleasedAt = nil
+        return live
+    }
+}
+
 // MARK: - 无圆球流线进度条（对齐 Neiro 最新音频播放器）
 
 /// 复用 Neiro 音频播放器时间轴视觉语言：胶囊条在静止时 `5pt`、按压拖动时增粗至 `8.5pt`，无圆形滑块。
@@ -219,6 +325,7 @@ struct VideoTimelineBar: View {
     @State private var dragProgress: Double?
     @State private var isScrubbing = false
     @State private var scrubSession = TimelineScrubSession()
+    @State private var smoothedProgress: Double = 0
 
     private let idleTrackHeight: CGFloat = 5
     private let emphasizedTrackHeight: CGFloat = 8.5
@@ -226,7 +333,7 @@ struct VideoTimelineBar: View {
     private let verticalDismissTolerance: CGFloat = 12
 
     private var currentProgress: Double {
-        min(max(0, dragProgress ?? progress), 1)
+        min(max(0, dragProgress ?? smoothedProgress), 1)
     }
 
     private var isActiveScrubbing: Bool {
@@ -249,6 +356,25 @@ struct VideoTimelineBar: View {
                         .onEnded { value in handleDragEnded(value, width: width) }
                 )
                 .animation(.spring(response: 0.2, dampingFraction: 0.8), value: isActiveScrubbing)
+                .onAppear {
+                    snapSmoothedProgress(to: progress)
+                }
+                .onChange(of: progress) { _, newValue in
+                    let clamped = min(max(0, newValue), 1)
+                    if isActiveScrubbing || dragProgress != nil {
+                        snapSmoothedProgress(to: clamped)
+                    } else if PillProgressTrackGeometry.isSmallContinuousAdvance(from: smoothedProgress, to: clamped, duration: nil) {
+                        withAnimation(.linear(duration: 0.48)) {
+                            smoothedProgress = clamped
+                        }
+                    } else {
+                        snapSmoothedProgress(to: clamped)
+                    }
+                }
+                .onChange(of: dragProgress) { _, newDrag in
+                    guard let newDrag else { return }
+                    snapSmoothedProgress(to: newDrag)
+                }
                 .onDisappear {
                     isScrubbing = false
                     dragProgress = nil
@@ -258,6 +384,15 @@ struct VideoTimelineBar: View {
                 }
         }
         .frame(height: 28)
+    }
+
+    private func snapSmoothedProgress(to target: Double) {
+        let clamped = min(max(0, target), 1)
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            smoothedProgress = clamped
+        }
     }
 
     @ViewBuilder
@@ -328,13 +463,16 @@ struct VideoTimelineBar: View {
 private struct VideoTimelineCanvas: View, Animatable {
     let trackWidth: CGFloat
     var trackHeight: CGFloat
-    let currentProgress: Double
+    var currentProgress: Double
     let bufferedProgress: Double
     let shimmerPhase: Double?
 
-    var animatableData: CGFloat {
-        get { trackHeight }
-        set { trackHeight = newValue }
+    var animatableData: AnimatablePair<CGFloat, Double> {
+        get { AnimatablePair(trackHeight, currentProgress) }
+        set {
+            trackHeight = newValue.first
+            currentProgress = newValue.second
+        }
     }
 
     var body: some View {
@@ -345,13 +483,21 @@ private struct VideoTimelineCanvas: View, Animatable {
             let railRect = CGRect(x: 0, y: midY - trackHeight / 2, width: max(trackWidth, 0), height: trackHeight)
             let railPath = Path(roundedRect: railRect, cornerRadius: trackHeight / 2)
 
-            ctx.fill(railPath, with: .color(NeiroTheme.mediaPrimary.opacity(0.24)))
-            if bufferedPx > progressPx {
-                drawSegment(ctx: ctx, width: bufferedPx, midY: midY, color: NeiroTheme.bufferNeutral)
+            if trackWidth > 0 {
+                ctx.fill(railPath, with: .color(NeiroTheme.mediaPrimary.opacity(0.24)))
             }
-            if let shimmerPhase, trackWidth > 0 {
-                ctx.drawLayer { layer in
-                    layer.clip(to: railPath)
+            ctx.drawLayer { layer in
+                layer.clip(to: railPath)
+                if bufferedPx > progressPx {
+                    let bufferedRect = PillProgressTrackGeometry.pillRect(
+                        rawWidth: bufferedPx, trackWidth: trackWidth, trackHeight: trackHeight, midY: midY
+                    )
+                    if !bufferedRect.isEmpty {
+                        layer.fill(Path(roundedRect: bufferedRect, cornerRadius: trackHeight / 2),
+                                   with: .color(NeiroTheme.bufferNeutral))
+                    }
+                }
+                if let shimmerPhase, trackWidth > 0 {
                     let sweepWidth = max(trackWidth * 0.36, 48)
                     let minX = -sweepWidth
                     let maxX = trackWidth
@@ -371,18 +517,17 @@ private struct VideoTimelineCanvas: View, Animatable {
                         )
                     )
                 }
-            }
-            if progressPx > 0 {
-                drawSegment(ctx: ctx, width: progressPx, midY: midY,
-                            color: NeiroTheme.mediaPrimary.opacity(0.92))
+                if progressPx > 0 {
+                    let playedRect = PillProgressTrackGeometry.pillRect(
+                        rawWidth: progressPx, trackWidth: trackWidth, trackHeight: trackHeight, midY: midY
+                    )
+                    if !playedRect.isEmpty {
+                        layer.fill(Path(roundedRect: playedRect, cornerRadius: trackHeight / 2),
+                                   with: .color(NeiroTheme.mediaPrimary.opacity(0.92)))
+                    }
+                }
             }
         }
-    }
-
-    private func drawSegment(ctx: GraphicsContext, width: CGFloat, midY: CGFloat, color: Color) {
-        guard width > 0 else { return }
-        let rect = CGRect(x: 0, y: midY - trackHeight / 2, width: width, height: trackHeight)
-        ctx.fill(Path(roundedRect: rect, cornerRadius: trackHeight / 2), with: .color(color))
     }
 }
 
@@ -618,6 +763,7 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
     private(set) var bufferedProgress: Double = 0
     private(set) var preferredLandscape: Bool = true
     private(set) var hasRenderedFirstFrame = false
+    private(set) var isVideoDisplayUnsupported = false
     private(set) var isDismissingForAudioOnly = false
     private(set) var isPiPActive = false
     private(set) var isPiPSupported = false
@@ -667,9 +813,18 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
 
     @ObservationIgnored private var pipController: AVPictureInPictureController?
     @ObservationIgnored private var networkPathMonitor: NetworkPathMonitorLease?
+    @ObservationIgnored private var resolvedMediaURL: URL?
+    @ObservationIgnored private var trackInspectionTask: Task<Void, Never>?
+    @ObservationIgnored private var firstFrameWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var seekGate = NeiroVideoSeekGate()
+    @ObservationIgnored private var seekWatchdogTask: Task<Void, Never>?
     @ObservationIgnored private var loadGeneration: UInt64 = 0
     @ObservationIgnored private var initialSeekSeconds: Double?
     @ObservationIgnored private(set) var isTornDown = false
+    @ObservationIgnored private var activeTrackedEpisodeID: String?
+    @ObservationIgnored private var activeTrackingTrack: AudioTrack?
+    @ObservationIgnored private var isTrackingActivelyPlaying = false
+    @ObservationIgnored private var lastTrackingTickUptimeMs: Int64 = 0
 
     init(episodes: [NeiroVideoEpisode],
          initialIndex: Int = 0,
@@ -709,6 +864,7 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
         isPreparing = true
         isBuffering = false
         hasRenderedFirstFrame = false
+        isVideoDisplayUnsupported = false
         playbackFailure = nil
         currentTime = max(0, seekTo ?? 0)
         duration = max(0, episodes[index].node.duration ?? 0)
@@ -769,23 +925,33 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
             newPlayer.defaultRate = playbackRate
 
             activePlaylist = playlist
+            resolvedMediaURL = resolvedURL
             player = newPlayer
             sharedLayerView.playerLayer.player = newPlayer
             setupPiPController(for: sharedLayerView.playerLayer)
             installObservers(player: newPlayer, item: item, isHLS: isHLS, expectedGen: expectedGen)
-            detectVideoOrientation(asset: asset, expectedGen: expectedGen)
+            inspectVideoTracks(asset: asset, isHLS: isHLS, expectedGen: expectedGen)
 
             AudioPlayerService.shared.pause()
             Self.activateAudioSessionIfNeeded(isMuted: isMuted)
             if let seekTo, seekTo > 0.5 {
-                let cm = CMTime(seconds: seekTo, preferredTimescale: 600)
-                await newPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                let clamped = duration > 0 ? min(max(0, seekTo), duration) : max(0, seekTo)
+                let seekRevision = beginSeekGate(target: clamped, expectedGen: expectedGen, player: newPlayer)
+                let cm = CMTime(seconds: clamped, preferredTimescale: 600)
+                let finished = await newPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                if loadGeneration == expectedGen, self.player === newPlayer {
+                    finishSeekGate(revision: seekRevision, finished: finished, player: newPlayer, autoResumeOnSettle: false)
+                }
                 guard !Task.isCancelled, !isTornDown, loadGeneration == expectedGen else { return }
             }
-            wantsToPlay = true
-            isPlaying = true
-            newPlayer.defaultRate = playbackRate
-            newPlayer.play()
+            if isVideoDisplayUnsupported {
+                pause()
+            } else {
+                wantsToPlay = true
+                isPlaying = true
+                newPlayer.defaultRate = playbackRate
+                newPlayer.play()
+            }
         } catch {
             guard !Task.isCancelled, !isTornDown, loadGeneration == expectedGen else { return }
             wantsToPlay = false
@@ -797,16 +963,17 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
     }
 
     func play() {
-        guard let player else { return }
-        if duration > 0 && currentTime >= duration - 0.3 {
-            currentTime = 0
-            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-        }
+        guard let player, !isVideoDisplayUnsupported else { return }
         AudioPlayerService.shared.pause()
         Self.activateAudioSessionIfNeeded(isMuted: isMuted)
         wantsToPlay = true
         isPlaying = true
         player.defaultRate = playbackRate
+        if duration > 0 && currentTime >= duration - 0.3 {
+            player.pause()
+            performSeek(on: player, to: 0, tolerance: .zero, autoResumeOnSettle: true)
+            return
+        }
         player.play()
     }
 
@@ -826,40 +993,205 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
         isBuffering = false
     }
 
+    /// 画面无法原生解码（如 `hev1`）时暂停视频音频，交由用户选择「只听音频」或外部下载打开。
+    func markVideoDisplayUnsupported() {
+        guard !isTornDown, !hasRenderedFirstFrame else { return }
+        cancelFirstFrameWatchdog()
+        guard !isVideoDisplayUnsupported else { return }
+        isVideoDisplayUnsupported = true
+        pause()
+    }
+
+    var unsupportedFallbackActionURL: URL? {
+        let baseURL = SelfHostedServerStore.shared.activeServer?.baseURL
+        let candidates = [
+            currentEpisode.node.mediaDownloadUrl.flatMap { SelfHostedServerStore.resolveURLString($0, against: baseURL) },
+            resolvedMediaURL,
+            currentEpisode.node.mediaStreamUrl.flatMap { SelfHostedServerStore.resolveURLString($0, against: baseURL) },
+        ]
+        for case let candidate? in candidates {
+            let isHLS = currentEpisode.node.fileExtension == "m3u8"
+                || candidate.pathExtension.lowercased() == "m3u8"
+            if !isHLS {
+                return candidate
+            }
+        }
+        return currentEpisode.sourcePageURL
+    }
+
+    private func cancelFirstFrameWatchdog() {
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
+    }
+
+    private func scheduleFirstFrameWatchdog(expectedGen: UInt64, player targetPlayer: AVPlayer) {
+        guard firstFrameWatchdogTask == nil,
+              !hasRenderedFirstFrame,
+              !isVideoDisplayUnsupported,
+              playbackFailure == nil else { return }
+        firstFrameWatchdogTask = Task { @MainActor [weak self, weak targetPlayer] in
+            try? await Task.sleep(nanoseconds: NeiroVideoTrackSupportPolicy.firstFrameWatchdogNanoseconds)
+            guard !Task.isCancelled, let self, let targetPlayer,
+                  self.loadGeneration == expectedGen,
+                  self.player === targetPlayer,
+                  !self.hasRenderedFirstFrame,
+                  self.playbackFailure == nil,
+                  targetPlayer.timeControlStatus == .playing else { return }
+            self.markVideoDisplayUnsupported()
+        }
+    }
+
     func prepareForAudioOnlyDismissal() {
         isDismissingForAudioOnly = true
+        finishActiveVideoTracking(completed: false)
         pause()
     }
 
     func seek(by delta: Double) {
+        guard delta.isFinite else { return }
         let upper = duration > 0 ? duration : Double.greatestFiniteMagnitude
         let target = min(max(0, currentTime + delta), upper)
         seek(to: target)
     }
 
     func seek(to seconds: Double) {
-        guard let player else { return }
+        guard let player, seconds.isFinite else { return }
+        performSeek(
+            on: player,
+            to: seconds,
+            tolerance: CMTime(seconds: 0.15, preferredTimescale: 600),
+            autoResumeOnSettle: true
+        )
+    }
+
+    private func performSeek(
+        on targetPlayer: AVPlayer,
+        to seconds: Double,
+        tolerance: CMTime,
+        autoResumeOnSettle: Bool
+    ) {
         let expectedGen = loadGeneration
         let clamped = duration > 0 ? min(max(0, seconds), duration) : max(0, seconds)
+        let seekRevision = beginSeekGate(target: clamped, expectedGen: expectedGen, player: targetPlayer)
+        let cm = CMTime(seconds: clamped, preferredTimescale: 600)
+        targetPlayer.seek(to: cm, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self, weak targetPlayer] finished in
+            Task { @MainActor [weak self, weak targetPlayer] in
+                guard let self, let targetPlayer,
+                      self.loadGeneration == expectedGen,
+                      self.player === targetPlayer else { return }
+                self.finishSeekGate(
+                    revision: seekRevision,
+                    finished: finished,
+                    player: targetPlayer,
+                    autoResumeOnSettle: autoResumeOnSettle
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    func beginSeekGate(
+        target seconds: Double,
+        expectedGen: UInt64? = nil,
+        player targetPlayer: AVPlayer? = nil
+    ) -> UInt64 {
+        let clamped = duration > 0 ? min(max(0, seconds), duration) : max(0, seconds)
+        let seekRevision = seekGate.beginSeek(target: clamped)
         currentTime = clamped
-        if let ranges = player.currentItem?.loadedTimeRanges.map(\.timeRangeValue) {
+        if let ranges = (targetPlayer ?? player)?.currentItem?.loadedTimeRanges.map(\.timeRangeValue) {
             bufferedProgress = NeiroVideoBufferPolicy.bufferedProgress(
                 for: ranges,
                 currentTime: clamped,
                 duration: duration
             )
         }
-        let cm = CMTime(seconds: clamped, preferredTimescale: 600)
-        player.seek(to: cm, toleranceBefore: CMTime(seconds: 0.15, preferredTimescale: 600),
-                    toleranceAfter: CMTime(seconds: 0.15, preferredTimescale: 600)) { [weak self, weak player] finished in
-            Task { @MainActor [weak self, weak player] in
-                guard let self, let player, finished,
-                      self.loadGeneration == expectedGen,
-                      self.player === player,
-                      self.wantsToPlay,
-                      player.timeControlStatus == .paused else { return }
-                player.defaultRate = self.playbackRate
-                player.play()
+        if let targetPlayer {
+            scheduleSeekWatchdog(
+                revision: seekRevision,
+                expectedGen: expectedGen ?? loadGeneration,
+                player: targetPlayer
+            )
+        } else {
+            cancelSeekWatchdog()
+        }
+        return seekRevision
+    }
+
+    func finishSeekGate(
+        revision completedRevision: UInt64,
+        finished: Bool,
+        player targetPlayer: AVPlayer? = nil,
+        autoResumeOnSettle: Bool = true
+    ) {
+        let outcome = seekGate.completeSeek(revision: completedRevision, finished: finished)
+        switch outcome {
+        case .ignoredStale:
+            return
+        case .abortedLatest:
+            cancelSeekWatchdog()
+            let active = targetPlayer ?? player
+            if let actual = active?.currentTime().seconds, actual.isFinite, actual >= 0 {
+                currentTime = actual
+            }
+            if let active {
+                isPlaying = active.timeControlStatus != .paused
+                isBuffering = active.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                if active.timeControlStatus == .paused, active.rate == 0 {
+                    wantsToPlay = false
+                }
+            }
+        case .settled:
+            cancelSeekWatchdog()
+            if autoResumeOnSettle, wantsToPlay,
+               let active = targetPlayer ?? player,
+               active.timeControlStatus == .paused {
+                active.defaultRate = playbackRate
+                active.play()
+            }
+        }
+    }
+
+    func handlePeriodicTime(
+        _ secs: Double,
+        hostTime: Double = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+    ) {
+        guard let resolved = seekGate.resolvedPeriodicTime(secs, hostTime: hostTime) else { return }
+        currentTime = resolved
+        if let itemDur = player?.currentItem?.duration.seconds,
+           itemDur.isFinite && itemDur > 0 {
+            duration = itemDur
+        }
+        if isTrackingActivelyPlaying, let track = activeTrackingTrack {
+            let nowMs = Self.monotonicUptimeMs()
+            if nowMs - lastTrackingTickUptimeMs >= 15_000 {
+                lastTrackingTickUptimeMs = nowMs
+                AudioPlayerService.shared.tickDirectVideoPersistence(
+                    for: track,
+                    position: resolved,
+                    duration: duration
+                )
+            }
+        }
+    }
+
+    private func cancelSeekWatchdog() {
+        seekWatchdogTask?.cancel()
+        seekWatchdogTask = nil
+    }
+
+    private func scheduleSeekWatchdog(revision targetRevision: UInt64, expectedGen: UInt64, player targetPlayer: AVPlayer) {
+        seekWatchdogTask?.cancel()
+        seekWatchdogTask = Task { @MainActor [weak self, weak targetPlayer] in
+            try? await Task.sleep(nanoseconds: NeiroVideoSeekGate.watchdogBudgetNanoseconds)
+            guard !Task.isCancelled, let self, let targetPlayer,
+                  self.loadGeneration == expectedGen,
+                  self.player === targetPlayer else { return }
+            let hostNow = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+            guard self.seekGate.releaseByWatchdog(revision: targetRevision, hostTime: hostNow) else { return }
+            self.seekWatchdogTask = nil
+            if self.wantsToPlay && targetPlayer.timeControlStatus == .paused {
+                targetPlayer.defaultRate = self.playbackRate
+                targetPlayer.play()
             }
         }
     }
@@ -1028,12 +1360,8 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             let secs = time.seconds
             MainActor.assumeIsolated {
-                guard let self, self.loadGeneration == expectedGen, secs.isFinite else { return }
-                self.currentTime = max(0, secs)
-                if let itemDur = self.player?.currentItem?.duration.seconds,
-                   itemDur.isFinite && itemDur > 0 {
-                    self.duration = itemDur
-                }
+                guard let self, self.loadGeneration == expectedGen else { return }
+                self.handlePeriodicTime(secs)
             }
         }
         timeObserverOwner = player
@@ -1073,10 +1401,18 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
                 let status = observed.timeControlStatus
                 self.isPlaying = status != .paused
                 self.isBuffering = status == .waitingToPlayAtSpecifiedRate
-                // 仅在播放过程中被系统（如断开耳机、来电打断）意外暂停时同步清除播放意图，确保用户下次操作一次即恢复。
-                if status == .paused, let oldStatus, oldStatus != .paused, observed.rate == 0, self.wantsToPlay {
+                // 仅在真正起播音频且仍无首帧时才启动超时兜底，避免弱网缓冲期间误报编码不支持。
+                if status == .playing, !self.hasRenderedFirstFrame, !self.isVideoDisplayUnsupported, self.playbackFailure == nil {
+                    self.scheduleFirstFrameWatchdog(expectedGen: expectedGen, player: observed)
+                } else {
+                    self.cancelFirstFrameWatchdog()
+                }
+                // 仅在播放过程中被系统（如断开耳机、来电打断）意外暂停时同步清除播放意图，定位缓冲途中不误清。
+                if status == .paused, let oldStatus, oldStatus != .paused, observed.rate == 0,
+                   self.wantsToPlay, !self.seekGate.isSeekInFlight {
                     self.wantsToPlay = false
                 }
+                self.syncVideoPlaybackTracking(for: status)
             }
         }
 
@@ -1101,6 +1437,8 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
                 guard let self, self.loadGeneration == expectedGen else { return }
                 if ready {
                     self.hasRenderedFirstFrame = true
+                    self.isVideoDisplayUnsupported = false
+                    self.cancelFirstFrameWatchdog()
                 }
             }
         }
@@ -1130,7 +1468,8 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.loadGeneration == expectedGen else { return }
+                guard let self, self.loadGeneration == expectedGen, !self.seekGate.isSeekInFlight else { return }
+                self.finishActiveVideoTracking(completed: true)
                 self.wantsToPlay = false
                 self.isPlaying = false
                 self.isBuffering = false
@@ -1138,16 +1477,36 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
         }
     }
 
-    private func detectVideoOrientation(asset: AVURLAsset, expectedGen: UInt64) {
-        Task {
+    private func inspectVideoTracks(asset: AVURLAsset, isHLS: Bool, expectedGen: UInt64) {
+        trackInspectionTask?.cancel()
+        trackInspectionTask = Task { @MainActor [weak self] in
             guard let tracks = try? await asset.load(.tracks),
-                  let videoTrack = tracks.first(where: { $0.mediaType == .video }) else { return }
+                  !Task.isCancelled,
+                  let self,
+                  self.loadGeneration == expectedGen else { return }
+            let videoTrack = tracks.first(where: { $0.mediaType == .video })
+            guard let videoTrack else {
+                if NeiroVideoTrackSupportPolicy.isDisplayUnsupported(
+                    hasVideoTrack: false,
+                    isPrimaryVideoPlayable: false,
+                    isHLS: isHLS
+                ) {
+                    self.markVideoDisplayUnsupported()
+                }
+                return
+            }
             let natural = (try? await videoTrack.load(.naturalSize)) ?? .zero
             let transform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
             let landscape = NeiroVideoAspectPolicy.prefersLandscape(naturalSize: natural, preferredTransform: transform)
-            await MainActor.run { [weak self] in
-                guard let self, self.loadGeneration == expectedGen else { return }
-                self.preferredLandscape = landscape
+            let playable = (try? await videoTrack.load(.isPlayable)) ?? true
+            guard !Task.isCancelled, self.loadGeneration == expectedGen else { return }
+            self.preferredLandscape = landscape
+            if NeiroVideoTrackSupportPolicy.isDisplayUnsupported(
+                hasVideoTrack: true,
+                isPrimaryVideoPlayable: playable,
+                isHLS: isHLS
+            ) {
+                self.markVideoDisplayUnsupported()
             }
         }
     }
@@ -1166,7 +1525,76 @@ final class NeiroVideoPlayerModel: NSObject, Identifiable, AVPictureInPictureCon
         networkPathMonitor = lease
     }
 
+    private static func monotonicUptimeMs() -> Int64 {
+        Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+    }
+
+    private func syncVideoPlaybackTracking(for status: AVPlayer.TimeControlStatus) {
+        if status == .playing {
+            guard !isDismissingForAudioOnly, let track = currentEpisode.trackingTrack else { return }
+            let nowMs = Self.monotonicUptimeMs()
+            if activeTrackedEpisodeID != currentEpisode.id || activeTrackingTrack == nil {
+                finishActiveVideoTracking(completed: false)
+                activeTrackedEpisodeID = currentEpisode.id
+                activeTrackingTrack = track
+                isTrackingActivelyPlaying = true
+                lastTrackingTickUptimeMs = nowMs
+                AudioPlayerService.shared.beginDirectVideoPersistence(
+                    for: track,
+                    position: currentTime,
+                    duration: duration
+                )
+            } else if !isTrackingActivelyPlaying {
+                isTrackingActivelyPlaying = true
+                lastTrackingTickUptimeMs = nowMs
+                AudioPlayerService.shared.resumeDirectVideoPersistence(
+                    for: track,
+                    position: currentTime,
+                    duration: duration
+                )
+            }
+        } else if isTrackingActivelyPlaying, let track = activeTrackingTrack {
+            isTrackingActivelyPlaying = false
+            AudioPlayerService.shared.pauseDirectVideoPersistence(
+                for: track,
+                wasPlaying: true,
+                position: currentTime,
+                duration: duration
+            )
+        }
+    }
+
+    private func finishActiveVideoTracking(completed: Bool) {
+        guard let track = activeTrackingTrack else {
+            activeTrackedEpisodeID = nil
+            isTrackingActivelyPlaying = false
+            lastTrackingTickUptimeMs = 0
+            return
+        }
+        let wasPlaying = isTrackingActivelyPlaying
+        activeTrackedEpisodeID = nil
+        activeTrackingTrack = nil
+        isTrackingActivelyPlaying = false
+        lastTrackingTickUptimeMs = 0
+        AudioPlayerService.shared.endDirectVideoPersistence(
+            for: track,
+            wasPlaying: wasPlaying,
+            completed: completed,
+            position: currentTime,
+            duration: duration
+        )
+    }
+
     private func teardownActivePlayer() {
+        finishActiveVideoTracking(completed: false)
+        trackInspectionTask?.cancel()
+        trackInspectionTask = nil
+        cancelFirstFrameWatchdog()
+        cancelSeekWatchdog()
+        seekGate.reset()
+        resolvedMediaURL = nil
+        isVideoDisplayUnsupported = false
+        sharedLayerView.playerLayer.player = nil
         if let observer = timeObserver, let owner = timeObserverOwner {
             owner.removeTimeObserver(observer)
         }
@@ -1259,6 +1687,20 @@ struct NeiroVideoPreviewPlayer: View {
                     secondaryLinkURL: model.currentEpisode.sourcePageURL,
                     diagnostics: failure.diagnostics
                 )
+            } else if model.isVideoDisplayUnsupported {
+                NeiroVideoUnsupportedCard(
+                    model: model,
+                    onSwitchToAudioOnly: onSwitchToAudioOnly.map { callback in
+                        {
+                            let secs = model.currentTime
+                            let idx = model.currentEpisodeIndex
+                            model.prepareForAudioOnlyDismissal()
+                            NeiroVideoPlaybackCoordinator.shared.stopAllPiP()
+                            callback(secs, idx)
+                        }
+                    }
+                )
+                .accessibilityIdentifier("video-codec-unsupported")
             } else if let player = model.player {
                 inlineViewport(player: player)
             } else if model.isPreparing {
@@ -2298,7 +2740,9 @@ struct NeiroFullscreenVideoPlayerView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
 
-            if model.playbackFailure == nil {
+            let hidesFullscreenPlaybackOverlay = model.playbackFailure != nil || model.isVideoDisplayUnsupported
+
+            if !hidesFullscreenPlaybackOverlay {
                 NeiroFullscreenGestureView(
                     isLocked: isLocked,
                     isZoomed: zoomState.isZoomed,
@@ -2319,25 +2763,41 @@ struct NeiroFullscreenVideoPlayerView: View {
             }
 
             if let failure = model.playbackFailure {
-                FilePreviewErrorView(
-                    title: "视频无法播放",
-                    message: LocalizedStringKey(failure.message),
-                    onRetry: { model.retry() },
-                    secondaryLinkTitle: model.currentEpisode.sourcePageURL == nil ? nil : "在源站查看",
-                    secondaryLinkURL: model.currentEpisode.sourcePageURL,
-                    diagnostics: failure.diagnostics
-                )
-                .contentShape(Rectangle())
+                ZStack(alignment: .topLeading) {
+                    FilePreviewErrorView(
+                        title: "视频无法播放",
+                        message: LocalizedStringKey(failure.message),
+                        onRetry: { model.retry() },
+                        secondaryLinkTitle: model.currentEpisode.sourcePageURL == nil ? nil : "在源站查看",
+                        secondaryLinkURL: model.currentEpisode.sourcePageURL,
+                        diagnostics: failure.diagnostics
+                    )
+                    .contentShape(Rectangle())
+                    fullscreenErrorDismissButton
+                }
+                .background(NeiroTheme.background.ignoresSafeArea())
+            } else if model.isVideoDisplayUnsupported {
+                ZStack(alignment: .topLeading) {
+                    NeiroVideoUnsupportedCard(
+                        model: model,
+                        onSwitchToAudioOnly: onSwitchToAudioOnly.map { callback in
+                            { triggerAudioOnlySwitch(callback) }
+                        }
+                    )
+                    .contentShape(Rectangle())
+                    .accessibilityIdentifier("fullscreen-video-codec-unsupported")
+                    fullscreenErrorDismissButton
+                }
                 .background(NeiroTheme.background.ignoresSafeArea())
             }
 
-            if model.playbackFailure == nil && !model.hasRenderedFirstFrame {
+            if !hidesFullscreenPlaybackOverlay && !model.hasRenderedFirstFrame {
                 NeiroSkeletonBlock(cornerRadius: 0)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }
 
-            if !showControls && model.isBuffering && model.wantsToPlay && model.playbackFailure == nil {
+            if !hidesFullscreenPlaybackOverlay && !showControls && model.isBuffering && model.wantsToPlay {
                 VideoTimelineBufferBar(
                     progress: model.duration > 0 ? min(max(0, model.currentTime / model.duration), 1) : 0,
                     bufferedProgress: model.bufferedProgress
@@ -2347,33 +2807,33 @@ struct NeiroFullscreenVideoPlayerView: View {
                 .allowsHitTesting(false)
             }
 
-            if speedBoostState.isActive {
+            if !hidesFullscreenPlaybackOverlay && speedBoostState.isActive {
                 speedBoostBadge
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .padding(.top, 20)
                     .allowsHitTesting(speedBoostState.isLocked)
             }
 
-            if zoomState.isZoomed && ((!isLocked && showControls) || (isLocked && showLockButtonWhenLocked)) {
+            if !hidesFullscreenPlaybackOverlay && zoomState.isZoomed && ((!isLocked && showControls) || (isLocked && showLockButtonWhenLocked)) {
                 zoomResetBadge
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .padding(.top, speedBoostState.isActive ? 56 : 20)
                     .transition(.opacity)
             }
 
-            if let hud = gestureHUD {
+            if !hidesFullscreenPlaybackOverlay, let hud = gestureHUD {
                 gestureHUDView(hud)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                     .offset(y: -76)
                     .allowsHitTesting(false)
             }
 
-            if !isLocked && showControls {
+            if !hidesFullscreenPlaybackOverlay && !isLocked && showControls {
                 controlsOverlay
                     .transition(.opacity)
             }
 
-            if (!isLocked && showControls) || (isLocked && showLockButtonWhenLocked) {
+            if !hidesFullscreenPlaybackOverlay && ((!isLocked && showControls) || (isLocked && showLockButtonWhenLocked)) {
                 lockButton
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     .padding(.leading, 16)
@@ -2423,6 +2883,22 @@ struct NeiroFullscreenVideoPlayerView: View {
             panEdgeHit = nil
             unlockSpeedBoost()
         }
+    }
+
+    private var fullscreenErrorDismissButton: some View {
+        Button {
+            triggerFullscreenDismiss()
+        } label: {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .accessibilityLabel("退出全屏")
     }
 
     private func handleSingleTap() {
@@ -2939,7 +3415,11 @@ struct NeiroFullscreenVideoPlayerView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(NeiroTheme.mediaPrimary)
                     GeometryReader { barGeo in
-                        let fillWidth = max(0, min(CGFloat(value), 1)) * barGeo.size.width
+                        let fillWidth = PillProgressTrackGeometry.clampedWidth(
+                            rawWidth: max(0, min(CGFloat(value), 1)) * barGeo.size.width,
+                            trackWidth: barGeo.size.width,
+                            trackHeight: 4
+                        )
                         ZStack(alignment: .leading) {
                             RoundedRectangle(cornerRadius: 2, style: .continuous)
                                 .fill(NeiroTheme.mediaPrimary.opacity(0.22))
@@ -2947,6 +3427,7 @@ struct NeiroFullscreenVideoPlayerView: View {
                                 .fill(NeiroTheme.mediaPrimary)
                                 .frame(width: fillWidth)
                         }
+                        .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
                     }
                     .frame(width: 78, height: 4)
                     Text(verbatim: percentText)
@@ -3173,7 +3654,8 @@ struct NeiroAudioToVideoPresentationBridge: UIViewControllerRepresentable {
         }
         let episode = NeiroVideoEpisode(node: node,
                                         sourcePageURL: track.sourceMount?.sourcePageURL,
-                                        resolveMedia: resolver)
+                                        resolveMedia: resolver,
+                                        trackingTrack: track)
         let context = SourceRequestContext(
             userAgent: track.mediaRoute.userAgent,
             referer: track.mediaRoute.headers["Referer"],
@@ -3197,6 +3679,25 @@ struct NeiroAudioToVideoPresentationBridge: UIViewControllerRepresentable {
 }
 
 // MARK: - 共用菜单与时间格式辅助
+
+private struct NeiroVideoUnsupportedCard: View {
+    @Bindable var model: NeiroVideoPlayerModel
+    let onSwitchToAudioOnly: (() -> Void)?
+
+    var body: some View {
+        let fallbackURL = model.unsupportedFallbackActionURL
+        FilePreviewErrorView(
+            title: "视频画面无法解码",
+            message: "当前视频编码不受系统原生解码支持，仅可收听音频",
+            onRetry: nil,
+            primaryActionTitle: "只听音频",
+            onPrimaryAction: onSwitchToAudioOnly,
+            secondaryLinkTitle: fallbackURL == nil ? nil : "下载 / 外部打开",
+            secondaryLinkURL: fallbackURL,
+            systemImage: "film"
+        )
+    }
+}
 
 private struct VideoSpeedMenuItems: View {
     let selectedRate: Float

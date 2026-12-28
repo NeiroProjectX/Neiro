@@ -56,4 +56,9 @@ final class NumericPaginationBarTests: XCTestCase {
         XCTAssertEqual(NumericPaginationBar.pageSlots(current: 0, total: 6),
                        [.page(1), .page(2), .page(3), .page(4), .ellipsis, .page(6)])
     }
+
+    func testIndexedPageSlotsAssignStablePageIDsAndDistinctEllipses() {
+        let slots = NumericPaginationBar.indexedPageSlots(current: 25, total: 552)
+        XCTAssertEqual(slots.map(\.id), [1, -2, 24, 25, 26, -6, 552])
+    }
 }

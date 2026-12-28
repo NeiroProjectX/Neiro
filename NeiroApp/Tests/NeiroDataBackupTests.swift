@@ -437,4 +437,103 @@ final class NeiroDataBackupTests: XCTestCase {
         XCTAssertTrue(hasAfterRestore)
         XCTAssertEqual(totalAfterRestore, 300, accuracy: 0.1)
     }
+
+    @MainActor
+    func testScopedWorkMetadataAndStandbyQueueBackupRoundTrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("neiro-backup-scope-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let meta = WorkTasteMetadata(
+            workID: 123456,
+            sourceID: "RJ123456",
+            title: "Taste Test",
+            circleName: "CircleA",
+            tags: [WorkTagItem(id: 1, name: "掏耳")],
+            vas: [WorkVaItem(id: "va1", name: "VA1")],
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        WorkMetadataSnapshotStore.writeMetadataRecords([meta], toDirectory: tempDir, overwriteExisting: true)
+        let readMeta = WorkMetadataSnapshotStore.readMetadataRecords(inDirectory: tempDir)
+        XCTAssertEqual(readMeta.count, 1)
+        XCTAssertEqual(readMeta.first?.workID, 123456)
+
+        let snap = StandbyQueueSnapshot(
+            tracks: [
+                StandbyTrackSnapshot(
+                    id: "123456-1",
+                    title: "track1.mp3",
+                    streamUrl: "https://api.asmr.one/api/media/stream/123456/1",
+                    artist: "CircleA",
+                    album: "Taste Test",
+                    artworkUrl: nil,
+                    duration: 120,
+                    workId: 123456,
+                    sourceId: "RJ123456",
+                    hash: "123456/1"
+                )
+            ],
+            currentIndex: 0,
+            position: 35,
+            queueIsComplete: true
+        )
+        StandbyQueueStore.writeSnapshot(snap, toDirectory: tempDir, overwriteExisting: true)
+        let readSnap = StandbyQueueStore.readSnapshot(inDirectory: tempDir)
+        XCTAssertEqual(readSnap?.currentIndex, 0)
+        XCTAssertEqual(readSnap?.tracks.first?.workId, 123456)
+
+        let scoped = BackupScopedStorage(
+            scopeKey: "official_account_x",
+            bookmarks: [],
+            sessions: [],
+            histories: [],
+            workMetadata: readMeta,
+            standbyQueue: readSnap
+        )
+        let payload = NeiroBackupPayload(
+            bookmarks: [],
+            sessions: [],
+            histories: [],
+            customCoverJPEGData: nil,
+            preferences: [:],
+            scopedStorages: [scoped],
+            activeScopeKey: "official_account_x",
+            workMetadata: readMeta,
+            standbyQueue: readSnap
+        )
+        let encoded = try JSONEncoder().encode(payload)
+        let decoded = try JSONDecoder().decode(NeiroBackupPayload.self, from: encoded)
+        XCTAssertEqual(decoded.activeScopeKey, "official_account_x")
+        XCTAssertEqual(decoded.scopedStorages?.first?.workMetadata?.first?.workID, 123456)
+        XCTAssertEqual(decoded.scopedStorages?.first?.standbyQueue?.tracks.first?.workId, 123456)
+    }
+
+    func testSelfHostedVirtualWorkIDEligibleForBackupAndNormalizedServerKey() {
+        let serverID = UUID()
+        let selfHostedScope = "selfhosted_\(serverID.uuidString)"
+        XCTAssertTrue(
+            NeiroDataBackupService.isBackupEligiblePersistenceRecord(
+                workID: -987654,
+                trackHash: "sh|\(serverID.uuidString)|42/0",
+                scopeKey: selfHostedScope
+            )
+        )
+        XCTAssertFalse(
+            NeiroDataBackupService.isBackupEligiblePersistenceRecord(
+                workID: -987654,
+                trackHash: "local/42",
+                scopeKey: selfHostedScope
+            )
+        )
+        XCTAssertFalse(
+            NeiroDataBackupService.isBackupEligiblePersistenceRecord(
+                workID: -987654,
+                trackHash: "ext|track",
+                scopeKey: AccountStorageScope.guestFolderName
+            )
+        )
+        XCTAssertEqual(
+            SelfHostedServerStore.normalizedServerMatchKey("HTTPS://Example.COM:443/api/"),
+            SelfHostedServerStore.normalizedServerMatchKey("https://example.com/api")
+        )
+    }
 }

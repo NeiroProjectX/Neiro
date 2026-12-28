@@ -1,37 +1,77 @@
 import SwiftUI
 
-/// 管理态直接复用作品卡片内容，外层只负责选择，不安装浏览态的长按菜单。
+/// 管理态沿用当前列表或双列网格布局并复用对应作品卡片内容，外层只负责选择，不安装浏览态长按菜单。
 struct ProgressManagementGrid: View {
     let works: [Work]
     let coverURLs: [Int: URL]
     let selectedIDs: Set<Int>
     let onToggle: (Work) -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage(InteractionPreferencesKeys.workCardLayoutMode) private var storedLayoutModeRaw = WorkCardLayoutMode.grid.rawValue
+    @AppStorage(InteractionPreferencesKeys.cardTagDensity) private var storedDensityRaw = CardDensity.detail.rawValue
+
+    private var effectiveLayoutMode: WorkCardLayoutMode {
+        WorkCardLayoutMode(rawValue: storedLayoutModeRaw) ?? .grid
+    }
+
+    private var effectiveDensity: CardDensity {
+        CardDensity(rawValue: storedDensityRaw) ?? .detail
+    }
 
     var body: some View {
-        DualColumnLazyMasonry(
-            items: works,
-            id: \.id,
-            columns: typeSize.isAccessibilitySize ? 1 : 2,
-            spacing: 12,
-            estimatedHeightWeight: { work in
-                DualColumnLazyMasonry<Work, Int, EmptyView>.estimatedWorkCardWeight(
-                    for: work,
-                    density: .detail
-                )
+        Group {
+            if effectiveLayoutMode == .list {
+                LazyVStack(spacing: 16) {
+                    ForEach(works) { work in
+                        let selected = selectedIDs.contains(work.id)
+                        Button { onToggle(work) } label: {
+                            ExperimentalListWorkCardContent(
+                                work: work,
+                                coverURL: coverURLs[work.id],
+                                density: effectiveDensity,
+                                artworkBottomLeading: AnyView(
+                                    ProgressSelectionIndicator(isSelected: selected)
+                                        .padding(6)
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(work.title)
+                        .accessibilityValue(selected ? "已选中" : "未选中")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            } else {
+                DualColumnLazyMasonry(
+                    items: works,
+                    id: \.id,
+                    columns: typeSize.isAccessibilitySize ? 1 : 2,
+                    spacing: 12,
+                    estimatedHeightWeight: { work in
+                        DualColumnLazyMasonry<Work, Int, EmptyView>.estimatedWorkCardWeight(
+                            for: work,
+                            density: effectiveDensity
+                        )
+                    }
+                ) { work in
+                    let selected = selectedIDs.contains(work.id)
+                    Button { onToggle(work) } label: {
+                        WorkCardContent(
+                            work: work,
+                            coverURL: coverURLs[work.id],
+                            density: effectiveDensity,
+                            artworkBottomLeading: AnyView(
+                                ProgressSelectionIndicator(isSelected: selected)
+                                    .padding(6)
+                            )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(work.title)
+                    .accessibilityValue(selected ? "已选中" : "未选中")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
             }
-        ) { work in
-            let selected = selectedIDs.contains(work.id)
-            Button { onToggle(work) } label: {
-                WorkCardContent(work: work, coverURL: coverURLs[work.id], artworkBottomLeading: AnyView(
-                    ProgressSelectionIndicator(isSelected: selected)
-                        .padding(6)
-                ))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(work.title)
-            .accessibilityValue(selected ? "已选中" : "未选中")
-            .accessibilityAddTraits(selected ? .isSelected : [])
         }
         .padding(.horizontal, 14)
     }
@@ -43,36 +83,44 @@ struct ProgressSelectionIndicator: View {
     var body: some View {
         ZStack {
             Circle().fill(isSelected ? NeiroTheme.accentCrimson : Color.black.opacity(0.55))
-            Circle().strokeBorder(.white, lineWidth: 1.5)
+            Circle().strokeBorder(.white, lineWidth: 1.4)
             if isSelected {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 14, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(.white)
             }
         }
-        .frame(width: 26, height: 26)
+        .frame(width: 20, height: 20)
         .accessibilityHidden(true)
     }
 }
 
-/// 三个管理动作共享字体、尺寸及按下/禁用状态；大字体允许两行，保持同高。
+/// 三个管理动作共享字体、尺寸及按下/禁用状态，与播放列表操作按钮保持等高紧凑尺度。
 struct ProgressManagementActionStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
-    @ScaledMetric(relativeTo: .subheadline) private var scaledHeight: CGFloat = 44
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .subheadline) private var visualHeight: CGFloat = 28
 
     func makeBody(configuration: Configuration) -> some View {
         let active = isEnabled && !configuration.isPressed
         configuration.label
-            .font(.subheadline.weight(.semibold))
+            .font(.subheadline.weight(.bold))
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .multilineTextAlignment(.center)
-            .lineLimit(2)
-            .foregroundStyle(active ? Color.white : NeiroTheme.textTertiary)
-            .padding(.horizontal, 6)
-            .frame(maxWidth: .infinity)
-            .frame(height: min(scaledHeight, 64))
-            .background(active ? NeiroTheme.accentCrimson : NeiroTheme.controlFill,
-                        in: RoundedRectangle(cornerRadius: NeiroLayout.controlCornerRadius, style: .continuous))
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .foregroundStyle(isEnabled ? Color.white : NeiroTheme.textTertiary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, minHeight: min(visualHeight, 44))
+            .background(
+                active ? NeiroTheme.accentCrimson : NeiroTheme.controlFill,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.75)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+            .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
+            .frame(minHeight: 38)
             .contentShape(Rectangle())
     }
 }

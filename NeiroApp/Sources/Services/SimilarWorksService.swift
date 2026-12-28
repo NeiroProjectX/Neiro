@@ -30,6 +30,7 @@ final class SimilarWorksService {
 
     private(set) var states: [Int: WorkState] = [:]
     private var requestGenerations: [Int: Int] = [:]
+    private var sessionGeneration: Int = 0
 
 
     private let fetchWorks: @Sendable (Int, Int, Int) async throws -> WorksResponse
@@ -41,10 +42,10 @@ final class SimilarWorksService {
         self.coverURL = coverURL
     }
 
-    convenience init(api: AsmrAPI) {
+    convenience init(api: AsmrAPI, originRoute: APIOriginRoute? = nil) {
         self.init(
-            fetchWorks: { try await api.getSimilarWorks(itemID: $0, page: $1, pageSize: $2) },
-            coverURL: { api.coverURL(workId: $0, type: "main") }
+            fetchWorks: { try await api.getSimilarWorks(itemID: $0, page: $1, pageSize: $2, originRoute: originRoute) },
+            coverURL: { api.coverURL(workId: $0, type: "main", originRoute: originRoute) }
         )
     }
 
@@ -80,19 +81,20 @@ final class SimilarWorksService {
         guard states[workID]?.state != .loading else { return }
         requestGenerations[workID, default: 0] += 1
         let generation = requestGenerations[workID] ?? 0
+        let session = sessionGeneration
         var st = state(for: workID)
         st.state = .loading
         states[workID] = st
         do {
             let response = try await fetchWorks(workID, page, pageSize)
-            guard generation == requestGenerations[workID] else { return }
+            guard session == sessionGeneration, generation == requestGenerations[workID] else { return }
             try Task.checkCancellation()
             applyResponse(response, excludeWorkID: excludeWorkID, st: &st)
             st.state = .loaded
             st.hasLoadedOnce = true
             states[workID] = st
         } catch {
-            guard generation == requestGenerations[workID] else { return }
+            guard session == sessionGeneration, generation == requestGenerations[workID] else { return }
             if Task.isCancelled || error is CancellationError {
                 cancel(workID: workID)
                 return
@@ -107,6 +109,13 @@ final class SimilarWorksService {
         guard var st = states[workID], st.state == .loading else { return }
         st.state = st.hasLoadedOnce ? .loaded : .idle
         states[workID] = st
+    }
+
+    /// 切换数据源或账号时清空全部相似作品缓存并使在途请求失效。
+    func clearAll() {
+        sessionGeneration &+= 1
+        requestGenerations.removeAll()
+        states.removeAll()
     }
 
 

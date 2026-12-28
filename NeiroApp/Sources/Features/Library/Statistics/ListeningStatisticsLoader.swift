@@ -209,10 +209,20 @@ final class ListeningStatisticsLoader {
 
     // MARK: - 保持 selectedDay 重拉当前年
 
-    /// 删除或回填后刷新当前年并保留选中日；失败保留旧数据，前一年沿用已加载的比较记录。
+    /// 删除、回填或空年实时刷新时重载当前年并保留选中日；失败保留旧数据，前一年沿用已加载的比较记录。
     func reloadCurrentYearPreservingDay(using fetch: @escaping YearFetch) {
-        guard case .loaded(let result) = state else { return }
-        let year = result.year
+        let year: Int
+        let comparisonRecords: [ListeningSessionRecord]
+        switch state {
+        case .loaded(let result):
+            year = result.year
+            comparisonRecords = result.comparisonRecords
+        case .empty(let emptyYear):
+            year = emptyYear
+            comparisonRecords = []
+        default:
+            return
+        }
         fetchTask?.cancel()
         generation += 1
         let gen = generation
@@ -231,7 +241,7 @@ final class ListeningStatisticsLoader {
                     self.yearRecords = c
                     // 复用前一年记录前严格核对日期，不能把所有“不属于当前年”的记录都当作前一年。
                     let prevYearPrefix = "\(year - 1)-"
-                    let oldPrev = result.comparisonRecords.filter { r in
+                    let oldPrev = comparisonRecords.filter { r in
                         guard r.statisticalDay.hasPrefix(prevYearPrefix),
                               let dayDate = Self.statisticalDayToDate(r.statisticalDay, calendar: .current),
                               Calendar.current.component(.year, from: dayDate) == year - 1 else {

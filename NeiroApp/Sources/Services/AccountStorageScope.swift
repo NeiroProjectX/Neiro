@@ -41,6 +41,10 @@ enum AccountStorageScope {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
     }
 
+    nonisolated static func selfHostedAccountKey(serverID: UUID) -> String {
+        "selfhosted_\(serverID.uuidString)"
+    }
+
     nonisolated static func accountsRootDirectory(base: URL? = defaultApplicationSupportDirectory()) -> URL? {
         base?.appendingPathComponent(accountsRootFolderName, isDirectory: true)
     }

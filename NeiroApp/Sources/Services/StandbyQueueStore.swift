@@ -157,4 +157,46 @@ final class StandbyQueueStore {
             throw CocoaError(.fileReadCorruptFile)
         }
     }
+
+    /// 从指定隔离作用域目录读取已保存的待命队列快照，供全量备份使用。
+    nonisolated static func readSnapshot(inDirectory directory: URL) -> StandbyQueueSnapshot? {
+        let targetURL = directory.appendingPathComponent("neiro_standby_queue_v3.json", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: targetURL.path),
+              let data = try? Data(contentsOf: targetURL),
+              let snapshot = try? JSONDecoder().decode(StandbyQueueSnapshot.self, from: data),
+              !snapshot.tracks.isEmpty,
+              snapshot.tracks.indices.contains(snapshot.currentIndex),
+              snapshot.position.isFinite,
+              snapshot.position >= 0 else {
+            return nil
+        }
+        return snapshot
+    }
+
+    /// 将备份中的待命队列快照写入指定隔离作用域目录；覆盖模式且快照为空时清理旧文件。
+    nonisolated static func writeSnapshot(
+        _ snapshot: StandbyQueueSnapshot?,
+        toDirectory directory: URL,
+        overwriteExisting: Bool
+    ) {
+        let fm = FileManager.default
+        let targetURL = directory.appendingPathComponent("neiro_standby_queue_v3.json", isDirectory: false)
+        guard let snapshot,
+              !snapshot.tracks.isEmpty,
+              snapshot.tracks.indices.contains(snapshot.currentIndex),
+              snapshot.position.isFinite,
+              snapshot.position >= 0 else {
+            if overwriteExisting, fm.fileExists(atPath: targetURL.path) {
+                try? fm.removeItem(at: targetURL)
+            }
+            return
+        }
+        if !overwriteExisting, fm.fileExists(atPath: targetURL.path) {
+            return
+        }
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? data.write(to: targetURL, options: .atomic)
+        }
+    }
 }

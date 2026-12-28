@@ -135,12 +135,15 @@ final class NeiroScrollViewportController {
         return max(0, maxY - scroll.contentOffset.y)
     }
 
-    /// 先终止惯性减速再滚动到顶部；未绑定底层滚动视图时返回 `false` 以便回退 SwiftUI 锚点。
+    /// 先终止惯性减速再滚动到顶部；已在顶部时不再触发多余位移动画，未绑定底层滚动视图时返回 `false` 以便回退 SwiftUI 锚点。
     @discardableResult
     func scrollToTop(animated: Bool = true) -> Bool {
         guard let scroll = scrollView, scroll.window != nil else { return false }
         scroll.setContentOffset(scroll.contentOffset, animated: false)
         let targetY = -scroll.adjustedContentInset.top
+        if abs(scroll.contentOffset.y - targetY) <= 0.5 {
+            return true
+        }
         scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: targetY), animated: animated)
         return true
     }

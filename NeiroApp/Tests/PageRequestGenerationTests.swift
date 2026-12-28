@@ -23,12 +23,12 @@ private final class UIRequestGate: @unchecked Sendable {
         return requests.indices.contains(index) ? requests[index].request : nil
     }
 
-    func respond(_ index: Int, json: String, fails: Bool = false) {
+    func respond(_ index: Int, json: String, fails: Bool = false, status: Int? = nil) {
         lock.lock()
         let request = requests.indices.contains(index) ? requests[index] : nil
         lock.unlock()
         guard let request else { XCTFail("请求尚未到达"); return }
-        Self.finish(request, json: json, status: fails ? 400 : 200)
+        Self.finish(request, json: json, status: status ?? (fails ? 400 : 200))
     }
 
     static func finish(_ request: URLProtocol, json: String, status: Int = 200) {
@@ -57,7 +57,8 @@ private final class UIControlledURLProtocol: URLProtocol {
             return
         }
         Self.lock.lock()
-        let gate = Self.gates[request.url!.host!]
+        let gateKey = request.value(forHTTPHeaderField: "X-UI-Gate-Key") ?? request.url!.host!
+        let gate = Self.gates[gateKey]
         Self.lock.unlock()
         guard let gate else {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
@@ -445,5 +446,274 @@ final class PageRequestGenerationTests: XCTestCase {
         XCTAssertTrue(restoredPopular)
         XCTAssertFalse(vm.isLoading)
         XCTAssertEqual(vm.works.map(\.id), [200])
+    }
+
+    func testWorkDetailViewModelMarksNotFoundOn404ForUnindexedStub() async throws {
+        let host = UUID().uuidString.lowercased() + ".test"
+        let started = expectation(description: "work detail request")
+        let gate = UIRequestGate(started: [started])
+        UIControlledURLProtocol.register(gate, host: host)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UIControlledURLProtocol.self]
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            UIControlledURLProtocol.register(nil, host: host)
+        }
+        let client = APIClient(baseURL: URL(string: "https://" + host)!, session: session)
+        let stub = try Work(id: 1_534_688, title: "RJ01534688", sourceId: "RJ01534688")
+        let vm = WorkDetailViewModel(work: stub, api: AsmrAPI(client: client), snapshotStore: nil)
+
+        let task = Task { await vm.load(refreshSource: true) }
+        await fulfillment(of: [started], timeout: 2)
+        gate.respond(0, json: #"{"error":"Work not found"}"#, status: 404)
+        await task.value
+
+        XCTAssertTrue(vm.isWorkNotFound)
+        XCTAssertTrue(vm.hasEmptyTreeLoadError)
+        XCTAssertFalse(vm.hasLoadedDetailPayload)
+        XCTAssertTrue(vm.tracks.isEmpty)
+    }
+
+    func testHomeReloadCurrentPagePreservesPageBypassesCacheAndBumpsCoverToken() async throws {
+        let host = UUID().uuidString.lowercased() + ".test"
+        let started = (0..<3).map { expectation(description: "reload current page request \($0)") }
+        let gate = UIRequestGate(started: started)
+        UIControlledURLProtocol.register(gate, host: host)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UIControlledURLProtocol.self]
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            UIControlledURLProtocol.register(nil, host: host)
+        }
+        let client = APIClient(baseURL: URL(string: "https://" + host)!, session: session)
+        let vm = HomeViewModel(api: AsmrAPI(client: client), snapshotStore: nil)
+        vm.feed = .latest
+
+        let page1 = Task { await vm.loadFirst() }
+        await fulfillment(of: [started[0]], timeout: 2)
+        gate.respond(0, json: #"{"works":[{"id":10,"title":"Page 1 Old"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":40}}"#)
+        await page1.value
+
+        let page2 = Task { await vm.goToPage(2) }
+        await fulfillment(of: [started[1]], timeout: 2)
+        gate.respond(1, json: #"{"works":[{"id":20,"title":"Page 2 Old"}],"pagination":{"currentPage":2,"pageSize":20,"totalCount":40}}"#)
+        await page2.value
+        XCTAssertEqual(vm.currentPage, 2)
+        let tokenBeforeRefresh = vm.coverReloadToken
+
+        let refreshed = Task { await vm.reloadCurrentPage(bypassSnapshot: true) }
+        await fulfillment(of: [started[2]], timeout: 2)
+        let reloadReq = try XCTUnwrap(gate.request(at: 2))
+        XCTAssertEqual(reloadReq.cachePolicy, .reloadIgnoringLocalCacheData)
+        let pageQuery = URLComponents(url: try XCTUnwrap(reloadReq.url), resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "page" }?.value
+        XCTAssertEqual(pageQuery, "2")
+        gate.respond(2, json: #"{"works":[{"id":20,"title":"Page 2 Fresh"}],"pagination":{"currentPage":2,"pageSize":20,"totalCount":40}}"#)
+        await refreshed.value
+
+        XCTAssertEqual(vm.currentPage, 2)
+        XCTAssertEqual(vm.works.map(\.title), ["Page 2 Fresh"])
+        XCTAssertGreaterThan(vm.coverReloadToken, tokenBeforeRefresh)
+    }
+
+    func testSearchApplyRefreshedWorkUpdatesEntryAndCoverReloadToken() async throws {
+        let host = UUID().uuidString.lowercased() + ".test"
+        let started = expectation(description: "search request")
+        let gate = UIRequestGate(started: [started])
+        UIControlledURLProtocol.register(gate, host: host)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UIControlledURLProtocol.self]
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            UIControlledURLProtocol.register(nil, host: host)
+        }
+        let client = APIClient(baseURL: URL(string: "https://" + host)!, session: session)
+        let vm = SearchViewModel(api: AsmrAPI(client: client))
+        vm.draftText = "ear"
+
+        let task = Task { await vm.submit() }
+        await fulfillment(of: [started], timeout: 2)
+        gate.respond(0, json: #"{"works":[{"id":55,"title":"Old Search Title"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":1}}"#)
+        await task.value
+
+        let initialWork = try XCTUnwrap(vm.results.first)
+        let tokenBefore = vm.coverReloadToken(for: initialWork)
+        let updated = try JSONDecoder().decode(Work.self, from: Data(#"{"id":55,"title":"Updated Search Title"}"#.utf8))
+        vm.applyRefreshedWork(updated)
+
+        XCTAssertEqual(vm.results.first?.title, "Updated Search Title")
+        XCTAssertGreaterThan(vm.coverReloadToken(for: updated), tokenBefore)
+    }
+
+    func testBeginPageTransitionSetsLoadingSynchronouslyBeforeAsyncGoToPage() async throws {
+        let host = UUID().uuidString.lowercased() + ".test"
+        let started = (0..<4).map { expectation(description: "sync page transition \($0)") }
+        let gate = UIRequestGate(started: started)
+        UIControlledURLProtocol.register(gate, host: host)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UIControlledURLProtocol.self]
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            UIControlledURLProtocol.register(nil, host: host)
+        }
+        let client = APIClient(baseURL: URL(string: "https://" + host)!, session: session)
+        let api = AsmrAPI(client: client)
+
+        let homeVM = HomeViewModel(api: api, snapshotStore: nil)
+        homeVM.feed = .latest
+        let homePage1 = Task { await homeVM.loadFirst() }
+        await fulfillment(of: [started[0]], timeout: 2)
+        gate.respond(0, json: #"{"works":[{"id":1,"title":"Home P1"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":40}}"#)
+        await homePage1.value
+        XCTAssertFalse(homeVM.isLoading)
+
+        homeVM.beginPageTransition(to: 2)
+        XCTAssertTrue(homeVM.isLoading)
+        XCTAssertFalse(homeVM.isRefreshingFromSnapshot)
+        XCTAssertEqual(homeVM.currentPage, 2)
+        let homePage2 = Task { await homeVM.goToPage(2) }
+        await fulfillment(of: [started[1]], timeout: 2)
+        gate.respond(1, json: #"{"works":[{"id":2,"title":"Home P2"}],"pagination":{"currentPage":2,"pageSize":20,"totalCount":40}}"#)
+        await homePage2.value
+        XCTAssertFalse(homeVM.isLoading)
+        XCTAssertEqual(homeVM.works.map(\.title), ["Home P2"])
+
+        let searchVM = SearchViewModel(api: api)
+        searchVM.draftText = "asmr"
+        let searchP1 = Task { await searchVM.submit() }
+        await fulfillment(of: [started[2]], timeout: 2)
+        gate.respond(2, json: #"{"works":[{"id":10,"title":"Search P1"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":40}}"#)
+        await searchP1.value
+        XCTAssertFalse(searchVM.isLoading)
+
+        XCTAssertTrue(searchVM.beginPageTransition())
+        XCTAssertTrue(searchVM.isLoading)
+        XCTAssertFalse(searchVM.beginPageTransition())
+        let searchP2 = Task { await searchVM.goToPage(2, fromPreparedTransition: true) }
+        await fulfillment(of: [started[3]], timeout: 2)
+        gate.respond(3, json: #"{"works":[{"id":20,"title":"Search P2"}],"pagination":{"currentPage":2,"pageSize":20,"totalCount":40}}"#)
+        await searchP2.value
+        XCTAssertFalse(searchVM.isLoading)
+        XCTAssertEqual(searchVM.results.map(\.title), ["Search P2"])
+    }
+
+    func testSelfHostedPageSizeDoesNotPolluteLocalFeedMainSiteOrSearchAfterSourceReset() async throws {
+        let suite = "PageRequestGenerationTests.PageSizeIsolation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let host = UUID().uuidString.lowercased() + ".test"
+        let started = (0..<5).map { expectation(description: "pageSize request \($0)") }
+        let gate = UIRequestGate(started: started)
+        UIControlledURLProtocol.register(gate, host: host)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UIControlledURLProtocol.self]
+        config.httpAdditionalHeaders = ["X-UI-Gate-Key": host]
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            UIControlledURLProtocol.register(nil, host: host)
+        }
+
+        let policy = EndpointRoutingPolicy()
+        let baseURL = URL(string: "https://" + host)!
+        policy.updateSelfHostedOverride(SelfHostedRouteOverride(
+            serverID: UUID(), baseURL: baseURL, displayName: "Self",
+            username: nil, requiresAuth: false, bearerToken: nil, cookieHeader: nil
+        ))
+        let api = AsmrAPI(client: APIClient(baseURL: baseURL, session: session, policy: policy))
+
+        let homeVM = HomeViewModel(api: api, defaults: defaults, snapshotStore: nil)
+        homeVM.feed = .latest
+        let shLoad = Task { await homeVM.loadFirst() }
+        await fulfillment(of: [started[0]], timeout: 2)
+        gate.respond(0, json: #"{"works":[{"id":1,"title":"SH 12"}],"pagination":{"currentPage":1,"pageSize":12,"totalCount":36}}"#)
+        await shLoad.value
+        XCTAssertEqual(homeVM.pageSize, 12, "自建服忽略请求条数返回 12 时须同步分页总数基数")
+
+        // 切入本地频道时不得沿用自建服强制返回的 12
+        XCTAssertTrue(homeVM.beginFeedSwitch(.local))
+        XCTAssertEqual(homeVM.pageSize, 20)
+
+        // 切回主站并重置数据源后，首页默认分页条数必须回到 20
+        policy.updateSelfHostedOverride(nil)
+        homeVM.resetForAccountChange(isAuthenticated: false)
+        _ = homeVM.beginFeedSwitch(.latest)
+        XCTAssertEqual(homeVM.pageSize, 20)
+        let mainLoad = Task { await homeVM.loadFirst() }
+        await fulfillment(of: [started[1]], timeout: 2)
+        let mainReq = try XCTUnwrap(gate.request(at: 1))
+        let mainRequestedSize = URLComponents(url: try XCTUnwrap(mainReq.url), resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "pageSize" }?.value
+        XCTAssertEqual(mainRequestedSize, "20")
+        gate.respond(1, json: #"{"works":[{"id":2,"title":"Main 20"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":20}}"#)
+        await mainLoad.value
+
+        // 搜索页同理：自建返回 12/60 后切回主站需重置；主站响应自身不篡改用户选择的分页大小
+        policy.updateSelfHostedOverride(SelfHostedRouteOverride(
+            serverID: UUID(), baseURL: baseURL, displayName: "Self",
+            username: nil, requiresAuth: false, bearerToken: nil, cookieHeader: nil
+        ))
+        let searchVM = SearchViewModel(api: api, defaults: defaults)
+        searchVM.draftText = "asmr"
+        let shSearch = Task { await searchVM.submit() }
+        await fulfillment(of: [started[2]], timeout: 2)
+        gate.respond(2, json: #"{"works":[{"id":3,"title":"SH Search"}],"pagination":{"currentPage":1,"pageSize":60,"totalCount":60}}"#)
+        await shSearch.value
+        XCTAssertEqual(searchVM.pageSize, 60)
+
+        policy.updateSelfHostedOverride(nil)
+        await searchVM.resetForSourceChange(isAuthenticated: false)
+        XCTAssertEqual(searchVM.pageSize, 20)
+        searchVM.draftText = "whisper"
+        let mainSearch = Task { await searchVM.submit() }
+        await fulfillment(of: [started[3]], timeout: 2)
+        gate.respond(3, json: #"{"works":[{"id":4,"title":"Main Search"}],"pagination":{"currentPage":1,"pageSize":12,"totalCount":1}}"#)
+        await mainSearch.value
+        XCTAssertEqual(searchVM.pageSize, 20, "主站未请求变更为 12 时不得覆写默认分页大小")
+
+        let dirVM = SelfHostedDirectoryViewModel(api: api, snapshotStore: nil)
+        let dirTask = Task { await dirVM.changePageSize(40) }
+        await fulfillment(of: [started[4]], timeout: 2)
+        gate.respond(4, json: #"{"items":[],"pagination":{"currentPage":1,"pageSize":40,"totalCount":0}}"#)
+        await dirTask.value
+        XCTAssertEqual(dirVM.pageSize, 40)
+        dirVM.reset()
+        XCTAssertEqual(dirVM.pageSize, SelfHostedDirectoryViewModel.defaultPageSize)
+    }
+
+    func testSimilarAndCreatorServicesClearAllRejectsCrossSourceInFlightResponses() async throws {
+        let firstGateStarted = expectation(description: "similar request starts")
+        let host = UUID().uuidString.lowercased() + ".test"
+        let gate = UIRequestGate(started: [firstGateStarted])
+        UIControlledURLProtocol.register(gate, host: host)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UIControlledURLProtocol.self]
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            UIControlledURLProtocol.register(nil, host: host)
+        }
+        let api = AsmrAPI(client: APIClient(baseURL: URL(string: "https://" + host)!, session: session))
+        let similar = SimilarWorksService(api: api)
+        let creator = CreatorWorksService(api: api)
+
+        let pendingSimilar = Task { await similar.loadFirst(workID: 1, excludeWorkID: 1) }
+        await fulfillment(of: [firstGateStarted], timeout: 2)
+        similar.clearAll()
+        creator.clearAll()
+        gate.respond(0, json: #"{"works":[{"id":99,"title":"Stale Source Work"}],"pagination":{"currentPage":1,"pageSize":20,"totalCount":1}}"#)
+        await pendingSimilar.value
+        XCTAssertTrue(similar.state(for: 1).works.isEmpty, "切源清缓存后旧源的在途相似作品响应不得写回")
     }
 }

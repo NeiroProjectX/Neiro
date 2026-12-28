@@ -282,7 +282,7 @@ struct NeiroMenuButton: View {
             }
             .font(.body)
             .symbolRenderingMode(.monochrome)
-            .foregroundStyle(role == .destructive ? Color.red : Color.primary)
+            .foregroundStyle(role == .destructive ? NeiroTheme.dangerText : Color.primary)
             .padding(.horizontal, 14)
             .modifier(NeiroMenuActionSurface(appearance: appearance))
             .contentShape(Rectangle())
@@ -358,8 +358,10 @@ private struct NeiroWorkTitleContextMenuModifier: ViewModifier {
             NeiroMenuButton("复制标题", systemImage: "doc.on.doc", centersLabel: true) {
                 ClipboardFeedback.copy(title, message: "已复制标题")
             }
-            NeiroMenuButton("复制 RJ 号", systemImage: "link.badge.plus", centersLabel: true) {
-                if let sourceID { ClipboardFeedback.copy(sourceID, message: "已复制 RJ 号") }
+            let copyTitle = Work.isRealCatalogCode(sourceID) ? "复制 RJ 号" : "复制编号"
+            let copiedMsg = Work.isRealCatalogCode(sourceID) ? "已复制 RJ 号" : "已复制编号"
+            NeiroMenuButton(LocalizedStringKey(copyTitle), systemImage: "link.badge.plus", centersLabel: true) {
+                if let sourceID { ClipboardFeedback.copy(sourceID, message: copiedMsg) }
             }
             .disabled(sourceID == nil)
         } preview: {

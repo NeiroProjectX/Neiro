@@ -10,13 +10,15 @@ final class SelfHostedDirectoryViewModel {
         let name: String
     }
 
+    static let defaultPageSize = 60
+
     private(set) var navigationStack: [DirectoryCrumb] = []
     var draftKeyword: String = ""
     var submittedKeyword: String = ""
 
     var items: [SelfHostedDirectoryEntry] = []
     var page: Int = 1
-    var pageSize: Int = 60
+    var pageSize: Int = SelfHostedDirectoryViewModel.defaultPageSize
     var totalCount: Int = 0
     var isLoading: Bool = false
     /// 命中本地目录快照后在后台静默刷新的标记，避免列表整块变暗闪烁。
@@ -69,6 +71,53 @@ final class SelfHostedDirectoryViewModel {
 
     func reload() async {
         await load(page: page, bypassSnapshot: true)
+    }
+
+    /// 跨设置收藏、进度、播放列表或继续收听跳转到指定自建目录，恢复完整面包屑并拉取目录内容。
+    func navigateToDirectory(rawWorkKey: String, directoryPath: String, forceRefresh: Bool = true) async {
+        draftKeyword = ""
+        submittedKeyword = ""
+        error = nil
+        let trimmedRaw = rawWorkKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRoot = trimmedRaw.isEmpty || trimmedRaw == "root" || trimmedRaw == "/"
+        if isRoot {
+            navigationStack = []
+        } else {
+            let names = directoryPath
+                .components(separatedBy: " / ")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let segments = trimmedRaw
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                .split(separator: "/")
+                .map(String.init)
+            if !names.isEmpty && segments.count == names.count {
+                let prefix = trimmedRaw.hasPrefix("/") ? "/" : ""
+                navigationStack = segments.indices.map { index in
+                    DirectoryCrumb(
+                        path: prefix + segments[0...index].joined(separator: "/"),
+                        name: names[index]
+                    )
+                }
+            } else if segments.count > 1 {
+                let prefix = trimmedRaw.hasPrefix("/") ? "/" : ""
+                let leafName = names.last ?? segments[segments.count - 1]
+                navigationStack = segments.indices.map { index in
+                    DirectoryCrumb(
+                        path: prefix + segments[0...index].joined(separator: "/"),
+                        name: index == segments.count - 1 ? leafName : segments[index]
+                    )
+                }
+            } else {
+                let displayName = names.last ?? (segments.last ?? trimmedRaw)
+                navigationStack = [DirectoryCrumb(path: trimmedRaw, name: displayName)]
+            }
+        }
+        if !applyCachedDirectoryPageIfAvailable(path: currentPath, page: 1) {
+            items = []
+            totalCount = 0
+        }
+        await load(page: 1, bypassSnapshot: forceRefresh)
     }
 
     func openFolder(_ entry: SelfHostedDirectoryEntry) async {
@@ -139,10 +188,23 @@ final class SelfHostedDirectoryViewModel {
     func clearSearch() async {
         draftKeyword = ""
         guard isSearching else { return }
+        isLoading = true
+        error = nil
         submittedKeyword = ""
         items = []
         totalCount = 0
         await load(page: 1)
+    }
+
+    /// 翻页确认时同步应用目标页快照或置入骨架加载态，避免回到顶部先闪现旧页列表。
+    func beginPageTransition(to targetPage: Int) {
+        let clamped = min(max(1, targetPage), max(1, totalPages))
+        error = nil
+        page = clamped
+        isLoading = true
+        if isSearching || !applyCachedDirectoryPageIfAvailable(path: currentPath, page: clamped) {
+            isRefreshingFromSnapshot = false
+        }
     }
 
     func goToPage(_ targetPage: Int) async {
@@ -163,6 +225,7 @@ final class SelfHostedDirectoryViewModel {
         submittedKeyword = ""
         items = []
         page = 1
+        pageSize = Self.defaultPageSize
         totalCount = 0
         isLoading = false
         isRefreshingFromSnapshot = false
@@ -174,9 +237,18 @@ final class SelfHostedDirectoryViewModel {
     func playbackQueue(for selectedEntry: SelfHostedDirectoryEntry) -> (tracks: [AudioTrack], startIndex: Int)? {
         let baseURL = api.client.effectiveBaseURL
         let route = api.client.preferredMediaRoute
+        let serverID = SelfHostedServerStore.shared.routeOverride(forURL: baseURL)?.serverID
+            ?? SelfHostedServerStore.shared.activeServer?.id
         let audioEntries = files.filter { $0.asTrackNode()?.isAudio == true }
+        let key = currentPath.isEmpty ? "root" : currentPath
         let tracks = audioEntries.compactMap {
-            $0.toAudioTrack(baseURL: baseURL, mediaRoute: route, directoryFolderName: currentFolderName)
+            $0.toAudioTrack(
+                baseURL: baseURL,
+                mediaRoute: route,
+                directoryFolderName: currentFolderName,
+                directoryKey: key,
+                selfHostedServerID: serverID
+            )
         }
         guard !tracks.isEmpty else { return nil }
         let targetHash = selectedEntry.hash ?? selectedEntry.path
@@ -186,32 +258,51 @@ final class SelfHostedDirectoryViewModel {
 
     /// 收集当前自建目录下可连播的视频节点，供全屏分集切换与「只听音频」续播复用。
     func videoEpisodes(for selectedNode: TrackNode) -> (episodes: [NeiroVideoEpisode], initialIndex: Int) {
-        let videoNodes = files.compactMap { entry -> TrackNode? in
-            guard let node = entry.asTrackNode(), node.isNativelyPlayableVideoFile else { return nil }
-            return node
+        let baseURL = api.client.effectiveBaseURL
+        let route = api.client.preferredMediaRoute
+        let serverID = SelfHostedServerStore.shared.routeOverride(forURL: baseURL)?.serverID
+            ?? SelfHostedServerStore.shared.activeServer?.id
+        let key = currentPath.isEmpty ? "root" : currentPath
+        let videoEntries = files.filter { $0.asTrackNode()?.isNativelyPlayableVideoFile == true }
+        let paired: [(node: TrackNode, track: AudioTrack?)] = videoEntries.compactMap { entry in
+            guard let node = entry.asTrackNode() else { return nil }
+            let track = entry.toAudioTrack(
+                baseURL: baseURL,
+                mediaRoute: route,
+                directoryFolderName: currentFolderName,
+                directoryKey: key,
+                allowsPlayableVideo: true,
+                selfHostedServerID: serverID
+            )
+            return (node, track)
         }
-        guard !videoNodes.isEmpty else {
+        guard !paired.isEmpty else {
             return ([NeiroVideoEpisode(node: selectedNode)], 0)
         }
-        let idx = videoNodes.firstIndex(where: {
-            $0.id == selectedNode.id
-                || (!(selectedNode.hash ?? "").isEmpty && $0.hash == selectedNode.hash)
-                || $0.title == selectedNode.title
+        let idx = paired.firstIndex(where: {
+            $0.node.id == selectedNode.id
+                || (!(selectedNode.hash ?? "").isEmpty && $0.node.hash == selectedNode.hash)
+                || $0.node.title == selectedNode.title
         }) ?? 0
-        return (videoNodes.map { NeiroVideoEpisode(node: $0) }, idx)
+        return (paired.map { NeiroVideoEpisode(node: $0.node, trackingTrack: $0.track) }, idx)
     }
 
     /// 为自建目录可播视频构造「只听音频」连续队列。
     func videoAudioOnlyPlaybackQueue(for node: TrackNode) -> (tracks: [AudioTrack], startIndex: Int)? {
         let baseURL = api.client.effectiveBaseURL
         let route = api.client.preferredMediaRoute
+        let serverID = SelfHostedServerStore.shared.routeOverride(forURL: baseURL)?.serverID
+            ?? SelfHostedServerStore.shared.activeServer?.id
         let videoEntries = files.filter { $0.asTrackNode()?.isNativelyPlayableVideoFile == true }
+        let key = currentPath.isEmpty ? "root" : currentPath
         let tracks = videoEntries.compactMap {
             $0.toAudioTrack(
                 baseURL: baseURL,
                 mediaRoute: route,
                 directoryFolderName: currentFolderName,
-                allowsPlayableVideo: true
+                directoryKey: key,
+                allowsPlayableVideo: true,
+                selfHostedServerID: serverID
             )
         }
         guard !tracks.isEmpty else { return nil }
@@ -253,6 +344,11 @@ final class SelfHostedDirectoryViewModel {
                 pageSize: pageSize
             )
             : nil
+        if bypassSnapshot {
+            let scope = CatalogSnapshotStore.scopeKey(for: api.client)
+            snapshotStore?.clearScope(scopeKey: scope)
+            memoryPages = memoryPages.filter { $0.key.scopeKey != scope }
+        }
         if !bypassSnapshot,
            let directoryKey,
            let cached = memoryPages[directoryKey] ?? snapshotStore?.directorySnapshot(for: directoryKey) {
@@ -268,9 +364,9 @@ final class SelfHostedDirectoryViewModel {
         do {
             let response: SelfHostedDirectoryResponse
             if trimmedQuery.isEmpty {
-                response = try await api.getSelfHostedDirectories(path: currentPath, page: page, pageSize: pageSize)
+                response = try await api.getSelfHostedDirectories(path: currentPath, page: page, pageSize: pageSize, ignoresLocalCache: bypassSnapshot)
             } else {
-                response = try await api.searchSelfHostedDirectories(keyword: trimmedQuery, page: page, pageSize: pageSize)
+                response = try await api.searchSelfHostedDirectories(keyword: trimmedQuery, page: page, pageSize: pageSize, ignoresLocalCache: bypassSnapshot)
             }
             guard gen == requestGeneration else { return }
             try Task.checkCancellation()
@@ -297,8 +393,11 @@ final class SelfHostedDirectoryViewModel {
     }
 
     private func applyDirectoryResponse(_ response: SelfHostedDirectoryResponse, syncPageSize: Bool) {
-        items = response.items
-        totalCount = response.pagination.totalCount
+        let unchanged = !items.isEmpty && items == response.items && totalCount == response.pagination.totalCount
+        if !unchanged {
+            items = response.items
+            totalCount = response.pagination.totalCount
+        }
         if syncPageSize && response.pagination.pageSize > 0 {
             pageSize = response.pagination.pageSize
         }

@@ -112,6 +112,7 @@ final class UserLibraryService {
         toggleErrors.removeAll()
         favouritesWorks.removeAll()
         favouritesPage = 1
+        favouritesPageSize = 20
         favouritesTotalPages = 1
         favouritesTotalCount = 0
         favouritesState = .idle
@@ -249,6 +250,12 @@ final class UserLibraryService {
     }
 
     // MARK: - 收藏列表分页
+
+    /// 翻页确认时同步置为加载态，避免回到顶部时先闪现旧页卡片。
+    func beginFavouritesPageTransition() {
+        guard auth.isCloudAuthenticated, likedPlaylistId != nil else { return }
+        favouritesState = .loading
+    }
 
     func loadFavourites(page: Int, pageSize: Int) async {
         guard auth.isCloudAuthenticated else {

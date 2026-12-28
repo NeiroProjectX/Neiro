@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// 挂载于网络路由层的自建服务器快照；不涉及主 actor 隔离开销。
-struct SelfHostedRouteOverride: Sendable, Equatable {
+struct SelfHostedRouteOverride: Sendable, Equatable, Hashable {
     let serverID: UUID
     let baseURL: URL
     let displayName: String
@@ -29,6 +29,8 @@ struct SelfHostedRouteOverride: Sendable, Equatable {
 
 /// 用户配置的单台自建 Kikoeru 服务器档案（敏感凭据不入普通配置，统一存 Keychain）。
 struct SelfHostedServerProfile: Identifiable, Codable, Equatable, Hashable, Sendable {
+    static let standardKikoeruSearchNamespaces: [String] = ["plain", "tag", "circle", "va"]
+
     let id: UUID
     var name: String
     var baseURLString: String
@@ -36,9 +38,12 @@ struct SelfHostedServerProfile: Identifiable, Codable, Equatable, Hashable, Send
     var requiresAuth: Bool
     var supportsDirectories: Bool
     var directoryLabel: String?
+    var supportedSearchNamespaces: [String]?
+    var supportsExcludeSearch: Bool
 
     enum CodingKeys: String, CodingKey {
         case id, name, baseURLString, username, requiresAuth, supportsDirectories, directoryLabel
+        case supportedSearchNamespaces, supportsExcludeSearch
     }
 
     init(
@@ -48,7 +53,9 @@ struct SelfHostedServerProfile: Identifiable, Codable, Equatable, Hashable, Send
         username: String? = nil,
         requiresAuth: Bool = false,
         supportsDirectories: Bool = false,
-        directoryLabel: String? = nil
+        directoryLabel: String? = nil,
+        supportedSearchNamespaces: [String]? = nil,
+        supportsExcludeSearch: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -57,6 +64,8 @@ struct SelfHostedServerProfile: Identifiable, Codable, Equatable, Hashable, Send
         self.requiresAuth = requiresAuth
         self.supportsDirectories = supportsDirectories
         self.directoryLabel = directoryLabel
+        self.supportedSearchNamespaces = Self.normalizedSearchNamespaces(supportedSearchNamespaces)
+        self.supportsExcludeSearch = supportsExcludeSearch
     }
 
     init(from decoder: Decoder) throws {
@@ -68,6 +77,32 @@ struct SelfHostedServerProfile: Identifiable, Codable, Equatable, Hashable, Send
         requiresAuth = try c.decodeIfPresent(Bool.self, forKey: .requiresAuth) ?? false
         supportsDirectories = try c.decodeIfPresent(Bool.self, forKey: .supportsDirectories) ?? false
         directoryLabel = try c.decodeIfPresent(String.self, forKey: .directoryLabel)
+        let rawNamespaces = try c.decodeIfPresent([String].self, forKey: .supportedSearchNamespaces)
+        supportedSearchNamespaces = Self.normalizedSearchNamespaces(rawNamespaces)
+        supportsExcludeSearch = try c.decodeIfPresent(Bool.self, forKey: .supportsExcludeSearch) ?? false
+    }
+
+    var resolvedSearchNamespaces: [String] {
+        if let supportedSearchNamespaces, !supportedSearchNamespaces.isEmpty {
+            return supportedSearchNamespaces
+        }
+        return Self.standardKikoeruSearchNamespaces
+    }
+
+    var supportsExtendedSearchDSL: Bool {
+        if supportsExcludeSearch { return true }
+        return resolvedSearchNamespaces.contains { ns in
+            !Self.standardKikoeruSearchNamespaces.contains(ns)
+        }
+    }
+
+    private static func normalizedSearchNamespaces(_ raw: [String]?) -> [String]? {
+        guard let raw else { return nil }
+        var seen = Set<String>()
+        let clean = raw
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        return clean.isEmpty ? nil : clean
     }
 
     var baseURL: URL? {
@@ -207,6 +242,30 @@ final class SelfHostedServerStore {
         return !server.requiresAuth || hasSavedToken(forServerID: server.id)
     }
 
+    func server(forID id: UUID) -> SelfHostedServerProfile? {
+        servers.first { $0.id == id }
+    }
+
+    func isAuthenticated(forServerID id: UUID) -> Bool {
+        _ = tokenRevision
+        guard let server = server(forID: id) else { return false }
+        return !server.requiresAuth || hasSavedToken(forServerID: server.id)
+    }
+
+    func routeOverride(forServerID id: UUID) -> SelfHostedRouteOverride? {
+        _ = tokenRevision
+        guard let server = server(forID: id), let url = server.baseURL else { return nil }
+        return SelfHostedRouteOverride(
+            serverID: server.id,
+            baseURL: url,
+            displayName: server.displayName,
+            username: server.username,
+            requiresAuth: server.requiresAuth,
+            bearerToken: readToken(forServerID: server.id),
+            cookieHeader: readCookie(forServerID: server.id)
+        )
+    }
+
     var currentRouteOverride: SelfHostedRouteOverride? {
         guard let server = activeServer, let url = server.baseURL else { return nil }
         return SelfHostedRouteOverride(
@@ -294,7 +353,7 @@ final class SelfHostedServerStore {
         return .asmrOne
     }
 
-    private static func effectivePort(for url: URL, scheme: String) -> Int? {
+    private nonisolated static func effectivePort(for url: URL, scheme: String) -> Int? {
         if let port = url.port { return port }
         if scheme == "https" { return 443 }
         if scheme == "http" { return 80 }
@@ -403,6 +462,20 @@ final class SelfHostedServerStore {
         saveProfiles()
         try? keychain.deleteToken(forAccountKey: Self.tokenKeychainAccount(id))
         try? keychain.deleteToken(forAccountKey: Self.cookieKeychainAccount(id))
+        let scopeKey = AccountStorageScope.selfHostedAccountKey(serverID: id)
+        ExternalPersonalLibraryStore.shared.clearSelfHostedScopeCompletely(.selfHosted(id))
+        if let scopeDir = AccountStorageScope.scopeDirectory(forAccountKey: scopeKey) {
+            if AudioPlayerService.shared.hasOpenAuxiliaryPersistenceScope(scopeKey) {
+                Task { @MainActor in
+                    await AudioPlayerService.shared.releaseAuxiliaryPersistenceScope(scopeKey, refreshTotals: false)
+                    try? FileManager.default.removeItem(at: scopeDir)
+                }
+            } else {
+                try? FileManager.default.removeItem(at: scopeDir)
+            }
+        }
+        AvatarStore.deleteSavedAvatar(forAccountKey: AvatarStore.selfHostedAccountKey(serverID: id))
+        SearchHistoryStore.shared.replaceEntries([], forScope: scopeKey, defaults: defaults)
         if activeServerID == id {
             activeServerID = nil
             defaults.removeObject(forKey: Self.activeServerIDStorageKey)
@@ -492,20 +565,97 @@ final class SelfHostedServerStore {
         syncRoutingPolicy()
     }
 
-    /// 从迁移备份包恢复自建服务器档案列表（不含密钥），并可选同步启用开关。
-    func restoreFromBackup(_ profiles: [SelfHostedServerProfile], isEnabled restoredEnabled: Bool?) {
+    /// 规范化服务器地址为唯一匹配键，用于备份恢复时识别同台自建服务器并无损迁移本地凭据。
+    nonisolated static func normalizedServerMatchKey(_ rawURLString: String) -> String? {
+        let trimmed = rawURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !scheme.isEmpty, !host.isEmpty else {
+            return nil
+        }
+        let port = effectivePort(for: url, scheme: scheme) ?? (scheme == "https" ? 443 : 80)
+        var path = url.path
+        while path.hasSuffix("/") { path.removeLast() }
+        return "\(scheme)://\(host):\(port)\(path)"
+    }
+
+    /// 从迁移备份包恢复自建服务器档案列表（不含密钥），按地址自动迁移已登录凭据，并清理被覆盖的孤立旧目录。
+    func restoreFromBackup(
+        _ profiles: [SelfHostedServerProfile],
+        isEnabled restoredEnabled: Bool?,
+        overwriteExisting: Bool = true
+    ) {
+        let previousServers = servers
+        let previousActiveID = activeServerID
+        let restoredIDs = Set(profiles.map(\.id))
+
+        var previousByURLAndUser: [String: SelfHostedServerProfile] = [:]
+        for old in previousServers {
+            if let key = Self.normalizedServerMatchKey(old.baseURLString) {
+                let normUser = (old.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let compoundKey = "\(key)|\(normUser)"
+                if previousByURLAndUser[compoundKey] == nil {
+                    previousByURLAndUser[compoundKey] = old
+                }
+            }
+        }
+
+        var migratedActiveID: UUID?
+        for restored in profiles {
+            guard let key = Self.normalizedServerMatchKey(restored.baseURLString) else {
+                continue
+            }
+            let normUser = (restored.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let old = previousByURLAndUser["\(key)|\(normUser)"],
+                  old.id != restored.id else {
+                continue
+            }
+            if !hasSavedToken(forServerID: restored.id),
+               let oldToken = readToken(forServerID: old.id), !oldToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try? keychain.saveToken(oldToken, forAccountKey: Self.tokenKeychainAccount(restored.id))
+            }
+            if (readCookie(forServerID: restored.id) ?? "").isEmpty,
+               let oldCookie = readCookie(forServerID: old.id), !oldCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try? keychain.saveToken(oldCookie, forAccountKey: Self.cookieKeychainAccount(restored.id))
+            }
+            if previousActiveID == old.id {
+                migratedActiveID = restored.id
+            }
+        }
+
+        if overwriteExisting {
+            for old in previousServers where !restoredIDs.contains(old.id) {
+                try? keychain.deleteToken(forAccountKey: Self.tokenKeychainAccount(old.id))
+                try? keychain.deleteToken(forAccountKey: Self.cookieKeychainAccount(old.id))
+                let oldScopeKey = AccountStorageScope.selfHostedAccountKey(serverID: old.id)
+                ExternalPersonalLibraryStore.shared.clearSelfHostedScopeCompletely(.selfHosted(old.id))
+                if let oldDir = AccountStorageScope.scopeDirectory(forAccountKey: oldScopeKey) {
+                    try? FileManager.default.removeItem(at: oldDir)
+                }
+                AvatarStore.deleteSavedAvatar(forAccountKey: AvatarStore.selfHostedAccountKey(serverID: old.id))
+                SearchHistoryStore.shared.replaceEntries([], forScope: oldScopeKey, defaults: defaults)
+            }
+        }
+
         servers = profiles
         saveProfiles()
         if let restoredEnabled {
             isEnabled = restoredEnabled
             defaults.set(restoredEnabled, forKey: Self.enabledStorageKey)
         }
-        if !isEnabled || activeServerID.map({ id in !servers.contains(where: { $0.id == id }) }) == true {
+        if let migratedActiveID, isEnabled {
+            activeServerID = migratedActiveID
+            defaults.set(migratedActiveID.uuidString, forKey: Self.activeServerIDStorageKey)
+        } else if !isEnabled || activeServerID.map({ id in !servers.contains(where: { $0.id == id }) }) == true {
             activeServerID = nil
             defaults.removeObject(forKey: Self.activeServerIDStorageKey)
         }
         snapshots = [:]
         listeningSecondsByServer = [:]
+        ownedPlaylistCountByServer = [:]
+        savePlaylistCounts()
+        tokenRevision &+= 1
         switchRevision &+= 1
         syncRoutingPolicy()
     }
@@ -588,11 +738,25 @@ final class SelfHostedServerStore {
         let nextSupports = (capabilities.directories == true)
         let trimmedLabel = capabilities.directoryLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextLabel = (trimmedLabel?.isEmpty == false) ? trimmedLabel : nil
-        guard servers[idx].supportsDirectories != nextSupports || servers[idx].directoryLabel != nextLabel else {
+        let nextNamespaces: [String]? = {
+            guard let raw = capabilities.advancedSearchNamespaces else { return nil }
+            var seen = Set<String>()
+            let cleaned = raw
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            return cleaned.isEmpty ? nil : cleaned
+        }()
+        let nextExclude = capabilities.supportsExcludeSearch ?? false
+        guard servers[idx].supportsDirectories != nextSupports
+                || servers[idx].directoryLabel != nextLabel
+                || servers[idx].supportedSearchNamespaces != nextNamespaces
+                || servers[idx].supportsExcludeSearch != nextExclude else {
             return
         }
         servers[idx].supportsDirectories = nextSupports
         servers[idx].directoryLabel = nextLabel
+        servers[idx].supportedSearchNamespaces = nextNamespaces
+        servers[idx].supportsExcludeSearch = nextExclude
         saveProfiles()
     }
 

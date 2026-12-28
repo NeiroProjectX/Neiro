@@ -1,12 +1,24 @@
 import SwiftUI
 import UIKit
 
+private struct IsDetachedCrossSiteOriginKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var isDetachedCrossSiteOrigin: Bool {
+        get { self[IsDetachedCrossSiteOriginKey.self] }
+        set { self[IsDetachedCrossSiteOriginKey.self] = newValue }
+    }
+}
+
 /// 统一处理作品菜单动作及登录门禁，供列表与详情页复用。
 @MainActor
 struct WorkContextActionRouter {
     let auth: AuthSession
     let library: UserLibraryService
     let floatingPanel: FloatingPanelCoordinator
+    var isDetachedOrigin: Bool = false
     /// 登录入口由宿主决定。
     let onLogin: () -> Void
 
@@ -15,35 +27,97 @@ struct WorkContextActionRouter {
         auth.effectiveCloudSessionKey ?? "\(auth.state)|\(auth.user?.name ?? "")|\(auth.user?.recommenderUuid ?? "")"
     }
 
+    static func externalFavouriteTitle(for work: Work) -> String {
+        ExternalPersonalLibraryStore.shared.isWebWorkFavourite(work) ? "取消收藏" : "收藏作品"
+    }
+
+    static func externalFavouriteImage(for work: Work) -> String {
+        ExternalPersonalLibraryStore.shared.isWebWorkFavourite(work) ? "heart.fill" : "heart"
+    }
+
+    /// 处理无需主站登录的外源或剪贴板动作；已处理返回 `true`。
+    @discardableResult
+    static func handleStandalone(_ work: Work, _ action: WorkContextAction, floatingPanel: FloatingPanelCoordinator) -> Bool {
+        if action == .copyTitle {
+            ClipboardFeedback.copy(work.title, message: "已复制标题")
+            return true
+        }
+        if action == .copyRJ {
+            if let code = work.copyableCatalogCode {
+                ClipboardFeedback.copy(code, message: work.catalogCopiedToastKey)
+            }
+            return true
+        }
+        if let mount = work.sourceMount,
+           !ExternalSourceID.isDirectoryProvider(providerID: mount.providerID) {
+            let store = ExternalPersonalLibraryStore.shared
+            switch action {
+            case .favourite:
+                store.toggleWebWorkFavourite(work)
+                NeiroHaptics.impact(.light)
+            case .mark:
+                floatingPanel.presentSheet(
+                    LocalPersonalProgressSheet(target: .webWork(work)),
+                    detents: [.height(390), .medium]
+                )
+            case .addToPlaylist:
+                floatingPanel.presentSheet(
+                    LocalPersonalAddToPlaylistSheet(
+                        scope: .external,
+                        entryKind: .webWork(identityKey: mount.identityKey),
+                        ensurePersistedRecord: {
+                            store.ensureWebWorkPersisted(work)
+                        }
+                    ),
+                    detents: [.medium, .large]
+                )
+            case .copyTitle, .copyRJ:
+                break
+            }
+            return true
+        }
+        return false
+    }
+
+    func favouriteTitle(for work: Work) -> String {
+        if work.sourceMount != nil {
+            return Self.externalFavouriteTitle(for: work)
+        }
+        guard !isDetachedOrigin else { return "收藏作品" }
+        return favouriteTitle(for: work.id)
+    }
+
+    func favouriteImage(for work: Work) -> String {
+        if work.sourceMount != nil {
+            return Self.externalFavouriteImage(for: work)
+        }
+        guard !isDetachedOrigin else { return "heart" }
+        return favouriteImage(for: work.id)
+    }
+
     func favouriteTitle(for workID: Int) -> String {
+        guard !isDetachedOrigin else { return "收藏作品" }
         let isFav = library.isFavourite(workID: workID) ?? false
         return isFav ? "取消收藏" : "收藏作品"
     }
 
     func favouriteImage(for workID: Int) -> String {
+        guard !isDetachedOrigin else { return "heart" }
         let isFav = library.isFavourite(workID: workID) ?? false
         return isFav ? "heart.fill" : "heart"
     }
 
     func favouriteInProgress(for workID: Int) -> Bool {
-        library.toggleInFlight.contains(workID) || library.membershipLoading.contains(workID)
+        guard !isDetachedOrigin else { return false }
+        return library.toggleInFlight.contains(workID) || library.membershipLoading.contains(workID)
     }
 
-    /// 复制无需登录；收藏、标记和加入播放列表仅向已认证账户开放。
+    /// 复制无需登录；外源网页作品直落本机外源空间；主站与自建编目写入需已认证账户。
     func handle(_ work: Work, _ action: WorkContextAction) {
-        if action == .copyTitle {
-            ClipboardFeedback.copy(work.title, message: "已复制标题")
+        if Self.handleStandalone(work, action, floatingPanel: floatingPanel) {
             return
         }
-        if action == .copyRJ {
-            // 仅复制真实 source_id 且匹配 DLsite 番号；禁止内部 id 冒充。
-            if let sid = work.sourceId?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !sid.isEmpty,
-               sid.range(of: #"^(?:RJ|VJ|BJ)\d{6,8}$"#, options: [.regularExpression, .caseInsensitive]) != nil {
-                ClipboardFeedback.copy(sid.uppercased(), message: "已复制 RJ 号")
-            }
-            return
-        }
+        guard !isDetachedOrigin else { return }
         if auth.isSelfHostedCloudSession {
             if !auth.isCloudAuthenticated {
                 floatingPanel.present(LoginPromptFloatingCard(

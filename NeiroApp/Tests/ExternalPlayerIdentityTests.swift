@@ -449,6 +449,7 @@ final class ExternalPlayerIdentityTests: XCTestCase {
         )
         XCTAssertTrue(dirMenuWithServer.isSelfHostedSource)
         XCTAssertTrue(dirMenuWithServer.isFromDirectoryTree)
+        XCTAssertTrue(dirMenuWithServer.canViewDirectory)
         XCTAssertFalse(dirMenuWithServer.canViewDetail)
         XCTAssertEqual(dirMenuWithServer.canonicalURL?.absoluteString, "https://selfhosted.example.test/work/110")
 
@@ -511,7 +512,21 @@ final class ExternalPlayerIdentityTests: XCTestCase {
             detailLoadError: "Restricted"
         )
         XCTAssertFalse(extDirMenu.canViewDetail)
+        XCTAssertTrue(extDirMenu.canViewDirectory)
         XCTAssertEqual(extDirMenu.canonicalURL, pageURL)
+
+        let catalogTrack = AudioTrack(
+            id: "sh-cat",
+            title: "catalog.mp3",
+            streamUrl: "https://selfhosted.example.test/api/media/stream/42/1",
+            workId: 42,
+            sourceId: "RJ01665579",
+            hash: "42/1",
+            mediaRoute: .selfHosted(headers: [:]),
+            isFromDirectoryTree: false
+        )
+        let catalogMenu = PlayerMenuSnapshot.current(track: catalogTrack, work: nil, selfHostedBaseURL: selfHostedBase)
+        XCTAssertFalse(catalogMenu.canViewDirectory)
 
         let playlist = PlaylistSummary(
             id: "pl-1",

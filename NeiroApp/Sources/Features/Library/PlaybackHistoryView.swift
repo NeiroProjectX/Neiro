@@ -8,6 +8,8 @@ struct PlaybackHistoryView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AuthSession.self) private var auth
     @Environment(UserLibraryService.self) private var library
+    @Environment(UserReviewService.self) private var review: UserReviewService?
+    @Environment(WorkPlaylistMembershipService.self) private var playlistMembership: WorkPlaylistMembershipService?
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
     @Environment(\.asmrAPI) private var api
 
@@ -210,6 +212,10 @@ struct PlaybackHistoryView: View {
                     snapshotWorkMenuButtons(
                         workID: record.workID,
                         sourceID: record.sourceID,
+                        hasCircleMetadata: !record.circleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                        progress: review?.snapshot(for: record.workID)?.progress
+                            ?? menuLoader.cachedWork(for: record.workID)?.progress.flatMap { ReviewProgress(rawValue: $0) },
+                        isInPlaylist: (playlistMembership?.nonSystemMembershipCount(workID: record.workID) ?? 0) > 0,
                         favouriteLabel: favouriteLabel,
                         onAction: { handleMenuAction(record, $0) }
                     )
@@ -514,7 +520,16 @@ struct PlaybackHistoryView: View {
                         return false
                     }
                     if isSelfHosted {
-                        return Work.isRealCatalogCode($0.sourceID)
+                        let hasCircle = !$0.circleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        let trimmedSourceID = $0.sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedSourceID.isEmpty && Work.isGenericCatalogCodePattern(trimmedSourceID) {
+                            return true
+                        }
+                        return Work.isFormalCatalogIdentity(
+                            workID: $0.workID,
+                            sourceId: $0.sourceID,
+                            hasStructuredMetadata: hasCircle
+                        )
                     }
                     return true
                 }
@@ -550,8 +565,8 @@ struct PlaybackHistoryView: View {
     }
 }
 
-func formatRelativeDate(_ date: Date) -> String {
-    RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date())
+func formatRelativeDate(_ date: Date, relativeTo now: Date = Date()) -> String {
+    RelativeDateTimeFormatter().localizedString(for: date, relativeTo: now)
 }
 
 

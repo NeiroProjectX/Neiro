@@ -18,9 +18,27 @@ struct ContinueListeningSection: View {
     @State private var menuLoader = SnapshotWorkMenuLoader()
     @State private var showLogin = false
     @State private var hasStartedPlaybackInScope = false
-    @State private var purgedStaleWorkIDs: Set<Int> = []
     @State private var blockError: String?
     private let player = AudioPlayerService.shared
+
+    private enum DisplayEntry: Identifiable {
+        case catalog(WorkPlaybackHistoryRecord)
+        case selfHostedDirectory(LocalFileTreeTrackRecord, scope: ExternalLibraryScope)
+
+        var id: String {
+            switch self {
+            case .catalog(let r): return "cat|\(r.workID)"
+            case .selfHostedDirectory(let t, _): return "dir|\(t.trackIdentityKey)"
+            }
+        }
+
+        var sortDate: Date {
+            switch self {
+            case .catalog(let r): return r.lastPlayedAt
+            case .selfHostedDirectory(let t, _): return t.lastPlayedAt ?? t.updatedAt
+            }
+        }
+    }
 
     enum ContinueLoadStatus {
         case loading       // 加载中展示专用骨架，避免内容突然弹出
@@ -30,21 +48,30 @@ struct ContinueListeningSection: View {
     }
 
     var body: some View {
-        NeiroSkeletonCrossfade(isLoading: status == .loading) {
+        let dirTracks = selfHostedDirectoryTracks
+        let isHidden = Self.shouldHideForActivePlayback(
+            isPlaybackSessionActive: player.isPlaybackSessionActive,
+            hasStartedPlaybackInScope: hasStartedPlaybackInScope
+        )
+        NeiroSkeletonCrossfade(isLoading: !isHidden && status == .loading && dirTracks.isEmpty) {
             ContinueListeningSkeleton()
         } content: {
-            switch status {
-            case .loading, .hiddenEmpty:
+            if isHidden {
                 EmptyView()
-            case .content:
-                if !visibleRecords.isEmpty {
-                    sectionContent(visibleRecords)
-                }
-            case .error:
+            } else if !visibleRecords.isEmpty || !dirTracks.isEmpty {
+                sectionContent(visibleRecords, directoryTracks: dirTracks)
+            } else if status == .error {
                 errorRow
             }
         }
         .task { await load() }
+        .onChange(of: dirTracks.map(\.trackIdentityKey)) { _, keys in
+            if !keys.isEmpty && status == .hiddenEmpty {
+                status = .content
+            } else if keys.isEmpty && visibleRecords.isEmpty && status == .content {
+                status = .hiddenEmpty
+            }
+        }
         .onChange(of: player.isPlaybackSessionActive) { _, isActive in
             guard isActive else { return }
             hasStartedPlaybackInScope = true
@@ -65,7 +92,6 @@ struct ContinueListeningSection: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: AccountStorageScope.didSwitchNotification)) { _ in
             hasStartedPlaybackInScope = false
-            purgedStaleWorkIDs.removeAll()
             Task { await load() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .selfHostedCatalogRefreshed)) { _ in
@@ -91,32 +117,44 @@ struct ContinueListeningSection: View {
 
     private var resolvedBlocklist: BlocklistStore { blocklist ?? .shared }
 
+    nonisolated private static func isLocalSnapshotRecord(_ record: WorkPlaybackHistoryRecord) -> Bool {
+        record.workID < 0 || (record.lastTrackHash ?? "").hasPrefix("local/")
+    }
+
     /// 判断一条历史记录是否有资格在当前模式下展示于「继续收听」：
-    /// 本地导入作品始终保留；自建模式下保留具备真实 RJ/VJ/BJ 番号或经典 Kikoeru 6~8 位作品 ID 的记录。
+    /// 本地导入作品始终保留；自建模式下保留具备正式编目身份（DLsite、DMM 同人、带元数据商业号或经典 Kikoeru 整数 ID）的记录。
     nonisolated static func isEligibleForContinueListening(
         _ record: WorkPlaybackHistoryRecord,
         isSelfHosted: Bool,
-        hasLocalRecord: Bool
+        hasLocalRecord: Bool,
+        hasCachedCatalogMetadata: Bool = false
     ) -> Bool {
-        let isLocalSnapshot = record.workID < 0 || (record.lastTrackHash ?? "").hasPrefix("local/")
-        if isLocalSnapshot {
+        if isLocalSnapshotRecord(record) {
             return hasLocalRecord
         }
         guard isSelfHosted else { return true }
-        return Work.isRealCatalogIdentity(workID: record.workID, sourceId: record.sourceID)
+        let hasCircleMetadata = !record.circleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return Work.isFormalCatalogIdentity(
+            workID: record.workID,
+            sourceId: record.sourceID,
+            hasStructuredMetadata: hasCircleMetadata || hasCachedCatalogMetadata
+        )
     }
 
     private var visibleRecords: [WorkPlaybackHistoryRecord] {
         let isSelfHosted = SelfHostedServerStore.shared.isSelfHostedActive
         let activeFiltered = records.filter { record in
             let hasLocal = LocalAudioLibraryStore.shared.record(forWorkID: record.workID) != nil
+            let cachedHasStructured = (menuLoader.cachedWork(for: record.workID)
+                ?? player.cachedWork(for: record.workID))?.hasStructuredCatalogMetadata == true
             return Self.isEligibleForContinueListening(
                 record,
                 isSelfHosted: isSelfHosted,
-                hasLocalRecord: hasLocal
+                hasLocalRecord: hasLocal,
+                hasCachedCatalogMetadata: cachedHasStructured
             )
         }
-        if resolvedBlocklist.temporarilyRevealsBlocked { return Array(activeFiltered.prefix(4)) }
+        if resolvedBlocklist.temporarilyRevealsBlocked { return Array(activeFiltered.prefix(6)) }
         let filtered = activeFiltered.filter { record in
             if let cachedWork = menuLoader.cachedWork(for: record.workID) {
                 return !resolvedBlocklist.isBlocked(cachedWork)
@@ -124,10 +162,31 @@ struct ContinueListeningSection: View {
             return !resolvedBlocklist.isBlocked(
                 workID: record.workID,
                 sourceID: record.sourceID,
-                circleName: record.circleName
+                circleName: record.circleName,
+                scope: Self.isLocalSnapshotRecord(record) ? .local : nil
             )
         }
-        return Array(filtered.prefix(4))
+        return Array(filtered.prefix(6))
+    }
+
+    private var selfHostedDirectoryTracks: [LocalFileTreeTrackRecord] {
+        guard let server = SelfHostedServerStore.shared.activeServer else { return [] }
+        return ExternalPersonalLibraryStore.shared.continueListeningFileTreeTracks(
+            scope: .selfHosted(server.id),
+            limit: 6
+        )
+    }
+
+    private func mergedDisplayEntries(
+        catalog: [WorkPlaybackHistoryRecord],
+        directoryTracks: [LocalFileTreeTrackRecord]
+    ) -> [DisplayEntry] {
+        var entries: [DisplayEntry] = catalog.map { .catalog($0) }
+        if let server = SelfHostedServerStore.shared.activeServer {
+            let scope: ExternalLibraryScope = .selfHosted(server.id)
+            entries.append(contentsOf: directoryTracks.map { .selfHostedDirectory($0, scope: scope) })
+        }
+        return Array(entries.sorted { $0.sortDate > $1.sortDate }.prefix(6))
     }
 
     private var contextRouter: WorkContextActionRouter {
@@ -181,39 +240,61 @@ struct ContinueListeningSection: View {
         )
     }
 
+    private func handleRemoveContinueRecord(_ record: WorkPlaybackHistoryRecord) {
+        records.removeAll { $0.workID == record.workID }
+        status = visibleRecords.isEmpty ? .hiddenEmpty : .content
+        Task {
+            _ = await AudioPlayerService.shared.clearContinueListeningRecord(workID: record.workID)
+        }
+    }
+
     @ViewBuilder
-    private func sectionContent(_ records: [WorkPlaybackHistoryRecord]) -> some View {
+    private func sectionContent(_ records: [WorkPlaybackHistoryRecord], directoryTracks: [LocalFileTreeTrackRecord]) -> some View {
+        let entries = mergedDisplayEntries(catalog: records, directoryTracks: directoryTracks)
         VStack(alignment: .leading, spacing: 10) {
             Text("继续收听")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NeiroTheme.textSecondary)
                 .padding(.horizontal, 4)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    ForEach(records, id: \.workID) { record in
-                        let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: record.workID)
-                        let localCoverURL: URL? = localRecord.flatMap { rec in
-                            LocalAudioLibraryStore.shared.worksDirectoryURL.flatMap { rec.coverURL(worksRootURL: $0) }
+            TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(entries) { entry in
+                            switch entry {
+                            case .catalog(let record):
+                                let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: record.workID)
+                                let localCoverURL: URL? = localRecord.flatMap { rec in
+                                    LocalAudioLibraryStore.shared.worksDirectoryURL.flatMap { rec.coverURL(worksRootURL: $0) }
+                                }
+                                let allowRemote = localRecord == nil && record.workID > 0
+                                ContinueListeningCard(
+                                    record: record,
+                                    artworkURL: localRecord != nil ? localCoverURL : (allowRemote ? api?.coverURL(workId: record.workID, type: "240x240") : nil),
+                                    largeArtworkURL: localRecord != nil ? localCoverURL : (allowRemote ? api?.coverURL(workId: record.workID, type: "main") : nil),
+                                    isLocalWork: localRecord != nil,
+                                    cachedWork: localRecord?.toWork() ?? menuLoader.cachedWork(for: record.workID),
+                                    coverReloadToken: menuLoader.coverReloadToken(for: record.workID),
+                                    relativeReferenceDate: timeline.date,
+                                    favouriteLabel: favouriteLabel,
+                                    isMenuLoading: menuLoader.isLoading(record.workID),
+                                    menuErrorMessage: menuLoader.errorMessage(for: record.workID),
+                                    onMenuAction: { handleMenuAction(record, $0) },
+                                    onRefresh: { handleRefresh(record) },
+                                    onBlock: { handleBlock(record) },
+                                    onRemove: { handleRemoveContinueRecord(record) }
+                                )
+                            case .selfHostedDirectory(let track, let scope):
+                                SelfHostedContinueDirectoryCard(
+                                    track: track,
+                                    scope: scope,
+                                    relativeReferenceDate: timeline.date
+                                )
+                            }
                         }
-                        let allowRemote = localRecord == nil && record.workID > 0
-                        ContinueListeningCard(
-                            record: record,
-                            artworkURL: localRecord != nil ? localCoverURL : (allowRemote ? api?.coverURL(workId: record.workID, type: "240x240") : nil),
-                            largeArtworkURL: localRecord != nil ? localCoverURL : (allowRemote ? api?.coverURL(workId: record.workID, type: "main") : nil),
-                            isLocalWork: localRecord != nil,
-                            cachedWork: localRecord?.toWork() ?? menuLoader.cachedWork(for: record.workID),
-                            coverReloadToken: menuLoader.coverReloadToken(for: record.workID),
-                            favouriteLabel: favouriteLabel,
-                            isMenuLoading: menuLoader.isLoading(record.workID),
-                            menuErrorMessage: menuLoader.errorMessage(for: record.workID),
-                            onMenuAction: { handleMenuAction(record, $0) },
-                            onRefresh: { handleRefresh(record) },
-                            onBlock: { handleBlock(record) }
-                        )
                     }
+                    .padding(.horizontal, 4)
                 }
-                .padding(.horizontal, 4)
             }
         }
     }
@@ -245,19 +326,30 @@ struct ContinueListeningSection: View {
         isPlaybackSessionActive || hasStartedPlaybackInScope
     }
 
-    nonisolated static func formattedSourceCode(workID: Int, sourceID: String) -> String {
+    nonisolated static func formattedSourceCode(
+        workID: Int,
+        sourceID: String,
+        fallbackTitle: String = ""
+    ) -> String {
         let trimmed = sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            let upper = trimmed.uppercased()
-            if upper.hasPrefix("RJ") || upper.hasPrefix("VJ") || upper.hasPrefix("BJ") {
-                return upper
+            if let dmm = Work.normalizedDMMDoujinCode(trimmed) {
+                return dmm
+            }
+            if Work.isRealCatalogCode(trimmed) || Work.isCommercialCatalogCodePattern(trimmed) {
+                return trimmed.uppercased()
             }
             return trimmed
         }
         if workID < 0 {
-            return NeiroLocalization.string("本地作品")
+            let trimmedTitle = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmedTitle.isEmpty ? NeiroLocalization.string("本地作品") : trimmedTitle
         }
-        return String(format: "RJ%06d", abs(workID))
+        if Work.isRealCatalogIdentity(workID: workID, sourceId: nil) {
+            return String(format: "RJ%06d", abs(workID))
+        }
+        let trimmedTitle = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedTitle.isEmpty ? "#\(workID)" : trimmedTitle
     }
 
     // MARK: - 加载
@@ -276,7 +368,7 @@ struct ContinueListeningSection: View {
         guard let store else { status = .error; return }
         loadGeneration += 1
         let gen = loadGeneration
-        let result = await store.fetchContinueListening(limit: 8)
+        let result = await store.fetchContinueListening(limit: 24)
         guard gen == loadGeneration else { return }
         if Self.shouldHideForActivePlayback(
             isPlaybackSessionActive: player.isPlaybackSessionActive,
@@ -288,35 +380,19 @@ struct ContinueListeningSection: View {
         switch result {
         case .success(let r):
             records = r
-            if SelfHostedServerStore.shared.isSelfHostedActive {
-                let staleWorkIDs = r.compactMap { record -> Int? in
-                    let isLocalSnapshot = record.workID < 0 || (record.lastTrackHash ?? "").hasPrefix("local/")
-                    guard !isLocalSnapshot,
-                          record.workID > 0,
-                          !Work.isRealCatalogIdentity(workID: record.workID, sourceId: record.sourceID),
-                          !purgedStaleWorkIDs.contains(record.workID) else { return nil }
-                    return record.workID
-                }
-                if !staleWorkIDs.isEmpty {
-                    purgedStaleWorkIDs.formUnion(staleWorkIDs)
-                    Task {
-                        for staleID in staleWorkIDs {
-                            _ = await AudioPlayerService.shared.privacyClearWork(workID: staleID)
-                        }
-                    }
-                }
-            }
             let visible = visibleRecords
-            if visible.isEmpty {
+            if visible.isEmpty && selfHostedDirectoryTracks.isEmpty {
                 status = .hiddenEmpty
             } else {
                 status = .content
-                menuLoader.prefetchWorks(
-                    visible,
-                    api: api,
-                    review: review,
-                    forceRevalidate: revalidateRemoteWorks || SelfHostedServerStore.shared.isSelfHostedActive
-                )
+                if !visible.isEmpty {
+                    menuLoader.prefetchWorks(
+                        visible,
+                        api: api,
+                        review: review,
+                        forceRevalidate: revalidateRemoteWorks || SelfHostedServerStore.shared.isSelfHostedActive
+                    )
+                }
             }
         case .failure:
             status = .error
@@ -332,13 +408,16 @@ private struct ContinueListeningCard: View {
     var isLocalWork: Bool = false
     let cachedWork: Work?
     let coverReloadToken: Int
+    var relativeReferenceDate: Date = Date()
     let favouriteLabel: (Int) -> (title: String, image: String, disabled: Bool)
     let isMenuLoading: Bool
     let menuErrorMessage: String?
     let onMenuAction: (WorkContextAction) -> Void
     let onRefresh: () -> Void
     let onBlock: () -> Void
+    var onRemove: (() -> Void)? = nil
     @Environment(UserReviewService.self) private var review: UserReviewService?
+    @Environment(WorkPlaylistMembershipService.self) private var playlistMembership: WorkPlaylistMembershipService?
     @Environment(BlocklistStore.self) private var blocklist: BlocklistStore?
     @Environment(\.colorScheme) private var colorScheme
     @State private var showsDetail = false
@@ -357,15 +436,26 @@ private struct ContinueListeningCard: View {
                 presentationStyle: .work,
                 appearance: .compactActions
             ) {
+                let resolvedProgress = isLocalWork
+                    ? nil
+                    : (review?.snapshot(for: record.workID)?.progress
+                        ?? cachedWork?.progress.flatMap { ReviewProgress(rawValue: $0) })
+                let isInPlaylist = !isLocalWork && ((playlistMembership?.nonSystemMembershipCount(workID: record.workID) ?? 0) > 0)
+                let hasStructuredCatalogMeta = !record.circleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || (cachedWork?.hasStructuredCatalogMetadata == true)
                 snapshotWorkMenuButtons(
                     workID: record.workID,
                     sourceID: record.sourceID,
                     isLocalWork: isLocalWork,
+                    hasCircleMetadata: hasStructuredCatalogMeta,
+                    progress: resolvedProgress,
+                    isInPlaylist: isInPlaylist,
                     favouriteLabel: favouriteLabel,
                     trailingImage: true,
                     showsDividers: true,
                     onRefresh: onRefresh,
                     onBlock: isLocalWork ? nil : onBlock,
+                    onRemove: onRemove,
                     onAction: { onMenuAction($0) }
                 )
             }
@@ -385,15 +475,24 @@ private struct ContinueListeningCard: View {
     }
 
     private var cardLabel: some View {
-        let sourceCode = ContinueListeningSection.formattedSourceCode(workID: record.workID, sourceID: record.sourceID)
-        let showsWorkTitleInsteadOfID = isLocalWork && !SnapshotWorkMenu.hasRealRJ(record.sourceID) && !record.workTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasCircle = !record.circleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (cachedWork?.hasStructuredCatalogMetadata == true)
+        let hasFormalCode = Work.isFormalCatalogCode(record.sourceID, hasStructuredMetadata: hasCircle)
+        let sourceCode = ContinueListeningSection.formattedSourceCode(
+            workID: record.workID,
+            sourceID: record.sourceID,
+            fallbackTitle: record.workTitle
+        )
+        let showsWorkTitleInsteadOfID = !hasFormalCode
+            && !Work.isRealCatalogIdentity(workID: record.workID, sourceId: record.sourceID)
+            && !record.workTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let primaryLabel = showsWorkTitleInsteadOfID ? record.workTitle : sourceCode
         return VStack(alignment: .leading, spacing: 3) {
             Text(verbatim: primaryLabel)
                 .font(showsWorkTitleInsteadOfID ? .subheadline.weight(.bold) : .system(.subheadline, design: .monospaced).weight(.bold))
                 .foregroundStyle(NeiroTheme.textPrimary)
                 .lineLimit(1)
-            Text(verbatim: formatRelativeDate(record.lastPlayedAt))
+            Text(verbatim: formatRelativeDate(record.lastPlayedAt, relativeTo: relativeReferenceDate))
                 .font(.caption2)
                 .foregroundStyle(NeiroTheme.textSecondary)
                 .lineLimit(1)
@@ -479,7 +578,8 @@ private struct ContinueListeningCard: View {
             && (blocklist?.isBlocked(
                 workID: record.workID,
                 sourceID: record.sourceID,
-                circleName: record.circleName
+                circleName: record.circleName,
+                scope: isLocalWork ? .local : nil
             ) ?? false)
         let snapshotMetadata = isLocalWork ? nil : WorkMetadataSnapshotStore.shared.metadata(forWorkID: record.workID)
         let circleText = record.circleName.isEmpty ? (snapshotMetadata?.circleName ?? "") : record.circleName
@@ -556,7 +656,7 @@ private struct ContinueListeningCard: View {
             HStack(spacing: 4) {
                 Image(systemName: "clock")
                     .font(.system(size: 9))
-                Text(verbatim: formatRelativeDate(record.lastPlayedAt))
+                Text(verbatim: formatRelativeDate(record.lastPlayedAt, relativeTo: relativeReferenceDate))
                     .font(.caption2.monospacedDigit())
             }
             .foregroundStyle(NeiroTheme.textSecondary)
@@ -855,19 +955,24 @@ struct PlaybackHistoryWorkDestination: View {
 
     private func load() async {
         guard let api else { status = .error; return }
+        let originRoute: APIOriginRoute = SelfHostedServerStore.shared.currentRouteOverride.map { .selfHosted($0) } ?? .official
         loadGeneration += 1
         let gen = loadGeneration
         status = .loading
         do {
-            let loaded = try await api.getWork(id: workID)
+            let loaded = try await api.getWork(id: workID, originRoute: originRoute)
             guard Self.shouldApplyResult(generation: gen, currentGeneration: loadGeneration, isCancelled: Task.isCancelled) else { return }
             work = loaded
             status = .loaded
         } catch {
-            if error.isWorkNotFoundAPIError {
-                await AudioPlayerService.shared.purgeDeletedServerWork(workID: workID, api: api)
-            }
             guard Self.shouldApplyResult(generation: gen, currentGeneration: loadGeneration, isCancelled: Task.isCancelled) else { return }
+            if error.isWorkNotFoundAPIError {
+                await AudioPlayerService.shared.purgeDeletedServerWork(
+                    workID: workID,
+                    api: api,
+                    originRoute: originRoute
+                )
+            }
             status = .error
         }
     }
@@ -896,6 +1001,32 @@ enum SnapshotWorkMenu {
               !sid.isEmpty,
               sid.range(of: #"^RJ\d{6,8}$"#, options: [.regularExpression, .caseInsensitive]) != nil else { return }
         ClipboardFeedback.copy(sid.uppercased(), message: "已复制 RJ 号")
+    }
+
+    @MainActor
+    static func copyCatalogCode(_ sourceID: String?, hasCircleMetadata: Bool = false) {
+        guard let sid = sourceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sid.isEmpty,
+              Work.isFormalCatalogCode(sid, hasStructuredMetadata: hasCircleMetadata) else { return }
+        if Work.isRealCatalogCode(sid) {
+            ClipboardFeedback.copy(sid.uppercased(), message: "已复制 RJ 号")
+        } else if let dmm = Work.normalizedDMMDoujinCode(sid) {
+            ClipboardFeedback.copy(dmm, message: "已复制编号")
+        } else {
+            ClipboardFeedback.copy(sid.uppercased(), message: "已复制编号")
+        }
+    }
+
+    static func hasCopyableCatalogCode(_ sourceID: String?, hasCircleMetadata: Bool = false) -> Bool {
+        guard let sid = sourceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sid.isEmpty else { return false }
+        return Work.isFormalCatalogCode(sid, hasStructuredMetadata: hasCircleMetadata)
+    }
+
+    static func copyCatalogTitleKey(_ sourceID: String?) -> String {
+        guard let sid = sourceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sid.isEmpty else { return "复制 RJ 号" }
+        return Work.isRealCatalogCode(sid) ? "复制 RJ 号" : "复制编号"
     }
 
     /// 判断动作是否需要加载完整作品；复制操作仅使用本地快照。
@@ -993,6 +1124,7 @@ final class SnapshotWorkMenuLoader {
             task.cancel()
             prefetchTasks.removeValue(forKey: id)
         }
+        let originRoute: APIOriginRoute = SelfHostedServerStore.shared.currentRouteOverride.map { .selfHosted($0) } ?? .official
         for record in records {
             let workID = record.workID
             if let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: workID) {
@@ -1013,7 +1145,7 @@ final class SnapshotWorkMenuLoader {
             prefetchTasks[workID] = Task { @MainActor [weak self] in
                 defer { self?.prefetchTasks.removeValue(forKey: workID) }
                 do {
-                    let work = try await api.getWork(id: workID)
+                    let work = try await api.getWork(id: workID, originRoute: originRoute)
                     guard !Task.isCancelled else { return }
                     self?.workCache[workID] = work
                     self?.cachePlayerWork(work)
@@ -1023,7 +1155,11 @@ final class SnapshotWorkMenuLoader {
                     guard !Task.isCancelled else { return }
                     if error.isWorkNotFoundAPIError {
                         self?.workCache.removeValue(forKey: workID)
-                        await AudioPlayerService.shared.purgeDeletedServerWork(workID: workID, api: api)
+                        await AudioPlayerService.shared.purgeDeletedServerWork(
+                            workID: workID,
+                            api: api,
+                            originRoute: originRoute
+                        )
                     }
                 }
             }
@@ -1057,6 +1193,7 @@ final class SnapshotWorkMenuLoader {
             return
         }
         guard targetID > 0, let api else { return }
+        let originRoute: APIOriginRoute = SelfHostedServerStore.shared.currentRouteOverride.map { .selfHosted($0) } ?? .official
         refreshingWorkIDs.insert(targetID)
         refreshTasks[targetID]?.cancel()
         refreshTasks[targetID] = Task { @MainActor [weak self] in
@@ -1064,12 +1201,18 @@ final class SnapshotWorkMenuLoader {
                 self?.refreshingWorkIDs.remove(targetID)
                 self?.refreshTasks.removeValue(forKey: targetID)
             }
-            let imageContext = SelfHostedServerStore.shared.activeImageRequestContext
-            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "main"), sourceContext: imageContext)
-            await ImageDiskCache.shared.remove(api.coverURL(workId: targetID, type: "240x240"), sourceContext: imageContext)
+            let imageContext = originRoute.sourceRequestContext
+            await ImageDiskCache.shared.remove(
+                api.coverURL(workId: targetID, type: "main", originRoute: originRoute),
+                sourceContext: imageContext
+            )
+            await ImageDiskCache.shared.remove(
+                api.coverURL(workId: targetID, type: "240x240", originRoute: originRoute),
+                sourceContext: imageContext
+            )
             let sessionRevision = auth.sessionRevision
             do {
-                let fresh = try await api.getWork(id: targetID)
+                let fresh = try await api.getWork(id: targetID, originRoute: originRoute)
                 guard !Task.isCancelled else { return }
                 self?.workCache[targetID] = fresh
                 self?.cachePlayerWork(fresh)
@@ -1081,7 +1224,11 @@ final class SnapshotWorkMenuLoader {
                 guard !Task.isCancelled else { return }
                 if error.isWorkNotFoundAPIError {
                     self?.workCache.removeValue(forKey: targetID)
-                    await AudioPlayerService.shared.purgeDeletedServerWork(workID: targetID, api: api)
+                    await AudioPlayerService.shared.purgeDeletedServerWork(
+                        workID: targetID,
+                        api: api,
+                        originRoute: originRoute
+                    )
                     return
                 }
             }
@@ -1106,7 +1253,11 @@ final class SnapshotWorkMenuLoader {
             let title = record.workTitle.isEmpty
                 ? ContinueListeningSection.formattedSourceCode(workID: record.workID, sourceID: record.sourceID)
                 : record.workTitle
-            let sourceID = SnapshotWorkMenu.hasRealRJ(record.sourceID) ? record.sourceID.uppercased() : nil
+            let sourceID: String? = SnapshotWorkMenu.hasCopyableCatalogCode(
+                record.sourceID,
+                hasCircleMetadata: !record.circleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || (cachedWork(for: record.workID)?.hasStructuredCatalogMetadata == true)
+            ) ? (Work.normalizedDMMDoujinCode(record.sourceID) ?? record.sourceID.uppercased()) : nil
             targetWork = Work.seedPlaceholder(
                 id: record.workID,
                 title: title,
@@ -1142,7 +1293,11 @@ final class SnapshotWorkMenuLoader {
             return
         }
         if action == .copyRJ {
-            SnapshotWorkMenu.copyRJ(record.sourceID)
+            SnapshotWorkMenu.copyCatalogCode(
+                record.sourceID,
+                hasCircleMetadata: !record.circleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || (cachedWork(for: record.workID)?.hasStructuredCatalogMetadata == true)
+            )
             return
         }
         guard record.workID > 0,
@@ -1236,15 +1391,20 @@ func snapshotWorkMenuButtons(
     workID: Int,
     sourceID: String?,
     isLocalWork: Bool = false,
+    hasCircleMetadata: Bool = false,
+    progress: ReviewProgress? = nil,
+    isInPlaylist: Bool = false,
     favouriteLabel: @escaping (Int) -> (title: String, image: String, disabled: Bool),
     trailingImage: Bool = false,
     showsDividers: Bool = false,
     onRefresh: (() -> Void)? = nil,
     onBlock: (() -> Void)? = nil,
+    onRemove: (() -> Void)? = nil,
     onAction: @escaping (WorkContextAction) -> Void
 ) -> some View {
+    let canCopyCatalog = SnapshotWorkMenu.hasCopyableCatalogCode(sourceID, hasCircleMetadata: hasCircleMetadata)
     let actions: [WorkContextAction] = isLocalWork
-        ? (SnapshotWorkMenu.hasRealRJ(sourceID) ? [.copyTitle, .copyRJ] : [.copyTitle])
+        ? (canCopyCatalog ? [.copyTitle, .copyRJ] : [.copyTitle])
         : WorkContextAction.allCases
     ForEach(actions, id: \.self) { action in
         if action == .favourite {
@@ -1254,23 +1414,161 @@ func snapshotWorkMenuButtons(
             }
             .disabled(state.disabled)
         } else {
-            NeiroMenuButton(LocalizedStringKey(action.title), systemImage: action.systemImage, trailingImage: trailingImage) {
+            let actionTitle: String = switch action {
+            case .copyRJ:
+                SnapshotWorkMenu.copyCatalogTitleKey(sourceID)
+            case .mark:
+                progress?.workMenuLocalizationKey ?? action.title
+            case .addToPlaylist:
+                isInPlaylist ? "已加入播放列表" : action.title
+            case .favourite, .copyTitle:
+                action.title
+            }
+            let actionImage: String = switch action {
+            case .mark:
+                progress?.iconName ?? action.systemImage
+            case .addToPlaylist:
+                isInPlaylist ? "rectangle.stack.fill" : action.systemImage
+            case .favourite, .copyTitle, .copyRJ:
+                action.systemImage
+            }
+            NeiroMenuButton(LocalizedStringKey(actionTitle), systemImage: actionImage, trailingImage: trailingImage) {
                 onAction(action)
             }
-            .disabled(action == .copyRJ && !SnapshotWorkMenu.hasRealRJ(sourceID))
+            .disabled(action == .copyRJ && !canCopyCatalog)
         }
-        if showsDividers && (action != actions.last || onRefresh != nil || onBlock != nil) {
+        if showsDividers && (action != actions.last || onRefresh != nil || onBlock != nil || onRemove != nil) {
             Divider()
         }
     }
     if let onRefresh {
         NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath", trailingImage: trailingImage, action: onRefresh)
-        if showsDividers && onBlock != nil {
+        if showsDividers && (onBlock != nil || onRemove != nil) {
             Divider()
         }
     }
     if let onBlock {
         NeiroMenuButton("屏蔽作品", systemImage: "eye.slash", trailingImage: trailingImage, action: onBlock)
+        if showsDividers && onRemove != nil {
+            Divider()
+        }
+    }
+    if let onRemove {
+        NeiroMenuButton("移除记录", systemImage: "trash", role: .destructive, trailingImage: trailingImage, action: onRemove)
+    }
+}
+
+/// 自建目录单曲在「继续收听」中的横滑卡片，样式与主站 `ContinueListeningCard` 一致。
+private struct SelfHostedContinueDirectoryCard: View {
+    let track: LocalFileTreeTrackRecord
+    let scope: ExternalLibraryScope
+    let relativeReferenceDate: Date
+
+    @Environment(\.asmrAPI) private var api
+    @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+
+    var body: some View {
+        let artworkURL = track.isSourceRemoved ? nil : track.artworkURLString.flatMap(URL.init(string:))
+        let fallbackImage = ExternalFallbackArtwork.trackRowFallbackImage(for: track)
+        let cardSurface = VStack(alignment: .leading, spacing: 3) {
+            Text(verbatim: track.trackTitle)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+                .lineLimit(1)
+
+            if track.isSourceRemoved {
+                Text("已移除")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NeiroTheme.accentText)
+                    .lineLimit(1)
+            } else {
+                Text(verbatim: formatRelativeDate(track.lastPlayedAt ?? track.updatedAt, relativeTo: relativeReferenceDate))
+                    .font(.caption2)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.leading, 66)
+        .padding(.trailing, 10)
+        .frame(width: 176, height: 66, alignment: .leading)
+        .background(alignment: .leading) {
+            NeiroInsetGradientArtworkLayer(
+                url: artworkURL,
+                targetPointSize: CGSize(width: 164, height: 112),
+                inset: 6,
+                cornerRadius: 5,
+                maxArtworkWidth: 82,
+                widthRatio: 0.46,
+                fallbackImage: fallbackImage
+            )
+            .opacity(track.isSourceRemoved ? 0.65 : 1.0)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .neiroCardSurface(cornerRadius: 13)
+        .contentShape(Rectangle())
+
+        if let node = makeTrackNode() {
+            cardSurface
+                .modifier(FileTreeTrackLongPressModifier(
+                    scope: scope,
+                    providerID: track.providerID,
+                    instanceID: track.instanceID,
+                    twoLetterCode: track.twoLetterCode,
+                    directoryPath: track.directoryPath,
+                    rawWorkKey: track.rawWorkKey,
+                    node: node,
+                    selfHostedWorkID: track.selfHostedWorkID,
+                    subtitleLine: track.formattedMetaLine,
+                    artworkURLString: track.artworkURLString,
+                    isSourceRemoved: track.isSourceRemoved,
+                    showsMarkingActions: !track.isSourceRemoved,
+                    onOpenDirectory: (!track.isSourceRemoved ? { SelfHostedDirectoryJumpTarget.navigate(for: track, scope: scope) } : nil),
+                    removeRecordTitle: track.isSourceRemoved ? "清理" : "移除记录",
+                    onRemoveRecord: {
+                        if track.isSourceRemoved {
+                            ExternalPersonalLibraryStore.shared.removeFileTreeTrack(scope: scope, trackIdentityKey: track.trackIdentityKey)
+                        } else {
+                            ExternalPersonalLibraryStore.shared.clearFileTreeTrackContinueListening(scope: scope, trackIdentityKey: track.trackIdentityKey)
+                        }
+                    },
+                    onPrimaryTap: { openTrack() }
+                ))
+        } else {
+            Button {
+                openTrack()
+            } label: {
+                cardSurface
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func openTrack() {
+        if track.isSourceRemoved {
+            ExternalRemovedRecordConfirmation.present(
+                title: track.trackTitle,
+                isWebWork: false,
+                floatingPanel: floatingPanel
+            ) {
+                ExternalPersonalLibraryStore.shared.removeFileTreeTrack(scope: scope, trackIdentityKey: track.trackIdentityKey)
+            }
+        } else {
+            _ = ExternalLibraryPlaybackHelper.playSelfHostedTrack(track, api: api)
+        }
+    }
+
+    private func makeTrackNode() -> TrackNode? {
+        let ext = track.fileExt.lowercased()
+        let isVideo = ["mp4", "mov", "m4v", "mkv", "webm", "avi", "flv"].contains(ext)
+        return try? TrackNode(
+            type: isVideo ? .video : .audio,
+            title: track.trackTitle,
+            hash: track.selfHostedTrackHash ?? track.rawTrackKey,
+            mediaStreamUrl: track.mediaStreamUrl,
+            size: track.fileSize,
+            duration: track.durationSeconds,
+            formatHint: ext.isEmpty ? nil : ext
+        )
     }
 }
 

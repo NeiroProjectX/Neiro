@@ -37,6 +37,8 @@ struct FileBrowserView: View {
     var onDismissCacheStatus: (() -> Void)? = nil
     /// 已听完曲目的 hash 集合；非空时在曲目元数据行展示弱化「已听完」标记。
     var listenedTrackHashes: Set<String> = []
+    /// 文件树单首曲目本机标记与收藏上下文（OpenList / 自建纯文件树），长按触发操作菜单。
+    var trackMarkingContext: FileTreeTrackMarkingContext? = nil
 
     /// 跨页面缓存进度快照；未注入时不渲染行尾缓存状态。
     @Environment(\.audioCacheProgressStore) private var cacheProgressStore
@@ -74,7 +76,8 @@ struct FileBrowserView: View {
         cacheStatusText: String? = nil,
         cacheStatusIsError: Bool = false,
         onDismissCacheStatus: (() -> Void)? = nil,
-        listenedTrackHashes: Set<String> = []
+        listenedTrackHashes: Set<String> = [],
+        trackMarkingContext: FileTreeTrackMarkingContext? = nil
     ) {
         self.nodes = nodes
         self.preferredPath = preferredPath
@@ -95,6 +98,7 @@ struct FileBrowserView: View {
         self.cacheStatusIsError = cacheStatusIsError
         self.onDismissCacheStatus = onDismissCacheStatus
         self.listenedTrackHashes = listenedTrackHashes
+        self.trackMarkingContext = trackMarkingContext
         _path = State(initialValue: Self.directoryPath(preferredPath, in: nodes) ?? [])
     }
 
@@ -446,7 +450,8 @@ struct FileBrowserView: View {
                                     },
                                     allowsCacheSelection: node.containsSelectableAudio,
                                     cacheStatus: cacheStatus(for: node),
-                                    isListened: node.isAudio && (node.hash.map { listenedTrackHashes.contains($0) } ?? false))
+                                    isListened: node.isAudio && (node.hash.map { listenedTrackHashes.contains($0) } ?? false),
+                                    trackMarkingContext: trackMarkingContext)
                         }
                         if showsExternalDirectoryPagination {
                             FileDirectoryPaginationBar(
@@ -705,6 +710,7 @@ private struct FileRow: View {
     var cacheStatus: (fraction: Double?, isReady: Bool)?
     /// 是否已听完（播放进度达到 85% 或会话标记为 completed）。
     var isListened = false
+    var trackMarkingContext: FileTreeTrackMarkingContext? = nil
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -748,11 +754,32 @@ private struct FileRow: View {
                     if isManaging && allowsCacheSelection {
                         selectionSlot
                     }
-                    Button(action: activate) {
+                    if let marking = trackMarkingContext,
+                       !isFolder,
+                       !isManaging,
+                       (node.isAudio || node.isNativelyPlayableVideoFile) {
                         rowContent
                             .contentShape(Rectangle())
+                            .modifier(FileTreeTrackLongPressModifier(
+                                scope: marking.scope,
+                                providerID: marking.providerID,
+                                instanceID: marking.instanceID,
+                                twoLetterCode: marking.twoLetterCode,
+                                directoryPath: marking.directoryPath,
+                                rawWorkKey: marking.rawWorkKey,
+                                node: node,
+                                selfHostedWorkID: marking.selfHostedWorkID,
+                                subtitleLine: secondaryLine,
+                                artworkURLString: marking.artworkURLString,
+                                onPrimaryTap: activate
+                            ))
+                    } else {
+                        Button(action: activate) {
+                            rowContent
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
 
                     if isCurrent {
                         NowPlayingWaveform(color: NeiroTheme.accentText, isPlaying: player.isPlaying)
@@ -842,14 +869,38 @@ private struct FileRow: View {
                             .foregroundStyle(NeiroTheme.textTertiary)
                             .lineLimit(1)
                             .layoutPriority(1)
-                        if isListened {
+                        let trackStatus = trackMarkingContext?.statusSummary(for: node)
+                        let listenedLabel = trackStatus?.listenedLabel
+                        let markedProgress = trackStatus?.progress
+                        if let listenedLabel {
+                            HStack(spacing: 4) {
+                                Text("·")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(NeiroTheme.textTertiary)
+                                Text(verbatim: listenedLabel.text)
+                                    .font(.system(size: 10, weight: listenedLabel.isCompleted ? .regular : .medium).monospacedDigit())
+                                    .foregroundStyle(listenedLabel.isCompleted ? NeiroTheme.successText : NeiroTheme.listenedMinutesText)
+                            }
+                            .fixedSize()
+                        } else if isListened {
                             HStack(spacing: 4) {
                                 Text("·")
                                     .font(.system(size: 10))
                                     .foregroundStyle(NeiroTheme.textTertiary)
                                 Text(NeiroLocalization.string("已听完"))
                                     .font(.system(size: 10))
-                                    .foregroundStyle(NeiroTheme.infoText)
+                                    .foregroundStyle(NeiroTheme.successText)
+                            }
+                            .fixedSize()
+                        }
+                        if let markedProgress {
+                            HStack(spacing: 4) {
+                                Text("·")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(NeiroTheme.textTertiary)
+                                Text(markedProgress.localizedKey)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(markedProgress.inlineStatusColor)
                             }
                             .fixedSize()
                         }
@@ -1090,8 +1141,8 @@ private struct FileDirectoryPaginationBar: View {
 
     private func pageNumbers(spacing: CGFloat, ellipsisWidth: CGFloat) -> some View {
         HStack(spacing: spacing) {
-            ForEach(Array(NumericPaginationBar.pageSlots(current: page, total: totalPages).enumerated()), id: \.offset) { _, slot in
-                switch slot {
+            ForEach(NumericPaginationBar.indexedPageSlots(current: page, total: totalPages)) { item in
+                switch item.slot {
                 case .page(let p):
                     let isSelected = p == page
                     Button {

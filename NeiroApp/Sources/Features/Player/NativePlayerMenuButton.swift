@@ -98,15 +98,17 @@ struct ExternalWorkLinks {
            let url = Self.webURL(URL(string: value)) {
             return url
         }
-        guard isExternalSource || isSelfHostedSource,
-              let code = ExternalRJPattern.normalizedCatalogCode(displayID ?? "") else { return nil }
-        let site: String
-        switch code.prefix(2) {
-        case "VJ": site = "pro"
-        case "BJ": site = "books"
-        default: site = "maniax"
+        guard isExternalSource || isSelfHostedSource else { return nil }
+        if let code = ExternalRJPattern.normalizedCatalogCode(displayID ?? "") {
+            let site: String
+            switch code.prefix(2) {
+            case "VJ": site = "pro"
+            case "BJ": site = "books"
+            default: site = "maniax"
+            }
+            return URL(string: "https://www.dlsite.com/\(site)/work/=/product_id/\(code).html")
         }
-        return URL(string: "https://www.dlsite.com/\(site)/work/=/product_id/\(code).html")
+        return Work.dmmDoujinURL(for: displayID)
     }
 }
 
@@ -125,6 +127,7 @@ struct PlayerMenuSnapshot: Equatable {
     var isSelfHostedSource = false
     var selfHostedBaseURL: URL? = nil
     var isFromDirectoryTree = false
+    var canJumpToDirectory = false
     var blocksWorkDetailNavigation = false
     var detailLoadError: String? = nil
     var hasAudioChapters = false
@@ -140,7 +143,10 @@ struct PlayerMenuSnapshot: Equatable {
     var canonicalURL: URL? { isLocalSource ? nil : links.canonicalURL }
     var dlsiteURL: URL? { links.dlsiteURL }
     var canViewDetail: Bool {
-        !isFromDirectoryTree && !blocksWorkDetailNavigation && (hasCurrentWork || (isExternalSource && detailLoadError != nil))
+        !isFromDirectoryTree && !blocksWorkDetailNavigation && (hasCurrentWork || detailLoadError != nil)
+    }
+    var canViewDirectory: Bool {
+        isFromDirectoryTree && canJumpToDirectory
     }
     var canCopy: Bool { canonicalURL != nil }
     var canShare: Bool { canonicalURL != nil }
@@ -166,13 +172,15 @@ struct PlayerMenuSnapshot: Equatable {
                         detailLoadError: detailLoadError)
         }
         if request?.isExternalSource == true {
+            let resolvedMount = matchingWork?.sourceMount ?? track?.sourceMount
             return Self(workID: track?.workId,
-                        displayID: matchingWork?.sourceMount?.catalogRJ ?? track?.sourceMount?.catalogRJ ?? track?.sourceId,
+                        displayID: resolvedMount?.catalogRJ ?? track?.sourceId,
                         sourceURLString: matchingWork?.sourceUrl,
                         hasCurrentWork: matchingWork != nil,
-                        sourcePageURL: matchingWork?.sourceMount?.sourcePageURL ?? track?.sourceMount?.sourcePageURL,
+                        sourcePageURL: resolvedMount?.sourcePageURL,
                         isExternalSource: true,
                         isFromDirectoryTree: isDirectoryTrack,
+                        canJumpToDirectory: isDirectoryTrack && resolvedMount != nil,
                         detailLoadError: detailLoadError,
                         hasAudioChapters: SourceAudioChaptersRequest(work: matchingWork, track: track) != nil)
         }
@@ -187,8 +195,12 @@ struct PlayerMenuSnapshot: Equatable {
             }
             return nil
         }()
-        let isCatalogSelfHosted = matchingWork?.hasRealRJ
-            ?? Work.isRealCatalogIdentity(workID: track?.workId, sourceId: resolvedCatalogCode)
+        let isCatalogSelfHosted = matchingWork?.hasFormalCatalogIdentity
+            ?? Work.isFormalCatalogIdentity(
+                workID: track?.workId,
+                sourceId: resolvedCatalogCode,
+                hasStructuredMetadata: track?.hasStructuredCatalogSignal ?? false
+            )
         let blocksDetail = isDirectoryTrack || (isSelfHosted && !isCatalogSelfHosted)
         return Self(workID: track?.workId,
                     displayID: matchingWork?.displayId ?? effectiveSelfHostedDisplayID ?? track?.sourceId,
@@ -197,7 +209,9 @@ struct PlayerMenuSnapshot: Equatable {
                     isSelfHostedSource: isSelfHosted,
                     selfHostedBaseURL: selfHostedBaseURL,
                     isFromDirectoryTree: isDirectoryTrack,
-                    blocksWorkDetailNavigation: blocksDetail)
+                    canJumpToDirectory: isDirectoryTrack && isSelfHosted,
+                    blocksWorkDetailNavigation: blocksDetail,
+                    detailLoadError: detailLoadError)
     }
 
     var accessibilityValueString: String {
@@ -217,6 +231,7 @@ struct NativePlayerMenuButton: View {
     let onViewDetail: () -> Void
     let onViewChapters: () -> Void
     let onShare: (URL) -> Void
+    var onViewDirectory: (() -> Void)? = nil
     var onManageSubtitles: (() -> Void)? = nil
     var onOpenHalfSheet: (() -> Void)? = nil
     var onExportPoster: (() -> Void)? = nil
@@ -260,7 +275,9 @@ struct NativePlayerMenuButton: View {
             if let onManageSubtitles {
                 NeiroMenuButton("选择字幕", systemImage: "captions.bubble", action: onManageSubtitles)
             }
-            if !snapshot.blocksWorkDetailNavigation && !snapshot.isFromDirectoryTree {
+            if snapshot.canViewDirectory, let onViewDirectory {
+                NeiroMenuButton("查看作品目录", systemImage: "folder", action: onViewDirectory)
+            } else if !snapshot.blocksWorkDetailNavigation && !snapshot.isFromDirectoryTree {
                 NeiroMenuButton(snapshot.detailLoadError == nil ? LocalizedStringKey("查看作品页面") : LocalizedStringKey("重试加载作品页面"),
                                 systemImage: "arrow.up.forward.app") {
                     onViewDetail()
@@ -282,7 +299,8 @@ struct NativePlayerMenuButton: View {
                 if let url = snapshot.canonicalURL { onShare(url) }
             }
             .disabled(!snapshot.canShare)
-            NeiroMenuButton("在 DLsite 查看", systemImage: "safari") {
+            let externalLinkTitle = snapshot.dlsiteURL?.host?.contains("dmm.co.jp") == true ? "在 DMM 查看" : "在 DLsite 查看"
+            NeiroMenuButton(LocalizedStringKey(externalLinkTitle), systemImage: "safari") {
                 if let url = snapshot.dlsiteURL { UIApplication.shared.open(url) }
             }
             .disabled(!snapshot.canOpenDLSite)

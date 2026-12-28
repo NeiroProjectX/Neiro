@@ -228,9 +228,18 @@ struct RootView: View {
             lyricsPreparationTask?.cancel()
             lyricsPreparationTask = Task { await preparePlaybackLyrics(for: request.key) }
         }
-        .onChange(of: accountSyncKey) { _, _ in
+        .onChange(of: accountSyncKey) { _, newScope in
             let targetKey = effectiveStorageAccountKey
+            if targetKey != activeStorageAccountKey || auth.storageAccountKey != activeAuthAccountKey {
+                similarWorks.clearAll()
+                creatorWorks.clearAll()
+            }
             enqueueAccountStorageSync(targetKey: targetKey)
+            clipboardCoordinator.reprobeVisibleMatchIfNeeded(api: api, scopeKey: newScope)
+        }
+        .onChange(of: selfHostedStore.switchRevision) { _, _ in
+            similarWorks.clearAll()
+            creatorWorks.clearAll()
         }
         .onChange(of: selfHostedStore.isSelfHostedActive) { wasSelfHosted, isSelfHosted in
             if wasSelfHosted && !isSelfHosted && auth.state == .restoring && auth.isOffline {
@@ -255,7 +264,7 @@ struct RootView: View {
                 player.sendBackgroundPersistenceEvent()
             }
             if phase == .active {
-                clipboardCoordinator.checkClipboard(api: api)
+                clipboardCoordinator.checkClipboard(api: api, scopeKey: accountSyncKey)
                 Task { await NeiroUpdateService.shared.performAutomaticCheckIfDue() }
             }
         }
@@ -273,17 +282,29 @@ struct RootView: View {
                 activeAuthAccountKey = auth.storageAccountKey
                 didInitializeStorageScope = true
             }
+            AudioPlayerService.shared.persistenceRevisionAllocator = persistenceAllocator
+            AudioPlayerService.shared.updateMountedStorageScope(
+                activeStorageAccountKey,
+                officialAccountKey: activeAuthAccountKey,
+                persistenceStore: persistenceStore,
+                checkpointStore: checkpointStore
+            )
             // 启动阶段先检查当前已激活账号是否尚未认领旧版遗留或 guest 历史数据，避免首个账号看到空统计。
             await claimLegacyStorageIfNeeded(forKey: activeStorageAccountKey)
 
             // 从数据库最大 revision 续接；播放器上的实例防止 Root 重建时重复注入。
             if AudioPlayerService.shared.persistenceCoordinator == nil {
                 let maxSessionRev = await persistenceStore.maxKnownSessionRevision()
+                let initialGeneration = AudioPlayerService.shared.advancePersistenceGenerationForStorageSwitch()
                 let coordinator = PlaybackPersistenceCoordinator(
                     store: persistenceStore,
                     checkpointStore: checkpointStore,
                     revisionAllocator: persistenceAllocator,
                     initialSessionRevision: maxSessionRev)
+                _ = await coordinator.resetForAccountSwitch(
+                    initialSessionRevision: maxSessionRev,
+                    minimumGeneration: initialGeneration
+                )
                 AudioPlayerService.shared.persistenceCoordinator = coordinator
                 _ = await coordinator.recoverActiveSessions(now: Date())
                 AudioPlayerService.shared.seedPersistenceFromCurrentState()
@@ -351,13 +372,23 @@ struct RootView: View {
         if nextKey == activeStorageAccountKey {
             // 自建源保持激活期间若官方登录态变化，需同步基准认证键，防止稍后切回主站或外源时误判换号并覆写迷你播放器。
             activeAuthAccountKey = currentAuthKey
+            player.updateMountedStorageScope(
+            nextKey,
+            officialAccountKey: currentAuthKey,
+            persistenceStore: persistenceStore,
+            checkpointStore: checkpointStore
+        )
             return
         }
         let previousKey = activeStorageAccountKey
         let authAccountChanged = (currentAuthKey != activeAuthAccountKey)
-        let preserveActivePlayback = !authAccountChanged && (player.currentTrack != nil)
+        let preserveActivePlayback = !authAccountChanged && (player.currentTrack != nil || player.hasActiveDirectVideoSession)
 
-        await player.prepareForStorageScopeSwitch(preservingActivePlayback: preserveActivePlayback)
+        await player.prepareForStorageScopeSwitch(
+            preservingActivePlayback: preserveActivePlayback,
+            releasingTarget: .scope(nextKey)
+        )
+        defer { player.resumePersistenceAfterScopeSwitchIfNeeded() }
         if let previousKey {
             let previousSeconds = await persistenceStore.totalListeningSeconds()
             if let prevServer = selfHostedStore.servers.first(where: { $0.storageAccountKey == previousKey }) {
@@ -384,8 +415,20 @@ struct RootView: View {
         await persistenceStore.switchContainer(nextBootstrap.container, failureReason: nextBootstrap.failureDiagnostic)
         await checkpointStore.switchContainer(nextBootstrap.container)
         let maxRev = await persistenceStore.maxKnownSessionRevision()
+        player.updateMountedStorageScope(
+            nextKey,
+            officialAccountKey: currentAuthKey,
+            persistenceStore: persistenceStore,
+            checkpointStore: checkpointStore,
+            keepsSwitchSuspensionUntilSeed: true
+        )
         if let coordinator = player.persistenceCoordinator {
-            await coordinator.resetForAccountSwitch(initialSessionRevision: maxRev)
+            let syncGeneration = player.advancePersistenceGenerationForStorageSwitch()
+            let actualGeneration = await coordinator.resetForAccountSwitch(
+                initialSessionRevision: maxRev,
+                minimumGeneration: syncGeneration
+            )
+            player.alignPersistenceGeneration(atLeast: actualGeneration)
             if preserveActivePlayback {
                 player.seedPersistenceFromCurrentState()
             } else {
@@ -411,6 +454,8 @@ struct RootView: View {
 
     private func claimLegacyStorageIfNeeded(forKey accountKey: String?) async {
         guard let accountKey, !accountKey.isEmpty,
+              !selfHostedStore.isSelfHostedActive,
+              !accountKey.hasPrefix("selfhosted_"),
               !AccountStorageScope.hasFirstAccountClaimedLegacyStorage() else { return }
         let existingHasRecords = await persistenceStore.hasAnyRecords()
         if existingHasRecords {
@@ -430,7 +475,12 @@ struct RootView: View {
         if didClaim {
             let maxRev = await persistenceStore.maxKnownSessionRevision()
             if let coordinator = player.persistenceCoordinator {
-                await coordinator.resetForAccountSwitch(initialSessionRevision: maxRev)
+                let syncGeneration = player.advancePersistenceGenerationForStorageSwitch()
+                let actualGeneration = await coordinator.resetForAccountSwitch(
+                    initialSessionRevision: maxRev,
+                    minimumGeneration: syncGeneration
+                )
+                player.alignPersistenceGeneration(atLeast: actualGeneration)
                 _ = await coordinator.recoverActiveSessions(now: Date())
             }
             SoundBookmarkStore.shared.switchDirectory(AccountStorageScope.bookmarksDirectory(forAccountKey: accountKey))

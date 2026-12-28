@@ -136,8 +136,8 @@ final class PlayerPresentationCoordinator {
     private static let transitionAnimation = Animation.spring(duration: 0.34, bounce: 0.0)
     /// 收起兜底动画明显缓于展开，确保卡片从顶部滑向底部 Mini 条的下落过程清晰可见。
     private static let dismissFallbackAnimation = Animation.spring(duration: 0.56, bounce: 0.0)
-    /// 左缘右滑无卡片下落过程，使用更轻快的水平收敛曲线与 Mini 淡入节奏对齐。
-    private static let horizontalDismissFallbackAnimation = Animation.spring(duration: 0.36, bounce: 0.0)
+    /// 左缘右滑无卡片下落过程，使用柔和平滑的水平收敛曲线与 Mini 淡入同步交接。
+    private static let horizontalDismissFallbackAnimation = Animation.spring(duration: 0.48, bounce: 0.0)
     /// 切页吸附弹簧动画曲线。
     private static let pagingSnapAnimation = Animation.spring(response: 0.34, dampingFraction: 0.88)
     private static let reduceMotionAnimation = Animation.easeOut(duration: 0.20)
@@ -145,7 +145,7 @@ final class PlayerPresentationCoordinator {
     private static let lyricsReduceMotionAnimation = Animation.easeOut(duration: 0.20)
     private static let animationDuration: Duration = .milliseconds(360)
     private static let dismissDuration: Duration = .milliseconds(580)
-    private static let horizontalDismissDuration: Duration = .milliseconds(380)
+    private static let horizontalDismissDuration: Duration = .milliseconds(500)
     private static let reduceMotionDuration: Duration = .milliseconds(200)
 
     private var transitionAnim: Animation {
@@ -248,7 +248,7 @@ final class PlayerPresentationCoordinator {
         var spring: (stiffness: Double, damping: Double) {
             switch self {
             case .vertical: return (125, 22.4)
-            case .horizontal: return (155, 24.9)
+            case .horizontal: return (118, 21.7)
             }
         }
     }
@@ -261,7 +261,8 @@ final class PlayerPresentationCoordinator {
         let effectiveVelocity = max(velocity, remainingProgress < 0.98 ? 90 : 0)
         guard effectiveVelocity > 0 else { return axis.fallbackAnimation }
         let progressRate = effectiveVelocity / travelDistance
-        let normalizedVelocity = min(3.2, progressRate / max(0.08, remainingProgress))
+        let maxVelocity = axis == .horizontal ? CGFloat(2.0) : CGFloat(3.2)
+        let normalizedVelocity = min(maxVelocity, progressRate / max(0.08, remainingProgress))
         let spring = axis.spring
         return Animation.interpolatingSpring(mass: 1.0, stiffness: spring.stiffness,
                                              damping: spring.damping, initialVelocity: normalizedVelocity)

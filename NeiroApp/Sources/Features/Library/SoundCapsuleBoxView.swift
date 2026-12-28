@@ -537,6 +537,10 @@ struct SoundCapsuleBoxView: View {
                                    trackHash: capsule.trackHash,
                                    duration: trackDuration)
 
+        let preferredRoute = api.client.preferredMediaRoute
+        let selfHostedServerID = preferredRoute.isSelfHosted
+            ? (SelfHostedServerStore.shared.routeOverride(forURL: baseURL)?.serverID ?? SelfHostedServerStore.shared.activeServer?.id)
+            : nil
         let track = AudioTrack(
             id: "\(capsule.workID)-\(capsule.trackHash)",
             title: capsule.trackTitle,
@@ -552,9 +556,10 @@ struct SoundCapsuleBoxView: View {
             sourcePath: nil,
             subtitleWorkDirPath: nil,
             sourceMount: nil,
-            mediaRoute: api.client.preferredMediaRoute,
+            mediaRoute: preferredRoute,
             sourceTrackRef: nil,
-            subtitleContext: context
+            subtitleContext: context,
+            selfHostedServerID: selfHostedServerID
         )
 
         player.playQueue([track], from: 0, seekTo: capsule.startSeconds, abLoopSlice: capsule.validatedSlice)

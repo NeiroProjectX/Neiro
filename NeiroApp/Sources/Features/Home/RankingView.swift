@@ -360,6 +360,7 @@ struct RankingSheetHost: View {
     let density: CardDensity
     let onLogin: () -> Void
 
+    @Environment(\.dismiss) private var dismiss
     @State private var sheetFloatingPanel = FloatingPanelCoordinator()
 
     var body: some View {
@@ -379,6 +380,9 @@ struct RankingSheetHost: View {
         .environment(\.transparentHeaderContext, .sheet)
         .neiroSheetSurface()
         .presentationDragIndicator(.visible)
+        .onReceive(NotificationCenter.default.publisher(for: .searchRJCode)) { _ in
+            dismiss()
+        }
     }
 }
 

@@ -300,7 +300,6 @@ struct ListeningStatisticsView: View {
                     if fetchStatus == .content || fetchStatus == .idle || fetchStatus == .loading {
                         timelineSection
                     }
-                    dataManagementSection
                 }
             }
             .miniPlayerContentPadding()
@@ -332,7 +331,20 @@ struct ListeningStatisticsView: View {
     /// 内容 + 透明头部 + 背景。
     private var statisticsPage: some View {
         statisticsContent
-            .transparentHeader(.secondary, NeiroLocalization.string("收听统计")) { dismiss() }
+            .transparentHeader(.secondary, NeiroLocalization.string("收听统计"), onBack: { dismiss() }) {
+                Button {
+                    showClearAllConfirm = true
+                } label: {
+                    Image(systemName: "eraser")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(colorScheme == .dark ? .white : NeiroTheme.textPrimary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isClearing || isDeleting)
+                .accessibilityLabel("清空本机数据")
+            }
             .background(NeiroTheme.background, ignoresSafeAreaEdges: .bottom)
     }
 
@@ -592,8 +604,21 @@ struct ListeningStatisticsView: View {
             Button {
                 showTasteRadarView = true
             } label: {
+                let hasDigestContent = !topDimensions.isEmpty || topVa != nil || topCircle != nil
                 VStack(alignment: .leading, spacing: 11) {
-                    if !topDimensions.isEmpty {
+                    if !hasDigestContent {
+                        HStack(spacing: 8) {
+                            Text("单部带标签作品累计收听满 5 分钟后将自动绘制")
+                                .font(.caption)
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                                .lineLimit(2)
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NeiroTheme.textTertiary)
+                        }
+                    } else {
+                        if !topDimensions.isEmpty {
                         let cols = Array(
                             repeating: GridItem(.flexible(), spacing: 10, alignment: .top),
                             count: dynamicTypeSize >= .xLarge ? 1 : max(1, topDimensions.count)
@@ -651,6 +676,7 @@ struct ListeningStatisticsView: View {
                                     .padding(.leading, topVa != nil ? 10 : 0)
                             }
                         }
+                    }
                     }
                 }
                 .padding(14)
@@ -903,6 +929,20 @@ struct ListeningStatisticsView: View {
                     sessions: timelineSessions,
                     calendar: displayCalendar,
                     onTap: { session in
+                        if session.workID < 0 {
+                            if let server = SelfHostedServerStore.shared.activeServer {
+                                let scope: ExternalLibraryScope = .selfHosted(server.id)
+                                let tracks = ExternalPersonalLibraryStore.shared.allFileTreeTracks(scope: scope)
+                                let targetKey = session.records.first?.trackHash
+                                if let match = tracks.first(where: { tr in
+                                    tr.trackIdentityKey == targetKey
+                                        || LocalExternalWebWorkRecord.virtualWorkID(for: tr.trackIdentityKey) == session.workID
+                                }), !match.isSourceRemoved {
+                                    _ = ExternalLibraryPlaybackHelper.playSelfHostedTrack(match, api: api)
+                                }
+                            }
+                            return
+                        }
                         selectedWorkSnapshot = PlaybackWorkSnapshot(
                             workID: session.workID,
                             title: session.workTitle,
@@ -922,30 +962,16 @@ struct ListeningStatisticsView: View {
 
     // MARK: - 数据管理
 
-    private var dataManagementSection: some View {
-        Button {
-            showClearAllConfirm = true
-        } label: {
-            Text("清空本机数据")
-                .font(.body.weight(.semibold))
-                .foregroundStyle(isClearing ? NeiroTheme.textTertiary : NeiroTheme.dangerText)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .padding(.horizontal, 14)
-                .neiroCardSurface(cornerRadius: 12)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isClearing || isDeleting)
-        .padding(.horizontal, 20)
-        .accessibilityLabel("清空本机数据")
-    }
-
     /// 清空本机播放数据，不中断音频；成功后由通知刷新页面，失败时保留重试入口。
     private func clearAllLocalData() async {
         guard !isClearing, !isDeleting else { return }
         isClearing = true
         defer { isClearing = false }
         let outcome = await AudioPlayerService.shared.privacyClearAll()
+        if outcome.isFullySuccessful,
+           let activeServer = SelfHostedServerStore.shared.activeServer {
+            ExternalPersonalLibraryStore.shared.clearSelfHostedPlaybackProgress(scope: .selfHosted(activeServer.id))
+        }
         clearError = Self.clearFailureMessage(
             isFullySuccessful: outcome.isFullySuccessful,
             diagnostics: outcome.diagnostics)
@@ -1337,6 +1363,9 @@ enum SummaryFeaturedSelector {
             .first(where: { $0.workID == featuredWorkID && !$0.sourceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?
             .sourceID
         let rawSource = recordSource ?? snapshotMetadata?.sourceID ?? ""
+        if featuredWorkID < 0 && rawSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return nil
+        }
         return ContinueListeningSection.formattedSourceCode(workID: featuredWorkID, sourceID: rawSource)
     }
 }

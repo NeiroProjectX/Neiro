@@ -132,24 +132,44 @@ struct AudioTrack: Identifiable, Equatable, Hashable, Sendable {
     let isVideoAudioTrack: Bool
     /// 是否来自目录文件树浏览（如自建 `/api/directories` 或网盘目录）；文件树轨禁用音频页双击封面跳详情，避免重复弹出不适用的主站式详情页。
     let isFromDirectoryTree: Bool
+    /// 所属作品是否携带结构化编目元数据（社团/声优/标签/发售信息），供非 RJ 正式编号联合放行判定。
+    let hasFormalCatalogMetadata: Bool
+    /// 自建目录单曲在来源作用域内的目录主键（如 `"root"`、目录路径或无番号 `workId`），确保浏览标记与播放落盘同一身份。
+    let selfHostedDirectoryKey: String?
+    /// 永久绑定的自建服务器 UUID；即使媒体流地址指向第三方 CDN 或缺乏专属封面，切站后仍能精准归属原服务器。
+    let selfHostedServerID: UUID?
+
+    var hasStructuredCatalogSignal: Bool {
+        hasFormalCatalogMetadata
+            || !(artist?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || !(voiceActors?.isEmpty ?? true)
+    }
 
     /// 是否允许写入「继续收听」与断点续听历史。
-    /// 主站常规作品与本地导入作品均允许；目录文件树轨及自建服务器无真实 RJ/VJ/BJ 番号作品不持久化，避免生成伪造 RJ 卡片。
+    /// 主站常规作品与本地导入作品均允许；目录文件树轨及自建无正式编目编号作品不持久化，避免生成伪造卡片。
     var supportsResumeHistoryPersistence: Bool {
         guard mediaRoute.persistsResumeCheckpoint else { return false }
         if isFromDirectoryTree { return false }
         if mediaRoute.isSelfHosted {
-            return Work.isRealCatalogIdentity(workID: workId, sourceId: sourceId)
+            return Work.isFormalCatalogIdentity(
+                workID: workId,
+                sourceId: sourceId,
+                hasStructuredMetadata: hasStructuredCatalogSignal
+            )
         }
         return true
     }
 
     /// 是否允许从播放器界面打开主站式作品详情页（双击封面 / 更多菜单「查看作品页面」）。
-    /// 目录文件树轨与自建无真实 RJ/VJ/BJ 作品禁用主站式详情入口。
+    /// 目录文件树轨与自建无正式编目作品禁用主站式详情入口。
     var canOpenWorkDetail: Bool {
         if isFromDirectoryTree { return false }
         if mediaRoute.isSelfHosted {
-            return Work.isRealCatalogIdentity(workID: workId, sourceId: sourceId)
+            return Work.isFormalCatalogIdentity(
+                workID: workId,
+                sourceId: sourceId,
+                hasStructuredMetadata: hasStructuredCatalogSignal
+            )
         }
         return true
     }
@@ -194,7 +214,10 @@ struct AudioTrack: Identifiable, Equatable, Hashable, Sendable {
          voiceActors: [String]? = nil,
          formatHint: String? = nil,
          isVideoAudioTrack: Bool = false,
-         isFromDirectoryTree: Bool = false) {
+         isFromDirectoryTree: Bool = false,
+         hasFormalCatalogMetadata: Bool = false,
+         selfHostedDirectoryKey: String? = nil,
+         selfHostedServerID: UUID? = nil) {
         self.id = id
         self.title = title
         self.streamUrl = streamUrl
@@ -216,6 +239,9 @@ struct AudioTrack: Identifiable, Equatable, Hashable, Sendable {
         self.formatHint = formatHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nonEmptyOrNil
         self.isVideoAudioTrack = isVideoAudioTrack
         self.isFromDirectoryTree = isFromDirectoryTree
+        self.hasFormalCatalogMetadata = hasFormalCatalogMetadata
+        self.selfHostedDirectoryKey = selfHostedDirectoryKey?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
+        self.selfHostedServerID = selfHostedServerID
     }
 }
 
@@ -248,7 +274,10 @@ extension AudioTrack {
           voiceActors: [String]? = nil,
           mediaRoute: AudioMediaRoute = .asmrOne,
           allowsPlayableVideo: Bool = false,
-          isFromDirectoryTree: Bool = false) {
+          isFromDirectoryTree: Bool = false,
+          hasFormalCatalogMetadata: Bool = false,
+          selfHostedDirectoryKey: String? = nil,
+          selfHostedServerID: UUID? = nil) {
         let videoAudioOnly = !node.isAudio && allowsPlayableVideo && node.isNativelyPlayableVideoFile
         guard node.isAudio || videoAudioOnly else { return nil }
         let resolvedStreamURL: URL?
@@ -293,6 +322,9 @@ extension AudioTrack {
         self.formatHint = node.fileExtension.nonEmptyOrNil
         self.isVideoAudioTrack = videoAudioOnly
         self.isFromDirectoryTree = isFromDirectoryTree
+        self.hasFormalCatalogMetadata = hasFormalCatalogMetadata
+        self.selfHostedDirectoryKey = selfHostedDirectoryKey?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
+        self.selfHostedServerID = selfHostedServerID
     }
 
     /// 外部音源的轨道构造入口：直接使用站点媒体地址，不走镜像与哈希拼接。
@@ -447,7 +479,10 @@ extension AudioTrack {
                    voiceActors: voiceActors,
                    formatHint: formatHint,
                    isVideoAudioTrack: isVideoAudioTrack,
-                   isFromDirectoryTree: isFromDirectoryTree)
+                   isFromDirectoryTree: isFromDirectoryTree,
+                   hasFormalCatalogMetadata: hasFormalCatalogMetadata,
+                   selfHostedDirectoryKey: selfHostedDirectoryKey,
+                   selfHostedServerID: selfHostedServerID)
     }
 }
 

@@ -14,6 +14,7 @@ struct PaginatedWorkListContent: View {
     var onTapWork: ((Work) -> Void)? = nil
     var onContextAction: ((Work, WorkContextAction) -> Void)? = nil
     var favouriteLabel: ((Work) -> (title: String, image: String, disabled: Bool))? = nil
+    var onRemoveFromPlaylist: ((Work) -> Void)? = nil
     var onApply: (() -> Void)? = nil
     /// 是否显示内置空态。调用方自行控制状态互斥时传 false。
     var showsEmptyState: Bool = true
@@ -29,6 +30,7 @@ struct PaginatedWorkListContent: View {
             onTapWork: onTapWork,
             onContextAction: onContextAction,
             favouriteLabel: favouriteLabel,
+            onRemoveFromPlaylist: onRemoveFromPlaylist,
             appliesBlocklist: appliesBlocklist,
             showsBlockedNotice: showsBlockedNotice,
             blockedNoticeTotalCount: blockedNoticeTotalCount

@@ -66,6 +66,7 @@ final class CreatorWorksService {
     private var circleCatalogGenerations: [Int: Int] = [:]
     /// 请求代次（per workID）：`cancel` 或任一新操作递增，丢弃旧响应。
     private var requestGenerations: [Int: Int] = [:]
+    private var sessionGeneration: Int = 0
 
     private let defaultPageSize: Int = 20
     private let catalogPageSize: Int = 40
@@ -105,15 +106,17 @@ final class CreatorWorksService {
         )
     }
 
-    /// 使用 API 查询关联作品并透传排序与字幕筛选。
-    convenience init(api: AsmrAPI) {
+    /// 使用 API 查询关联作品并透传排序、字幕筛选与指定来源路由。
+    convenience init(api: AsmrAPI, originRoute: APIOriginRoute? = nil) {
         self.init(
             fetchCircle: { try await api.getWorksByCircle(circleId: $0, page: $1, pageSize: $2,
                                                           order: $3.order, sort: $3.sort,
-                                                          subtitle: $3.subtitle ? 1 : 0) },
+                                                          subtitle: $3.subtitle ? 1 : 0,
+                                                          originRoute: originRoute) },
             fetchVoiceActor: { try await api.getWorksByVa(vaId: $0, page: $1, pageSize: $2,
                                                           order: $3.order, sort: $3.sort,
-                                                          subtitle: $3.subtitle ? 1 : 0) }
+                                                          subtitle: $3.subtitle ? 1 : 0,
+                                                          originRoute: originRoute) }
         )
     }
 
@@ -150,7 +153,12 @@ final class CreatorWorksService {
 
         circleCatalogLoadsInProgress.insert(circleID)
         let generation = circleCatalogGenerations[circleID, default: 0]
-        defer { circleCatalogLoadsInProgress.remove(circleID) }
+        let session = sessionGeneration
+        defer {
+            if session == sessionGeneration {
+                circleCatalogLoadsInProgress.remove(circleID)
+            }
+        }
         let requestedPage = current.nextPage
         let pageSize = current.pageSize > 0 ? current.pageSize : catalogPageSize
         current.isLoading = true
@@ -159,6 +167,7 @@ final class CreatorWorksService {
 
         do {
             let response = try await fetchCircleFiltered(circleID, requestedPage, pageSize, Filter())
+            guard session == sessionGeneration else { return current }
             guard circleCatalogGenerations[circleID, default: 0] == generation else {
                 var latest = completeCircleCatalogs[circleID] ?? current
                 latest.isLoading = false
@@ -190,8 +199,16 @@ final class CreatorWorksService {
             current.nextPage = current.isComplete ? requestedPage : requestedPage + 1
             current.isLoading = false
         } catch {
+            guard session == sessionGeneration,
+                  circleCatalogGenerations[circleID, default: 0] == generation else {
+                return current
+            }
             current.isLoading = false
             if !Task.isCancelled { current.error = String(describing: error) }
+        }
+        guard session == sessionGeneration,
+              circleCatalogGenerations[circleID, default: 0] == generation else {
+            return current
         }
         completeCircleCatalogs[circleID] = current
         return current
@@ -222,15 +239,21 @@ final class CreatorWorksService {
             if circleCatalog(for: circleID).isComplete { return circleCatalog(for: circleID) }
         }
         circleCatalogLoadRuns.insert(circleID)
-        defer { circleCatalogLoadRuns.remove(circleID) }
+        let session = sessionGeneration
+        defer {
+            if session == sessionGeneration {
+                circleCatalogLoadRuns.remove(circleID)
+            }
+        }
         let budget = max(1, min(maximumPages, maximumCatalogPages))
         let runGeneration = circleCatalogGenerations[circleID, default: 0]
         var result = circleCatalog(for: circleID)
         for _ in 0..<budget where !result.isComplete {
-            if Task.isCancelled || circleCatalogGenerations[circleID, default: 0] != runGeneration { break }
+            if Task.isCancelled || session != sessionGeneration || circleCatalogGenerations[circleID, default: 0] != runGeneration { break }
             result = await loadNextCircleCatalogPage(circleID: circleID)
             if result.error != nil { break }
         }
+        guard session == sessionGeneration else { return circleCatalog(for: circleID) }
         if !Task.isCancelled, !result.isComplete, result.error == nil, !result.isLoading {
             result.error = "circle catalog page budget reached"
             completeCircleCatalogs[circleID] = result
@@ -276,10 +299,11 @@ final class CreatorWorksService {
         st.state = .loading
         st.vaOrder = vaOrder
         states[workID] = st
+        let session = sessionGeneration
 
         let outcomes = await fetchAllSources(sources)
 
-        guard gen == (requestGenerations[workID] ?? 0) else { return }
+        guard session == sessionGeneration, gen == (requestGenerations[workID] ?? 0) else { return }
         if Task.isCancelled {
             cancel(workID: workID)
             return
@@ -303,12 +327,13 @@ final class CreatorWorksService {
         let target = min(max(1, page), max(1, st.circle.totalPages))
         st.state = .loading
         states[workID] = st
+        let session = sessionGeneration
 
         let outcomes = await fetchAllSources([
             .circle(circleId: circleId, page: target, pageSize: pageSize, filter: activeFilter)
         ])
 
-        guard gen == (requestGenerations[workID] ?? 0) else { return }
+        guard session == sessionGeneration, gen == (requestGenerations[workID] ?? 0) else { return }
         if Task.isCancelled {
             cancel(workID: workID)
             return
@@ -333,12 +358,13 @@ final class CreatorWorksService {
         let activeFilter = st.circle.filter
         st.state = .loading
         states[workID] = st
+        let session = sessionGeneration
 
         let outcomes = await fetchAllSources([
             .circle(circleId: circleId, page: 1, pageSize: newSize, filter: activeFilter)
         ])
 
-        guard gen == (requestGenerations[workID] ?? 0) else { return }
+        guard session == sessionGeneration, gen == (requestGenerations[workID] ?? 0) else { return }
         if Task.isCancelled {
             cancel(workID: workID)
             return
@@ -363,12 +389,13 @@ final class CreatorWorksService {
         let pageSize = st.circle.pageSize
         st.state = .loading
         states[workID] = st
+        let session = sessionGeneration
 
         let outcomes = await fetchAllSources([
             .circle(circleId: circleId, page: 1, pageSize: pageSize, filter: filter)
         ])
 
-        guard gen == (requestGenerations[workID] ?? 0) else { return }
+        guard session == sessionGeneration, gen == (requestGenerations[workID] ?? 0) else { return }
         if Task.isCancelled {
             cancel(workID: workID)
             return
@@ -411,13 +438,14 @@ final class CreatorWorksService {
               st.voiceActors[vaId] != nil else { return }
         requestGenerations[workID, default: 0] += 1
         let generation = requestGenerations[workID] ?? 0
+        let session = sessionGeneration
         st.state = .loading
         states[workID] = st
 
         let outcomes = await fetchAllSources([
             .voiceActor(vaId: vaId, page: page, pageSize: pageSize, filter: filter)
         ])
-        guard generation == requestGenerations[workID] else { return }
+        guard session == sessionGeneration, generation == requestGenerations[workID] else { return }
         if Task.isCancelled {
             cancel(workID: workID)
             return
@@ -452,6 +480,17 @@ final class CreatorWorksService {
             st.state = st.hasLoadedOnce ? .loaded : .idle
             states[workID] = st
         }
+    }
+
+    /// 切换数据源或账号时清空全部社团/声优关联缓存并使在途请求失效。
+    func clearAll() {
+        sessionGeneration &+= 1
+        states.removeAll()
+        completeCircleCatalogs.removeAll()
+        circleCatalogLoadsInProgress.removeAll()
+        circleCatalogLoadRuns.removeAll()
+        circleCatalogGenerations.removeAll()
+        requestGenerations.removeAll()
     }
 
 

@@ -285,4 +285,37 @@ enum ExternalSourceID {
         default: return providerID
         }
     }
+
+    /// 卡片左下角统一使用的两字母站点缩写，兼顾已知站与自定义目录源。
+    static func twoLetterCode(for combinedKey: String) -> String {
+        let parts = combinedKey.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        if parts.count == 2 {
+            return twoLetterCode(providerID: String(parts[0]), instanceID: String(parts[1]))
+        }
+        return twoLetterCode(providerID: combinedKey, instanceID: "")
+    }
+
+    static func twoLetterCode(providerID: String, instanceID: String) -> String {
+        let combined = instanceID.isEmpty ? providerID : "\(providerID)|\(instanceID)"
+        switch combined {
+        case jasmr, jasmrProvider: return "JM"
+        case hentaiAsmr, hentaiAsmrProvider: return "HA"
+        case asmr18Fans, asmr18FansProvider: return "AF"
+        case japaneseAsmr, japaneseAsmrProvider: return "JA"
+        case asmrHentai, asmrHentaiProvider: return "AH"
+        case alistMoon: return "MN"
+        case alistGay: return "AG"
+        case alistRainyAsmr: return "RA"
+        default:
+            let seed = (instanceID.isEmpty ? providerID : instanceID).uppercased()
+            let letters = seed.filter { $0.isLetter || $0.isNumber }
+            if letters.count >= 2 { return String(letters.prefix(2)) }
+            return letters.isEmpty ? "EX" : letters
+        }
+    }
+
+    /// 判断是否属于文件目录树形式的外源（如 OpenList / AList）。
+    static func isDirectoryProvider(providerID: String) -> Bool {
+        providerID == alistProvider || providerID.hasPrefix("\(alistProvider)|")
+    }
 }

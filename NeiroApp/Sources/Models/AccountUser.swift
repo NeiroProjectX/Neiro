@@ -56,10 +56,19 @@ struct AccountUser: Codable, Equatable, Sendable {
 struct SelfHostedCapabilitiesPayload: Codable, Equatable, Hashable, Sendable {
     let directories: Bool?
     let directoryLabel: String?
+    let advancedSearchNamespaces: [String]?
+    let supportsExcludeSearch: Bool?
 
-    init(directories: Bool? = nil, directoryLabel: String? = nil) {
+    init(
+        directories: Bool? = nil,
+        directoryLabel: String? = nil,
+        advancedSearchNamespaces: [String]? = nil,
+        supportsExcludeSearch: Bool? = nil
+    ) {
         self.directories = directories
         self.directoryLabel = directoryLabel
+        self.advancedSearchNamespaces = advancedSearchNamespaces
+        self.supportsExcludeSearch = supportsExcludeSearch
     }
 }
 

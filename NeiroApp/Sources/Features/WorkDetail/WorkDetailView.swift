@@ -7,6 +7,7 @@ struct WorkDetailView: View {
     let work: Work
     let api: AsmrAPI
     private let externalSourceRegistry: ExternalSourceRegistry?
+    private let originRoute: APIOriginRoute?
     private let onExternalEntitySelected: ((SourceEntityRef) -> Void)?
     private let onExternalKeywordSearch: ((ExternalKeywordFilter) -> Void)?
 
@@ -61,6 +62,7 @@ struct WorkDetailView: View {
     @Environment(CreatorWorksService.self) private var creatorWorks
     /// 关闭的关联来源既不显示，也不发起请求。
     @Environment(RelatedWorksDisplaySettings.self) private var relatedDisplay
+    @Environment(ExternalSourcesSettings.self) private var externalSourcesSettings: ExternalSourcesSettings?
     @Environment(\.checkpointStore) private var checkpointStore
     @Environment(\.playbackPersistenceStore) private var persistenceStore
     @Environment(ResumePromptCoordinator.self) private var resumeCoordinator
@@ -92,6 +94,11 @@ struct WorkDetailView: View {
     @State private var showCircleList = false
     @State private var showVoiceActorList = false
     @State private var relatedVoiceActorID: String?
+    @State private var coverReloadToken = 0
+    @State private var refreshDetailTask: Task<Void, Never>?
+    @State private var detachedAccountController: CrossSiteWorkAccountController?
+    @State private var detachedSimilarWorks: SimilarWorksService?
+    @State private var detachedCreatorWorks: CreatorWorksService?
     private let player = AudioPlayerService.shared
 
     var body: some View {
@@ -109,17 +116,23 @@ struct WorkDetailView: View {
             VStack(alignment: .leading, spacing: 0) {
                 // 替代系统导航栏的 44pt 占位，封面初始位置保持在导航行下方。
                 Color.clear.frame(height: TransparentHeaderStyle.compact.slotHeight)
-                if !isSelfHostedFileTreeOnlyMode {
-                    coverSection
-                }
-                if isRichExternalProvider {
-                    NeiroSkeletonCrossfade(isLoading: isRichExternalSkeletonActive) {
-                        richExternalContentSkeleton
-                    } content: {
+                if showsUnindexedEmptyPage {
+                    unindexedWorkStateView
+                } else if showsStubFullPageError {
+                    stubFullPageLoadErrorView
+                } else {
+                    if !isSelfHostedFileTreeOnlyMode && !(isStubWithoutCatalogMetadata && vm.isLoading) {
+                        coverSection
+                    }
+                    if isRichExternalProvider {
+                        NeiroSkeletonCrossfade(isLoading: isRichExternalSkeletonActive) {
+                            richExternalContentSkeleton
+                        } content: {
+                            contentSection
+                        }
+                    } else {
                         contentSection
                     }
-                } else {
-                    contentSection
                 }
             }
             .miniPlayerContentPadding()
@@ -140,31 +153,35 @@ struct WorkDetailView: View {
                     .environment(\.sourceRequestContext, .external)
             }
             .navigationDestination(item: $selectedRelatedWork) { work in
-                WorkDetailView(work: work, api: api)
+                WorkDetailView(work: work, api: api, originRoute: originRoute)
             }
     }
 
     private func applyEntitySheets(to content: some View) -> some View {
         content
             .sheet(item: $selectedTag) { tag in
-                EntityWorksSheetContainer {
-                    TagWorksView(tag: tag, api: api, isSheetPresentation: true)
+                EntityWorksSheetContainer(sourceRequestContext: detailSourceRequestContext) {
+                    TagWorksView(tag: tag, api: api, isSheetPresentation: true, originRoute: originRoute)
                 }
+                .environment(\.isDetachedCrossSiteOrigin, isCrossSiteDetachedSession)
             }
             .sheet(item: $selectedVa) { va in
-                EntityWorksSheetContainer {
-                    VaWorksView(va: va, api: api, isSheetPresentation: true)
+                EntityWorksSheetContainer(sourceRequestContext: detailSourceRequestContext) {
+                    VaWorksView(va: va, api: api, isSheetPresentation: true, originRoute: originRoute)
                 }
+                .environment(\.isDetachedCrossSiteOrigin, isCrossSiteDetachedSession)
             }
             .sheet(item: $selectedCircle) { circle in
-                EntityWorksSheetContainer {
-                    CircleWorksView(circle: circle, api: api, isSheetPresentation: true)
+                EntityWorksSheetContainer(sourceRequestContext: detailSourceRequestContext) {
+                    CircleWorksView(circle: circle, api: api, isSheetPresentation: true, originRoute: originRoute)
                 }
+                .environment(\.isDetachedCrossSiteOrigin, isCrossSiteDetachedSession)
             }
             .sheet(item: $selectedAge) { group in
-                EntityWorksSheetContainer {
-                    AgeWorksView(group: group, api: api, isSheetPresentation: true)
+                EntityWorksSheetContainer(sourceRequestContext: detailSourceRequestContext) {
+                    AgeWorksView(group: group, api: api, isSheetPresentation: true, originRoute: originRoute)
                 }
+                .environment(\.isDetachedCrossSiteOrigin, isCrossSiteDetachedSession)
             }
     }
 
@@ -172,11 +189,19 @@ struct WorkDetailView: View {
         applyEntitySheets(to: content)
             .sheet(item: $selectedFile) { node in
                 let siblingGroup = vm.siblingVideoNodes(for: node)
+                let queueTracks = vm.videoAudioOnlyPlaybackQueue(for: node)?.tracks ?? []
+                let trackByKey = Dictionary(queueTracks.compactMap { tr -> (String, AudioTrack)? in
+                    let key = tr.hash ?? tr.title
+                    return (key, tr)
+                }, uniquingKeysWith: { first, _ in first })
                 let episodes = siblingGroup.nodes.map { candidate in
-                    NeiroVideoEpisode(
+                    let tracking = trackByKey[candidate.hash ?? candidate.title]
+                        ?? trackByKey[candidate.sourceTrackMount?.rawTrackKey ?? ""]
+                    return NeiroVideoEpisode(
                         node: candidate,
                         sourcePageURL: previewSourcePageURL(for: candidate),
-                        resolveMedia: previewMediaResolver(for: candidate)
+                        resolveMedia: previewMediaResolver(for: candidate),
+                        trackingTrack: tracking
                     )
                 }
                 FilePreviewView(
@@ -197,7 +222,24 @@ struct WorkDetailView: View {
             .onChange(of: showLoginPrompt) { _, isOn in
                 guard isOn else { return }
                 showLoginPrompt = false
-                if auth.isSelfHostedCloudSession {
+                if usesDetachedOriginAccount, let detached = detachedAccountController {
+                    if let serverID = detached.selfHostedServerID {
+                        floatingPanel.present(LoginPromptFloatingCard(
+                            message: "请登录当前自建服务器",
+                            onLogin: {
+                                floatingPanel.dismiss()
+                                SelfHostedLoginPresenter.presentServerEditor(serverID: serverID)
+                            },
+                            onCancel: { floatingPanel.dismiss() }
+                        ))
+                    } else {
+                        floatingPanel.present(LoginPromptFloatingCard(
+                            message: "收藏需要登录 ASMR.ONE 账户",
+                            onLogin: { floatingPanel.dismiss(); showLoginFromDetail = true },
+                            onCancel: { floatingPanel.dismiss() }
+                        ))
+                    }
+                } else if isSelfHostedEffectiveSession {
                     floatingPanel.present(LoginPromptFloatingCard(
                         message: "请登录当前自建服务器",
                         onLogin: {
@@ -284,6 +326,9 @@ struct WorkDetailView: View {
             .onChange(of: player.currentTrack) { _, _ in
                 Task { await reloadListenedTrackHashes() }
             }
+            .onChange(of: player.completedTrackRevision) { _, _ in
+                Task { await reloadListenedTrackHashes() }
+            }
             // 播放会话结束时触发延迟的续播检查。
             .onChange(of: player.isPlaybackSessionActive) { _, isActive in
                 guard !isActive else { return }
@@ -312,21 +357,38 @@ struct WorkDetailView: View {
                    let record = LocalAudioLibraryStore.shared.record(forWorkID: entryWork.id) {
                     localWorkUUID = record.localUUID
                 }
+                let deferredStubCheck = isStubWithoutCatalogMetadata
+                if deferredStubCheck {
+                    if !vm.didAttemptLoad { await vm.load() }
+                    guard !Task.isCancelled else { return }
+                    guard !vm.isWorkNotFound, !vm.hasEmptyTreeLoadError else {
+                        tasteMatchScore = nil
+                        isComputingTasteMatch = false
+                        return
+                    }
+                }
                 let accountReadsAllowed = allowsAsmrAccountReads
-                if accountReadsAllowed {
+                let detachedController = usesDetachedOriginAccount ? detachedAccountController : nil
+                if let detachedController {
+                    detachedController.hydrate(from: entryWork, auth: auth)
+                } else if accountReadsAllowed {
                     review.hydrate(from: entryWork)
                 }
                 async let completeReviewTask: Void = ensureCompleteReviewOnEntry(
                     for: entryWork.id,
-                    allowed: accountReadsAllowed
+                    allowed: accountReadsAllowed,
+                    detached: detachedController
                 )
                 async let initialTasteTask: Void = computeRealTasteMatchScore()
-                if !vm.didAttemptLoad { await vm.load() }
+                if !deferredStubCheck && !vm.didAttemptLoad { await vm.load() }
                 guard !Task.isCancelled else { return }
-                let targetWork = displayWork
-                if targetWork.sourceMount == nil && !targetWork.isLocalImported {
-                    WorkMetadataSnapshotStore.shared.record(mainSiteWork: targetWork)
+                if vm.isWorkNotFound {
+                    tasteMatchScore = nil
+                    isComputingTasteMatch = false
+                    return
                 }
+                let targetWork = displayWork
+                recordOriginWorkMetadata(targetWork, postRefreshNotification: false)
                 dismissResumePrompt()
                 restoreRetryTask?.cancel()
                 restoreRetryTask = nil
@@ -334,7 +396,9 @@ struct WorkDetailView: View {
                 restoreCheckDeferredForActiveSession = false
                 restoreDeferredPlayingWorkID = nil
                 restoreCheckEntryDate = Date()
-                if accountReadsAllowed {
+                if let detachedController {
+                    detachedController.hydrate(from: targetWork, auth: auth)
+                } else if accountReadsAllowed {
                     review.hydrate(from: targetWork)
                 }
                 await checkRestoreCheckpoint()
@@ -362,13 +426,19 @@ struct WorkDetailView: View {
                 localEntityLookupTask?.cancel()
                 localEntityLookupTask = nil
                 resetLocalCacheBannerState()
+                refreshDetailTask?.cancel()
+                refreshDetailTask = nil
+                coverReloadToken = 0
                 tasteMatchScore = nil
                 isComputingTasteMatch = false
-                creatorWorks.cancel(workID: oldID)
-                similarWorks.cancel(workID: oldID)
+                effectiveCreatorWorks.cancel(workID: oldID)
+                effectiveSimilarWorks.cancel(workID: oldID)
             }
             .task(id: localMainSiteResolutionKey) {
                 guard displayWork.isLocalImported else { return }
+                localResolvedCircle = nil
+                localResolvedVAsByName = [:]
+                localResolvedTagsByName = [:]
                 await LocalAudioLibraryStore.shared.backfillMissingDurationsIfNeeded(workID: displayWork.id)
                 await LocalAudioLibraryStore.shared.backfillMissingDLsiteMetadataIfNeeded(workID: displayWork.id)
                 guard !APIClient.isPureOfflineMode else { return }
@@ -387,41 +457,39 @@ struct WorkDetailView: View {
                 await reloadListenedTrackHashes()
             }
             .task(id: favouriteTaskKey) {
+                if usesDetachedOriginAccount, let detached = detachedAccountController {
+                    await detached.loadFavouriteAndMembership(workID: displayWork.id, api: api, auth: auth)
+                    return
+                }
                 guard allowsAsmrAccountReads else { return }
                 if auth.isCloudAuthenticated {
                     await library.loadFavouriteStatus(workID: displayWork.id)
                 }
             }
-            .task(id: "\(displayWork.id)|similar|\(relatedDisplay.showSimilarWorks)") {
+            .task(id: "\(displayWork.id)|similar|\(relatedDisplay.showSimilarWorks)|\(allowsRelatedWorks)|\(isCrossSiteDetachedSession)|\(SelfHostedServerStore.shared.switchRevision)") {
                 guard allowsRelatedWorks else { return }
                 let workID = displayWork.id
                 guard relatedDisplay.showSimilarWorks else { return }
-                let st = similarWorks.state(for: workID)
-                if st.state == .idle { await similarWorks.loadFirst(workID: workID, excludeWorkID: workID) }
+                let st = effectiveSimilarWorks.state(for: workID)
+                if st.state == .idle { await effectiveSimilarWorks.loadFirst(workID: workID, excludeWorkID: workID) }
             }
             // 加载键包含规范化的社团与声优标识，使详情补全元数据或本地作品解析出主站实体后能重新请求关联作品。
             // 关闭的来源不参与请求或加载键变化。
-            .task(id: RelatedWorksPresenter.creatorTaskKey(
-                workID: displayWork.id,
-                showCircle: relatedDisplay.showCircleWorks,
-                showVA: relatedDisplay.showVoiceActorWorks,
-                circleId: effectiveCreatorCircleID,
-                vas: effectiveCreatorVAs
-            )) {
+            .task(id: "\(RelatedWorksPresenter.creatorTaskKey(workID: displayWork.id, showCircle: relatedDisplay.showCircleWorks, showVA: relatedDisplay.showVoiceActorWorks, circleId: effectiveCreatorCircleID, vas: effectiveCreatorVAs))|\(isCrossSiteDetachedSession)|\(SelfHostedServerStore.shared.switchRevision)") {
                 guard allowsCreatorWorks else { return }
                 let workID = displayWork.id
                 let showCircle = relatedDisplay.showCircleWorks
                 let showVA = relatedDisplay.showVoiceActorWorks
                 // 加载键变化先使旧请求失效，避免已关闭来源回写。
-                creatorWorks.cancel(workID: workID)
+                effectiveCreatorWorks.cancel(workID: workID)
                 guard showCircle || showVA else { return }
-                let st = creatorWorks.state(for: workID)
+                let st = effectiveCreatorWorks.state(for: workID)
                 let circleId = showCircle ? effectiveCreatorCircleID : nil
                 let vas = showVA ? effectiveCreatorVAs : []
                 guard RelatedWorksPresenter.creatorNeedsLoad(
                     st, circleId: circleId, vas: vas, showCircle: showCircle, showVA: showVA
                 ) else { return }
-                await creatorWorks.load(workID: workID, circleId: circleId, vas: vas, excludeWorkID: workID)
+                await effectiveCreatorWorks.load(workID: workID, circleId: circleId, vas: vas, excludeWorkID: workID)
             }
             .task(id: seriesTimelineExtractionKey) {
                 await vm.refreshSeriesTimeline(
@@ -434,12 +502,12 @@ struct WorkDetailView: View {
                 guard allowsRelatedWorks, relatedDisplay.showSeriesTimeline,
                       let circleID = displayWork.circleId, circleID > 0 else { return }
                 guard vm.hasSeriesTitleSignal || vm.seriesTimelineGroup != nil else { return }
-                guard !creatorWorks.circleCatalog(for: circleID).isComplete else { return }
-                await creatorWorks.loadCompleteCircleCatalog(circleID: circleID)
+                guard !effectiveCreatorWorks.circleCatalog(for: circleID).isComplete else { return }
+                await effectiveCreatorWorks.loadCompleteCircleCatalog(circleID: circleID)
             }
             .onChange(of: relatedDisplay.showSeriesTimeline) { _, isEnabled in
                 guard !isEnabled, let circleID = displayWork.circleId else { return }
-                creatorWorks.cancelCircleCatalogLoading(circleID: circleID)
+                effectiveCreatorWorks.cancelCircleCatalogLoading(circleID: circleID)
             }
             // 离页使关联请求代次失效，迟到响应不能覆盖返回时保留的分页状态。
             .onDisappear {
@@ -449,29 +517,43 @@ struct WorkDetailView: View {
                 isSwitchingEdition = false
                 fileTreeOpacity = 1.0
                 resetLocalCacheBannerState()
+                refreshDetailTask?.cancel()
+                refreshDetailTask = nil
                 restoreRetryTask?.cancel()
                 restoreRetryTask = nil
                 localEntityLookupTask?.cancel()
                 localEntityLookupTask = nil
                 dismissResumePrompt()
                 dismissFilePlaybackError()
-                creatorWorks.cancel(workID: displayWork.id)
-                similarWorks.cancel(workID: displayWork.id)
-                if let circleID = displayWork.circleId { creatorWorks.cancelCircleCatalogLoading(circleID: circleID) }
+                effectiveCreatorWorks.cancel(workID: displayWork.id)
+                effectiveSimilarWorks.cancel(workID: displayWork.id)
+                if let circleID = displayWork.circleId { effectiveCreatorWorks.cancelCircleCatalogLoading(circleID: circleID) }
                 vm.cancelBackgroundEnrichment()
             }
     }
 
     init(work: Work, api: AsmrAPI, externalSources: ExternalSourceRegistry? = nil,
+         originRoute: APIOriginRoute? = nil,
          onExternalEntitySelected: ((SourceEntityRef) -> Void)? = nil,
          onExternalKeywordSearch: ((ExternalKeywordFilter) -> Void)? = nil) {
         self.work = work
         self.api = api
         self.externalSourceRegistry = externalSources
+        self.originRoute = originRoute
         self.onExternalEntitySelected = onExternalEntitySelected
         self.onExternalKeywordSearch = onExternalKeywordSearch
         _vm = State(initialValue: WorkDetailViewModel(work: work, api: api,
-                                                      externalSources: externalSources))
+                                                      externalSources: externalSources,
+                                                      originRoute: originRoute))
+        _detachedAccountController = State(initialValue: originRoute.map {
+            CrossSiteWorkAccountController(originRoute: $0)
+        })
+        _detachedSimilarWorks = State(initialValue: originRoute.map {
+            SimilarWorksService(api: api, originRoute: $0)
+        })
+        _detachedCreatorWorks = State(initialValue: originRoute.map {
+            CreatorWorksService(api: api, originRoute: $0)
+        })
         // 主站作品按传入 id 直接绑定选择状态；外源作品不接入离线缓存，保持 workID 0 的占位。
         _cacheSelection = State(initialValue: WorkCacheSelectionState(
             workID: work.sourceMount == nil ? work.id : 0))
@@ -515,14 +597,47 @@ struct WorkDetailView: View {
     /// 对账扫描是 detached 任务且不抛取消，`.task` 被取消时其 `await` 仍收敛并完成发布。
     private var cacheReconcileTaskKey: String { "\(displayWork.id)|\(vm.tracks.count)" }
 
+    private var effectivePersistenceScopeKey: String? {
+        if isSelfHostedEffectiveSession, let serverID = activeSelfHostedServerForMarking?.id {
+            return AccountStorageScope.selfHostedAccountKey(serverID: serverID)
+        }
+        return player.hasBoundMountedStorageScope
+            ? player.mountedOfficialAccountKeyForPersistence
+            : auth.storageAccountKey
+    }
+
     @MainActor
     private func reloadListenedTrackHashes() async {
-        guard displayWork.sourceMount == nil,
-              let persistenceStore else {
+        guard displayWork.sourceMount == nil else {
             listenedTrackHashes = []
             return
         }
-        listenedTrackHashes = await persistenceStore.fetchListenedTrackHashes(workID: displayWork.id)
+        await player.waitForPendingPersistence()
+        guard displayWork.sourceMount == nil else {
+            listenedTrackHashes = []
+            return
+        }
+        let targetScopeKey = effectivePersistenceScopeKey
+        var merged: Set<String>
+        if player.hasBoundMountedStorageScope,
+           AudioPlayerService.normalizedScopeToken(targetScopeKey) != player.mountedStorageScopeToken {
+            merged = await player.fetchListenedTrackHashes(workID: displayWork.id, forScopeKey: targetScopeKey)
+        } else {
+            merged = await persistenceStore?.fetchListenedTrackHashes(workID: displayWork.id) ?? []
+        }
+        // 自建目录播放把完播标记写入了独立目录账本；合并回作品详情页以双向一致展示「已听完」。
+        if isSelfHostedEffectiveSession, let serverID = activeSelfHostedServerForMarking?.id {
+            let serverTracks = ExternalPersonalLibraryStore.shared.allFileTreeTracks(scope: .selfHosted(serverID))
+            for track in serverTracks where track.selfHostedWorkID == displayWork.id && track.hasCompletedPlayback {
+                if !track.rawTrackKey.isEmpty {
+                    merged.insert(track.rawTrackKey)
+                }
+                if let explicitHash = track.selfHostedTrackHash, !explicitHash.isEmpty {
+                    merged.insert(explicitHash)
+                }
+            }
+        }
+        listenedTrackHashes = merged
     }
 
     /// 后台批量对账本作品全部音轨的清单状态，发布行尾进度快照。
@@ -602,7 +717,8 @@ struct WorkDetailView: View {
                   let request = AudioPrefetchRequest(
                       key: key,
                       sourceURL: api.client.streamURL(workId: targetWork.id,
-                                                      fileId: String(parts[1])),
+                                                      fileId: String(parts[1]),
+                                                      baseURL: api.client.effectiveBaseURL(for: originRoute)),
                       workID: targetWork.id,
                       sourceID: targetWork.sourceId ?? "",
                       title: targetWork.title,
@@ -753,16 +869,25 @@ struct WorkDetailView: View {
         }
     }
 
-    /// 自建服务器下无真实 DLsite 番号（如 TG 频道导入、纯目录项）不展示封面、评分、标签、收藏或伪造 RJ 详情，仅以纯文件树形态呈现；经典 Kikoeru 带真实 RJ/元数据的作品沿用完整详情样式。
+    /// 自建服务器下仅对具备正式编目身份（DLsite/DMM 或带真实编目元数据的编号/经典 Kikoeru）开放完整详情页，其余纯目录与无元数据导入统一走纯文件树形态。
     nonisolated static func resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: Bool, work: Work) -> Bool {
         isSelfHosted
             && work.sourceMount == nil
             && !work.isLocalImported
-            && !work.hasRealRJ
+            && !work.hasFormalCatalogIdentity
+    }
+
+    /// 当前详情页的有效自建会话判定：若由播放器跨站带入了显式来源路由，则以其原始来源为准。
+    private var isSelfHostedEffectiveSession: Bool {
+        switch originRoute {
+        case .official: return false
+        case .selfHosted: return true
+        case nil: return auth.isSelfHostedCloudSession
+        }
     }
 
     private var isSelfHostedFileTreeOnlyMode: Bool {
-        Self.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: auth.isSelfHostedCloudSession, work: displayWork)
+        Self.resolvesSelfHostedFileTreeOnlyMode(isSelfHosted: isSelfHostedEffectiveSession, work: displayWork)
     }
 
     private var detailNavigationTitle: String {
@@ -776,6 +901,9 @@ struct WorkDetailView: View {
             if !sid.isEmpty { return sid }
             let trimmedTitle = displayWork.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedTitle.isEmpty { return trimmedTitle }
+            if case .selfHosted(let routeOverride) = originRoute {
+                return routeOverride.displayName
+            }
             return SelfHostedServerStore.shared.activeServer?.displayName ?? NeiroLocalization.string("目录")
         }
         return displayWork.displayId
@@ -796,18 +924,117 @@ struct WorkDetailView: View {
         showsBodyTitle || showsCatalogMetadata || displayWork.externalMetadata?.hasContent == true
     }
 
-    /// 外部音源、本地导入作品以及自建无番号目录作品均不读账户收藏/进度/评价接口。
-    private var allowsAsmrAccountReads: Bool {
-        displayWork.sourceMount == nil && !displayWork.isLocalImported && !isSelfHostedFileTreeOnlyMode
+    private var isStubWithoutCatalogMetadata: Bool {
+        displayWork.sourceMount == nil
+            && !displayWork.isLocalImported
+            && !isSelfHostedFileTreeOnlyMode
+            && !vm.hasLoadedDetailPayload
+            && displayWork.circleId == nil
+            && (displayWork.circleName ?? "").isEmpty
+            && displayWork.circle == nil
+            && (displayWork.vas ?? []).isEmpty
+            && displayWork.visibleTags.isEmpty
+            && displayWork.rateAverage2dp == nil
+            && displayWork.rateCount == nil
+            && displayWork.reviewCount == nil
+            && displayWork.duration == nil
+            && displayWork.dlCount == nil
+            && displayWork.price == nil
+            && displayWork.release == nil
+            && displayWork.age == nil
+            && displayWork.description == nil
+            && displayWork.images == nil
     }
 
-    /// 外部音源、本地导入及自建服务器不请求主站语义相似推荐。
-    private var allowsRelatedWorks: Bool {
-        displayWork.sourceMount == nil && !displayWork.isLocalImported && !auth.isSelfHostedCloudSession
+    private var showsUnindexedEmptyPage: Bool {
+        vm.isWorkNotFound && displayWork.sourceMount == nil && !displayWork.isLocalImported
     }
-    /// 主站作品与非纯离线态的本地导入作品加载社团及声优关联作品；自建纯文件树作品不加载。
+
+    private var showsStubFullPageError: Bool {
+        vm.hasEmptyTreeLoadError && !vm.isWorkNotFound && isStubWithoutCatalogMetadata
+    }
+
+    private var suppressesCatalogDecorations: Bool {
+        showsUnindexedEmptyPage || showsStubFullPageError || (isStubWithoutCatalogMetadata && vm.isLoading)
+    }
+
+    /// 跨站切源后全局账户与推荐服务指向当前已选站点：此时隔离读写与相似/社团列表，避免跨站误读他服接口。
+    private var isCrossSiteDetachedSession: Bool {
+        originRoute?.isDetachedFromActiveSite(auth: auth) ?? false
+    }
+
+    /// 派生与当前详情页来源匹配的请求头上下文，覆盖主站、指定自建服与外部音源。
+    private var detailSourceRequestContext: SourceRequestContext {
+        if displayWork.sourceMount != nil { return .external }
+        return originRoute?.sourceRequestContext ?? SelfHostedServerStore.shared.activeImageRequestContext
+    }
+
+    private var supportsOriginCloudAccountBar: Bool {
+        displayWork.sourceMount == nil
+            && !displayWork.isLocalImported
+            && !isSelfHostedFileTreeOnlyMode
+            && !suppressesCatalogDecorations
+    }
+
+    private var usesDetachedOriginAccount: Bool {
+        supportsOriginCloudAccountBar && isCrossSiteDetachedSession && detachedAccountController != nil
+    }
+
+    private var showsOriginCloudAccountSection: Bool {
+        allowsAsmrAccountReads || usesDetachedOriginAccount
+    }
+
+    private var isEffectiveOriginAuthenticated: Bool {
+        if usesDetachedOriginAccount, let detached = detachedAccountController {
+            return detached.isOriginAuthenticated(auth: auth)
+        }
+        return auth.isCloudAuthenticated
+    }
+
+    private var isEffectiveOriginVerifying: Bool {
+        if usesDetachedOriginAccount, let detached = detachedAccountController {
+            return detached.isVerifyingOrigin(auth: auth)
+        }
+        return auth.isVerifyingCloudSession
+    }
+
+    private var originStorageAccountKey: String? {
+        switch originRoute {
+        case .official:
+            return auth.storageAccountKey
+        case .selfHosted(let routeOverride):
+            return AccountStorageScope.selfHostedAccountKey(serverID: routeOverride.serverID)
+        case nil:
+            return SelfHostedServerStore.shared.activeServer?.storageAccountKey ?? auth.storageAccountKey
+        }
+    }
+
+    /// 外部音源、本地导入作品以及自建无番号目录作品均不读账户收藏/进度/评价接口；空壳或未收录作品同样跳过。
+    private var allowsAsmrAccountReads: Bool {
+        supportsOriginCloudAccountBar && !isCrossSiteDetachedSession
+    }
+
+    private var effectiveSimilarWorks: SimilarWorksService {
+        isCrossSiteDetachedSession ? (detachedSimilarWorks ?? similarWorks) : similarWorks
+    }
+
+    private var effectiveCreatorWorks: CreatorWorksService {
+        isCrossSiteDetachedSession ? (detachedCreatorWorks ?? creatorWorks) : creatorWorks
+    }
+
+    /// 外部音源、本地导入及自建服务器不请求主站语义相似推荐；空壳或未收录作品同样跳过，跨站回看仍沿用原始来源。
+    private var allowsRelatedWorks: Bool {
+        displayWork.sourceMount == nil
+            && !displayWork.isLocalImported
+            && !isSelfHostedEffectiveSession
+            && !suppressesCatalogDecorations
+    }
+    /// 主站作品、自建编目作品与非纯离线态本地作品加载社团及声优关联作品，跨站回看沿用 `originRoute` 请求原站。
     private var allowsCreatorWorks: Bool {
-        displayWork.sourceMount == nil && !isSelfHostedFileTreeOnlyMode && (!displayWork.isLocalImported || !APIClient.isPureOfflineMode)
+        displayWork.sourceMount == nil
+            && !isSelfHostedFileTreeOnlyMode
+            && !suppressesCatalogDecorations
+            && (!displayWork.isLocalImported || !APIClient.isPureOfflineMode)
     }
 
     private var effectiveCreatorCircleID: Int? {
@@ -825,12 +1052,58 @@ struct WorkDetailView: View {
         guard displayWork.isLocalImported else { return "none" }
         let vaKey = (displayWork.vas ?? []).map(\.name).joined(separator: ",")
         let tagKey = displayWork.visibleTags.map(\.name).joined(separator: ",")
-        return "\(displayWork.id)|\(displayCircle)|\(vaKey)|\(tagKey)|\(APIClient.isPureOfflineMode)"
+        return "\(displayWork.id)|\(displayCircle)|\(vaKey)|\(tagKey)|\(APIClient.isPureOfflineMode)|\(SelfHostedServerStore.shared.switchRevision)"
     }
 
     /// 试听离线缓存仅对主站作品开放；本地导入作品与自建服务器不参与主站分块下载缓存。
     private var allowsOfflineAudioCaching: Bool {
-        displayWork.sourceMount == nil && !displayWork.isLocalImported && !auth.isSelfHostedCloudSession
+        displayWork.sourceMount == nil && !displayWork.isLocalImported && !isSelfHostedEffectiveSession
+    }
+
+    private var isExternalWorkRemoved: Bool {
+        guard let mount = displayWork.sourceMount else { return false }
+        return ExternalPersonalLibraryStore.shared.webWorkRecord(for: mount.identityKey)?.isSourceRemoved == true
+    }
+
+    private var allowsLocalExternalActionBar: Bool {
+        guard let mount = displayWork.sourceMount else { return false }
+        return !ExternalSourceID.isDirectoryProvider(providerID: mount.providerID)
+    }
+
+    private var fileTreeMarkingContext: FileTreeTrackMarkingContext? {
+        if let mount = displayWork.sourceMount,
+           ExternalSourceID.isDirectoryProvider(providerID: mount.providerID) {
+            return FileTreeTrackMarkingContext(
+                scope: .external,
+                providerID: mount.providerID,
+                instanceID: mount.instanceID,
+                twoLetterCode: ExternalSourceID.twoLetterCode(providerID: mount.providerID, instanceID: mount.instanceID),
+                directoryPath: mount.rawWorkKey,
+                rawWorkKey: mount.rawWorkKey,
+                selfHostedWorkID: nil
+            )
+        }
+        if isSelfHostedFileTreeOnlyMode,
+           let server = activeSelfHostedServerForMarking {
+            return FileTreeTrackMarkingContext(
+                scope: .selfHosted(server.id),
+                providerID: "selfhosted",
+                instanceID: server.storageAccountKey,
+                twoLetterCode: "自建",
+                directoryPath: displayWork.title,
+                rawWorkKey: displayWork.id > 0 ? String(displayWork.id) : displayWork.title,
+                selfHostedWorkID: displayWork.id,
+                artworkURLString: displayWork.id > 0 ? api.coverURL(workId: displayWork.id, type: "main", originRoute: originRoute).absoluteString : nil
+            )
+        }
+        return nil
+    }
+
+    private var activeSelfHostedServerForMarking: SelfHostedServerProfile? {
+        if case .selfHosted(let routeOverride) = originRoute {
+            return SelfHostedServerStore.shared.servers.first { $0.id == routeOverride.serverID }
+        }
+        return SelfHostedServerStore.shared.activeServer
     }
 
     /// 主站与本地作品使用标准目录元数据区块；外部音源与自建无番号纯文件树不展示主站评分/价格等冗余区块。
@@ -860,13 +1133,14 @@ struct WorkDetailView: View {
             auth: auth,
             library: library,
             floatingPanel: floatingPanel,
+            isDetachedOrigin: isCrossSiteDetachedSession,
             onLogin: { showLoginFromDetail = true }
         )
     }
 
     /// 未登录仍允许点击收藏以提示登录，恢复账户与写入期间禁用。
     private func similarFavouriteLabel(_ work: Work) -> (title: String, image: String, disabled: Bool) {
-        let disabled = similarContextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingCloudSession
+        let disabled = isCrossSiteDetachedSession || similarContextRouter.favouriteInProgress(for: work.id) || auth.isVerifyingCloudSession
         return (similarContextRouter.favouriteTitle(for: work.id),
                 similarContextRouter.favouriteImage(for: work.id),
                 disabled)
@@ -878,17 +1152,21 @@ struct WorkDetailView: View {
             auth: auth,
             library: library,
             floatingPanel: panel,
+            isDetachedOrigin: isCrossSiteDetachedSession,
             onLogin: onLogin
         )
     }
 
     private var favouriteTaskKey: String {
-        "\(displayWork.id)|\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)|\(library.likedPlaylistId ?? "")"
+        let detachedIdentity = usesDetachedOriginAccount
+            ? (detachedAccountController?.sessionIdentity(auth: auth) ?? "detached")
+            : "active"
+        return "\(displayWork.id)|\(showsOriginCloudAccountSection)|\(detachedIdentity)|\(auth.isCloudAuthenticated)|\(auth.effectiveCloudSessionRevision)|\(library.likedPlaylistId ?? "")"
     }
 
     private func progressAccessibilityValue(current: ReviewProgress?, completeness: ReviewSnapshot.Completeness?) -> String {
-        if !auth.isCloudAuthenticated {
-            return auth.isVerifyingCloudSession ? "验证中" : "未登录"
+        if !isEffectiveOriginAuthenticated {
+            return isEffectiveOriginVerifying ? "验证中" : "未登录"
         }
         if let current { return current.displayName }
         if completeness == .complete { return "未标记" }
@@ -900,12 +1178,20 @@ struct WorkDetailView: View {
         NeiroCompactMenu {
             ForEach(ReviewProgress.allCases) { p in
                 NeiroMenuButton(p.localizedKey, systemImage: p.iconName, isSelected: current == p) {
-                    Task { await review.updateProgress(work: displayWork, to: p) }
+                    if usesDetachedOriginAccount, let detached = detachedAccountController {
+                        Task { await detached.updateProgress(workID: workID, to: p, api: api, auth: auth) }
+                    } else {
+                        Task { await review.updateProgress(work: displayWork, to: p) }
+                    }
                 }
             }
             if current != nil {
                 NeiroMenuButton("清除", systemImage: "xmark.circle", role: .destructive) {
-                    Task { await review.clearProgress(for: displayWork) }
+                    if usesDetachedOriginAccount, let detached = detachedAccountController {
+                        Task { await detached.updateProgress(workID: workID, to: nil, api: api, auth: auth) }
+                    } else {
+                        Task { await review.clearProgress(for: displayWork) }
+                    }
                 }
             }
         } label: {
@@ -940,8 +1226,8 @@ struct WorkDetailView: View {
 
     /// 无障碍评价状态遵循相同加载门禁，未验证的草稿不能读作“未评价”。
     private func reviewAccessibilityValue(snap: ReviewSnapshot?, loading: Bool, writing: Bool) -> String {
-        if !auth.isCloudAuthenticated {
-            return auth.isVerifyingCloudSession ? "验证中" : "未登录"
+        if !isEffectiveOriginAuthenticated {
+            return isEffectiveOriginVerifying ? "验证中" : "未登录"
         }
         if writing { return "保存中" }
         if loading { return "加载中" }
@@ -953,7 +1239,7 @@ struct WorkDetailView: View {
 
     @ViewBuilder
     private func reviewStarsView(workID: Int, snap: ReviewSnapshot?, canRate: Bool, loading: Bool) -> some View {
-        let showsStarsSkeleton = auth.isCloudAuthenticated && loading && (snap?.rating ?? 0) == 0
+        let showsStarsSkeleton = isEffectiveOriginAuthenticated && loading && (snap?.rating ?? 0) == 0
         NeiroSkeletonCrossfade(isLoading: showsStarsSkeleton) {
             NeiroSkeletonBlock(cornerRadius: 4)
                 .frame(width: 86, height: 15)
@@ -967,7 +1253,7 @@ struct WorkDetailView: View {
                 .allowsHitTesting(canRate)
                 .opacity(canRate ? 1 : 0.6)
                 .accessibilityHint("点击修改评分")
-            } else if auth.isCloudAuthenticated {
+            } else if isEffectiveOriginAuthenticated {
                 RatingStars(rating: 0, size: 15, interactive: canRate) { newRating in
                     quickRate(workID: workID, snap: snap, newRating: newRating)
                 }
@@ -1006,28 +1292,111 @@ struct WorkDetailView: View {
     }
 
     private func checkRestoreCheckpoint() async {
-        guard displayWork.sourceMount == nil,
-              canPresentResumePrompt, let store = checkpointStore else {
+        if let mount = displayWork.sourceMount {
+            guard !ExternalSourceID.isDirectoryProvider(providerID: mount.providerID) else { return }
+            guard canPresentResumePrompt else {
+                if player.isPlaybackSessionActive {
+                    restoreCheckDeferredForActiveSession = true
+                    restoreDeferredPlayingWorkID = player.currentTrack?.workId
+                }
+                return
+            }
+            restoreCheckDeferredForActiveSession = false
+            restoreDeferredPlayingWorkID = nil
+            let workID = displayWork.id
+            let mountIdentity = mount.identityKey
+            let promptScopeKey = "external:\(mount.providerID):\(mount.instanceID)"
+            await resumeCoordinator.requestPrompt(
+                scopeKey: promptScopeKey,
+                workID: workID,
+                isEligible: { canPresentResumePrompt && displayWork.id == workID },
+                fetchCheckpoint: {
+                    guard let web = ExternalPersonalLibraryStore.shared.webWorkRecord(for: mountIdentity),
+                          let playedAt = web.lastPlayedAt,
+                          let pos = web.lastPosition else {
+                        return nil
+                    }
+                    let dur = web.lastDuration ?? 0
+                    let targetHash: String? = {
+                        if let key = web.lastTrackKey,
+                           let idx = vm.audioTracks.firstIndex(where: {
+                               $0.sourceTrackRef?.rawTrackKey == key || $0.hash == key
+                           }) {
+                            return vm.audioTracks[idx].hash
+                        }
+                        if let key = web.lastTrackKey,
+                           mount.providerID == ExternalSourceID.asmr18FansProvider {
+                            let compatMatches = vm.audioTracks.filter {
+                                Asmr18FansPageParser.isCompatibleTrackKey(
+                                    $0.sourceTrackRef?.rawTrackKey ?? $0.hash ?? "",
+                                    withRequestedKey: key
+                                )
+                            }
+                            if compatMatches.count == 1 {
+                                return compatMatches[0].hash
+                            }
+                        }
+                        if let title = web.lastTrackTitle, !title.isEmpty {
+                            let titleMatches = vm.audioTracks.enumerated().filter { $0.element.title == title }
+                            if titleMatches.count == 1 {
+                                return titleMatches[0].element.hash
+                            }
+                        }
+                        return web.lastTrackKey
+                    }()
+                    guard let resolvedHash = targetHash, !resolvedHash.isEmpty else { return nil }
+                    return PlaybackCheckpointRecord(
+                        workID: workID,
+                        trackHash: resolvedHash,
+                        trackTitle: web.lastTrackTitle ?? "",
+                        position: pos,
+                        duration: dur,
+                        queueIndex: 0,
+                        updatedAt: playedAt
+                    )
+                },
+                present: { checkpoint in
+                    guard checkpoint.updatedAt < restoreCheckEntryDate else { return false }
+                    guard let index = vm.audioTracks.firstIndex(where: { $0.hash == checkpoint.trackHash }),
+                          passRestoreGates(checkpoint: checkpoint, index: index) else { return false }
+                    return presentResumeFloatingPanel(checkpoint: checkpoint, scopeKey: promptScopeKey)
+                }
+            )
+            return
+        }
+        guard canPresentResumePrompt else {
             // 记录因会话活跃跳过的检查及关联作品 ID。
-            if displayWork.sourceMount == nil, player.isPlaybackSessionActive {
+            if player.isPlaybackSessionActive {
                 restoreCheckDeferredForActiveSession = true
                 restoreDeferredPlayingWorkID = player.currentTrack?.workId
             }
             return
         }
+        let targetScopeKey = effectivePersistenceScopeKey
+        let usesCrossSiteLookup = player.hasBoundMountedStorageScope
+            && AudioPlayerService.normalizedScopeToken(targetScopeKey) != player.mountedStorageScopeToken
+        guard usesCrossSiteLookup || checkpointStore != nil else { return }
+        let store = checkpointStore
         restoreCheckDeferredForActiveSession = false
         restoreDeferredPlayingWorkID = nil
         let workID = displayWork.id
+        let promptScopeKey = AudioPlayerService.normalizedScopeToken(targetScopeKey)
         await resumeCoordinator.requestPrompt(
+            scopeKey: promptScopeKey,
             workID: workID,
             isEligible: { canPresentResumePrompt && displayWork.id == workID },
-            fetchCheckpoint: { await store.fetchLatest(workID: workID) },
+            fetchCheckpoint: {
+                if usesCrossSiteLookup {
+                    return await player.fetchLatestCheckpoint(workID: workID, forScopeKey: targetScopeKey)
+                }
+                return await store?.fetchLatest(workID: workID)
+            },
             present: { checkpoint in
                 // 仅对进入页面前的历史断点展示提示。
                 guard checkpoint.updatedAt < restoreCheckEntryDate else { return false }
                 guard let index = vm.audioTracks.firstIndex(where: { $0.hash == checkpoint.trackHash }),
                       passRestoreGates(checkpoint: checkpoint, index: index) else { return false }
-                return presentResumeFloatingPanel(checkpoint: checkpoint)
+                return presentResumeFloatingPanel(checkpoint: checkpoint, scopeKey: promptScopeKey)
             }
         )
     }
@@ -1058,7 +1427,7 @@ struct WorkDetailView: View {
         resumePresentationID = nil
     }
 
-    private func presentResumeFloatingPanel(checkpoint: PlaybackCheckpointRecord) -> Bool {
+    private func presentResumeFloatingPanel(checkpoint: PlaybackCheckpointRecord, scopeKey: String = "") -> Bool {
         guard canPresentResumePrompt, !Task.isCancelled,
               let resumeQueue = vm.resumePlaybackQueue(trackHash: checkpoint.trackHash,
                                                        formatOrder: audioFormatOrder) else { return false }
@@ -1091,7 +1460,7 @@ struct WorkDetailView: View {
                         presentFilePlaybackError()
                         return
                     }
-                    resumeCoordinator.markHandled(workID: workID, trackHash: trackHash, position: 0)
+                    resumeCoordinator.markHandled(scopeKey: scopeKey, workID: workID, trackHash: trackHash, position: 0)
                     player.cacheWork(displayWork)
                     player.playQueue(restartTracks, from: 0)
                 },
@@ -1216,9 +1585,9 @@ struct ResumeFloatingPanel: View {
     @ViewBuilder
     private var coverSection: some View {
         let mainCover = coverURL(type: "main")
-        let isTransitioningArtwork = playerDetailArtwork.map {
+        let isTransitioningArtwork = coverReloadToken == 0 && (playerDetailArtwork.map {
             $0.workID == displayWork.id && $0.url == mainCover
-        } ?? false
+        } ?? false)
         Group {
             if let artwork = playerDetailArtwork, isTransitioningArtwork {
                 PlayerDetailArtworkHost(endpoint: artwork.destination, workID: displayWork.id,
@@ -1226,7 +1595,9 @@ struct ResumeFloatingPanel: View {
                                         backgroundColor: .secondarySystemBackground) {
                     WorkArtworkImage(url: artwork.url, isExternal: displayWork.sourceMount != nil,
                                 fallbackSourceMount: displayWork.sourceMount,
-                                initialImage: RemoteImageSeed(url: artwork.url, image: artwork.image))
+                                isSourceRemoved: isExternalWorkRemoved,
+                                initialImage: RemoteImageSeed(url: artwork.url, image: artwork.image),
+                                reloadToken: coverReloadToken)
                 }
                 .aspectRatio(4.0 / 3.0, contentMode: .fit)
             } else if isRichExternalProvider {
@@ -1238,7 +1609,9 @@ struct ResumeFloatingPanel: View {
                         .aspectRatio(4.0 / 3.0, contentMode: .fit)
                         .overlay {
                             WorkArtworkImage(url: mainCover, isExternal: displayWork.sourceMount != nil,
-                                             fallbackSourceMount: displayWork.sourceMount)
+                                             fallbackSourceMount: displayWork.sourceMount,
+                                             isSourceRemoved: isExternalWorkRemoved,
+                                             reloadToken: coverReloadToken)
                         }
                 }
             } else if displayWork.isLocalImported {
@@ -1251,7 +1624,8 @@ struct ResumeFloatingPanel: View {
                         .overlay {
                             WorkArtworkImage(url: mainCover, isExternal: false,
                                              fallbackSourceMount: nil,
-                                             fallbackImage: ExternalFallbackArtwork.image(for: displayWork))
+                                             fallbackImage: ExternalFallbackArtwork.image(for: displayWork),
+                                             reloadToken: coverReloadToken)
                         }
                 }
             } else {
@@ -1259,7 +1633,9 @@ struct ResumeFloatingPanel: View {
                     .aspectRatio(4.0 / 3.0, contentMode: .fit)
                     .overlay {
                         WorkArtworkImage(url: mainCover, isExternal: displayWork.sourceMount != nil,
-                                         fallbackSourceMount: displayWork.sourceMount)
+                                         fallbackSourceMount: displayWork.sourceMount,
+                                         isSourceRemoved: isExternalWorkRemoved,
+                                         reloadToken: coverReloadToken)
                     }
             }
         }
@@ -1272,12 +1648,14 @@ struct ResumeFloatingPanel: View {
 
     private var contentSection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if hasVisibleMetadata {
+            if !suppressesCatalogDecorations, hasVisibleMetadata {
                 metadataSection
                     .padding(.bottom, 12)
             }
-            tagsSection
-            externalGenresSection
+            if !suppressesCatalogDecorations {
+                tagsSection
+                externalGenresSection
+            }
             if (displayWork.sourceMount != nil || isSelfHostedFileTreeOnlyMode) && !vm.tracks.isEmpty {
                 Divider()
                     .opacity(0.45)
@@ -1289,7 +1667,9 @@ struct ResumeFloatingPanel: View {
                 .padding(.top, (displayWork.sourceMount == nil && !isSelfHostedFileTreeOnlyMode) ? 24 : 8)
             sourceAudioChaptersSection
             seriesTimelineSection
+                .environment(\.isDetachedCrossSiteOrigin, isCrossSiteDetachedSession)
             relatedWorksSection
+                .environment(\.isDetachedCrossSiteOrigin, isCrossSiteDetachedSession)
                 .padding(.top, 4)
         }
         .padding(.top, 14)
@@ -1341,30 +1721,44 @@ struct ResumeFloatingPanel: View {
                 externalCreatorsSection(metadata)
             }
 
-            // 收藏、进度、评价仅属于 asmr.one 账户；外部音源与本地导入作品均不加载也不提供入口。
-            if allowsAsmrAccountReads {
+            // 收藏、进度、评价：主站与编目自建按来源路由走对应站点的账户服务，外源网页作品直落本机外源账本。
+            if showsOriginCloudAccountSection {
                 personalActionBar
 
-                if let err = library.toggleErrors[displayWork.id] {
+                if let err = effectiveFavouriteError {
                     Text(err)
                         .font(.caption)
                         .foregroundStyle(NeiroTheme.dangerText)
                 }
 
                 reviewCompactCard
+            } else if allowsLocalExternalActionBar {
+                externalPersonalActionBar
             }
         }
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var effectiveFavouriteError: String? {
+        if usesDetachedOriginAccount { return detachedAccountController?.favouriteError }
+        return library.toggleErrors[displayWork.id]
+    }
 
     private func handleFavouriteTap(workID: Int) {
+        if usesDetachedOriginAccount, let detached = detachedAccountController {
+            if detached.isOriginAuthenticated(auth: auth) {
+                Task { await detached.toggleFavourite(workID: workID, api: api, auth: auth) }
+            } else if !detached.isVerifyingOrigin(auth: auth) {
+                showLoginPrompt = true
+            }
+            return
+        }
         if auth.isCloudAuthenticated {
             Task { await library.toggleFavourite(workID: workID) }
             return
         }
-        if auth.isSelfHostedCloudSession {
+        if isSelfHostedEffectiveSession {
             showLoginPrompt = true
             return
         }
@@ -1385,8 +1779,14 @@ struct ResumeFloatingPanel: View {
     /// VoiceOver 收藏状态，与加载/写入/错误状态保持一致。
     private func favouriteAccessibilityValue(isFav: Bool) -> String {
         let workID = displayWork.id
-        if !auth.isCloudAuthenticated {
-            return auth.isVerifyingCloudSession ? "验证中" : "未登录"
+        if !isEffectiveOriginAuthenticated {
+            return isEffectiveOriginVerifying ? "验证中" : "未登录"
+        }
+        if usesDetachedOriginAccount, let detached = detachedAccountController {
+            if detached.favouriteLoading { return "加载中" }
+            if detached.favouriteInFlight { return "更新中" }
+            if detached.favouriteError != nil { return "操作失败，可重试" }
+            return isFav ? "已收藏" : "未收藏"
         }
         if library.membershipLoading.contains(workID) { return "加载中" }
         if library.toggleInFlight.contains(workID) { return "更新中" }
@@ -1407,11 +1807,19 @@ struct ResumeFloatingPanel: View {
 
     private var favouriteActionButton: some View {
         let workID = displayWork.id
-        let isFav = library.isFavourite(workID: workID) ?? false
-        let inFlight = library.toggleInFlight.contains(workID)
-        let loading = library.membershipLoading.contains(workID)
-        let canTap = !auth.isVerifyingCloudSession
-        let disabled = !canTap || (auth.isCloudAuthenticated && (inFlight || loading))
+        let isFav: Bool = if usesDetachedOriginAccount, let detached = detachedAccountController {
+            detached.isFavourite ?? false
+        } else {
+            library.isFavourite(workID: workID) ?? false
+        }
+        let inFlight: Bool = usesDetachedOriginAccount
+            ? (detachedAccountController?.favouriteInFlight ?? false)
+            : library.toggleInFlight.contains(workID)
+        let loading: Bool = usesDetachedOriginAccount
+            ? (detachedAccountController?.favouriteLoading ?? false)
+            : library.membershipLoading.contains(workID)
+        let canTap = !isEffectiveOriginVerifying
+        let disabled = !canTap || (isEffectiveOriginAuthenticated && (inFlight || loading))
         return Button {
             handleFavouriteTap(workID: workID)
         } label: {
@@ -1419,7 +1827,7 @@ struct ResumeFloatingPanel: View {
                 icon: isFav ? "heart.fill" : "heart",
                 text: isFav ? "已收藏" : "收藏",
                 tinted: isFav,
-                progress: (loading && auth.isCloudAuthenticated))
+                progress: (loading && isEffectiveOriginAuthenticated))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -1431,15 +1839,24 @@ struct ResumeFloatingPanel: View {
     @ViewBuilder
     private var statusActionButton: some View {
         let workID = displayWork.id
-        let snap = review.snapshot(for: workID)
+        let snap: ReviewSnapshot? = usesDetachedOriginAccount
+            ? detachedAccountController?.reviewSnapshot
+            : review.snapshot(for: workID)
         let current = snap?.progress
         let completeness = snap?.completeness
         // 仅关注进度自身写入，避免编辑评语或打分时误触「更新中」。
-        let writing = review.progressWritingWorks.contains(workID)
+        let writing: Bool = usesDetachedOriginAccount
+            ? (detachedAccountController?.progressWriting ?? false)
+            : review.progressWritingWorks.contains(workID)
         // 加载指示仅依赖在途请求；加载失败后草稿可能仍不完整，不能据此持续显示加载状态。
-        let loading = review.loadingWorks.contains(workID)
-        if !auth.isCloudAuthenticated {
-            if auth.isVerifyingCloudSession {
+        let loading: Bool = usesDetachedOriginAccount
+            ? (detachedAccountController?.reviewLoading ?? false)
+            : review.loadingWorks.contains(workID)
+        let hasError: Bool = usesDetachedOriginAccount
+            ? (detachedAccountController?.reviewError != nil)
+            : (review.errors[workID] != nil)
+        if !isEffectiveOriginAuthenticated {
+            if isEffectiveOriginVerifying {
                 actionButtonLabel(icon: "circle.dashed", text: "验证中", tinted: false)
                     .accessibilityLabel("作品状态")
                     .accessibilityValue("验证中")
@@ -1470,10 +1887,14 @@ struct ResumeFloatingPanel: View {
             progressMenu(workID: workID, current: current)
                 .accessibilityLabel("作品状态")
                 .accessibilityValue(progressAccessibilityValue(current: current, completeness: completeness))
-        } else if review.errors[workID] != nil {
+        } else if hasError {
             // 失败反馈收口在状态按钮本身，不在评价区下方额外堆叠错误提示。
             Button {
-                Task { await review.retryCompleteReview(for: workID) }
+                if usesDetachedOriginAccount, let detached = detachedAccountController {
+                    Task { await detached.retryCompleteReview(workID: workID, api: api, auth: auth) }
+                } else {
+                    Task { await review.retryCompleteReview(for: workID) }
+                }
             } label: {
                 actionButtonLabel(icon: "arrow.clockwise", text: "状态失败", tinted: false)
             }
@@ -1483,7 +1904,11 @@ struct ResumeFloatingPanel: View {
         } else {
             // 草稿不完整时只允许重试加载，不能写入进度。
             Button {
-                Task { await review.ensureCompleteReview(for: workID) }
+                if usesDetachedOriginAccount, let detached = detachedAccountController {
+                    Task { await detached.ensureCompleteReview(workID: workID, api: api, auth: auth) }
+                } else {
+                    Task { await review.ensureCompleteReview(for: workID) }
+                }
             } label: {
                 actionButtonLabel(icon: "arrow.clockwise", text: "加载状态", tinted: false)
             }
@@ -1496,12 +1921,27 @@ struct ResumeFloatingPanel: View {
     /// 展示作品是否已加入非系统播放列表，避免把收藏与进度列表计入加入状态。
     private var playlistActionButton: some View {
         let workID = displayWork.id
-        let canTap = !auth.isVerifyingCloudSession
-        let joinedCount = playlistMembership.nonSystemMembershipCount(workID: workID)
+        let canTap = !isEffectiveOriginVerifying
+        let joinedCount: Int = usesDetachedOriginAccount
+            ? (detachedAccountController?.nonSystemPlaylistCount ?? 0)
+            : playlistMembership.nonSystemMembershipCount(workID: workID)
         let labelText: LocalizedStringKey = joinedCount > 0 ? "已加入" : "列表"
         return Button {
-            if auth.isCloudAuthenticated {
-                floatingPanel.presentSheet(AddToPlaylistSheet(workID: displayWork.id), detents: [.medium, .large])
+            if isEffectiveOriginAuthenticated {
+                if usesDetachedOriginAccount, let detached = detachedAccountController {
+                    floatingPanel.presentSheet(
+                        AddToPlaylistSheet(
+                            workID: displayWork.id,
+                            originRoute: detached.liveOriginRoute,
+                            onDetachedMembershipChanged: { count in
+                                detached.updatePlaylistMembershipCount(count)
+                            }
+                        ),
+                        detents: [.medium, .large]
+                    )
+                } else {
+                    floatingPanel.presentSheet(AddToPlaylistSheet(workID: displayWork.id), detents: [.medium, .large])
+                }
             } else if canTap {
                 showLoginPrompt = true
             }
@@ -1514,7 +1954,80 @@ struct ResumeFloatingPanel: View {
         .buttonStyle(.plain)
         .disabled(!canTap)
         .accessibilityLabel("加入播放列表")
-        .accessibilityValue(auth.isCloudAuthenticated ? (joinedCount > 0 ? "已加入 \(joinedCount) 个列表" : "可添加") : "未登录")
+        .accessibilityValue(isEffectiveOriginAuthenticated ? (joinedCount > 0 ? "已加入 \(joinedCount) 个列表" : "可添加") : "未登录")
+    }
+
+    @ViewBuilder
+    private var externalPersonalActionBar: some View {
+        if let mount = displayWork.sourceMount {
+            let store = ExternalPersonalLibraryStore.shared
+            let isFav = store.isWebWorkFavourite(displayWork)
+            let progress = store.webWorkProgress(displayWork)
+            let entryKey = LocalPersonalPlaylistEntry(
+                kind: .webWork(identityKey: mount.identityKey),
+                addedAt: Date()
+            ).stableKey
+            let joinedCount = store.playlistMembershipCount(for: entryKey, scope: .external)
+            HStack(spacing: 0) {
+                Button {
+                    store.toggleWebWorkFavourite(displayWork)
+                    NeiroHaptics.impact(.light)
+                } label: {
+                    actionButtonLabel(
+                        icon: isFav ? "heart.fill" : "heart",
+                        text: isFav ? "已收藏" : "收藏",
+                        tinted: isFav
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Divider().frame(height: 28)
+
+                NeiroCompactMenu {
+                    ForEach(ReviewProgress.allCases) { p in
+                        NeiroMenuButton(p.localizedKey, systemImage: p.iconName, isSelected: progress == p) {
+                            store.setWebWorkProgress(p, for: displayWork)
+                            NeiroHaptics.notification(.success)
+                        }
+                    }
+                    if progress != nil {
+                        NeiroMenuButton("清除", systemImage: "xmark.circle", role: .destructive) {
+                            store.setWebWorkProgress(nil, for: displayWork)
+                            NeiroHaptics.impact(.light)
+                        }
+                    }
+                } label: {
+                    actionButtonLabel(
+                        icon: progress?.iconName ?? "circle.dashed",
+                        text: progress?.localizedKey ?? "标记",
+                        tinted: progress != nil
+                    )
+                }
+
+                Divider().frame(height: 28)
+
+                Button {
+                    floatingPanel.presentSheet(
+                        LocalPersonalAddToPlaylistSheet(
+                            scope: .external,
+                            entryKind: .webWork(identityKey: mount.identityKey),
+                            ensurePersistedRecord: {
+                                store.ensureWebWorkPersisted(displayWork)
+                            }
+                        ),
+                        detents: [.medium, .large]
+                    )
+                } label: {
+                    actionButtonLabel(
+                        icon: joinedCount > 0 ? "rectangle.stack.fill" : "rectangle.stack",
+                        text: joinedCount > 0 ? "已加入" : "列表",
+                        tinted: joinedCount > 0
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(minHeight: 44)
+        }
     }
 
     // MARK: - 个人评价
@@ -1522,11 +2035,19 @@ struct ResumeFloatingPanel: View {
     /// 展示可编辑评分与评论，评分写入保留快照中的评论和进度。
     private var reviewCompactCard: some View {
         let workID = displayWork.id
-        let snap = review.snapshot(for: workID)
-        let writingReview = review.reviewWritingWorks.contains(workID)
-        let writingAny = review.writingWorks.contains(workID)
-        let loading = review.loadingWorks.contains(workID)
-        let canRate = auth.isCloudAuthenticated && snap?.completeness == .complete && !writingAny && !loading
+        let snap = usesDetachedOriginAccount
+            ? detachedAccountController?.reviewSnapshot
+            : review.snapshot(for: workID)
+        let writingReview = usesDetachedOriginAccount
+            ? (detachedAccountController?.reviewWriting ?? false)
+            : review.reviewWritingWorks.contains(workID)
+        let writingAny = usesDetachedOriginAccount
+            ? (detachedAccountController?.isWritingAnyReview ?? false)
+            : review.writingWorks.contains(workID)
+        let loading = usesDetachedOriginAccount
+            ? (detachedAccountController?.reviewLoading ?? false)
+            : review.loadingWorks.contains(workID)
+        let canRate = isEffectiveOriginAuthenticated && snap?.completeness == .complete && !writingAny && !loading
         return VStack(alignment: .leading, spacing: 4) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .center, spacing: 6) {
@@ -1565,7 +2086,20 @@ struct ResumeFloatingPanel: View {
 
     /// 保存评分时保留完整草稿的评论与进度，失败回滚由服务处理。
     private func quickRate(workID: Int, snap: ReviewSnapshot?, newRating: Int) {
-        guard auth.isCloudAuthenticated, snap?.completeness == .complete else { return }
+        guard isEffectiveOriginAuthenticated, snap?.completeness == .complete else { return }
+        if usesDetachedOriginAccount, let detached = detachedAccountController {
+            Task {
+                _ = await detached.saveReview(
+                    workID: workID,
+                    rating: newRating,
+                    reviewText: snap?.reviewText ?? "",
+                    progress: snap?.progress,
+                    api: api,
+                    auth: auth
+                )
+            }
+            return
+        }
         Task {
             _ = await review.saveReview(
                 workID: workID,
@@ -1578,8 +2112,8 @@ struct ResumeFloatingPanel: View {
 
     @ViewBuilder
     private func reviewEditButton(workID: Int, snap: ReviewSnapshot?, writing: Bool, loading: Bool) -> some View {
-        if !auth.isCloudAuthenticated {
-            if auth.isVerifyingCloudSession {
+        if !isEffectiveOriginAuthenticated {
+            if isEffectiveOriginVerifying {
                 EmptyView()
             } else {
                 Button {
@@ -1602,7 +2136,11 @@ struct ResumeFloatingPanel: View {
             } content: {
                 Button {
                     floatingPanel.presentSheet(
-                        ReviewEditView(workID: displayWork.id, workTitle: displayWork.title),
+                        ReviewEditView(
+                            workID: displayWork.id,
+                            workTitle: displayWork.title,
+                            detachedController: usesDetachedOriginAccount ? detachedAccountController : nil
+                        ),
                         detents: [.height(215)]
                     )
                 } label: {
@@ -1632,10 +2170,21 @@ struct ResumeFloatingPanel: View {
         defer { isComputingTasteMatch = false }
         let targetWork = displayWork
         let store = persistenceStore
+        let isDetached = isCrossSiteDetachedSession
+        let detachedScopeKey = originStorageAccountKey
         // 参照时刻取一次并在本次计算内复用，避免衰减系数在多次调用间漂移。
         let reference = Date()
         let computeTask = Task.detached(priority: .utility) { () -> TasteMatchScore? in
-            let sessions = await store?.fetchRecentSessions(limit: 1000) ?? []
+            let sessions: [ListeningSessionRecord]
+            let preloadedMetadataByID: [Int: WorkTasteMetadata]?
+            if isDetached {
+                let loaded = await OriginScopedTasteDataLoader.load(scopeKey: detachedScopeKey, limit: 1000)
+                sessions = loaded.sessions
+                preloadedMetadataByID = loaded.metadataByID
+            } else {
+                sessions = await store?.fetchRecentSessions(limit: 1000) ?? []
+                preloadedMetadataByID = nil
+            }
             guard !Task.isCancelled else { return nil }
             let weights = TasteProfileScore.weightedSecondsByWork(
                 sessions: sessions,
@@ -1645,8 +2194,13 @@ struct ResumeFloatingPanel: View {
             let activeDays = TasteProfileScore.activeDaysByWork(sessions: sessions)
             guard !Task.isCancelled else { return nil }
             let workIDs = Set(weights.keys)
-            let metadata = await MainActor.run {
-                WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: workIDs)
+            let metadata: [WorkTasteMetadata]
+            if let preloadedMetadataByID {
+                metadata = workIDs.compactMap { preloadedMetadataByID[$0] }
+            } else {
+                metadata = await MainActor.run {
+                    WorkMetadataSnapshotStore.shared.metadata(forWorkIDs: workIDs)
+                }
             }
             guard !Task.isCancelled else { return nil }
             let circleScores = TasteProfileScore.circleScores(
@@ -1957,7 +2511,7 @@ struct ResumeFloatingPanel: View {
         }
         if let url = dlURL {
             Link(destination: url) {
-                Text("DLsite")
+                Text(url.host?.contains("dmm.co.jp") == true ? "DMM" : "DLsite")
                     .foregroundStyle(NeiroTheme.accentText)
             }
             if ageGroup != nil { metaSeparator }
@@ -2009,6 +2563,7 @@ struct ResumeFloatingPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             RichExternalMetadataSkeleton(
                 showsLanguageSlots: providerID == ExternalSourceID.jasmrProvider,
+                showsPersonalActionBar: allowsLocalExternalActionBar,
                 titleLineCount: titleLines
             )
 
@@ -2377,15 +2932,15 @@ struct ResumeFloatingPanel: View {
                 } else {
                     EmptyView()
                 }
-            } else if !allowsAsmrAccountReads {
-                // 外部音源没有 asmr.one 标签体系，且提标签入口是账户写操作，整体不展示。
+            } else if !supportsOriginCloudAccountBar {
+                // 外部音源与自建无编号纯目录没有 asmr.one 标签体系，整体不展示。
                 EmptyView()
             } else if !visible.isEmpty {
                 FlowLayout(spacing: 8) {
                     ForEach(visible) { tag in
                         detailTagChip(tag)
                     }
-                    if !auth.isSelfHostedCloudSession {
+                    if !isSelfHostedEffectiveSession && !isCrossSiteDetachedSession {
                         addTagButton
                     }
                 }
@@ -2406,7 +2961,7 @@ struct ResumeFloatingPanel: View {
                     }
                 }
                 .padding(.horizontal, 20)
-            } else if !auth.isSelfHostedCloudSession {
+            } else if !isSelfHostedEffectiveSession && !isCrossSiteDetachedSession {
                 HStack {
                     addTagButton
                     Spacer(minLength: 0)
@@ -2527,7 +3082,7 @@ struct ResumeFloatingPanel: View {
     /// 添加标签入口与标签行共享尺寸，避免扩大命中区挤高流式布局。
     private var addTagButton: some View {
         Button {
-            if auth.isSelfHostedCloudSession {
+            if isSelfHostedEffectiveSession {
                 guard auth.isCloudAuthenticated else {
                     showLoginPrompt = true
                     return
@@ -2536,7 +3091,7 @@ struct ResumeFloatingPanel: View {
                     AddTagsToWorkView(
                         workID: displayWork.id,
                         workSnapshot: displayWork,
-                        accountKey: auth.effectiveCloudSessionKey ?? "selfhosted",
+                        accountKey: originStorageAccountKey ?? auth.effectiveCloudSessionKey ?? "selfhosted",
                         api: api
                     ),
                     detents: [.medium, .large]
@@ -2606,30 +3161,158 @@ struct ResumeFloatingPanel: View {
         }
     }
 
+    private var crossSiteSearchRJCode: String? {
+        let settings = externalSourcesSettings ?? .shared
+        guard HomeRJSearchCoordinator.shouldAggregateOfficialHome(
+            settings: settings,
+            isSelfHosted: isSelfHostedEffectiveSession
+        ) else { return nil }
+        return HomeRJSearchCoordinator.strictRJQuery(displayWork.displayId)
+            ?? HomeRJSearchCoordinator.strictRJQuery(displayWork.sourceId ?? "")
+    }
+
+    private var unindexedWorkStateView: some View {
+        let crossSiteRJ = crossSiteSearchRJCode
+        let dlsiteURL = detailDLSiteURL
+        let messageKey: LocalizedStringKey = if crossSiteRJ != nil {
+            "当前音源暂未收录该作品，可跨站检索或前往 DLsite 查看"
+        } else if dlsiteURL != nil {
+            "当前音源暂未收录该作品，可重新检查或前往 DLsite 查看"
+        } else {
+            "当前音源暂未收录该作品，可重新检查"
+        }
+        return VStack(spacing: 16) {
+            Image(systemName: "doc.text.magnifyingglass")
+                .symbolVariant(.none)
+                .font(.system(size: 46, weight: .light))
+                .foregroundStyle(NeiroTheme.textTertiary)
+
+            VStack(spacing: 8) {
+                Text("暂未收录")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(NeiroTheme.textPrimary)
+
+                Text(messageKey)
+                    .font(.subheadline)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 28)
+            }
+
+            VStack(spacing: 10) {
+                if let crossSiteRJ {
+                    Button {
+                        showSimilarList = false
+                        showCircleList = false
+                        showVoiceActorList = false
+                        selectedTag = nil
+                        selectedVa = nil
+                        selectedCircle = nil
+                        selectedAge = nil
+                        NotificationCenter.default.post(name: .searchRJCode, object: crossSiteRJ)
+                    } label: {
+                        Label("跨站检索", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(CompactPrimaryActionStyle())
+                }
+
+                HStack(spacing: 24) {
+                    Button {
+                        refreshDetail()
+                    } label: {
+                        Label("重新检查", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(NeiroTextActionStyle())
+
+                    if let dlsiteURL {
+                        Button {
+                            UIApplication.shared.open(dlsiteURL)
+                        } label: {
+                            Label("在 DLsite 查看", systemImage: "safari")
+                        }
+                        .buttonStyle(NeiroTextActionStyle())
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .padding(.top, 72)
+        .padding(.bottom, 48)
+    }
+
+    private var stubFullPageLoadErrorView: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.exclamationmark")
+                .symbolVariant(.none)
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(NeiroTheme.textTertiary)
+
+            Text("加载失败")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(NeiroTheme.textPrimary)
+
+            if let error = vm.error {
+                Text(error)
+                    .font(.subheadline)
+                    .foregroundStyle(NeiroTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 28)
+            }
+
+            Button("重试") {
+                refreshDetail()
+            }
+            .buttonStyle(NeiroTextActionStyle())
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .padding(.top, 72)
+        .padding(.bottom, 48)
+    }
+
     private var fileBrowserSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if displayWork.sourceMount != nil, let error = vm.error {
+            if let error = vm.error, vm.tracks.isEmpty || displayWork.sourceMount != nil {
                 if vm.browserVerificationURL != nil {
-                    VStack(spacing: 14) {
-                        Image(systemName: "lock.shield")
-                            .font(.system(size: 36, weight: .regular))
-                            .foregroundStyle(NeiroTheme.textSecondary)
-                        Text("需要网站验证")
-                            .font(.headline)
-                            .foregroundStyle(NeiroTheme.textPrimary)
-                        Text("完成网页验证后，即可重新加载此作品。")
+                    HStack(spacing: 12) {
+                        Text("需要验证后加载音频文件")
                             .font(.subheadline)
                             .foregroundStyle(NeiroTheme.textSecondary)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: 280)
-                        Button("打开验证") { showsSourceVerification = true }
-                            .buttonStyle(CompactPrimaryActionStyle())
-                            .padding(.top, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("验证") { showsSourceVerification = true }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(NeiroTheme.accentCrimson, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 36)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .neiroCardSurface(cornerRadius: 12)
+                } else if isExternalWorkRemoved, let mount = displayWork.sourceMount {
+                    HStack(spacing: 12) {
+                        Text("原站点已移除此作品")
+                            .font(.subheadline)
+                            .foregroundStyle(NeiroTheme.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("移除记录") {
+                            ExternalPersonalLibraryStore.shared.removeWebWork(identityKey: mount.identityKey)
+                            dismiss()
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(NeiroTheme.destructiveAccent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .neiroCardSurface(cornerRadius: 12)
                 } else {
                     VStack(spacing: 14) {
                         Image(systemName: "exclamationmark.triangle")
@@ -2671,7 +3354,8 @@ struct ResumeFloatingPanel: View {
                         },
                         onPlay: { node, path in playFromTreeNode(node, at: path) },
                         onPlayVideoAudioOnly: { node, _ in
-                            playVideoAudioOnly(node: node, seekTo: nil, expandFullScreen: false)
+                            let resumePos = fileTreeMarkingContext?.statusSummary(for: node).resumePosition
+                            playVideoAudioOnly(node: node, seekTo: resumePos, expandFullScreen: false)
                         },
                         onOpenFile: { node in selectedFile = node },
                         // 目录型来源的子目录按需展开，避免一次拉取整棵树。
@@ -2711,7 +3395,8 @@ struct ResumeFloatingPanel: View {
                                 self.cacheResultIsError = false
                             }
                         },
-                        listenedTrackHashes: listenedTrackHashes
+                        listenedTrackHashes: listenedTrackHashes,
+                        trackMarkingContext: fileTreeMarkingContext
                     )
                     .padding(.vertical, 4)
                     .task(id: cacheReconcileTaskKey) {
@@ -2760,8 +3445,8 @@ struct ResumeFloatingPanel: View {
     @ViewBuilder
     private var relatedWorksSection: some View {
         let workID = displayWork.id
-        let sst = similarWorks.state(for: workID)
-        let cst = creatorWorks.state(for: workID)
+        let sst = effectiveSimilarWorks.state(for: workID)
+        let cst = effectiveCreatorWorks.state(for: workID)
         let circlePreviewWorks = cst.circle.firstPageWorks
         let circleURLs = RelatedWorksPresenter.coverURLs(
             for: circlePreviewWorks,
@@ -2785,7 +3470,7 @@ struct ResumeFloatingPanel: View {
                 favouriteLabel: similarFavouriteLabel,
                 onMore: { showSimilarList = true },
                 onRetry: {
-                    Task { await similarWorks.loadFirst(workID: workID, excludeWorkID: workID) }
+                    Task { await effectiveSimilarWorks.loadFirst(workID: workID, excludeWorkID: workID) }
                 }
             )
         }
@@ -2818,7 +3503,7 @@ struct ResumeFloatingPanel: View {
                 ),
                 totalCount: RelatedWorksPresenter.voiceActorTotalCount(in: cst),
                 hasMore: RelatedWorksPresenter.vaHasMore(
-                    mergedCount: cst.vaMerged.count, canLoadMore: creatorWorks.hasMoreVoiceActorWorks(workID)
+                    mergedCount: cst.vaMerged.count, canLoadMore: effectiveCreatorWorks.hasMoreVoiceActorWorks(workID)
                 ),
                 onTap: { selectedRelatedWork = $0 },
                 onContextAction: similarContextRouter.handle,
@@ -2850,8 +3535,8 @@ struct ResumeFloatingPanel: View {
     private var seriesCandidateWorks: [Work] {
         guard allowsRelatedWorks, relatedDisplay.showSeriesTimeline,
               let circleID = displayWork.circleId, circleID > 0 else { return [] }
-        let catalog = creatorWorks.circleCatalog(for: circleID)
-        return catalog.isComplete ? catalog.works : creatorWorks.state(for: displayWork.id).circle.works
+        let catalog = effectiveCreatorWorks.circleCatalog(for: circleID)
+        return catalog.isComplete ? catalog.works : effectiveCreatorWorks.state(for: displayWork.id).circle.works
     }
 
     private var seriesTimelineExtractionKey: SeriesTimelineExtractionKey {
@@ -2862,8 +3547,8 @@ struct ResumeFloatingPanel: View {
                 circleID: 0, isCatalogComplete: false, candidateIDs: []
             )
         }
-        let catalog = creatorWorks.circleCatalog(for: circleID)
-        let works = catalog.isComplete ? catalog.works : creatorWorks.state(for: displayWork.id).circle.works
+        let catalog = effectiveCreatorWorks.circleCatalog(for: circleID)
+        let works = catalog.isComplete ? catalog.works : effectiveCreatorWorks.state(for: displayWork.id).circle.works
         return SeriesTimelineExtractionKey(
             enabled: true,
             workID: displayWork.id,
@@ -2916,13 +3601,13 @@ struct ResumeFloatingPanel: View {
         guard allowsCreatorWorks, showCircle || showVA else { return }
         let circleId = showCircle ? effectiveCreatorCircleID : nil
         let vas = showVA ? effectiveCreatorVAs : []
-        await creatorWorks.load(workID: workID, circleId: circleId, vas: vas, excludeWorkID: workID)
+        await effectiveCreatorWorks.load(workID: workID, circleId: circleId, vas: vas, excludeWorkID: workID)
     }
 
 
     private var similarRelatedSheet: some View {
         let workID = displayWork.id
-        let sst = similarWorks.state(for: workID)
+        let sst = effectiveSimilarWorks.state(for: workID)
         return RelatedWorksListView(
             title: "相似作品",
             works: sst.works,
@@ -2933,28 +3618,30 @@ struct ResumeFloatingPanel: View {
                 totalPages: sst.totalPages,
                 pageSize: sst.pageSize,
                 onPageChange: { p in
-                    Task { await similarWorks.goToPage(workID: workID, page: p, excludeWorkID: workID) }
+                    Task { await effectiveSimilarWorks.goToPage(workID: workID, page: p, excludeWorkID: workID) }
                 },
                 onPageSizeChange: { ps in
-                    Task { await similarWorks.changePageSize(workID: workID, size: ps, excludeWorkID: workID) }
+                    Task { await effectiveSimilarWorks.changePageSize(workID: workID, size: ps, excludeWorkID: workID) }
                 }
             ),
             filterConfiguration: .local(totalCount: sst.totalCount),
             onRetry: {
-                Task { await similarWorks.loadFirst(workID: workID, excludeWorkID: workID) }
+                Task { await effectiveSimilarWorks.loadFirst(workID: workID, excludeWorkID: workID) }
             },
             onTapWork: nil,
-            destination: { AnyView(WorkDetailView(work: $0, api: api)) },
+            destination: { AnyView(WorkDetailView(work: $0, api: api, originRoute: originRoute)) },
             onContextAction: { work, action, panel, loginBinding in
                 relatedRouter(panel: panel, onLogin: { loginBinding.wrappedValue = true }).handle(work, action)
             },
             favouriteLabel: similarFavouriteLabel
         )
+        .environment(\.sourceRequestContext, detailSourceRequestContext)
+        .environment(\.isDetachedCrossSiteOrigin, isCrossSiteDetachedSession)
     }
 
     private var circleRelatedSheet: some View {
         let workID = displayWork.id
-        let cst = creatorWorks.state(for: workID)
+        let cst = effectiveCreatorWorks.state(for: workID)
         return RelatedWorksListView(
             title: "社团作品",
             works: cst.circle.works,
@@ -2971,13 +3658,13 @@ struct ResumeFloatingPanel: View {
                 pageSize: cst.circle.pageSize,
                 onPageChange: { p in
                     guard let cid = effectiveCreatorCircleID, cid > 0 else { return }
-                    Task { await creatorWorks.goToCirclePage(workID: workID, circleId: cid,
-                                                              page: p, excludeWorkID: workID) }
+                    Task { await effectiveCreatorWorks.goToCirclePage(workID: workID, circleId: cid,
+                                                                       page: p, excludeWorkID: workID) }
                 },
                 onPageSizeChange: { ps in
                     guard let cid = effectiveCreatorCircleID, cid > 0 else { return }
-                    Task { await creatorWorks.changeCirclePageSize(workID: workID, circleId: cid,
-                                                                   pageSize: ps, excludeWorkID: workID) }
+                    Task { await effectiveCreatorWorks.changeCirclePageSize(workID: workID, circleId: cid,
+                                                                            pageSize: ps, excludeWorkID: workID) }
                 }
             ),
             filterConfiguration: .server(
@@ -2989,7 +3676,7 @@ struct ResumeFloatingPanel: View {
                     guard let cid = effectiveCreatorCircleID, cid > 0 else { return }
                     let filter = CreatorWorksService.Filter(order: order, sort: sort, subtitle: subtitle)
                     Task {
-                        await creatorWorks.applyCircleFilter(
+                        await effectiveCreatorWorks.applyCircleFilter(
                             workID: workID,
                             circleId: cid,
                             filter: filter,
@@ -3000,17 +3687,19 @@ struct ResumeFloatingPanel: View {
             ),
             onRetry: { Task { await reloadCreator() } },
             onTapWork: nil,
-            destination: { AnyView(WorkDetailView(work: $0, api: api)) },
+            destination: { AnyView(WorkDetailView(work: $0, api: api, originRoute: originRoute)) },
             onContextAction: { work, action, panel, loginBinding in
                 relatedRouter(panel: panel, onLogin: { loginBinding.wrappedValue = true }).handle(work, action)
             },
             favouriteLabel: similarFavouriteLabel
         )
+        .environment(\.sourceRequestContext, detailSourceRequestContext)
+        .environment(\.isDetachedCrossSiteOrigin, isCrossSiteDetachedSession)
     }
 
     private var voiceActorRelatedSheet: some View {
         let workID = displayWork.id
-        let cst = creatorWorks.state(for: workID)
+        let cst = effectiveCreatorWorks.state(for: workID)
         let candidateVAs = effectiveCreatorVAs
         let sources = cst.vaOrder.compactMap { id in candidateVAs.first { $0.id == id } }
         let selectedID = sources.first { $0.id == relatedVoiceActorID }?.id ?? sources.first?.id
@@ -3029,13 +3718,13 @@ struct ResumeFloatingPanel: View {
                 pageSize: source.pageSize,
                 onPageChange: { page in
                     guard let selectedID else { return }
-                    Task { await creatorWorks.goToVoiceActorPage(workID: workID, vaId: selectedID,
-                                                                page: page, excludeWorkID: workID) }
+                    Task { await effectiveCreatorWorks.goToVoiceActorPage(workID: workID, vaId: selectedID,
+                                                                         page: page, excludeWorkID: workID) }
                 },
                 onPageSizeChange: { size in
                     guard let selectedID else { return }
-                    Task { await creatorWorks.changeVoiceActorPageSize(workID: workID, vaId: selectedID,
-                                                                      pageSize: size, excludeWorkID: workID) }
+                    Task { await effectiveCreatorWorks.changeVoiceActorPageSize(workID: workID, vaId: selectedID,
+                                                                               pageSize: size, excludeWorkID: workID) }
                 }
             ),
             filterConfiguration: .server(
@@ -3047,7 +3736,7 @@ struct ResumeFloatingPanel: View {
                     guard let selectedID else { return }
                     let filter = CreatorWorksService.Filter(order: order, sort: sort, subtitle: subtitle)
                     Task {
-                        await creatorWorks.applyVoiceActorFilter(
+                        await effectiveCreatorWorks.applyVoiceActorFilter(
                             workID: workID,
                             vaId: selectedID,
                             filter: filter,
@@ -3058,11 +3747,11 @@ struct ResumeFloatingPanel: View {
             ),
             onRetry: {
                 guard let selectedID else { return }
-                Task { await creatorWorks.goToVoiceActorPage(workID: workID, vaId: selectedID,
-                                                            page: source.currentPage, excludeWorkID: workID) }
+                Task { await effectiveCreatorWorks.goToVoiceActorPage(workID: workID, vaId: selectedID,
+                                                                     page: source.currentPage, excludeWorkID: workID) }
             },
             onTapWork: nil,
-            destination: { AnyView(WorkDetailView(work: $0, api: api)) },
+            destination: { AnyView(WorkDetailView(work: $0, api: api, originRoute: originRoute)) },
             onContextAction: { work, action, panel, loginBinding in
                 relatedRouter(panel: panel, onLogin: { loginBinding.wrappedValue = true }).handle(work, action)
             },
@@ -3071,6 +3760,8 @@ struct ResumeFloatingPanel: View {
             selectedSourceID: selectedID,
             onSourceChange: { relatedVoiceActorID = $0 }
         )
+        .environment(\.sourceRequestContext, detailSourceRequestContext)
+        .environment(\.isDetachedCrossSiteOrigin, isCrossSiteDetachedSession)
     }
 
 
@@ -3082,7 +3773,7 @@ struct ResumeFloatingPanel: View {
         if let mount = displayWork.sourceMount {
             return mount.coverURL
         }
-        return api.coverURL(workId: displayWork.id, type: type)
+        return api.coverURL(workId: displayWork.id, type: type, originRoute: originRoute)
     }
 
     /// 关联作品封面：仅当目标 `workID` 属于本地库（负数或当前本地作品自身）时走本地持久封面；
@@ -3094,7 +3785,7 @@ struct ResumeFloatingPanel: View {
         if let mount = displayWork.sourceMount {
             return mount.coverURL
         }
-        return api.coverURL(workId: workID, type: "main")
+        return api.coverURL(workId: workID, type: "main", originRoute: originRoute)
     }
 
     private var effectiveHidesSubtitles: Bool {
@@ -3103,40 +3794,58 @@ struct ResumeFloatingPanel: View {
 
     private var detailTopMenu: some View {
         NeiroCompactMenu {
-            NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath") {
-                refreshDetail()
-            }
-            NeiroMenuButton(
-                effectiveHidesSubtitles ? "显示字幕" : "隐藏字幕",
-                systemImage: effectiveHidesSubtitles ? "eye" : "captions.bubble"
-            ) {
-                subtitleVisibilityOverride = !effectiveHidesSubtitles
-            }
-            if displayWork.sourceMount == nil && !isSelfHostedFileTreeOnlyMode {
-                NeiroMenuButton("生成海报", systemImage: "photo.artframe") {
-                    showPosterExport = true
+            if showsUnindexedEmptyPage || showsStubFullPageError {
+                NeiroMenuButton("重新检查", systemImage: "arrow.2.circlepath") {
+                    refreshDetail()
                 }
-            }
-            if let canonical = detailCanonicalURL {
-                NeiroMenuButton("复制链接", systemImage: "doc.on.doc") {
-                    ClipboardFeedback.copy(canonical.absoluteString, message: "已复制链接")
+                if let code = displayWork.copyableCatalogCode {
+                    NeiroMenuButton(LocalizedStringKey(displayWork.catalogCopyTitleKey), systemImage: "number") {
+                        ClipboardFeedback.copy(code, message: displayWork.catalogCopiedToastKey)
+                    }
                 }
-            }
-            if displayWork.isLocalImported,
-               let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: displayWork.id) {
-                NeiroMenuButton("重新匹配", systemImage: "text.magnifyingglass") {
-                    presentLocalRematchPanel(for: localRecord)
+                if let dlsite = detailDLSiteURL {
+                    let linkTitle = dlsite.host?.contains("dmm.co.jp") == true ? "在 DMM 查看" : "打开 DL 链接"
+                    NeiroMenuButton(LocalizedStringKey(linkTitle), systemImage: "safari") {
+                        UIApplication.shared.open(dlsite)
+                    }
                 }
-            }
-            if let dlsite = detailDLSiteURL {
-                NeiroMenuButton("打开 DL 链接", systemImage: "safari") {
-                    UIApplication.shared.open(dlsite)
+            } else {
+                NeiroMenuButton("刷新作品", systemImage: "arrow.2.circlepath") {
+                    refreshDetail()
                 }
-            }
-            if displayWork.isLocalImported,
-               let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: displayWork.id) {
-                NeiroMenuButton("移除作品", systemImage: "trash", role: .destructive) {
-                    presentLocalDeletePanel(for: localRecord)
+                NeiroMenuButton(
+                    effectiveHidesSubtitles ? "显示字幕" : "隐藏字幕",
+                    systemImage: effectiveHidesSubtitles ? "eye" : "captions.bubble"
+                ) {
+                    subtitleVisibilityOverride = !effectiveHidesSubtitles
+                }
+                if displayWork.sourceMount == nil && !isSelfHostedFileTreeOnlyMode {
+                    NeiroMenuButton("生成海报", systemImage: "photo.artframe") {
+                        showPosterExport = true
+                    }
+                }
+                if let canonical = detailCanonicalURL {
+                    NeiroMenuButton("复制链接", systemImage: "doc.on.doc") {
+                        ClipboardFeedback.copy(canonical.absoluteString, message: "已复制链接")
+                    }
+                }
+                if displayWork.isLocalImported,
+                   let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: displayWork.id) {
+                    NeiroMenuButton("重新匹配", systemImage: "text.magnifyingglass") {
+                        presentLocalRematchPanel(for: localRecord)
+                    }
+                }
+                if let dlsite = detailDLSiteURL {
+                    let linkTitle = dlsite.host?.contains("dmm.co.jp") == true ? "在 DMM 查看" : "打开 DL 链接"
+                    NeiroMenuButton(LocalizedStringKey(linkTitle), systemImage: "safari") {
+                        UIApplication.shared.open(dlsite)
+                    }
+                }
+                if displayWork.isLocalImported,
+                   let localRecord = LocalAudioLibraryStore.shared.record(forWorkID: displayWork.id) {
+                    NeiroMenuButton("移除作品", systemImage: "trash", role: .destructive) {
+                        presentLocalDeletePanel(for: localRecord)
+                    }
                 }
             }
         } label: {
@@ -3154,6 +3863,14 @@ struct ResumeFloatingPanel: View {
 
     private var resolvedSelfHostedBaseURL: URL? {
         guard displayWork.sourceMount == nil, !displayWork.isLocalImported else { return nil }
+        switch originRoute {
+        case .official:
+            return nil
+        case .selfHosted(let routeOverride):
+            return routeOverride.baseURL
+        case nil:
+            break
+        }
         if api.client.isSelfHostedActive {
             return api.client.effectiveBaseURL
         }
@@ -3186,11 +3903,11 @@ struct ResumeFloatingPanel: View {
     private var detailDLSiteURL: URL? {
         if isSelfHostedFileTreeOnlyMode { return nil }
         if displayWork.isLocalImported {
-            guard displayWork.hasRealRJ else { return nil }
+            guard displayWork.hasFormalCatalogIdentity else { return nil }
             return ExternalWorkLinks(
                 workID: displayWork.id,
                 displayID: displayWork.sourceId,
-                sourceURLString: nil,
+                sourceURLString: displayWork.sourceUrl,
                 sourceType: nil,
                 sourcePageURL: nil,
                 isExternalSource: true
@@ -3198,7 +3915,7 @@ struct ResumeFloatingPanel: View {
         }
         let selfHostedBase = resolvedSelfHostedBaseURL
         let effectiveCatalogID = displayWork.sourceMount?.catalogRJ
-            ?? (displayWork.hasRealRJ ? displayWork.displayId : displayWork.sourceId)
+            ?? (displayWork.hasFormalCatalogIdentity ? (displayWork.copyableCatalogCode ?? displayWork.displayId) : displayWork.sourceId)
         return ExternalWorkLinks(
             workID: displayWork.id,
             displayID: effectiveCatalogID,
@@ -3244,26 +3961,88 @@ struct ResumeFloatingPanel: View {
         )
     }
 
-    private func ensureCompleteReviewOnEntry(for workID: Int, allowed: Bool) async {
+    private func recordOriginWorkMetadata(_ targetWork: Work, postRefreshNotification: Bool) {
+        guard targetWork.sourceMount == nil, !targetWork.isLocalImported else { return }
+        if isCrossSiteDetachedSession {
+            if let dir = AccountStorageScope.workMetadataDirectory(forAccountKey: originStorageAccountKey),
+               let snapshot = WorkTasteMetadata(mainSiteWork: targetWork, at: Date()),
+               snapshot.hasTasteContent {
+                WorkMetadataSnapshotStore.writeMetadataRecords([snapshot], toDirectory: dir, overwriteExisting: false)
+            }
+            return
+        }
+        WorkMetadataSnapshotStore.shared.record(mainSiteWork: targetWork)
+        if postRefreshNotification {
+            NotificationCenter.default.post(name: .workDetailRefreshed, object: targetWork)
+        }
+    }
+
+    private func ensureCompleteReviewOnEntry(
+        for workID: Int,
+        allowed: Bool,
+        detached: CrossSiteWorkAccountController?
+    ) async {
+        if let detached {
+            await detached.ensureCompleteReview(workID: workID, api: api, auth: auth)
+            return
+        }
         guard allowed else { return }
         await review.ensureCompleteReview(for: workID)
     }
 
-    /// 刷新当前详情与关联列表；外部音源与本地导入作品不请求 asmr.one 账户或相似作品接口。
+    /// 刷新当前详情与关联列表；清空封面内存/磁盘缓存并穿透接口缓存重拉全部元数据与文件树。
     private func refreshDetail() {
-        Task {
-            async let workTask: Void = vm.load(refreshSource: true)
-            if allowsAsmrAccountReads, auth.isCloudAuthenticated {
-                await library.loadFavouriteStatus(workID: displayWork.id)
-                await review.ensureCompleteReview(for: displayWork.id, forceRefresh: true)
+        refreshDetailTask?.cancel()
+        let requestedWorkID = displayWork.id
+        refreshDetailTask = Task { @MainActor in
+            let imageContext = detailSourceRequestContext
+            var targetCoverURLs: [URL] = []
+            if let mainCover = coverURL(type: "main") { targetCoverURLs.append(mainCover) }
+            if let thumbCover = coverURL(type: "240x240") { targetCoverURLs.append(thumbCover) }
+            await ImageLoader.invalidateCachedImages(for: targetCoverURLs, sourceContext: imageContext)
+            guard !Task.isCancelled, displayWork.id == requestedWorkID else { return }
+            await vm.load(refreshSource: true)
+            guard !Task.isCancelled, displayWork.id == requestedWorkID else { return }
+            var postLoadCoverURLs: [URL] = []
+            if let mainCover = coverURL(type: "main"), !targetCoverURLs.contains(mainCover) {
+                postLoadCoverURLs.append(mainCover)
             }
+            if let thumbCover = coverURL(type: "240x240"), !targetCoverURLs.contains(thumbCover) {
+                postLoadCoverURLs.append(thumbCover)
+            }
+            if !postLoadCoverURLs.isEmpty {
+                let refreshedContext = detailSourceRequestContext
+                await ImageLoader.invalidateCachedImages(for: postLoadCoverURLs, sourceContext: refreshedContext)
+                guard !Task.isCancelled, displayWork.id == requestedWorkID else { return }
+            }
+            coverReloadToken &+= 1
+            guard !vm.isWorkNotFound, !vm.hasEmptyTreeLoadError else {
+                tasteMatchScore = nil
+                isComputingTasteMatch = false
+                return
+            }
+            guard !vm.hasLoadError else { return }
+            let targetWork = displayWork
+            recordOriginWorkMetadata(targetWork, postRefreshNotification: true)
+            let accountReadsAllowed = allowsAsmrAccountReads
+            if usesDetachedOriginAccount, let detached = detachedAccountController {
+                detached.hydrate(from: targetWork, auth: auth)
+                await detached.loadAll(workID: targetWork.id, api: api, auth: auth, forceRefresh: true)
+            } else if accountReadsAllowed {
+                review.hydrate(from: targetWork)
+                if auth.isCloudAuthenticated {
+                    await library.loadFavouriteStatus(workID: targetWork.id)
+                    await review.ensureCompleteReview(for: targetWork.id, forceRefresh: true)
+                }
+            }
+            await computeRealTasteMatchScore()
             if allowsRelatedWorks, relatedDisplay.showSimilarWorks {
-                await similarWorks.loadFirst(workID: displayWork.id, excludeWorkID: displayWork.id)
+                await effectiveSimilarWorks.loadFirst(workID: targetWork.id, excludeWorkID: targetWork.id)
             }
             if allowsCreatorWorks {
                 await reloadCreator()
             }
-            _ = await workTask
+            await checkRestoreCheckpoint()
         }
     }
 
@@ -3314,8 +4093,9 @@ struct ResumeFloatingPanel: View {
                 presentFilePlaybackError(playbackFailureDiagnostic(node: current, path: path))
                 return
             }
+            let resumePos = fileTreeMarkingContext?.statusSummary(for: current).resumePosition
             player.cacheWork(displayWork)
-            player.playQueue(queue.tracks, from: queue.startIndex)
+            player.playQueue(queue.tracks, from: queue.startIndex, seekTo: resumePos)
         }
     }
 
@@ -3573,6 +4353,8 @@ enum RelatedWorksPresenter {
 
 /// 为详情页弹出的标签/声优/社团/分级列表提供独立导航栈、迷你播放条避让与本地悬浮层。
 private struct EntityWorksSheetContainer<Content: View>: View {
+    var sourceRequestContext: SourceRequestContext = .asmrOne
+    @Environment(\.dismiss) private var dismiss
     @State private var localFloatingPanel = FloatingPanelCoordinator()
     @ViewBuilder let content: () -> Content
 
@@ -3582,10 +4364,14 @@ private struct EntityWorksSheetContainer<Content: View>: View {
         }
         .modalMiniPlayer()
         .overlay { FloatingPanelHost() }
+        .environment(\.sourceRequestContext, sourceRequestContext)
         .environment(\.transparentHeaderContext, .sheet)
         .environment(localFloatingPanel)
         .neiroSheetSurface()
         .presentationDragIndicator(.visible)
+        .onReceive(NotificationCenter.default.publisher(for: .searchRJCode)) { _ in
+            dismiss()
+        }
     }
 }
 
@@ -3600,6 +4386,7 @@ private final class LocalMainSiteDirectoryCache {
         let tagsByName: [String: Tag]
     }
 
+    private var cachedScope: BlockRuleScope?
     private var circlesByKey: [String: (circle: Work.Circle, count: Int)] = [:]
     private var vasByKey: [String: (va: Va, count: Int)] = [:]
     private var tagsByKey: [String: (tag: Tag, count: Int)] = [:]
@@ -3607,6 +4394,21 @@ private final class LocalMainSiteDirectoryCache {
     private var hasLoadedVAs = false
     private var hasLoadedTags = false
     private var loadingTask: Task<Void, Never>?
+    private var loadingTaskID: UUID?
+
+    private func invalidateIfScopeChanged(_ currentScope: BlockRuleScope) {
+        guard cachedScope != currentScope else { return }
+        cachedScope = currentScope
+        loadingTask?.cancel()
+        loadingTask = nil
+        loadingTaskID = nil
+        circlesByKey.removeAll()
+        vasByKey.removeAll()
+        tagsByKey.removeAll()
+        hasLoadedCircles = false
+        hasLoadedVAs = false
+        hasLoadedTags = false
+    }
 
     func resolve(
         circleName: String,
@@ -3705,13 +4507,23 @@ private final class LocalMainSiteDirectoryCache {
     }
 
     private func ensureLoaded(api: AsmrAPI) async {
+        let requestScope = api.client.activeBlockRuleScope
+        invalidateIfScopeChanged(requestScope)
         if hasLoadedCircles && hasLoadedVAs && hasLoadedTags { return }
         if let existing = loadingTask {
             await existing.value
             return
         }
+        let taskID = UUID()
+        loadingTaskID = taskID
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.loadingTaskID == taskID {
+                    self.loadingTask = nil
+                    self.loadingTaskID = nil
+                }
+            }
             let needCircles = !self.hasLoadedCircles
             let needVAs = !self.hasLoadedVAs
             let needTags = !self.hasLoadedTags
@@ -3719,6 +4531,12 @@ private final class LocalMainSiteDirectoryCache {
             async let vasReq: [SearchEntity]? = needVAs ? (try? await api.getVaEntities()) : nil
             async let tagsReq: [SearchEntity]? = needTags ? (try? await api.getTagEntities()) : nil
             let (circles, vas, tags) = await (circlesReq, vasReq, tagsReq)
+            guard !Task.isCancelled,
+                  self.loadingTaskID == taskID,
+                  self.cachedScope == requestScope,
+                  api.client.activeBlockRuleScope == requestScope else {
+                return
+            }
             if let circles, !circles.isEmpty {
                 let map = await Task.detached(priority: .utility) {
                     let transform = StringTransform("Traditional-Simplified")
@@ -3733,6 +4551,7 @@ private final class LocalMainSiteDirectoryCache {
                     }
                     return result
                 }.value
+                guard !Task.isCancelled, self.loadingTaskID == taskID else { return }
                 self.circlesByKey = map
                 self.hasLoadedCircles = true
             }
@@ -3751,6 +4570,7 @@ private final class LocalMainSiteDirectoryCache {
                     }
                     return result
                 }.value
+                guard !Task.isCancelled, self.loadingTaskID == taskID else { return }
                 self.vasByKey = map
                 self.hasLoadedVAs = true
             }
@@ -3768,10 +4588,10 @@ private final class LocalMainSiteDirectoryCache {
                     }
                     return result
                 }.value
+                guard !Task.isCancelled, self.loadingTaskID == taskID else { return }
                 self.tagsByKey = map
                 self.hasLoadedTags = true
             }
-            self.loadingTask = nil
         }
         loadingTask = task
         await task.value

@@ -246,6 +246,9 @@ struct BackupScopedStorage: Codable, Sendable {
     var checkpoints: [BackupCheckpointRecord]? = nil
     var footprints: [Work]? = nil
     var searchHistory: [String]? = nil
+    var workMetadata: [WorkTasteMetadata]? = nil
+    var standbyQueue: StandbyQueueSnapshot? = nil
+    var selfHostedFileTreeLibrary: SelfHostedFileTreeSnapshot? = nil
 
     var isEmpty: Bool {
         bookmarks.isEmpty &&
@@ -253,7 +256,10 @@ struct BackupScopedStorage: Codable, Sendable {
         histories.isEmpty &&
         (checkpoints?.isEmpty ?? true) &&
         (footprints?.isEmpty ?? true) &&
-        (searchHistory?.isEmpty ?? true)
+        (searchHistory?.isEmpty ?? true) &&
+        (workMetadata?.isEmpty ?? true) &&
+        standbyQueue == nil &&
+        (selfHostedFileTreeLibrary?.isEmpty ?? true)
     }
 }
 
@@ -271,6 +277,10 @@ struct NeiroBackupPayload: Codable, Sendable {
     var typedPreferences: [String: BackupPreferenceValue]? = nil
     var selfHostedServers: [SelfHostedServerProfile]? = nil
     var scopedStorages: [BackupScopedStorage]? = nil
+    var activeScopeKey: String? = nil
+    var workMetadata: [WorkTasteMetadata]? = nil
+    var standbyQueue: StandbyQueueSnapshot? = nil
+    var externalPersonalLibrary: ExternalPersonalLibrarySnapshot? = nil
 
     init(
         bookmarks: [SoundBookmark],
@@ -284,7 +294,11 @@ struct NeiroBackupPayload: Codable, Sendable {
         preferences: [String: String],
         typedPreferences: [String: BackupPreferenceValue]? = nil,
         selfHostedServers: [SelfHostedServerProfile]? = nil,
-        scopedStorages: [BackupScopedStorage]? = nil
+        scopedStorages: [BackupScopedStorage]? = nil,
+        activeScopeKey: String? = nil,
+        workMetadata: [WorkTasteMetadata]? = nil,
+        standbyQueue: StandbyQueueSnapshot? = nil,
+        externalPersonalLibrary: ExternalPersonalLibrarySnapshot? = nil
     ) {
         self.bookmarks = bookmarks
         self.sessions = sessions
@@ -298,6 +312,10 @@ struct NeiroBackupPayload: Codable, Sendable {
         self.typedPreferences = typedPreferences
         self.selfHostedServers = selfHostedServers
         self.scopedStorages = scopedStorages
+        self.activeScopeKey = activeScopeKey
+        self.workMetadata = workMetadata
+        self.standbyQueue = standbyQueue
+        self.externalPersonalLibrary = externalPersonalLibrary
     }
 }
 
@@ -414,7 +432,16 @@ final class NeiroDataBackupService {
         ExternalSourcesSettings.entryPlacementStorageKey,
         ExternalSourcesSettings.providerOrderStorageKey,
         ExternalSourcesSettings.selectedProviderStorageKey,
-        ExternalSourcesSettings.activeHomeProviderStorageKey
+        ExternalSourcesSettings.activeHomeProviderStorageKey,
+        LocalAudioSource.homeVisibilityStorageKey,
+        ClipboardWorkCoordinator.settingsKey,
+        FileBrowserPreferencesKeys.hideSubtitles,
+        EndpointSettingsStore.persistentModeKey,
+        NetworkRouteManager.proxyModeKey,
+        NetworkRouteManager.proxyHostKey,
+        NetworkRouteManager.proxyPortKey,
+        NetworkRouteManager.proxyAuthKey,
+        NetworkRouteManager.proxyUserKey
     ]
 
     /// 旧版字符串偏好回退解码时必须保持为 String 的键，避免纯数字标题被误转为整数。
@@ -437,7 +464,10 @@ final class NeiroDataBackupService {
         InteractionPreferencesKeys.workCardLayoutMode,
         ExternalSourcesSettings.entryPlacementStorageKey,
         ExternalSourcesSettings.selectedProviderStorageKey,
-        ExternalSourcesSettings.activeHomeProviderStorageKey
+        ExternalSourcesSettings.activeHomeProviderStorageKey,
+        NetworkRouteManager.proxyModeKey,
+        NetworkRouteManager.proxyHostKey,
+        NetworkRouteManager.proxyUserKey
     ]
 
     /// 旧版字符串偏好回退解码时的布尔开关键（旧版 `"1"`/`"0"` 需还原为真实 Bool）。
@@ -470,7 +500,11 @@ final class NeiroDataBackupService {
         InteractionPreferencesKeys.playerArtworkZoomEnabled,
         APIClient.pureOfflineModeKey,
         SelfHostedServerStore.enabledStorageKey,
-        ExternalSourcesSettings.enabledStorageKey
+        ExternalSourcesSettings.enabledStorageKey,
+        LocalAudioSource.homeVisibilityStorageKey,
+        ClipboardWorkCoordinator.settingsKey,
+        FileBrowserPreferencesKeys.hideSubtitles,
+        NetworkRouteManager.proxyAuthKey
     ]
 
     private let jsonEncoder: JSONEncoder = {
@@ -629,6 +663,7 @@ final class NeiroDataBackupService {
         ScreenIdleTimerController.shared.refreshPreference()
         SelfHostedServerStore.shared.reloadFromDefaults(defaults)
         ExternalSourcesSettings.shared.reloadFromDefaults(defaults)
+        NetworkRouteManager.shared.reloadFromDefaults(defaults)
     }
 
     // MARK: - 安全解压与校验辅助
@@ -782,24 +817,49 @@ final class NeiroDataBackupService {
             ?? AccountStorageScope.guestFolderName
     }
 
-    private func exportPersistenceRecords(from store: PlaybackPersistenceStore) async -> (
+    /// 迷你播放器待命队列始终按当前官方账号或访客隔离保存，切自建服务器期间不切库。
+    private func currentStandbyScopeKey() -> String {
+        AccountRegistryStore().activeAccountKey ?? AccountStorageScope.guestFolderName
+    }
+
+    /// 过滤允许写入备份的记录：剔除本地导入音频 (`local/`) 与 `0` 主键；保留主站/自建编目作品，
+    /// 以及自建目录/无番号音轨以负数虚拟作品 ID 记录的收听会话。
+    nonisolated static func isBackupEligiblePersistenceRecord(
+        workID: Int,
+        trackHash: String?,
+        scopeKey: String?
+    ) -> Bool {
+        let hash = trackHash ?? ""
+        if hash.hasPrefix("local/") { return false }
+        if workID > 0 { return true }
+        guard workID != 0 else { return false }
+        if let scopeKey, !scopeKey.isEmpty {
+            return scopeKey.hasPrefix("selfhosted_")
+        }
+        return !hash.isEmpty
+    }
+
+    private func exportPersistenceRecords(
+        from store: PlaybackPersistenceStore,
+        scopeKey: String?
+    ) async -> (
         sessions: [BackupSessionRecord],
         histories: [BackupHistoryRecord],
         checkpoints: [BackupCheckpointRecord]
     ) {
-        let rawSessions = await store.fetchRecentSessions(limit: 50000)
+        let rawSessions = await store.fetchAllSessionsForBackup()
         let sessions = rawSessions
-            .filter { $0.workID > 0 && !($0.trackHash ?? "").hasPrefix("local/") }
+            .filter { Self.isBackupEligiblePersistenceRecord(workID: $0.workID, trackHash: $0.trackHash, scopeKey: scopeKey) }
             .map { BackupSessionRecord(from: $0) }
 
-        let rawHistories = await store.fetchRecentHistories(limit: 50000)
+        let rawHistories = await store.fetchAllHistoriesForBackup()
         let histories = rawHistories
-            .filter { $0.workID > 0 && !($0.lastTrackHash ?? "").hasPrefix("local/") }
+            .filter { Self.isBackupEligiblePersistenceRecord(workID: $0.workID, trackHash: $0.lastTrackHash, scopeKey: scopeKey) }
             .map { BackupHistoryRecord(from: $0) }
 
-        let rawCheckpoints = await store.fetchRecentCheckpoints(limit: 10000)
+        let rawCheckpoints = await store.fetchAllCheckpointsForBackup()
         let checkpoints = rawCheckpoints
-            .filter { $0.workID > 0 && !$0.trackHash.hasPrefix("local/") }
+            .filter { Self.isBackupEligiblePersistenceRecord(workID: $0.workID, trackHash: $0.trackHash, scopeKey: scopeKey) }
             .map { BackupCheckpointRecord(from: $0) }
 
         return (sessions, histories, checkpoints)
@@ -809,10 +869,11 @@ final class NeiroDataBackupService {
         sessions: [BackupSessionRecord],
         histories: [BackupHistoryRecord],
         checkpoints: [BackupCheckpointRecord]?,
+        scopeKey: String?,
         to store: PlaybackPersistenceStore
     ) async -> (sessions: Int, histories: Int, checkpoints: Int) {
         let historyItems: [PlaybackPersistenceStore.RestoredHistoryItem] = histories
-            .filter { $0.workID > 0 && !($0.lastTrackHash ?? "").hasPrefix("local/") }
+            .filter { Self.isBackupEligiblePersistenceRecord(workID: $0.workID, trackHash: $0.lastTrackHash, scopeKey: scopeKey) }
             .map { h in
                 let snapshot = PlaybackHistorySnapshot(
                     workID: h.workID,
@@ -834,11 +895,15 @@ final class NeiroDataBackupService {
                 return PlaybackPersistenceStore.RestoredHistoryItem(snapshot: snapshot, at: h.lastPlayedAt)
             }
         let restoredHistoriesCount = await store.applyRestoredHistorySnapshots(historyItems)
-        let filteredSessions = sessions.filter { $0.workID > 0 && !($0.trackHash ?? "").hasPrefix("local/") }
+        let filteredSessions = sessions.filter {
+            Self.isBackupEligiblePersistenceRecord(workID: $0.workID, trackHash: $0.trackHash, scopeKey: scopeKey)
+        }
         let restoredSessionsCount = await store.applyRestoredSessions(filteredSessions)
         var restoredCheckpointsCount = 0
         if let checkpoints {
-            let filteredCheckpoints = checkpoints.filter { $0.workID > 0 && !$0.trackHash.hasPrefix("local/") }
+            let filteredCheckpoints = checkpoints.filter {
+                Self.isBackupEligiblePersistenceRecord(workID: $0.workID, trackHash: $0.trackHash, scopeKey: scopeKey)
+            }
             restoredCheckpointsCount = await store.applyRestoredCheckpoints(filteredCheckpoints)
         }
         return (restoredSessionsCount, restoredHistoriesCount, restoredCheckpointsCount)
@@ -848,12 +913,13 @@ final class NeiroDataBackupService {
     func createBackup(persistenceStore: PlaybackPersistenceStore?) async throws -> NeiroBackupResult {
         let bookmarks = SoundBookmarkStore.shared.bookmarks
         let activeScopeKey = currentActiveScopeKey()
+        let standbyScopeKey = currentStandbyScopeKey()
 
         let sessions: [BackupSessionRecord]
         let histories: [BackupHistoryRecord]
         let checkpoints: [BackupCheckpointRecord]
         if let store = persistenceStore {
-            let exported = await exportPersistenceRecords(from: store)
+            let exported = await exportPersistenceRecords(from: store, scopeKey: activeScopeKey)
             sessions = exported.sessions
             histories = exported.histories
             checkpoints = exported.checkpoints
@@ -870,6 +936,9 @@ final class NeiroDataBackupService {
         let blocklistData = UserDefaults.standard.data(forKey: BlocklistStore.defaultKey)
 
         let footprints = FootprintsStore.shared.footprints
+        let activeWorkMetadata = WorkMetadataSnapshotStore.shared.allRecords
+        let activeStandbyDir = AccountStorageScope.standbyDirectory(forAccountKey: standbyScopeKey)
+        let activeStandbyQueue = activeStandbyDir.flatMap { StandbyQueueStore.readSnapshot(inDirectory: $0) }
 
         let collectedPrefs = Self.collectPreferences(from: .standard)
 
@@ -885,6 +954,10 @@ final class NeiroDataBackupService {
         var scopedStorages: [BackupScopedStorage] = []
         for scopeKey in orderedScopeKeys {
             let scopeSearchHistory = SearchHistoryStore.shared.entries(forScope: scopeKey)
+            let scopeDir = AccountStorageScope.scopeDirectory(forAccountKey: scopeKey)
+            let scopeFileTree = scopeKey.hasPrefix("selfhosted_")
+                ? scopeDir.map { ExternalPersonalLibraryStore.readSelfHostedSnapshot(inDirectory: $0) }
+                : nil
             if scopeKey == activeScopeKey {
                 let entry = BackupScopedStorage(
                     scopeKey: scopeKey,
@@ -893,7 +966,10 @@ final class NeiroDataBackupService {
                     histories: histories,
                     checkpoints: checkpoints.isEmpty ? nil : checkpoints,
                     footprints: footprints.isEmpty ? nil : footprints,
-                    searchHistory: scopeSearchHistory.isEmpty ? nil : scopeSearchHistory
+                    searchHistory: scopeSearchHistory.isEmpty ? nil : scopeSearchHistory,
+                    workMetadata: activeWorkMetadata.isEmpty ? nil : activeWorkMetadata,
+                    standbyQueue: activeStandbyQueue,
+                    selfHostedFileTreeLibrary: (scopeFileTree?.isEmpty ?? true) ? nil : scopeFileTree
                 )
                 if !entry.isEmpty {
                     scopedStorages.append(entry)
@@ -901,9 +977,10 @@ final class NeiroDataBackupService {
                 continue
             }
 
-            let scopeDir = AccountStorageScope.scopeDirectory(forAccountKey: scopeKey)
             let scopeBookmarks = scopeDir.map { SoundBookmarkStore.readBookmarks(inDirectory: $0) } ?? []
             let scopeFootprints = scopeDir.map { FootprintsStore.readFootprints(inDirectory: $0) } ?? []
+            let scopeMetadata = scopeDir.map { WorkMetadataSnapshotStore.readMetadataRecords(inDirectory: $0) } ?? []
+            let scopeStandby = scopeDir.flatMap { StandbyQueueStore.readSnapshot(inDirectory: $0) }
 
             var scopeSessions: [BackupSessionRecord] = []
             var scopeHistories: [BackupHistoryRecord] = []
@@ -913,7 +990,7 @@ final class NeiroDataBackupService {
                AccountStorageScope.sqliteStoreHasAnyRecords(at: dbURL),
                let container = PlaybackContainerBootstrap.make(url: dbURL).container {
                 let tempStore = PlaybackPersistenceStore(container: container)
-                let exported = await exportPersistenceRecords(from: tempStore)
+                let exported = await exportPersistenceRecords(from: tempStore, scopeKey: scopeKey)
                 scopeSessions = exported.sessions
                 scopeHistories = exported.histories
                 scopeCheckpoints = exported.checkpoints
@@ -926,13 +1003,17 @@ final class NeiroDataBackupService {
                 histories: scopeHistories,
                 checkpoints: scopeCheckpoints.isEmpty ? nil : scopeCheckpoints,
                 footprints: scopeFootprints.isEmpty ? nil : scopeFootprints,
-                searchHistory: scopeSearchHistory.isEmpty ? nil : scopeSearchHistory
+                searchHistory: scopeSearchHistory.isEmpty ? nil : scopeSearchHistory,
+                workMetadata: scopeMetadata.isEmpty ? nil : scopeMetadata,
+                standbyQueue: scopeStandby,
+                selfHostedFileTreeLibrary: (scopeFileTree?.isEmpty ?? true) ? nil : scopeFileTree
             )
             if !entry.isEmpty {
                 scopedStorages.append(entry)
             }
         }
 
+        let exportedExternal = ExternalPersonalLibraryStore.shared.exportExternalSnapshot()
         let payload = NeiroBackupPayload(
             bookmarks: bookmarks,
             sessions: sessions,
@@ -945,7 +1026,11 @@ final class NeiroDataBackupService {
             preferences: collectedPrefs.legacy,
             typedPreferences: collectedPrefs.typed,
             selfHostedServers: selfHostedServers,
-            scopedStorages: scopedStorages.isEmpty ? nil : scopedStorages
+            scopedStorages: scopedStorages.isEmpty ? nil : scopedStorages,
+            activeScopeKey: activeScopeKey,
+            workMetadata: activeWorkMetadata.isEmpty ? nil : activeWorkMetadata,
+            standbyQueue: activeStandbyQueue,
+            externalPersonalLibrary: exportedExternal.isEmpty ? nil : exportedExternal
         )
 
         let payloadData = try jsonEncoder.encode(payload)
@@ -1026,18 +1111,81 @@ final class NeiroDataBackupService {
 
         let payload = envelope.payload
         let activeScopeKey = currentActiveScopeKey()
+        let standbyScopeKey = currentStandbyScopeKey()
+        let scopedList = payload.scopedStorages ?? []
+        // 若备份携带源作用域标记且与当前设备不一致，或含其他已隔离账号而当前处于访客态，避免把源账号顶层记录错灌入 guest。
+        let shouldRouteByExplicitScopes: Bool = {
+            guard !scopedList.isEmpty else { return false }
+            if let sourceActive = payload.activeScopeKey {
+                return sourceActive != activeScopeKey
+            }
+            return activeScopeKey == AccountStorageScope.guestFolderName
+                && scopedList.contains(where: { $0.scopeKey != AccountStorageScope.guestFolderName })
+        }()
 
-        // 校验与解压全部通过后再清理现有账号数据，避免损坏备份误删本机记录。
+        // 校验与解压全部通过后再清理现有账号数据，避免损坏备份误删本机记录；先停播暂停态旧曲目并释放所有后台数据库句柄，防孤儿容器竞态或旧断点写入新库。
         if overwriteExisting {
+            if !AudioPlayerService.shared.isPlaying,
+               !AudioPlayerService.shared.wantsToPlay,
+               !AudioPlayerService.shared.hasActiveDirectVideoSession,
+               AudioPlayerService.shared.currentTrack != nil {
+                AudioPlayerService.shared.stopPlayback(sentTerminalPersistenceEvent: false)
+                await AudioPlayerService.shared.waitForPendingPersistence()
+            }
+            await AudioPlayerService.shared.releaseAllAuxiliaryPersistenceScopes(refreshTotals: false)
             SoundBookmarkStore.shared.clearAll()
             WorkMetadataSnapshotStore.shared.clearAll()
             FootprintsStore.shared.clear()
+            if let dir = AccountStorageScope.standbyDirectory(forAccountKey: standbyScopeKey) {
+                StandbyQueueStore.writeSnapshot(nil, toDirectory: dir, overwriteExisting: true)
+            }
+            if activeStandbyScopeDiffers(activeScopeKey: activeScopeKey, standbyScopeKey: standbyScopeKey),
+               let dir = AccountStorageScope.standbyDirectory(forAccountKey: activeScopeKey) {
+                StandbyQueueStore.writeSnapshot(nil, toDirectory: dir, overwriteExisting: true)
+            }
             if let store = persistenceStore {
                 await store.wipeAllDataForBackupRestore()
             }
         }
 
-        let restoredBookmarksCount = SoundBookmarkStore.shared.mergeRestored(payload.bookmarks)
+        var restoredBookmarksCount = 0
+        if !shouldRouteByExplicitScopes {
+            restoredBookmarksCount = SoundBookmarkStore.shared.mergeRestored(payload.bookmarks)
+            if let metadata = payload.workMetadata, !metadata.isEmpty {
+                _ = WorkMetadataSnapshotStore.shared.mergeRestored(metadata, overwriteExisting: overwriteExisting)
+            }
+            if let dir = AccountStorageScope.standbyDirectory(forAccountKey: standbyScopeKey),
+               payload.standbyQueue != nil || overwriteExisting {
+                StandbyQueueStore.writeSnapshot(payload.standbyQueue, toDirectory: dir, overwriteExisting: overwriteExisting)
+            }
+        } else if let activeEntry = scopedList.first(where: { $0.scopeKey == activeScopeKey }) {
+            restoredBookmarksCount = SoundBookmarkStore.shared.mergeRestored(activeEntry.bookmarks)
+            if let metadata = activeEntry.workMetadata, !metadata.isEmpty {
+                _ = WorkMetadataSnapshotStore.shared.mergeRestored(metadata, overwriteExisting: overwriteExisting)
+            }
+            if let dir = AccountStorageScope.standbyDirectory(forAccountKey: standbyScopeKey) {
+                let standbyEntry = scopedList.first(where: { $0.scopeKey == standbyScopeKey })
+                let standby = standbyEntry?.standbyQueue
+                    ?? (standbyScopeKey == payload.activeScopeKey ? payload.standbyQueue : nil)
+                if standby != nil || overwriteExisting {
+                    StandbyQueueStore.writeSnapshot(standby, toDirectory: dir, overwriteExisting: overwriteExisting)
+                }
+            }
+        }
+        if activeScopeKey.hasPrefix("selfhosted_"),
+           let activeEntry = scopedList.first(where: { $0.scopeKey == activeScopeKey }),
+           let dir = AccountStorageScope.scopeDirectory(forAccountKey: activeScopeKey),
+           activeEntry.selfHostedFileTreeLibrary != nil || overwriteExisting {
+            ExternalPersonalLibraryStore.writeSelfHostedSnapshot(
+                activeEntry.selfHostedFileTreeLibrary,
+                toDirectory: dir,
+                overwriteExisting: overwriteExisting
+            )
+            if let uuidStr = activeScopeKey.split(separator: "_", maxSplits: 1).last.map(String.init),
+               let sid = UUID(uuidString: uuidStr) {
+                ExternalPersonalLibraryStore.shared.reloadSelfHostedScope(.selfHosted(sid))
+            }
+        }
 
         if let fxData = payload.audioEffectsData {
             UserDefaults.standard.set(fxData, forKey: AudioEffectsSettingsStore.defaultKey)
@@ -1049,8 +1197,19 @@ final class NeiroDataBackupService {
             BlocklistStore.shared.reloadFromDefaults()
         }
 
-        if let fp = payload.footprints, !fp.isEmpty {
+        if !shouldRouteByExplicitScopes, let fp = payload.footprints, !fp.isEmpty {
             FootprintsStore.shared.restoreFootprints(fp)
+        } else if shouldRouteByExplicitScopes,
+                  let fp = scopedList.first(where: { $0.scopeKey == activeScopeKey })?.footprints,
+                  !fp.isEmpty {
+            FootprintsStore.shared.restoreFootprints(fp)
+        }
+
+        if payload.externalPersonalLibrary != nil || overwriteExisting {
+            ExternalPersonalLibraryStore.shared.restoreExternalSnapshot(
+                payload.externalPersonalLibrary,
+                overwriteExisting: overwriteExisting
+            )
         }
 
         if let coverData = payload.customCoverJPEGData, let img = UIImage(data: coverData) {
@@ -1069,36 +1228,98 @@ final class NeiroDataBackupService {
         var restoredHistoriesCount = 0
         var restoredCheckpointsCount = 0
         if let store = persistenceStore {
-            let counts = await applyPersistencePayload(
-                sessions: payload.sessions,
-                histories: payload.histories,
-                checkpoints: payload.checkpoints,
-                to: store
-            )
-            restoredSessionsCount = counts.sessions
-            restoredHistoriesCount = counts.histories
-            restoredCheckpointsCount = counts.checkpoints
+            if !shouldRouteByExplicitScopes {
+                let counts = await applyPersistencePayload(
+                    sessions: payload.sessions,
+                    histories: payload.histories,
+                    checkpoints: payload.checkpoints,
+                    scopeKey: activeScopeKey,
+                    to: store
+                )
+                restoredSessionsCount = counts.sessions
+                restoredHistoriesCount = counts.histories
+                restoredCheckpointsCount = counts.checkpoints
+            } else if let activeEntry = scopedList.first(where: { $0.scopeKey == activeScopeKey }) {
+                let counts = await applyPersistencePayload(
+                    sessions: activeEntry.sessions,
+                    histories: activeEntry.histories,
+                    checkpoints: activeEntry.checkpoints,
+                    scopeKey: activeScopeKey,
+                    to: store
+                )
+                restoredSessionsCount = counts.sessions
+                restoredHistoriesCount = counts.histories
+                restoredCheckpointsCount = counts.checkpoints
+            }
         }
 
         // 还原全部隔离作用域（含其他官方账号、访客及自建 Kikoeru 服务器的数据与搜索历史）。
-        if let scopedStorages = payload.scopedStorages {
-            for scoped in scopedStorages {
+        if !scopedList.isEmpty {
+            let preferredOfficialScope = payload.activeScopeKey
+                .flatMap { $0.hasPrefix("selfhosted_") ? nil : $0 }
+            var restoredSharedOfficialSearch = false
+            for scoped in scopedList {
                 if let sh = scoped.searchHistory {
-                    SearchHistoryStore.shared.replaceEntries(sh, forScope: scoped.scopeKey)
+                    if scoped.scopeKey.hasPrefix("selfhosted_") {
+                        SearchHistoryStore.shared.replaceEntries(sh, forScope: scoped.scopeKey)
+                    } else if let preferredOfficialScope {
+                        if scoped.scopeKey == preferredOfficialScope {
+                            SearchHistoryStore.shared.replaceEntries(sh, forScope: scoped.scopeKey)
+                        }
+                    } else if !restoredSharedOfficialSearch {
+                        SearchHistoryStore.shared.replaceEntries(sh, forScope: scoped.scopeKey)
+                        restoredSharedOfficialSearch = true
+                    }
                 }
                 guard scoped.scopeKey != activeScopeKey else { continue }
                 if let dir = AccountStorageScope.scopeDirectory(forAccountKey: scoped.scopeKey) {
                     if !scoped.bookmarks.isEmpty || overwriteExisting {
+                        let written = scoped.bookmarks.count
                         SoundBookmarkStore.writeBookmarks(
                             scoped.bookmarks,
                             toDirectory: dir,
                             overwriteExisting: overwriteExisting
                         )
+                        if shouldRouteByExplicitScopes {
+                            restoredBookmarksCount += written
+                        }
                     }
                     if let fp = scoped.footprints, (!fp.isEmpty || overwriteExisting) {
                         FootprintsStore.writeFootprints(fp, toDirectory: dir)
                     } else if overwriteExisting {
                         FootprintsStore.writeFootprints([], toDirectory: dir)
+                    }
+                    if let metadata = scoped.workMetadata, (!metadata.isEmpty || overwriteExisting) {
+                        WorkMetadataSnapshotStore.writeMetadataRecords(
+                            metadata,
+                            toDirectory: dir,
+                            overwriteExisting: overwriteExisting
+                        )
+                    } else if overwriteExisting {
+                        WorkMetadataSnapshotStore.writeMetadataRecords(
+                            [],
+                            toDirectory: dir,
+                            overwriteExisting: true
+                        )
+                    }
+                    if scoped.standbyQueue != nil || overwriteExisting {
+                        StandbyQueueStore.writeSnapshot(
+                            scoped.standbyQueue,
+                            toDirectory: dir,
+                            overwriteExisting: overwriteExisting
+                        )
+                    }
+                    if scoped.scopeKey.hasPrefix("selfhosted_"),
+                       scoped.selfHostedFileTreeLibrary != nil || overwriteExisting {
+                        ExternalPersonalLibraryStore.writeSelfHostedSnapshot(
+                            scoped.selfHostedFileTreeLibrary,
+                            toDirectory: dir,
+                            overwriteExisting: overwriteExisting
+                        )
+                        if let uuidStr = scoped.scopeKey.split(separator: "_", maxSplits: 1).last.map(String.init),
+                           let sid = UUID(uuidString: uuidStr) {
+                            ExternalPersonalLibraryStore.shared.reloadSelfHostedScope(.selfHosted(sid))
+                        }
                     }
                 }
                 let hasPlaybackRecords = !scoped.histories.isEmpty ||
@@ -1113,12 +1334,18 @@ final class NeiroDataBackupService {
                                 await scopedStore.wipeAllDataForBackupRestore()
                             }
                             if hasPlaybackRecords {
-                                _ = await applyPersistencePayload(
+                                let counts = await applyPersistencePayload(
                                     sessions: scoped.sessions,
                                     histories: scoped.histories,
                                     checkpoints: scoped.checkpoints,
+                                    scopeKey: scoped.scopeKey,
                                     to: scopedStore
                                 )
+                                if shouldRouteByExplicitScopes {
+                                    restoredSessionsCount += counts.sessions
+                                    restoredHistoriesCount += counts.histories
+                                    restoredCheckpointsCount += counts.checkpoints
+                                }
                             }
                         }
                     }
@@ -1126,9 +1353,48 @@ final class NeiroDataBackupService {
             }
         }
 
-        if let restoredServers = payload.selfHostedServers {
-            SelfHostedServerStore.shared.restoreFromBackup(restoredServers, isEnabled: nil)
+        if overwriteExisting && (!scopedList.isEmpty || payload.selfHostedServers != nil) {
+            let restoredScopeKeys = Set(scopedList.map(\.scopeKey))
+            for existingScope in AccountStorageScope.allExistingScopeKeys() where existingScope.hasPrefix("selfhosted_") {
+                if !restoredScopeKeys.contains(existingScope),
+                   let uuidStr = existingScope.split(separator: "_", maxSplits: 1).last.map(String.init),
+                   let sid = UUID(uuidString: uuidStr) {
+                    ExternalPersonalLibraryStore.shared.clearSelfHostedScopeCompletely(.selfHosted(sid))
+                    if existingScope != activeScopeKey,
+                       let dir = AccountStorageScope.scopeDirectory(forAccountKey: existingScope) {
+                        try? FileManager.default.removeItem(at: dir)
+                    }
+                }
+            }
         }
+
+        if let restoredServers = payload.selfHostedServers {
+            SelfHostedServerStore.shared.restoreFromBackup(
+                restoredServers,
+                isEnabled: nil,
+                overwriteExisting: overwriteExisting
+            )
+        }
+
+        let shouldReloadStandby: Bool = {
+            if overwriteExisting {
+                return !AudioPlayerService.shared.isPlaying
+                    && !AudioPlayerService.shared.wantsToPlay
+                    && !AudioPlayerService.shared.hasActiveDirectVideoSession
+            }
+            return AudioPlayerService.shared.currentTrack == nil && !AudioPlayerService.shared.hasActiveDirectVideoSession
+        }()
+        if shouldReloadStandby {
+            AudioPlayerService.shared.finishStorageScopeSwitch(
+                toDirectory: AccountStorageScope.standbyDirectory(forAccountKey: standbyScopeKey),
+                preservingActivePlayback: false
+            )
+        }
+        let restoredMaxRev = (await persistenceStore?.maxKnownSessionRevision()) ?? 0
+        await AudioPlayerService.shared.resyncPersistenceAfterBackupRestore(
+            maxSessionRevision: restoredMaxRev,
+            didOverwrite: overwriteExisting
+        )
 
         NotificationCenter.default.post(name: .workTagsChanged, object: nil)
         NotificationCenter.default.post(name: AccountStorageScope.didSwitchNotification, object: nil)
@@ -1142,5 +1408,9 @@ final class NeiroDataBackupService {
             restoredPreferences: restoredPrefsCount,
             hasCustomCover: payload.customCoverJPEGData != nil
         )
+    }
+
+    private func activeStandbyScopeDiffers(activeScopeKey: String, standbyScopeKey: String) -> Bool {
+        activeScopeKey != standbyScopeKey
     }
 }

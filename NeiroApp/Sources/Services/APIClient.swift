@@ -1,5 +1,26 @@
 import Foundation
 
+/// 显式绑定的接口来源路由，使跨站切源后播放器打开的作品详情仍沿用音轨原始站点。
+enum APIOriginRoute: Equatable, Hashable, Sendable {
+    case official
+    case selfHosted(SelfHostedRouteOverride)
+
+    var isSelfHosted: Bool {
+        if case .selfHosted = self { return true }
+        return false
+    }
+
+    @MainActor
+    func isDetachedFromActiveSite(auth: AuthSession) -> Bool {
+        switch self {
+        case .official:
+            return auth.isSelfHostedCloudSession
+        case .selfHosted(let routeOverride):
+            return SelfHostedServerStore.shared.activeServer?.id != routeOverride.serverID
+        }
+    }
+}
+
 /// 描述 asmr.one API 请求错误。
 enum AsmrAPIError: Error, LocalizedError {
     case invalidURL
@@ -225,8 +246,32 @@ final class APIClient: ObservableObject {
         return baseURL
     }
 
+    /// 返回指定来源路由对应的请求根地址；传入 `nil` 时沿用当前默认路由。
+    func effectiveBaseURL(for originRoute: APIOriginRoute?) -> URL {
+        switch originRoute {
+        case .official:
+            if let policy = routingPolicy,
+               let official = policy.resolveCandidates(for: .publicMetadataRead, ignoringSelfHostedOverride: true).first {
+                return official.baseURL
+            }
+            return baseURL
+        case .selfHosted(let routeOverride):
+            return routeOverride.baseURL
+        case nil:
+            return effectiveBaseURL
+        }
+    }
+
     var isSelfHostedActive: Bool {
         routingPolicy?.currentSelfHostedOverride() != nil
+    }
+
+    /// 当前网络路由对应的屏蔽规则来源作用域；主站与各台自建服务器互相隔离。
+    var activeBlockRuleScope: BlockRuleScope {
+        if let override = routingPolicy?.currentSelfHostedOverride() {
+            return .selfHosted(serverID: override.serverID)
+        }
+        return .official
     }
 
     var selfHostedOwnerName: String? {
@@ -269,9 +314,13 @@ final class APIClient: ObservableObject {
                            as type: T.Type,
                            capability: RequestCapability,
                            validator: ((T) -> BusinessValidation)? = nil,
-                           pinnedEndpoint: APIEndpoint? = nil) async throws -> T {
+                           pinnedEndpoint: APIEndpoint? = nil,
+                           originRoute: APIOriginRoute? = nil,
+                           ignoresLocalCache: Bool = false) async throws -> T {
         try await request("GET", path: path, query: query, body: nil, as: type,
-                          capability: capability, validator: validator, pinnedEndpoint: pinnedEndpoint)
+                          capability: capability, validator: validator, pinnedEndpoint: pinnedEndpoint,
+                          originRoute: originRoute,
+                          ignoresLocalCache: ignoresLocalCache)
     }
 
     /// 按请求能力执行 POST；JSON body 仅编码一次，并在候选端点间复用相同数据。
@@ -280,9 +329,13 @@ final class APIClient: ObservableObject {
                             query: [URLQueryItem] = [],
                             as type: T.Type,
                             capability: RequestCapability,
-                            validator: ((T) -> BusinessValidation)? = nil) async throws -> T {
+                            validator: ((T) -> BusinessValidation)? = nil,
+                            originRoute: APIOriginRoute? = nil,
+                            ignoresLocalCache: Bool = false) async throws -> T {
         try await request("POST", path: path, query: query, body: body, as: type,
-                          capability: capability, validator: validator)
+                          capability: capability, validator: validator,
+                          originRoute: originRoute,
+                          ignoresLocalCache: ignoresLocalCache)
     }
 
     /// 按请求能力执行 PUT，并将响应解码为指定类型。
@@ -291,9 +344,11 @@ final class APIClient: ObservableObject {
                            query: [URLQueryItem] = [],
                            as type: T.Type,
                            capability: RequestCapability,
-                           validator: ((T) -> BusinessValidation)? = nil) async throws -> T {
+                           validator: ((T) -> BusinessValidation)? = nil,
+                           originRoute: APIOriginRoute? = nil) async throws -> T {
         try await request("PUT", path: path, query: query, body: body, as: type,
-                          capability: capability, validator: validator)
+                          capability: capability, validator: validator,
+                          originRoute: originRoute)
     }
 
     /// 按请求能力执行 DELETE；无响应体时将 `EmptyResponse` 作为解码类型。
@@ -301,9 +356,11 @@ final class APIClient: ObservableObject {
                               query: [URLQueryItem] = [],
                               as type: T.Type,
                               capability: RequestCapability,
-                              validator: ((T) -> BusinessValidation)? = nil) async throws -> T {
+                              validator: ((T) -> BusinessValidation)? = nil,
+                              originRoute: APIOriginRoute? = nil) async throws -> T {
         try await request("DELETE", path: path, query: query, body: nil, as: type,
-                          capability: capability, validator: validator)
+                          capability: capability, validator: validator,
+                          originRoute: originRoute)
     }
 
     private func request<T: Decodable>(_ method: String,
@@ -313,11 +370,15 @@ final class APIClient: ObservableObject {
                                         as type: T.Type,
                                         capability: RequestCapability,
                                         validator: ((T) -> BusinessValidation)?,
-                                        pinnedEndpoint: APIEndpoint? = nil) async throws -> T {
+                                        pinnedEndpoint: APIEndpoint? = nil,
+                                        originRoute: APIOriginRoute? = nil,
+                                        ignoresLocalCache: Bool = false) async throws -> T {
         try await routed(capability: capability,
                          method: method, body: body, as: type,
                          validator: validator,
-                         candidateOverride: pinnedEndpoint.map { [$0] }) { endpoint in
+                         candidateOverride: pinnedEndpoint.map { [$0] },
+                         originRoute: originRoute,
+                         ignoresLocalCache: ignoresLocalCache) { endpoint in
             try buildURL(endpoint: endpoint, path: path, query: query)
         }.value
     }
@@ -325,8 +386,15 @@ final class APIClient: ObservableObject {
     /// 当前路由策略下可用于公开读取的端点清单，按延迟排序；未配置策略时仅初始化端点。
     /// 字幕匹配以该清单建立并发 lane，主站与镜像各自独立限速。
     var lookupEndpoints: [APIEndpoint] {
+        lookupEndpoints(ignoringSelfHostedOverride: false)
+    }
+
+    func lookupEndpoints(ignoringSelfHostedOverride: Bool) -> [APIEndpoint] {
         if let routingPolicy {
-            return routingPolicy.resolveCandidates(for: .publicMetadataRead)
+            return routingPolicy.resolveCandidates(
+                for: .publicMetadataRead,
+                ignoringSelfHostedOverride: ignoringSelfHostedOverride
+            )
         }
         return [APIEndpoint(baseURL: baseURL, displayName: "configured", kind: .official)]
     }
@@ -343,28 +411,46 @@ final class APIClient: ObservableObject {
         validator: ((T) -> BusinessValidation)?,
         candidateOverride: [APIEndpoint]? = nil,
         ignoresSelfHostedOverride: Bool = false,
+        originRoute: APIOriginRoute? = nil,
+        ignoresLocalCache: Bool = false,
         urlBuilder: (APIEndpoint) throws -> URL
     ) async throws -> EndpointBoundResponse<T> {
         if Self.isPureOfflineMode {
             throw AsmrAPIError.transport(URLError(.notConnectedToInternet))
         }
-        let selfHostedOverride = ignoresSelfHostedOverride ? nil : routingPolicy?.currentSelfHostedOverride()
+        let effectiveIgnoresSelfHosted: Bool
+        let selfHostedOverride: SelfHostedRouteOverride?
+        let effectiveCandidateOverride: [APIEndpoint]?
+        switch originRoute {
+        case .official:
+            effectiveIgnoresSelfHosted = true
+            selfHostedOverride = nil
+            effectiveCandidateOverride = candidateOverride
+        case .selfHosted(let explicitOverride):
+            effectiveIgnoresSelfHosted = false
+            selfHostedOverride = explicitOverride
+            effectiveCandidateOverride = candidateOverride ?? [explicitOverride.endpoint]
+        case nil:
+            effectiveIgnoresSelfHosted = ignoresSelfHostedOverride
+            selfHostedOverride = ignoresSelfHostedOverride ? nil : routingPolicy?.currentSelfHostedOverride()
+            effectiveCandidateOverride = candidateOverride
+        }
         if capability.allowsMirrorFallback && selfHostedOverride == nil { await prepareRouting?() }
         try Task.checkCancellation()
         let candidates: [APIEndpoint]
         let authSnapshot: AuthHandlers.Snapshot?
-        if let candidateOverride {
-            candidates = candidateOverride
-            let useOfficialAuth = capability.requiresAuth && !candidateOverride.contains(where: { $0.kind == .selfHosted })
+        if let effectiveCandidateOverride {
+            candidates = effectiveCandidateOverride
+            let useOfficialAuth = capability.requiresAuth && !effectiveCandidateOverride.contains(where: { $0.kind == .selfHosted })
             authSnapshot = useOfficialAuth
-                ? authHandlers.capture { candidateOverride }.0 : nil
+                ? authHandlers.capture { effectiveCandidateOverride }.0 : nil
         } else if let selfHostedOverride {
             // 自建服走独立 Token 与 Cookie，不触发官方站 401 注销流程。
             candidates = [selfHostedOverride.endpoint]
             authSnapshot = nil
         } else if capability.requiresAuth {
             let context = authHandlers.capture {
-                routingCandidates(for: capability, ignoresSelfHostedOverride: ignoresSelfHostedOverride)
+                routingCandidates(for: capability, ignoresSelfHostedOverride: effectiveIgnoresSelfHosted)
             }
             authSnapshot = context.0
             candidates = context.1
@@ -372,7 +458,7 @@ final class APIClient: ObservableObject {
             authSnapshot = nil
             candidates = routingCandidates(
                 for: capability,
-                ignoresSelfHostedOverride: ignoresSelfHostedOverride
+                ignoresSelfHostedOverride: effectiveIgnoresSelfHosted
             )
         }
         // 编码结果在所有候选间复用，避免同一逻辑请求的 body 随重试变化。
@@ -390,7 +476,8 @@ final class APIClient: ObservableObject {
                 let result = try await sendOnce(url: url, method: method, bodyData: bodyData,
                                                  as: type, authSnapshot: authSnapshot,
                                                  endpoint: endpoint,
-                                                 selfHostedOverride: endpoint.kind == .selfHosted ? selfHostedOverride : nil)
+                                                 selfHostedOverride: endpoint.kind == .selfHosted ? selfHostedOverride : nil,
+                                                 ignoresLocalCache: ignoresLocalCache)
                 let elapsed = startedAt.duration(to: .now)
                 let elapsedMs = Int(elapsed.components.seconds * 1000)
                     + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
@@ -486,13 +573,17 @@ final class APIClient: ObservableObject {
                                          as type: T.Type,
                                          authSnapshot: AuthHandlers.Snapshot?,
                                          endpoint: APIEndpoint,
-                                         selfHostedOverride: SelfHostedRouteOverride?) async throws -> T {
+                                         selfHostedOverride: SelfHostedRouteOverride?,
+                                         ignoresLocalCache: Bool = false) async throws -> T {
         if Self.isPureOfflineMode {
             throw AsmrAPIError.transport(URLError(.notConnectedToInternet))
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 15
+        if ignoresLocalCache {
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         if endpoint.kind == .selfHosted {
             req.setValue("Neiro", forHTTPHeaderField: "User-Agent")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -675,11 +766,15 @@ final class APIClient: ObservableObject {
                                as type: T.Type,
                                capability: RequestCapability,
                                validator: ((T) -> BusinessValidation)? = nil,
-                               pinnedEndpoint: APIEndpoint? = nil) async throws -> T {
+                               pinnedEndpoint: APIEndpoint? = nil,
+                               originRoute: APIOriginRoute? = nil,
+                               ignoresLocalCache: Bool = false) async throws -> T {
         try await routed(capability: capability,
                          method: "GET", body: nil as Encodable?, as: type,
                          validator: validator,
-                         candidateOverride: pinnedEndpoint.map { [$0] }) { endpoint in
+                         candidateOverride: pinnedEndpoint.map { [$0] },
+                         originRoute: originRoute,
+                         ignoresLocalCache: ignoresLocalCache) { endpoint in
             guard let url = self.searchURL(expression: expression, query: query,
                                             baseURL: endpoint.baseURL) else {
                 throw AsmrAPIError.invalidURL
@@ -699,6 +794,10 @@ final class APIClient: ObservableObject {
             .appendingQueryItem(URLQueryItem(name: "type", value: type))
     }
 
+    func coverURL(workId: Int, type: String = "main", originRoute: APIOriginRoute?) -> URL {
+        coverURL(workId: workId, type: type, baseURL: effectiveBaseURL(for: originRoute))
+    }
+
     /// 构造自建 Kikoeru 自定义播放列表封面 URL。
     func playlistCustomCoverURL(id: String, version: String? = nil, baseURL: URL? = nil) -> URL {
         let base = baseURL ?? effectiveBaseURL
@@ -707,6 +806,10 @@ final class APIClient: ObservableObject {
             url = url.appendingQueryItem(URLQueryItem(name: "v", value: version))
         }
         return url
+    }
+
+    func playlistCustomCoverURL(id: String, version: String? = nil, originRoute: APIOriginRoute?) -> URL {
+        playlistCustomCoverURL(id: id, version: version, baseURL: effectiveBaseURL(for: originRoute))
     }
 
     /// 构造流式播放 URL；可指定端点以固定 URL 的服务来源。

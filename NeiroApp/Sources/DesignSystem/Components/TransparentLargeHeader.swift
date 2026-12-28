@@ -75,23 +75,26 @@ enum TransparentHeaderStyle {
 struct TransparentHeader<Trailing: View>: View {
     let style: TransparentHeaderStyle
     let title: String
+    let sideWidth: CGFloat
     let onBack: (() -> Void)?
     let trailing: () -> Trailing
 
     init(
         style: TransparentHeaderStyle,
         title: String,
+        sideWidth: CGFloat = 56,
         onBack: (() -> Void)?,
         trailing: @escaping () -> Trailing
     ) {
         self.style = style
         self.title = title
+        self.sideWidth = sideWidth
         self.onBack = onBack
         self.trailing = trailing
     }
 
     var body: some View {
-        CenteredHeaderRow(sideWidth: 56, height: style.contentHeight) {
+        CenteredHeaderRow(sideWidth: sideWidth, height: style.contentHeight) {
             if let onBack {
                 TransparentBackButton(onBack: onBack)
                     .padding(.leading, 12)
@@ -101,11 +104,21 @@ struct TransparentHeader<Trailing: View>: View {
                 TransparentHeaderTitle(style: style, title: title)
             }
         } trailing: {
-            trailing()
-                .buttonStyle(.plain)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-                .padding(.trailing, 12)
+            Group {
+                if sideWidth > 56 {
+                    trailing()
+                        .buttonStyle(.plain)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                        .padding(.trailing, 12)
+                } else {
+                    trailing()
+                        .buttonStyle(.plain)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        .padding(.trailing, 12)
+                }
+            }
         }
         .padding(.horizontal, 4)
         .padding(.bottom, style.bottomPadding)
@@ -124,14 +137,14 @@ struct CenteredHeaderRow<Leading: View, Title: View, Trailing: View>: View {
         HStack(alignment: .center, spacing: 0) {
             Color.clear
                 .frame(width: sideWidth, height: height)
-                .overlay { leading() }
+                .overlay(alignment: .leading) { leading() }
             Color.clear
                 .frame(maxWidth: .infinity)
                 .frame(height: height)
                 .overlay { title() }
             Color.clear
                 .frame(width: sideWidth, height: height)
-                .overlay { trailing() }
+                .overlay(alignment: .trailing) { trailing() }
         }
         .frame(height: height)
     }
@@ -232,6 +245,7 @@ struct TransparentHeaderModifier<Trailing: View, Subbar: View>: ViewModifier {
     @State private var backdropExtension = NeiroDockedBackdropExtension()
     let style: TransparentHeaderStyle
     let title: String
+    var sideWidth: CGFloat = 56
     let onBack: (() -> Void)?
     let trailing: () -> Trailing
     let subbar: () -> Subbar
@@ -244,7 +258,7 @@ struct TransparentHeaderModifier<Trailing: View, Subbar: View>: ViewModifier {
             .contentMargins(.top, context.topPadding, for: .scrollContent)
             .overlay(alignment: .top) {
                 VStack(spacing: 0) {
-                    TransparentHeader(style: style, title: title, onBack: onBack, trailing: trailing)
+                    TransparentHeader(style: style, title: title, sideWidth: sideWidth, onBack: onBack, trailing: trailing)
                         .id(currentLang)
                         .padding(.top, context.topPadding)
                         .background(
@@ -288,21 +302,23 @@ extension View {
     func transparentHeader<Trailing: View>(
         _ style: TransparentHeaderStyle,
         _ title: String,
+        sideWidth: CGFloat = 56,
         onBack: (() -> Void)?,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) -> some View {
-        modifier(TransparentHeaderModifier(style: style, title: title, onBack: onBack, trailing: trailing, subbar: { EmptyView() }))
+        modifier(TransparentHeaderModifier(style: style, title: title, sideWidth: sideWidth, onBack: onBack, trailing: trailing, subbar: { EmptyView() }))
     }
 
     /// 附加带右侧操作与吸顶副栏的透明导航栏，确保副栏控件浮在渐隐底幕之上。
     func transparentHeader<Trailing: View, Subbar: View>(
         _ style: TransparentHeaderStyle,
         _ title: String,
+        sideWidth: CGFloat = 56,
         onBack: (() -> Void)?,
         @ViewBuilder trailing: @escaping () -> Trailing,
         @ViewBuilder subbar: @escaping () -> Subbar
     ) -> some View {
-        modifier(TransparentHeaderModifier(style: style, title: title, onBack: onBack, trailing: trailing, subbar: subbar))
+        modifier(TransparentHeaderModifier(style: style, title: title, sideWidth: sideWidth, onBack: onBack, trailing: trailing, subbar: subbar))
     }
 }
 

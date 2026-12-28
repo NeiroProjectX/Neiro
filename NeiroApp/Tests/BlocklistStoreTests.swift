@@ -347,6 +347,102 @@ final class BlocklistStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.rules.count, 1)
     }
 
+    func testCrossSourceIDsNeverCollideAndFallbackSafelyToNamesOrRJ() throws {
+        let suite = "BlocklistStoreTests.CrossScope.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "isolated.blocklist.crossScope"
+
+        let serverA = UUID()
+        let serverB = UUID()
+        var currentScope: BlockRuleScope = .official
+        let store = BlocklistStore(defaults: defaults, key: key, activeScopeProvider: { currentScope })
+
+        // 主站屏蔽 ID 为 123 的「伪娘」标签与 ID 为 77 的社团、声优、作品
+        let officialWork = try work([
+            "id": 77,
+            "title": "Main Site Work",
+            "source_id": "RJ123456",
+            "circle": ["id": 77, "name": "OfficialCircle"],
+            "vas": [["id": "88", "name": "OfficialVA"]],
+            "tags": ["tags": [["id": 123, "name": "伪娘"]]]
+        ])
+        try store.blockTag(XCTUnwrap(officialWork.tags?.tags?.first))
+        try store.blockCircle(id: 77, name: "OfficialCircle")
+        try store.blockVoiceActor(id: "88", name: "OfficialVA")
+        try store.blockWork(officialWork)
+        store.registerTagAliases([try searchEntity(["id": 123, "name": "伪娘", "i18n": ["zh": "伪娘"]])])
+
+        // 切换到自建服务器 A：同数字 ID 123 / 77 / 88 对应完全不同的条目，不得误屏蔽
+        currentScope = .selfHosted(serverID: serverA)
+        let unrelatedSelfHosted = try work([
+            "id": 77,
+            "title": "Self Hosted Clean Work",
+            "circle": ["id": 77, "name": "CleanCircle"],
+            "vas": [["id": "88", "name": "CleanVA"]],
+            "tags": ["tags": [["id": 123, "name": "透明水压"], ["id": 124, "name": "舔耳"]]]
+        ])
+        XCTAssertFalse(store.isBlocked(unrelatedSelfHosted))
+        XCTAssertFalse(store.isBlocked(workID: 77, sourceID: nil, circleName: "CleanCircle"))
+
+        // 自建服务器 A 上真实命中相同名称标签（ID 不同）或真实 RJ 番号时仍须生效
+        let sameTagNameSelfHosted = try work([
+            "id": 901,
+            "title": "Self Hosted Matching Name",
+            "tags": ["tags": [["id": 999, "name": "伪娘"]]]
+        ])
+        XCTAssertTrue(store.isBlocked(sameTagNameSelfHosted))
+
+        let sameRJSelfHosted = try work(["id": 902, "source_id": "RJ00123456", "title": "Self Hosted RJ Match"])
+        XCTAssertTrue(store.isBlocked(sameRJSelfHosted))
+
+        // 自建服务器 A 注册同名同 ID 别名并重载持久化，验证跨源译名不丢失且不覆盖主站别名表
+        store.registerTagAliases([try searchEntity(["id": 500, "name": "男の娘", "i18n": ["zh": "伪娘"]])])
+        let reloaded = BlocklistStore(defaults: defaults, key: key, activeScopeProvider: { currentScope })
+        XCTAssertNil(reloaded.diagnostic)
+        let aliasedSelfHosted = try work(["id": 903, "tags": ["tags": [["id": 500, "name": "男の娘"]]]])
+        XCTAssertTrue(reloaded.isBlocked(aliasedSelfHosted))
+
+        // 在自建 A 上屏蔽 ID 124 后，主站与自建 B 的同 ID 124 不同名称标签互不串联
+        try reloaded.blockTag(Tag(id: 124, name: "舔耳"))
+        currentScope = .selfHosted(serverID: serverB)
+        let serverBWork = try work(["id": 77, "tags": ["tags": [["id": 124, "name": "口腔音"]]]])
+        XCTAssertFalse(reloaded.isBlocked(serverBWork))
+
+        currentScope = .official
+        let officialCleanWith124 = try work(["id": 300, "tags": ["tags": [["id": 124, "name": "耳掻き"]]]])
+        XCTAssertFalse(reloaded.isBlocked(officialCleanWith124))
+        XCTAssertTrue(reloaded.isBlocked(officialWork))
+    }
+
+    func testLegacyRulesWithoutScopeKeyDoNotMatchSelfHostedNumericIDs() throws {
+        let suite = "BlocklistStoreTests.LegacyScope.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "isolated.blocklist.legacyScope"
+
+        let legacyTag = BlockRule(id: UUID(), kind: .tag, entityID: "42", sourceID: nil,
+                                  name: nil, displayName: "伪娘", addedAt: Date())
+        let legacyWork = BlockRule(id: UUID(), kind: .work, entityID: "42", sourceID: nil,
+                                   name: nil, displayName: "作品 ID 42", addedAt: Date())
+        let data = try JSONEncoder().encode(TestEnvelope(version: 1, rules: [legacyTag, legacyWork]))
+        defaults.set(data, forKey: key)
+
+        let serverA = UUID()
+        var currentScope: BlockRuleScope = .official
+        let store = BlocklistStore(defaults: defaults, key: key, activeScopeProvider: { currentScope })
+        XCTAssertNil(store.diagnostic)
+
+        // 旧规则在主站按原有 ID 命中
+        XCTAssertTrue(store.isBlocked(try work(["id": 42])))
+        XCTAssertTrue(store.isBlocked(try work(["id": 100, "tags": ["tags": [["id": 42, "name": "任意"]]]])))
+
+        // 切至自建服务器后旧规则裸数字 ID 42 失效，改按标签名称精确匹配
+        currentScope = .selfHosted(serverID: serverA)
+        XCTAssertFalse(store.isBlocked(try work(["id": 42, "tags": ["tags": [["id": 42, "name": "舔耳"]]]])))
+        XCTAssertTrue(store.isBlocked(try work(["id": 42, "tags": ["tags": [["id": 888, "name": "伪娘"]]]])))
+    }
+
     private func withStore(_ body: (BlocklistStore, UserDefaults, String) throws -> Void) throws {
         let suite = "BlocklistStoreTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

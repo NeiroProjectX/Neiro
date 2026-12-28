@@ -24,11 +24,11 @@ enum AppProxyMode: String, CaseIterable, Sendable {
 final class NetworkRouteManager {
     static let shared = NetworkRouteManager()
 
-    private static let proxyModeKey = "neiro.network.proxyMode"
-    private static let proxyHostKey = "neiro.network.proxyHost"
-    private static let proxyPortKey = "neiro.network.proxyPort"
-    private static let proxyAuthKey = "neiro.network.proxyAuthEnabled"
-    private static let proxyUserKey = "neiro.network.proxyUsername"
+    static let proxyModeKey = "neiro.network.proxyMode"
+    static let proxyHostKey = "neiro.network.proxyHost"
+    static let proxyPortKey = "neiro.network.proxyPort"
+    static let proxyAuthKey = "neiro.network.proxyAuthEnabled"
+    static let proxyUserKey = "neiro.network.proxyUsername"
 
     var proxyMode: AppProxyMode {
         didSet { UserDefaults.standard.set(proxyMode.rawValue, forKey: Self.proxyModeKey) }
@@ -311,6 +311,18 @@ final class NetworkRouteManager {
             self.proxyPassword = ""
             self.credentialIssue = NetworkErrorText.message(for: error, fallback: "本地数据读写失败，请重试")
         }
+    }
+
+    /// 备份恢复后从 UserDefaults 同步刷新非凭据代理设置（不覆盖 Keychain 密码）。
+    func reloadFromDefaults(_ defaults: UserDefaults = .standard) {
+        let savedProxy = defaults.string(forKey: Self.proxyModeKey) ?? AppProxyMode.direct.rawValue
+        let mode = AppProxyMode(rawValue: savedProxy) ?? .direct
+        proxyMode = mode
+        proxyHost = defaults.string(forKey: Self.proxyHostKey) ?? "127.0.0.1"
+        proxyPort = defaults.object(forKey: Self.proxyPortKey) as? Int
+            ?? (mode == .socks5 ? 1080 : 7890)
+        isProxyAuthEnabled = defaults.bool(forKey: Self.proxyAuthKey)
+        proxyUsername = defaults.string(forKey: Self.proxyUserKey) ?? ""
     }
 }
 

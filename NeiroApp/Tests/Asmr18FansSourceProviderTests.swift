@@ -425,6 +425,106 @@ final class Asmr18FansSourceProviderTests: XCTestCase {
         }
     }
 
+    func testSignedPlayAPITokensAreDecodedAndResolvedEndToEnd() async throws {
+        let post34767JSON = #"{"id":34767,"slug":"rj01799623","link":"https://asmr18.fans/allages/rj01799623/","title":{"rendered":"【ブルアカ】ナグサASMR"},"date_gmt":"2026-12-23T19:05:25","modified_gmt":"2026-12-24T01:00:00","categories":[3],"cv":[12031,1164],"circle":[5,3163],"tags":[21,18]}"#
+        let html34767 = """
+        <head><link rel="canonical" href="https://asmr18.fans/allages/rj01799623/"></head>
+        <body class="single postid-34767">
+        <div id="post-data"><div id="post-width"><h1>ナグサASMR</h1>
+        <div class="tabs">
+        <input id="file1" type="radio" name="tab_item" checked>
+        <label class="tab_item" for="file1">RJ01799623</label>
+        <div class="tab_content" id="file1_content">
+        <video preload="metadata" id="player1" poster="\(Self.coverURL)" controls playsinline crossorigin data-hls="MzI2OTk3MTBKUg" data-file="OHUzbS4zMjY5OTcxMEpS" data-chapters="1"></video>
+        </div></div>
+        <div id="chapter"><a href="#" data-value="0">タイトルコール<span>00:00:00</span></a><a href="#" data-value="8">白い肌にオイルを<span>00:00:08</span></a></div>
+        <script>(function(d,f){f.forEach(function(u,i){var s=d.createElement("script");if(i===f.length-1){s.setAttribute("data-api","\\/wp-content\\/themes\\/ASMR18\\/api\\/play.php");}d.head.appendChild(s);});})(document,["hls-player.js"]);</script>
+        </div></div></body>
+        """
+        let playlistM3U8 = "#EXTM3U\n#EXTINF:60.0,\nRJ01799623_000000.ts\n#EXTINF:45.0,\nRJ01799623_000001.ts\n"
+        let (provider, fixture, session) = makeProvider()
+        defer {
+            session.invalidateAndCancel()
+            Asmr18FansFixtureURLProtocol.remove(fixture)
+        }
+        fixture.set("/wp-json/wp/v2/posts/34767", response: .json(post34767JSON))
+        fixture.set("/allages/rj01799623/", response: Asmr18FansFixtureResponse(body: html34767))
+        fixture.set("/wp-content/themes/ASMR18/api/play.php", response: .json(#"{"u":"https://hls.asmr18.fans/s/6erXbSykvfRBd4ow_rSjIg/1999999999/RJ01799623/"}"#))
+        fixture.set("/s/6erXbSykvfRBd4ow_rSjIg/1999999999/RJ01799623/RJ01799623.m3u8", response: Asmr18FansFixtureResponse(body: playlistM3U8, contentType: "application/vnd.apple.mpegurl"))
+
+        let workRef = SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "post:34767")
+        let work = try await provider.fetchWork(ref: workRef)
+        XCTAssertEqual(work.sourceMount?.catalogRJ, "RJ01799623")
+        XCTAssertEqual(work.externalMetadata?.totalDurationSeconds, 105)
+        XCTAssertEqual(work.externalMetadata?.audioChapters.map(\.startTime), [0, 8])
+
+        let tracks = try await provider.fetchTracks(ref: workRef)
+        XCTAssertEqual(tracks.count, 1)
+        let rawKey = try XCTUnwrap(tracks.first?.sourceTrackMount?.rawTrackKey)
+        XCTAssertEqual(rawKey, "post:34767/media:hls.asmr18.fans/RJ01799623/RJ01799623.m3u8")
+
+        let resolved = try await provider.resolveMedia(track: SourceTrackRef(work: workRef, rawTrackKey: rawKey))
+        XCTAssertEqual(resolved.url.absoluteString, "https://hls.asmr18.fans/s/6erXbSykvfRBd4ow_rSjIg/1999999999/RJ01799623/RJ01799623.m3u8")
+        XCTAssertEqual(resolved.headers["Referer"], "https://asmr18.fans/allages/rj01799623/")
+        XCTAssertNotNil(resolved.expiresAt)
+        XCTAssertTrue(provider.descriptor.capabilities.requiresPerPlaybackMediaResolution)
+
+        // 兼容旧版 cdn3 直链持久轨道键迁移到 2026-12-26 新版签名 HLS 协议
+        let legacyKey = "post:34767/media:cdn3.cloudintech.net/2026/12/RJ01799623.m3u8"
+        let legacyResolved = try await provider.resolveMedia(track: SourceTrackRef(work: workRef, rawTrackKey: legacyKey))
+        XCTAssertEqual(legacyResolved.url, resolved.url)
+
+        // 验证越权跨站 data-api 与缺失 data-file 令牌会被结构化校验拦截
+        let foreignAPIHTML = html34767.replacingOccurrences(of: #"\/wp-content\/themes\/ASMR18\/api\/play.php"#, with: #"https:\/\/evil.example\/play.php"#)
+        XCTAssertThrowsError(try Asmr18FansPageParser.parseDetail(html: foreignAPIHTML, pageURL: URL(string: "https://asmr18.fans/allages/rj01799623/")!, postID: 34767))
+        let missingFileHTML = html34767.replacingOccurrences(of: #" data-file="OHUzbS4zMjY5OTcxMEpS""#, with: "")
+        XCTAssertThrowsError(try Asmr18FansPageParser.parseDetail(html: missingFileHTML, pageURL: URL(string: "https://asmr18.fans/allages/rj01799623/")!, postID: 34767))
+        let emptyAPIHTML = html34767.replacingOccurrences(of: #"\/wp-content\/themes\/ASMR18\/api\/play.php"#, with: "")
+        XCTAssertThrowsError(try Asmr18FansPageParser.parseDetail(html: emptyAPIHTML, pageURL: URL(string: "https://asmr18.fans/allages/rj01799623/")!, postID: 34767))
+
+        // 验证带 query 参数的签名基址与包含空格的路径能无损拼接且保留签名参数
+        let resolvedQuery = try Asmr18FansPageParser.resolveSignedPlaylistURL(
+            baseURLString: "https://hls.asmr18.fans/s/abc/1999999999/RJ01799623?token=xyz",
+            filePath: "track 01.m3u8"
+        )
+        XCTAssertEqual(
+            resolvedQuery.url.absoluteString,
+            "https://hls.asmr18.fans/s/abc/1999999999/RJ01799623/track%2001.m3u8?token=xyz"
+        )
+    }
+
+    func testMultiTrackPartialDurationDoesNotMaskRemainingTracks() async throws {
+        let multiHTML = """
+        <head><link rel="canonical" href="https://asmr18.fans/allages/rj01799623/"></head>
+        <body class="single postid-34767">
+        <div id="post-data"><div id="post-width"><h1>ナグサASMR</h1>
+        <div class="tabs">
+        <input id="file1" type="radio" name="tab_item" checked>
+        <label class="tab_item" for="file1">Track 1</label>
+        <div class="tab_content" id="file1_content">
+        <video id="player1" src="https://cdn3.cloudintech.net/2026/12/t1.m3u8"></video>
+        </div>
+        <input id="file2" type="radio" name="tab_item">
+        <label class="tab_item" for="file2">Track 2</label>
+        <div class="tab_content" id="file2_content">
+        <video id="player2" src="https://cdn3.cloudintech.net/2026/12/t2.m3u8"></video>
+        </div></div></div></div></body>
+        """
+        let postJSON = #"{"id":34767,"slug":"rj01799623","link":"https://asmr18.fans/allages/rj01799623/","title":{"rendered":"Multi"},"date_gmt":"2026-12-23T19:05:25","modified_gmt":"2026-12-24T01:00:00","categories":[3],"cv":[12031,1164],"circle":[5,3163],"tags":[21,18]}"#
+        let (provider, fixture, session) = makeProvider()
+        defer {
+            session.invalidateAndCancel()
+            Asmr18FansFixtureURLProtocol.remove(fixture)
+        }
+        fixture.set("/wp-json/wp/v2/posts/34767", response: .json(postJSON))
+        fixture.set("/allages/rj01799623/", response: Asmr18FansFixtureResponse(body: multiHTML))
+        fixture.set("/2026/12/t1.m3u8", response: Asmr18FansFixtureResponse(body: "#EXTM3U\n#EXTINF:60.0,\na.ts\n", contentType: "application/vnd.apple.mpegurl"))
+        fixture.set("/2026/12/t2.m3u8", response: Asmr18FansFixtureResponse(body: "err", status: 500))
+
+        let work = try await provider.fetchWork(ref: SourceWorkRef(descriptor: provider.descriptor, rawWorkKey: "post:34767"))
+        XCTAssertNil(work.externalMetadata?.totalDurationSeconds, "多轨作品任一分轨未解析出时长时，不得拿局部求和冒充总时长")
+    }
+
     private func parse(_ html: String) throws -> Asmr18FansParsedDetail {
         try Asmr18FansPageParser.parseDetail(html: html, pageURL: URL(string: Self.pageURL)!, postID: 33560)
     }

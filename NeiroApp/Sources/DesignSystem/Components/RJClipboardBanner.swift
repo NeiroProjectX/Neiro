@@ -1,6 +1,14 @@
 import SwiftUI
 import Observation
 
+/// 剪贴板作品预探测状态。
+enum RJClipboardProbeState: Equatable, Sendable {
+    case idle
+    case checking
+    case indexed
+    case notIndexed
+}
+
 /// 剪贴板中检测到的作品跳转协调器。
 @MainActor @Observable
 final class ClipboardWorkCoordinator {
@@ -10,10 +18,13 @@ final class ClipboardWorkCoordinator {
 
     var detectedWork: Work?
     var detectedMatch: RJMatchResult?
+    var probeState: RJClipboardProbeState = .idle
     var isBannerVisible = false
 
     @ObservationIgnored private var dismissTask: Task<Void, Never>?
+    @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var lastCheckedToken: String?
+    @ObservationIgnored private var lastProbeScopeKey: String = ""
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var lastObservedChangeCount: Int
 
@@ -36,7 +47,7 @@ final class ClipboardWorkCoordinator {
         return true
     }
 
-    func checkClipboard(api: AsmrAPI) {
+    func checkClipboard(api: AsmrAPI, scopeKey: String = "") {
         let currentChangeCount = UIPasteboard.general.changeCount
         guard shouldReadClipboard(forChangeCount: currentChangeCount) else { return }
 
@@ -51,28 +62,54 @@ final class ClipboardWorkCoordinator {
 
         // 先立即呈现内嵌提示条，不阻塞等待网络请求
         self.present(match: match)
+        self.startProbe(match: match, api: api, scopeKey: scopeKey)
+    }
 
-        // 后台异步预取完整作品元数据（若成功则补全 detectedWork）
-        Task { @MainActor in
+    /// 账户恢复或切源完成后，在不重复读取系统剪贴板的前提下对内存中尚未命中的横幅条目复探一次。
+    func reprobeVisibleMatchIfNeeded(api: AsmrAPI, scopeKey: String) {
+        guard isBannerVisible,
+              let match = detectedMatch,
+              detectedWork == nil,
+              lastProbeScopeKey != scopeKey else {
+            return
+        }
+        startProbe(match: match, api: api, scopeKey: scopeKey)
+    }
+
+    private func startProbe(match: RJMatchResult, api: AsmrAPI, scopeKey: String) {
+        lastProbeScopeKey = scopeKey
+        probeState = .checking
+        probeTask?.cancel()
+        probeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let work = try await api.getWork(id: match.id)
-                guard self.detectedMatch?.id == match.id else { return }
+                let work = try await api.resolveWorkByCatalogCode(match.rjCode, numericHintID: match.id)
+                guard !Task.isCancelled, self.detectedMatch == match else { return }
                 self.detectedWork = work
+                self.probeState = .indexed
             } catch {
-                // 弱网或外源作品无感知，不影响提示条呈现
+                guard !Task.isCancelled, self.detectedMatch == match else { return }
+                if error.isWorkNotFoundAPIError {
+                    self.probeState = .notIndexed
+                } else if self.probeState == .checking {
+                    self.probeState = .idle
+                }
             }
         }
     }
 
     func present(match: RJMatchResult) {
         dismissTask?.cancel()
+        probeTask?.cancel()
+        probeTask = nil
         detectedWork = nil
         detectedMatch = match
+        probeState = .checking
         withAnimation(.easeInOut(duration: 0.2)) {
             isBannerVisible = true
         }
         dismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
             guard !Task.isCancelled else { return }
             dismiss()
         }
@@ -80,13 +117,16 @@ final class ClipboardWorkCoordinator {
 
     func present(work: Work) {
         dismissTask?.cancel()
+        probeTask?.cancel()
+        probeTask = nil
         detectedWork = work
         detectedMatch = RJMatchResult(id: work.id, rjCode: work.displayId, rawMatched: work.displayId)
+        probeState = .indexed
         withAnimation(.easeInOut(duration: 0.2)) {
             isBannerVisible = true
         }
         dismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
             guard !Task.isCancelled else { return }
             dismiss()
         }
@@ -94,6 +134,8 @@ final class ClipboardWorkCoordinator {
 
     func dismiss() {
         dismissTask?.cancel()
+        probeTask?.cancel()
+        probeTask = nil
         withAnimation(.easeInOut(duration: 0.2)) {
             isBannerVisible = false
         }
@@ -103,6 +145,7 @@ final class ClipboardWorkCoordinator {
             if !isBannerVisible {
                 detectedWork = nil
                 detectedMatch = nil
+                probeState = .idle
                 lastCheckedToken = nil
             }
         }
@@ -112,6 +155,8 @@ final class ClipboardWorkCoordinator {
 /// 剪贴板 RJ 智能感知内嵌提示条（8pt 方形连续倒角，自适应浅色与深色材质）。
 struct RJClipboardBanner: View {
     let rjCode: String
+    var probeState: RJClipboardProbeState = .idle
+    var canCrossSiteSearch: Bool = false
     let onTap: () -> Void
 
     var body: some View {
@@ -129,14 +174,26 @@ struct RJClipboardBanner: View {
 
                 Spacer(minLength: 12)
 
-                HStack(spacing: 4) {
-                    Text(NeiroLocalization.string("打开"))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(NeiroTheme.accentText)
+                HStack(spacing: 6) {
+                    if probeState == .notIndexed {
+                        Text(NeiroLocalization.string("当前源未收录"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                            .lineLimit(1)
+                    }
 
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(NeiroTheme.textTertiary)
+                    HStack(spacing: 4) {
+                        let actionKey = probeState == .notIndexed
+                            ? (canCrossSiteSearch ? "跨站检索" : "查看")
+                            : "打开"
+                        Text(NeiroLocalization.string(actionKey))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(NeiroTheme.accentText)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(NeiroTheme.textTertiary)
+                    }
                 }
             }
             .padding(.horizontal, 14)

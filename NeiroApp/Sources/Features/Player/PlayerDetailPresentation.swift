@@ -6,10 +6,23 @@ struct PlayerDetailRequest: Identifiable {
     let id = UUID()
     let work: Work
     let artwork: PlayerDetailArtworkSnapshot?
+    let originRoute: APIOriginRoute?
 
-    init(work: Work, artwork: PlayerDetailArtworkSnapshot? = nil) {
+    init(work: Work, artwork: PlayerDetailArtworkSnapshot? = nil, originRoute: APIOriginRoute? = nil) {
         self.work = work
         self.artwork = artwork
+        self.originRoute = originRoute
+    }
+}
+
+private struct PlayerOriginRouteKey: EnvironmentKey {
+    static let defaultValue: APIOriginRoute? = nil
+}
+
+extension EnvironmentValues {
+    var playerOriginRoute: APIOriginRoute? {
+        get { self[PlayerOriginRouteKey.self] }
+        set { self[PlayerOriginRouteKey.self] = newValue }
     }
 }
 
@@ -61,6 +74,8 @@ final class PlayerDetailPresenter: UIViewController, UIViewControllerTransitioni
     private var reduceMotion = false
     private var interfaceStyle = UIUserInterfaceStyle.unspecified
     private var isTornDown = false
+    private var deferredReconcileTask: Task<Void, Never>?
+    private var deferredReconcileRequestID: UUID?
 
     override func loadView() {
         view = UIView()
@@ -96,8 +111,19 @@ final class PlayerDetailPresenter: UIViewController, UIViewControllerTransitioni
             detail.dismiss(animated: true)
             return
         }
-        guard phase == .idle, let request = requestedDetail, let owner = presentationOwner(),
-              owner.presentedViewController == nil else { return }
+        guard phase == .idle, let request = requestedDetail else {
+            deferredReconcileTask?.cancel()
+            deferredReconcileTask = nil
+            deferredReconcileRequestID = nil
+            return
+        }
+        guard let owner = presentationOwner(), owner.presentedViewController == nil else {
+            scheduleDeferredReconcile(for: request.id)
+            return
+        }
+        deferredReconcileTask?.cancel()
+        deferredReconcileTask = nil
+        deferredReconcileRequestID = nil
         let detail = PlayerDetailHostingController(request: request, rootView: makeContent(request.work))
         // UIKit 背景与 SwiftUI 内容沿用同一来源外观。
         detail.overrideUserInterfaceStyle = interfaceStyle
@@ -111,6 +137,31 @@ final class PlayerDetailPresenter: UIViewController, UIViewControllerTransitioni
         self.detail = detail
         phase = .presenting
         owner.present(detail, animated: true)
+    }
+
+    /// 宿主页正有其他模态面板退出或尚未就绪时短暂延迟重试，若仍被阻塞则释放请求避免双击详情永久卡死。
+    private func scheduleDeferredReconcile(for requestID: UUID) {
+        if let existing = deferredReconcileTask, !existing.isCancelled, deferredReconcileRequestID == requestID {
+            return
+        }
+        deferredReconcileTask?.cancel()
+        deferredReconcileRequestID = requestID
+        deferredReconcileTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self else { return }
+            if self.deferredReconcileRequestID == requestID {
+                self.deferredReconcileTask = nil
+                self.deferredReconcileRequestID = nil
+            }
+            guard !Task.isCancelled, !self.isTornDown else { return }
+            guard self.phase == .idle, self.requestedDetail?.id == requestID else { return }
+            if let owner = self.presentationOwner(), owner.presentedViewController == nil {
+                self.reconcile()
+            } else {
+                self.requestedDetail = nil
+                self.onDismiss(requestID)
+            }
+        }
     }
 
     private func presentationOwner() -> UIViewController? {
@@ -174,6 +225,8 @@ final class PlayerDetailPresenter: UIViewController, UIViewControllerTransitioni
     func tearDown() {
         guard !isTornDown else { return }
         isTornDown = true
+        deferredReconcileTask?.cancel()
+        deferredReconcileTask = nil
         requestedDetail = nil
         interaction?.cancel()
         interaction = nil
@@ -298,6 +351,7 @@ final class PlayerDetailHostingController: UIHostingController<AnyView> {
     func updateContent(_ content: AnyView) {
         rootView = AnyView(content
             .environment(\.playerDetailArtwork, request.artwork)
+            .environment(\.playerOriginRoute, request.originRoute)
             .onPreferenceChange(PlayerDetailInteractiveDismissAllowedKey.self) { [weak self] allowed in
                 Task { @MainActor in self?.allowsInteractiveDismissal = allowed }
             })

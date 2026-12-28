@@ -854,6 +854,103 @@ struct TasteDigestCardsSkeleton: View {
     }
 }
 
+/// 外源个人统计页专属开放背景扫光骨架：1:1 匹配无卡片「来源分布」与「昼夜作息」，无癖好雷达外框。
+struct ExternalStatsDigestSkeleton: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    NeiroSkeletonBlock(cornerRadius: 5).frame(width: 72, height: 16)
+                    Spacer(minLength: 6)
+                    NeiroSkeletonBlock(cornerRadius: 4).frame(width: 34, height: 12)
+                }
+                NeiroSkeletonBlock(cornerRadius: 2.5).frame(height: 6)
+                HStack(spacing: 12) {
+                    NeiroSkeletonBlock(cornerRadius: 4).frame(width: 58, height: 12)
+                    NeiroSkeletonBlock(cornerRadius: 4).frame(width: 54, height: 12)
+                    NeiroSkeletonBlock(cornerRadius: 4).frame(width: 50, height: 12)
+                    Spacer(minLength: 0)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    NeiroSkeletonBlock(cornerRadius: 5).frame(width: 72, height: 16)
+                    Spacer()
+                    NeiroSkeletonBlock(cornerRadius: 4).frame(width: 76, height: 12)
+                }
+                HStack(alignment: .bottom, spacing: 3) {
+                    ForEach(0..<24, id: \.self) { idx in
+                        let heights: [CGFloat] = [10, 8, 9, 12, 16, 20, 26, 36, 44, 38, 22, 14, 12, 18, 28, 42, 52, 46, 32, 16, 10, 8, 8, 9]
+                        NeiroSkeletonBlock(cornerRadius: 2)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: heights[idx % heights.count])
+                    }
+                }
+                .frame(height: 58, alignment: .bottom)
+                NeiroSkeletonBlock(cornerRadius: 2.5).frame(height: 5)
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+}
+
+/// 目录单曲渐隐封面卡专属骨架（86pt 等高，1:1 对齐有进度标与无进度居中两态卡片）。
+struct DirectoryTracksSkeleton: View {
+    var count: Int = 3
+    var showsProgressBadge: Bool = false
+    var showsSiteCode: Bool = true
+    var horizontalPadding: CGFloat = 14
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ForEach(0..<count, id: \.self) { idx in
+                VStack(alignment: .leading, spacing: showsProgressBadge ? 4 : 6) {
+                    if showsProgressBadge {
+                        HStack(spacing: 6) {
+                            NeiroSkeletonBlock(cornerRadius: 5).frame(width: 34, height: 15)
+                            Spacer(minLength: 4)
+                            if showsSiteCode {
+                                NeiroSkeletonBlock(cornerRadius: 3).frame(width: 20, height: 10)
+                            }
+                        }
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        NeiroSkeletonBlock(cornerRadius: 4)
+                            .padding(.trailing, idx.isMultiple(of: 2) ? 18 : 42)
+                            .frame(height: 13)
+                        if !showsProgressBadge && showsSiteCode {
+                            NeiroSkeletonBlock(cornerRadius: 3).frame(width: 20, height: 10)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        NeiroSkeletonBlock(cornerRadius: 3.5).frame(width: 96, height: 10)
+                        Spacer(minLength: 4)
+                        NeiroSkeletonBlock(cornerRadius: 3.5).frame(width: 78, height: 10)
+                    }
+                }
+                .padding(.leading, 90)
+                .padding(.trailing, 12)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .frame(height: 86)
+                .background(alignment: .leading) {
+                    NeiroInsetGradientArtworkLayer(
+                        inset: 6,
+                        cornerRadius: 7,
+                        maxArtworkWidth: 104,
+                        widthRatio: 0.38,
+                        isSkeleton: true
+                    )
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .neiroCardSurface(cornerRadius: 13)
+            }
+        }
+        .padding(.horizontal, horizontalPadding)
+    }
+}
+
 /// 癖好雷达全页专用骨架（支持玉玦罗盘与华夫饼图两种视觉形态，入场零阻塞）。
 struct TasteRadarSkeleton: View {
     var showsWaffle: Bool = false
@@ -1096,9 +1193,10 @@ struct RuntimeLogSkeleton: View {
     }
 }
 
-/// 富详情外部来源头部元数据流光骨架（标题、DLsite 评分/时长/销量、社团/声优、价格/分级、语言切换与圆角标签块）。
+/// 富详情外部来源头部元数据流光骨架（标题、DLsite 评分/时长/销量、社团/声优、价格/分级、语言切换、收藏/标记/列表动作栏与圆角标签块）。
 struct RichExternalMetadataSkeleton: View {
     var showsLanguageSlots: Bool = false
+    var showsPersonalActionBar: Bool = false
     var titleLineCount: Int = 2
 
     private let rowOneWidths: [CGFloat] = [54, 48, 56, 44, 52]
@@ -1182,6 +1280,27 @@ struct RichExternalMetadataSkeleton: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.vertical, 1.5)
+
+                if showsPersonalActionBar {
+                    // 对齐 WorkDetailView externalPersonalActionBar（44pt 高三等分图标+文案栏），避免加载完结后标签与文件列表下移跳动。
+                    HStack(spacing: 0) {
+                        ForEach(0..<3, id: \.self) { index in
+                            VStack(spacing: 4) {
+                                NeiroSkeletonBlock(cornerRadius: 5)
+                                    .frame(width: 18, height: 18)
+                                    .frame(height: 20)
+                                NeiroSkeletonBlock(cornerRadius: 3.5)
+                                    .frame(width: index == 1 ? 30 : 28, height: 11)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 44)
+                            if index < 2 {
+                                Divider().frame(height: 28)
+                            }
+                        }
+                    }
+                    .frame(minHeight: 44)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 12)
@@ -1339,7 +1458,6 @@ struct NeiroSkeletonCrossfade<Skeleton: View, Content: View>: View {
                 VStack(spacing: 0) {
                     skeleton()
                 }
-                .opacity(skeletonOpacity)
                 .allowsHitTesting(false)
             } else {
                 VStack(spacing: 0) {

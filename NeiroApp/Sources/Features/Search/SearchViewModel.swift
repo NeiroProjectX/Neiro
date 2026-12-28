@@ -23,6 +23,8 @@ final class SearchViewModel {
     var subtitle: Bool = false
 
     private(set) var coverURLs: [Int: URL] = [:]
+    private(set) var coverReloadToken: Int = 0
+    private var itemCoverReloadTokens: [Int: Int] = [:]
 
     private var requestGeneration = 0
 
@@ -38,9 +40,11 @@ final class SearchViewModel {
     }
 
     let api: AsmrAPI
+    private let defaults: UserDefaults
 
     init(api: AsmrAPI, defaults: UserDefaults = .standard) {
         self.api = api
+        self.defaults = defaults
         self.pageSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
         self.candidateIndex = SearchCandidateIndex(api: api)
     }
@@ -94,8 +98,10 @@ final class SearchViewModel {
         isLoading = false
     }
 
-    /// 记录由首页跨站 RJ 协调器接管的提交表达式与历史，不发起重复的主站普通检索。
+    /// 记录由首页跨站 RJ 协调器接管的提交表达式与历史，同时同步解析条件胶囊并清空输入框草稿。
     func commitExternalHandledQuery(_ expr: String) {
+        draftText = ""
+        tokens = SearchExpression.parse(expr)
         activeExpression = expr
         hasSubmitted = true
         requestGeneration += 1
@@ -122,10 +128,21 @@ final class SearchViewModel {
         historyRevision += 1
     }
 
+    /// 翻页确认时同步进入加载态，避免滚动回顶部先闪现旧页结果；已有请求在途或无活跃查询时返回 false。
+    func beginPageTransition() -> Bool {
+        guard hasActiveQuery, !isLoading else { return false }
+        isLoading = true
+        error = nil
+        return true
+    }
+
     /// 用最后提交的表达式替换当前结果页；加载期间拒绝重复分页，失败时恢复原页码并保留结果。
-    func goToPage(_ page: Int) async {
-        guard hasActiveQuery else { return }
-        guard !isLoading else { return }
+    func goToPage(_ page: Int, fromPreparedTransition: Bool = false) async {
+        guard hasActiveQuery else {
+            if fromPreparedTransition { isLoading = false }
+            return
+        }
+        guard fromPreparedTransition || !isLoading else { return }
         let target = min(max(1, page), totalPages)
         let previousPage = currentPage
         requestGeneration += 1
@@ -140,10 +157,12 @@ final class SearchViewModel {
     }
 
     /// 更改分页大小并从第一页重新加载；加载期间拒绝重复请求，失败时恢复原分页设置并保留结果。
-    func changePageSize(_ size: Int) async {
-        guard hasActiveQuery else { return }
-        guard !isLoading else { return }
-        guard size > 0 else { return }
+    func changePageSize(_ size: Int, fromPreparedTransition: Bool = false) async {
+        guard hasActiveQuery, size > 0 else {
+            if fromPreparedTransition { isLoading = false }
+            return
+        }
+        guard fromPreparedTransition || !isLoading else { return }
         let previousPageSize = pageSize
         let previousPage = currentPage
         requestGeneration += 1
@@ -162,16 +181,33 @@ final class SearchViewModel {
     }
 
     /// 重新加载最后提交查询的当前页，不读取草稿或重复写入历史；失败时保留现有结果与页码。
-    func reloadActive() async {
+    func reloadActive(bypassCache: Bool = false) async {
         guard hasActiveQuery else { return }
         requestGeneration += 1
         let gen = requestGeneration
         isLoading = true
         error = nil
+        if bypassCache {
+            await api.invalidateWorkCoverCaches(for: results, existingCoverURLs: coverURLs)
+            guard gen == requestGeneration, !Task.isCancelled else { return }
+            coverReloadToken &+= 1
+        }
         let page = currentPage
-        await runSearch(page: page, gen: gen)
+        await runSearch(page: page, gen: gen, ignoresLocalCache: bypassCache)
         guard gen == requestGeneration else { return }
         isLoading = false
+    }
+
+    func coverReloadToken(for work: Work) -> Int {
+        coverReloadToken &+ itemCoverReloadTokens[work.id, default: 0]
+    }
+
+    func applyRefreshedWork(_ updated: Work) {
+        itemCoverReloadTokens[updated.id, default: 0] &+= 1
+        if let index = results.firstIndex(where: { $0.id == updated.id }) {
+            results[index] = updated
+            coverURLs[updated.id] = api.coverURL(workId: updated.id, type: "main")
+        }
     }
 
     func retry() async {
@@ -241,7 +277,7 @@ final class SearchViewModel {
         isLoading = false
     }
 
-    /// 清除当前查询和结果；推进请求版本以阻止在途响应重新写回状态。
+    /// 清除当前查询和结果；推进请求版本以阻止在途响应重新写回状态，并恢复默认每页条数。
     func reset() {
         requestGeneration += 1
         isLoading = false
@@ -251,8 +287,10 @@ final class SearchViewModel {
         hasSubmitted = false
         results = []
         coverURLs = [:]
+        itemCoverReloadTokens.removeAll()
         currentPage = 1
         totalCount = 0
+        pageSize = InteractionPreferences.defaultHomePageSize(defaults: defaults)
         error = nil
         order = .createdAt
         sort = .desc
@@ -450,7 +488,7 @@ final class SearchViewModel {
 
     // MARK: - 内部
 
-    private func runSearch(page: Int, gen: Int) async {
+    private func runSearch(page: Int, gen: Int, ignoresLocalCache: Bool = false) async {
         let expr = Self.apiQueryExpression(for: activeExpression)
         let sub = subtitle ? 1 : 0
         let playlistStatus = playlistStatusProvider()
@@ -459,6 +497,8 @@ final class SearchViewModel {
             let resp: WorksResponse
             if api.client.isSelfHostedActive {
                 let parsedTokens = SearchExpression.parse(expr)
+                let activeServer = SelfHostedServerStore.shared.activeServer
+                let supportsExtendedDSL = activeServer?.supportsExtendedSearchDSL ?? false
                 let neededKinds = Set(parsedTokens.compactMap { token -> SearchCandidateIndex.Kind? in
                     guard case .structured(let ns, _, false) = token else { return nil }
                     switch ns {
@@ -483,20 +523,25 @@ final class SearchViewModel {
                             expression: advanceJSON, page: page, pageSize: pageSize,
                             order: order, sort: sort,
                             subtitle: sub, withPlaylistStatus: playlistStatus,
-                            seed: seedValue, isAdvance: true)
+                            seed: seedValue, isAdvance: true,
+                            ignoresLocalCache: ignoresLocalCache)
                     } catch AsmrAPIError.httpStatus(let code, _) where code == 400 || code == 404 || code == 405 || code == 500 {
+                        let fallbackExpr = supportsExtendedDSL ? expr : Self.standardKikoeruFallbackQuery(tokens: parsedTokens, rawExpression: expr)
                         resp = try await api.search(
-                            expression: expr, page: page, pageSize: pageSize,
+                            expression: fallbackExpr, page: page, pageSize: pageSize,
                             order: order, sort: sort,
                             subtitle: sub, withPlaylistStatus: playlistStatus,
-                            seed: seedValue)
+                            seed: seedValue,
+                            ignoresLocalCache: ignoresLocalCache)
                     }
                 } else {
+                    let queryExpr = supportsExtendedDSL ? expr : Self.standardKikoeruFallbackQuery(tokens: parsedTokens, rawExpression: expr)
                     resp = try await api.search(
-                        expression: expr, page: page, pageSize: pageSize,
+                        expression: queryExpr, page: page, pageSize: pageSize,
                         order: order, sort: sort,
                         subtitle: sub, withPlaylistStatus: playlistStatus,
-                        seed: seedValue)
+                        seed: seedValue,
+                        ignoresLocalCache: ignoresLocalCache)
                 }
             } else if SearchExpression.needsPost(expression: expr) {
                 resp = try await api.searchPost(
@@ -509,13 +554,25 @@ final class SearchViewModel {
                     expression: expr, page: page, pageSize: pageSize,
                     order: order, sort: sort,
                     subtitle: sub, withPlaylistStatus: playlistStatus,
-                    seed: seedValue)
+                    seed: seedValue,
+                    ignoresLocalCache: ignoresLocalCache)
             }
             guard gen == requestGeneration else { return }
-            results = resp.works
+            var nextResults = resp.works
+            if ignoresLocalCache && api.client.isSelfHostedActive && !nextResults.isEmpty {
+                nextResults = await api.refreshSelfHostedWorkDetails(in: nextResults)
+                guard gen == requestGeneration, !Task.isCancelled else { return }
+            }
+            if ignoresLocalCache && !nextResults.isEmpty {
+                await api.invalidateWorkCoverCaches(for: nextResults, existingCoverURLs: coverURLs)
+                guard gen == requestGeneration, !Task.isCancelled else { return }
+            }
+            results = nextResults
             totalCount = resp.pagination.totalCount
             currentPage = resp.pagination.currentPage
-            pageSize = resp.pagination.pageSize
+            if api.client.isSelfHostedActive, resp.pagination.pageSize > 0 {
+                pageSize = resp.pagination.pageSize
+            }
             coverURLs = [:]
             cacheCovers(for: resp.works)
             error = nil
@@ -551,6 +608,27 @@ final class SearchViewModel {
         guard let regex = paddedRJQueryRegex else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "RJ$1")
+    }
+
+    /// 标准 Kikoeru 不支持完整高级 DSL 语法时提取安全关键词，避免将 `$ns:...$` 当作字面标题匹配。
+    nonisolated static func standardKikoeruFallbackQuery(tokens: [SearchToken], rawExpression: String) -> String {
+        let terms: [String] = tokens.compactMap { token in
+            switch token {
+            case .plainText(let text):
+                return normalizePaddedRJTerms(in: text).trimmingCharacters(in: .whitespacesAndNewlines)
+            case .excludeText:
+                return nil
+            case .structured(let ns, let value, let negated):
+                guard !negated, ns == .tag || ns == .tagw || ns == .va || ns == .circle else {
+                    return nil
+                }
+                return value.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }.filter { !$0.isEmpty }
+        if !terms.isEmpty {
+            return terms.joined(separator: " ")
+        }
+        return rawExpression
     }
 
     private struct KikoeruAdvanceCondition: Encodable {
@@ -758,4 +836,14 @@ final class SearchHistoryStore {
 extension Notification.Name {
     /// 分类页面选择“加入搜索”时发送，携带 `[SearchToken]` 条件。
     static let searchAddTokens = Notification.Name("neiro.search.addTokens")
+    /// 从详情页等入口发起指定 RJ 番号检索时发送，携带规范化 RJ 字符串。
+    static let searchRJCode = Notification.Name("neiro.search.rjCode")
+    /// 详情页显式刷新成功后通知外层列表同步最新作品元数据，携带 `Work`。
+    static let workDetailRefreshed = Notification.Name("neiro.work.detailRefreshed")
+    /// 外源处于「主页显示」时，从个人库或播放器点击「查看作品目录」通知主页切换来源并展开目标目录。
+    static let jumpToHomeExternalDirectory = Notification.Name("neiro.home.jumpToExternalDirectory")
+    /// 外源处于「设置显示」时，从播放器点击「查看作品目录」通知设置栈打开目标目录。
+    static let jumpToSettingsExternalDirectory = Notification.Name("neiro.settings.jumpToExternalDirectory")
+    /// 自建服务器从个人库或播放器点击「查看作品目录」通知主页切到目录页签并展开目标目录。
+    static let jumpToHomeSelfHostedDirectory = Notification.Name("neiro.home.jumpToSelfHostedDirectory")
 }

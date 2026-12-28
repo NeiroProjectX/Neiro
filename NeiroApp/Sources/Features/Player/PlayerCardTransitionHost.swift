@@ -231,14 +231,16 @@ struct PlayerTransitionVisibility {
          mode: PlayerTransitionGeometry.Mode = .anchored) {
         let p = min(1, max(0, cardProgress))
         let h = min(1, max(0, horizontalProgress))
-        let horizontal = PlayerCardTransitionHost.smoothstep(0, 0.32, h)
-        backdropOpacity = p * (1 - horizontal)
-        // 卡片透明度映射：p ∈ [0.04, 0.48] 延迟渐隐，确保下滑下落轨迹全程清晰可见。
+        let horizontalBackdrop = PlayerCardTransitionHost.smoothstep(0, 0.65, h)
+        let horizontalCard = PlayerCardTransitionHost.smoothstep(0.18, 0.90, h)
+        backdropOpacity = p * (1 - horizontalBackdrop)
+        // 卡片透明度映射：p ∈ [0.04, 0.48] 延迟渐隐，确保下滑下落轨迹全程清晰可见；
+        // 左缘右滑时延迟到 h ∈ [0.18, 0.90] 才淡出，使底板渐隐、Mini 淡入与滑出卡片柔和交接。
         let smoothCardAlpha = PlayerCardTransitionHost.smoothstep(0.04, 0.48, p)
-        cardOpacity = (mode == .anchored ? smoothCardAlpha : p) * (1 - horizontal)
+        cardOpacity = mode == .anchored ? smoothCardAlpha * (1 - horizontalCard) : backdropOpacity
         // 下滑临底或左缘右滑退场时均同步柔和淡入 Mini 条，避免退场后空白再突现。
         let verticalMini = 1 - PlayerCardTransitionHost.smoothstep(0.10, 0.40, p)
-        let horizontalMini = PlayerCardTransitionHost.smoothstep(0.08, 0.68, h)
+        let horizontalMini = PlayerCardTransitionHost.smoothstep(0.14, 0.78, h)
         miniOpacity = max(verticalMini, horizontalMini)
     }
 }

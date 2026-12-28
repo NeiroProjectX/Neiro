@@ -7,10 +7,12 @@ struct CreatePlaylistView: View {
     @Environment(AuthSession.self) private var auth
     @Environment(WorkPlaylistMembershipService.self) private var membership
     @Environment(FloatingPanelCoordinator.self) private var floatingPanel
+    @Environment(\.asmrAPI) private var api
 
     /// 创建成功后待加入的初始作品；与 `autoAddWorkIDs` 均为空时只创建空列表。
     var autoAddWorkID: Int? = nil
     var autoAddWorkIDs: [Int] = []
+    var originRoute: APIOriginRoute? = nil
     /// 成功后由呈现入口决定关闭面板还是返回上一级列表。
     var onCreateSuccess: (() -> Void)? = nil
     var leadingAccessory: AnyView? = nil
@@ -29,10 +31,41 @@ struct CreatePlaylistView: View {
         let panelID: Int?
     }
 
+    private var isSelfHostedMode: Bool {
+        switch originRoute {
+        case .official: return false
+        case .selfHosted: return true
+        case nil: return auth.isSelfHostedCloudSession
+        }
+    }
+
+    private var liveOriginRoute: APIOriginRoute? {
+        guard let originRoute else { return nil }
+        if case .selfHosted(let override) = originRoute {
+            return .selfHosted(SelfHostedServerStore.shared.routeOverride(forServerID: override.serverID) ?? override)
+        }
+        return .official
+    }
+
+    private var activeOriginAccountKey: String? {
+        switch originRoute {
+        case .official:
+            return auth.state == .authenticated ? auth.authenticatedSessionKey : nil
+        case .selfHosted(let override):
+            guard SelfHostedServerStore.shared.isAuthenticated(forServerID: override.serverID) else { return nil }
+            let trimmed = (SelfHostedServerStore.shared.server(forID: override.serverID)?.username ?? override.username ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let owner = trimmed.isEmpty ? "admin" : trimmed
+            return "selfhosted|\(override.serverID.uuidString)|\(owner)|\(SelfHostedServerStore.shared.tokenRevision)"
+        case nil:
+            return auth.effectiveCloudSessionKey
+        }
+    }
+
     private var accountError: String? {
         guard let presentationContext else { return nil }
         guard let accountKey = presentationContext.accountKey,
-              let currentAccountKey = auth.effectiveCloudSessionKey else {
+              let currentAccountKey = activeOriginAccountKey else {
             return "登录已失效，请重新登录后打开新建播放列表。"
         }
         guard currentAccountKey == accountKey else {
@@ -48,7 +81,8 @@ struct CreatePlaylistView: View {
 
     var body: some View {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSubmit = !trimmed.isEmpty && !playlists.isCreating && !isSubmitting
+        let busy = isSubmitting || (originRoute == nil && playlists.isCreating)
+        let canSubmit = !trimmed.isEmpty && !busy
             && isCurrentPresentation && accountError == nil
         ScrollView {
             Group {
@@ -81,7 +115,7 @@ struct CreatePlaylistView: View {
                 Button {
                     submit(trimmed: trimmed)
                 } label: {
-                    if playlists.isCreating || isSubmitting {
+                    if isSubmitting || (originRoute == nil && playlists.isCreating) {
                         ProgressView().scaleEffect(0.85)
                     } else {
                         Text(createdPlaylistID == nil ? "创建" : "重试")
@@ -93,7 +127,7 @@ struct CreatePlaylistView: View {
         )
         .onAppear {
             if presentationContext == nil {
-                presentationContext = PresentationContext(accountKey: auth.effectiveCloudSessionKey,
+                presentationContext = PresentationContext(accountKey: activeOriginAccountKey,
                                                           panelID: floatingPanel.currentPresentationID)
             }
             isVisible = true
@@ -123,7 +157,7 @@ struct CreatePlaylistView: View {
                     .onChange(of: name) { _, _ in errorMessage = nil }
             }
 
-            if !auth.isSelfHostedCloudSession {
+            if !isSelfHostedMode {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("隐私")
                         .font(.subheadline.weight(.semibold))
@@ -194,6 +228,39 @@ struct CreatePlaylistView: View {
             defer { isSubmitting = false }
             let desc = description.trimmingCharacters(in: .whitespacesAndNewlines)
             let initialWorks = Array(Set(autoAddWorkIDs + (autoAddWorkID.map { [$0] } ?? []))).sorted()
+            if let liveRoute = liveOriginRoute {
+                guard let api else {
+                    errorMessage = "创建失败，请稍后重试"
+                    return
+                }
+                do {
+                    if createdPlaylistID == nil {
+                        let resp = try await api.createPlaylist(
+                            name: trimmed,
+                            privacy: privacy,
+                            locale: "zh-CN",
+                            description: desc.isEmpty ? nil : desc,
+                            works: [],
+                            originRoute: liveRoute
+                        )
+                        guard isCurrentPresentation, accountError == nil else { return }
+                        guard !resp.id.isEmpty else {
+                            errorMessage = "创建失败，服务器未返回有效列表标识"
+                            return
+                        }
+                        createdPlaylistID = resp.id
+                    }
+                    if let id = createdPlaylistID, !initialWorks.isEmpty {
+                        try await api.addWorksToPlaylist(playlistID: id, works: initialWorks, originRoute: liveRoute)
+                        guard isCurrentPresentation, accountError == nil else { return }
+                    }
+                    onCreateSuccess?()
+                } catch {
+                    guard isCurrentPresentation, accountError == nil else { return }
+                    errorMessage = error.localizedDescription
+                }
+                return
+            }
             if createdPlaylistID == nil {
                 createdPlaylistID = await playlists.createPlaylist(
                     name: trimmed, privacy: privacy, locale: "zh-CN",
